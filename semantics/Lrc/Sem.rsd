@@ -32,7 +32,7 @@
 -- is copied; in the pure mode the result is always a fresh object. A list as a result is shown flat
 -- (`[e e ...]`), as the host oracle's `showV` shows it.
 --
--- Revision 2026-11-18 r2 (swe-lrcrev2, WAIST-0 revision): the IR gains the six forms of the
+-- Revision 2026-11-18 r2: the IR gains the six forms of the
 -- `Lrc` section below (`pap`, `ap`, `box`, `unbox`, `uproj`, `uset`), ported as its header
 -- cites: the closure object is tag 245 (lean.h `LeanClosure`) with its function index and
 -- arity as scalar entries 0 and 1 and its captured arguments as owned object fields
@@ -42,7 +42,7 @@
 -- lane between the object fields and the byte scalars (Basic:170-172, lean.h:572/:602). A ctor's
 -- usize count arrives by `Lrc.mkUCtor` (`Lrc.ctorUsize`). `listSet` is tail-recursive now — the
 -- r1 recursion exceeded the stack on irsem's eqat7 and rr-append rows
--- (reports/irsem-swe/STATUS.md); `listSet_eq` states it keeps `List.set`. A program of the r1 IR
+-- from the measured cases. `listSet_eq` states it keeps `List.set`. A program of the r1 IR
 -- (`r1Node`) has the same outcome as under the frozen r1 file (`conservativeStatement`): the
 -- only shared code path this revision rewrote for it is `listSet`, and the r2 arms sit behind op
 -- codes an r1 program never carries.
@@ -61,14 +61,26 @@
 -- written with, an `sset` of a declared width refuses a value outside it, and an `sproj` of other
 -- bytes than the slot was written with is an error — all as instruments/lrc-host/Interp.rsd does.
 -- The r1/r2 arms and outcomes are unchanged; r3 refuses what r2 silently read.
--- Same revision, FLOAT64-0 batch (cc 2026-11-23, docs/EMITTER.md AGREED): the IEEE
+-- Same revision, the binary64 change in docs/EMITTER.md. The IEEE
 -- 754 binary64 operators of tags 78 to 94 on a `w64`'s bits, lib/Float.rsd's software binary64
 -- as the executable meaning and the card's NaN rule (every NaN a hand can read is the one quiet
 -- NaN). The arms sit after the unsigned rows so `prim`'s code order stays the proof's rewrite
 -- order; `F64` (semantics/F64.rsd, assembled before this file) holds the operations lib/Float.rsd does not carry (floor, ceil, C
 -- round, a correctly-rounded Nat.sqrt square root, the saturating fToW and the conversions).
+--
+-- Revision 4 (LRC-SEM-R4, WAIST-0): NAT-0's Nat primitives 146-164 and Int primitives 170-186,
+-- as lib/lrc/Prim.rsd writes them and instruments/lrc-host/Interp.rsd executes them. A number is the
+-- native number object of NAT-0: below the small bound a box, past it a tag-250 object holding its
+-- signed magnitude; Nat results use 56 payload bits and Int results the bits of a signed 32-bit
+-- integer. Each arm's comment names the Lean 4.14 core definition that is its meaning. Codes 165-166
+-- remain W9's and have no arm here. The batch sits behind `nat0Prim` in the mode-aware primitive
+-- interpreter: the three consuming Int conversions release their argument only in counted mode.
 
 namespace Lrc.Sem
+
+theorem cloDeclAt_cons (slot : Nat) (d : Decl) (ds : List Decl) :
+    cloDeclAt slot (d :: ds) = if d.cloSlot == some slot then some d else cloDeclAt slot ds := by
+  cases h : d.cloSlot <;> simp [cloDeclAt, h]
 
 inductive Mode where
   | pure
@@ -94,6 +106,7 @@ structure Obj where
   widths : List (Nat × Nat) := []
   freed : Bool
   persistent : Bool
+  rawClosure : Bool := false
   deriving Inhabited
 
 structure St where
@@ -107,7 +120,7 @@ abbrev M := StateT St (Except String)
 def refuse (what : String) : M α := throw s!"refusal:{what}"
 
 /-- Tail-recursive worker for `listSet`: the r1 definition recursed per element and exceeded the
-stack on irsem's eqat7 and rr-append rows (reports/irsem-swe/STATUS.md "deep recursion
+stack on irsem's eqat7 and rr-append rows ("deep recursion
 detected in Lrc.Sem.listSet._rarg"). -/
 def listSetAux : List α → Nat → α → List α → List α
   | [], _, _, acc => acc.reverse
@@ -159,12 +172,14 @@ def alloc (tag : Nat) (objs : List V) (usize : List Int := []) : M V := do
   set { s with heap := s.heap ++ [({ rc := 1, tag := tag, objs := objs, usize := usize, scalars := [], freed := false, persistent := false } : Obj)] }
   return .ptr s.heap.length
 
--- lean.h:638 `lean_alloc_closure` + `lean_closure_set` per captured argument: the function index
--- and the arity sit in scalar entries 0 and 1 (a closure is no constructor — its scalar area is
--- the header's `m_fun`/`m_arity`), the captured arguments are the object fields, each owned.
+-- lean.h:638 `lean_alloc_closure` + `lean_closure_set` per captured argument (RSX-LRC-W9): the
+-- captured arguments are the object fields, each owned, and the scalar area's first word is the
+-- packed `u32 fn | u16 arity | u16 num_fixed` word `lwPack` writes (apply.cpp's `m_fun`/`m_arity`/
+-- `m_num_fixed` header lanes stand in one word, as `closure_get_fn`/`closure_arity`/
+-- `closure_num_fixed` read it back).
 def allocClo (f : Nat) (arity : Nat) (caps : List V) : M V := do
   let s ← get
-  set { s with heap := s.heap ++ [({ rc := 1, tag := Lrc.cloTag, objs := caps, usize := [], scalars := [(0, f), (1, arity)], freed := false, persistent := false } : Obj)] }
+  set { s with heap := s.heap ++ [({ rc := 1, tag := Lrc.cloTag, objs := caps, usize := [], scalars := [(0, Lrc.lwPack f arity caps.length)], freed := false, persistent := false, rawClosure := true } : Obj)] }
   return .ptr s.heap.length
 
 -- `lean_alloc_ctor(0, 0, sizeof(word))` (lean.h:1970, :1980, :1990): a boxed scalar as a tag-0
@@ -175,10 +190,12 @@ def allocScalar (us : List Int) (sc : List (Nat × Int)) : M V := do
   set { s with heap := s.heap ++ [({ rc := 1, tag := 0, objs := [], usize := us, scalars := sc, freed := false, persistent := false } : Obj)] }
   return .ptr s.heap.length
 
--- the closure header's fields of a heap object (lean.h `lean_closure_object`): the function and
--- the arity; the captured arguments are `objs`, `m_num_fixed` is `objs.length`
-def cloFn (o : Obj) : Nat := ((o.scalars.lookup 0).getD 0).toNat
-def cloArity (o : Obj) : Nat := ((o.scalars.lookup 1).getD 0).toNat
+-- the closure header's packed word of a heap object (`lwPack`): `closure_get_fn` is its low
+-- 32 bits, `closure_arity` the next 16, `closure_num_fixed` the high 16 (apply.cpp :159-171)
+def cloPack (o : Obj) : Nat := ((o.scalars.lookup 0).getD 0).toNat
+def cloFn (o : Obj) : Nat := cloPack o % 4294967296
+def cloArity (o : Obj) : Nat := (cloPack o >>> 32) % 65536
+def cloNumFixed (o : Obj) : Nat := cloPack o >>> 48
 
 def incV (mode : Mode) (v : V) (n : Nat) : M Unit :=
   if mode == .pure then pure () else
@@ -239,6 +256,9 @@ def asInt (v : V) : M Int :=
   | .int n => pure n
   | _ => throw "an integer was expected"
 
+private def boxScalar (n : Int) : M V :=
+  if n < 0 then throw s!"a negative number was boxed: {n}" else pure (.box n.toNat)
+
 def i64Min : Int := -9223372036854775808
 def i64Max : Int := 9223372036854775807
 
@@ -255,6 +275,168 @@ def wordInt (n : Int) : V :=
   .int (if r > i64Max then r - wModulus else r)
 
 def wordNat (n : Int) : Nat := (n % wModulus).toNat
+
+/-! ### NAT-0 number objects (instruments/lrc-host/Interp.rsd)
+
+NAT-0's C result form is part of the IR value: a small Nat is a 56-bit payload box, a small Int
+the zero-extended bits of a signed 32-bit payload, and any other number a tag-250 object with its
+signed magnitude at scalar entry 0. `allocNumber`, `numberMag` and the literal parser are the host
+oracle's definitions ported to this file's list heap. -/
+def numberSmall (signed : Bool) (n : Int) : Bool :=
+  if signed then n >= -2147483648 && n <= 2147483647
+  else n >= 0 && n < 72057594037927936
+
+def allocNumber (signed : Bool) (n : Int) (persistent : Bool := false) : M V := do
+  if numberSmall signed n then
+    return .box (if signed then (n % 4294967296).toNat else n.toNat)
+  if !signed && n < 0 then throw s!"a negative Nat: {n}"
+  let s ← get
+  let cell : Obj := { rc := if persistent then 0 else 1, tag := 250, objs := [], usize := [], scalars := [(0, n)], freed := false, persistent := persistent }
+  set { s with heap := s.heap ++ [cell] }
+  return .ptr s.heap.length
+
+def numberMag (signed : Bool) (v : V) : M Int := do
+  match v with
+  | .box bits =>
+    if signed then
+      if bits >= 4294967296 then throw s!"a noncanonical Int box: {bits}"
+      return if bits >= 2147483648 then (bits : Int) - 4294967296 else bits
+    if bits > 9223372036854775807 then throw s!"Nat payload does not fit a box: {bits}"
+    return bits
+  | .ptr a =>
+    let o ← objAt a
+    if o.tag != 250 then throw s!"number of object {a} tag {o.tag}"
+    match o.scalars.lookup 0 with
+    | some n => if signed || n >= 0 then return n else throw s!"a negative Nat: {n}"
+    | none => throw s!"number object {a} has no magnitude"
+  | v => throw s!"number of {repr v}"
+
+def natMag (v : V) : M Nat := do
+  return (← numberMag false v).toNat
+
+def intMag (v : V) : M Int := numberMag true v
+
+def natResult (n : Nat) : M V := allocNumber false n
+
+def numberDecision (b : Bool) : M V := pure (.int (if b then 1 else 0))
+
+def natExponent (k : Nat) : M Nat :=
+  if k <= 4294967295 then pure k else refuse "capacity:exponent"
+
+def litHexGo : List Char → Nat → Option Nat
+  | [], acc => some acc
+  | c :: cs, acc =>
+    let d := c.toNat
+    if d >= 48 && d <= 57 then litHexGo cs (acc * 16 + (d - 48))
+    else if d >= 97 && d <= 102 then litHexGo cs (acc * 16 + (d - 87))
+    else none
+
+def numberLiteral (kind : Int) (hex : String) : M V := do
+  if kind < 0 || kind > 2 || hex.isEmpty ||
+      (hex.startsWith "0" && hex != "0") then throw "invalid number literal"
+  match litHexGo hex.data 0 with
+  | none => throw "invalid number literal hex"
+  | some n =>
+    if n.log2 >= 262144 then throw "number literal exceeds 4096 limbs"
+    allocNumber (kind != 0) (if kind == 2 then -(n : Int) else n) true
+
+/-- the NAT-0 primitive codes: Nat 146-164, Int 170-186; 165-166 are W9's and stay out -/
+def nat0Prim (op : Nat) : Bool :=
+  (op >= 146 && op <= 164) || (op >= 170 && op <= 186)
+
+/-- NAT-0's mode-aware primitive arms. Every arm is the host oracle's arm of the same code;
+    each comment names the Lean 4.14 core definition that is the arm's meaning. -/
+def primNat0 (mode : Mode) (k : Nat) (op : Nat) (imm : Int) (args : List V) : M V := do
+  match op, args with
+  -- Lean 4.14 `Nat.add`
+  | 146, [a, b] => natResult ((← natMag a) + (← natMag b))
+  -- Lean 4.14 `Nat.sub` (saturating subtraction)
+  | 147, [a, b] => natResult ((← natMag a) - (← natMag b))
+  -- Lean 4.14 `Nat.mul`
+  | 148, [a, b] => natResult ((← natMag a) * (← natMag b))
+  -- Lean 4.14 `Nat.div` (`x / 0 = 0`)
+  | 149, [a, b] => natResult ((← natMag a) / (← natMag b))
+  -- Lean 4.14 `Nat.mod` (`x % 0 = x`)
+  | 150, [a, b] => natResult ((← natMag a) % (← natMag b))
+  -- Lean 4.14 `Nat.decEq`
+  | 151, [a, b] => numberDecision ((← natMag a) == (← natMag b))
+  -- Lean 4.14 `Nat.decLt`
+  | 152, [a, b] => numberDecision ((← natMag a) < (← natMag b))
+  -- Lean 4.14 `Nat.decLe`
+  | 153, [a, b] => numberDecision ((← natMag a) <= (← natMag b))
+  -- Lean 4.14 `Nat.land`
+  | 154, [a, b] => natResult ((← natMag a) &&& (← natMag b))
+  -- Lean 4.14 `Nat.lor`
+  | 155, [a, b] => natResult ((← natMag a) ||| (← natMag b))
+  -- Lean 4.14 `Nat.xor`
+  | 156, [a, b] => natResult ((← natMag a) ^^^ (← natMag b))
+  -- Lean 4.14 `Nat.shiftLeft`
+  | 157, [a, b] =>
+    let n ← natMag a
+    if n == 0 then return .box 0
+    natResult (n <<< (← natExponent (← natMag b)))
+  -- Lean 4.14 `Nat.shiftRight`
+  | 158, [a, b] => natResult ((← natMag a) >>> (← natMag b))
+  -- Lean 4.14 `Nat.pow`
+  | 159, [a, b] => natResult ((← natMag a) ^ (← natExponent (← natMag b)))
+  -- Lean 4.14 `Nat.gcd`
+  | 160, [a, b] => natResult (Nat.gcd (← natMag a) (← natMag b))
+  -- Lean 4.14 `Nat.log2`
+  | 161, [a] => natResult (Nat.log2 (← natMag a))
+  -- Lean 4.14 `UInt64.toNat` on the word's bits
+  | 162, [a] => natResult (wordNat (← asInt a))
+  -- Lean 4.14 `UInt64.ofNat` on the word's bits
+  | 163, [a] => return wordInt (← natMag a)
+  -- Lean 4.14 `OfNat.ofNat` on the literal magnitude, with NAT-0's kind in the immediate; the node's hex text
+  -- is supplied as a constant string because a literal primitive has no runtime argument
+  | 164, [.str hex] => numberLiteral imm hex
+  | 164, _ => throw "invalid number literal"
+  -- Lean 4.14 `Int.neg`
+  | 170, [a] => allocNumber true (-(← intMag a))
+  -- Lean 4.14 `Int.add`
+  | 171, [a, b] => allocNumber true ((← intMag a) + (← intMag b))
+  -- Lean 4.14 `Int.sub`
+  | 172, [a, b] => allocNumber true ((← intMag a) - (← intMag b))
+  -- Lean 4.14 `Int.mul`
+  | 173, [a, b] => allocNumber true ((← intMag a) * (← intMag b))
+  -- Lean 4.14 `Int.tdiv`
+  | 174, [a, b] => allocNumber true (Int.tdiv (← intMag a) (← intMag b))
+  -- Lean 4.14 `Int.tmod`
+  | 175, [a, b] => allocNumber true (Int.tmod (← intMag a) (← intMag b))
+  -- Lean 4.14 `Int.ediv`
+  | 176, [a, b] => allocNumber true ((← intMag a) / (← intMag b))
+  -- Lean 4.14 `Int.emod`
+  | 177, [a, b] => allocNumber true ((← intMag a) % (← intMag b))
+  -- Lean 4.14 `Int.decEq`
+  | 178, [a, b] => numberDecision ((← intMag a) == (← intMag b))
+  -- Lean 4.14 `Int.decLt`
+  | 179, [a, b] => numberDecision ((← intMag a) < (← intMag b))
+  -- Lean 4.14 `Int.decLe`
+  | 180, [a, b] => numberDecision ((← intMag a) <= (← intMag b))
+  -- Lean 4.14 `Int.decNonneg`
+  | 181, [a] => numberDecision ((← intMag a) >= 0)
+  -- Lean 4.14 `Int.ofNat`
+  | 182, [a] => do
+    let n ← natMag a
+    decV mode k a
+    allocNumber true n
+  -- Lean 4.14 `Int.negSucc`
+  | 183, [a] => do
+    let n ← natMag a
+    decV mode k a
+    allocNumber true (-(n : Int) - 1)
+  -- Lean 4.14 `Int.toNat` (negative arguments give 0)
+  | 184, [a] => do
+    let n ← intMag a
+    decV mode k a
+    natResult n.toNat
+  -- Lean 4.14 `Int.natAbs`
+  | 185, [a] => natResult (← intMag a).natAbs
+  -- Lean 4.14 `Int.ofNat` on the sign-extended word's bits
+  | 186, [a] =>
+    let n := wordNat (← asInt a)
+    allocNumber true (if n >= 9223372036854775808 then (n : Int) - wModulus else n)
+  | _, _ => throw s!"primitive {op} on {args.length} arguments has no meaning"
 
 /-! ### FLOAT64-0 (docs/EMITTER.md)
 
@@ -320,7 +502,8 @@ def prim (op : Nat) (args : List V) : M V := do
   -- `lean_is_scalar`, `lean_box`, `lean_unbox`)
   | 107, [.box _] => return .int 1
   | 107, [.ptr _] => return .int 0
-  | 108, [.int n] => if n < 0 then throw s!"a negative number was boxed: {n}" else return .box n.toNat
+  | 107, [.int n] => return .int (wordNat n % 2)
+  | 108, [.int n] => boxScalar n
   | 109, [.box t] => return .int t
   -- an integer's word (`primBoxS`, `primUnboxS`): a box holds 63 bits, a number below zero is the upper half of them
   | 127, [.int n] => return .box (n % 9223372036854775808).toNat
@@ -382,6 +565,22 @@ def primFact (op : Nat) (imm : Int) (args : List V) : M V := do
   | 106, [a] => return .int (Int.fmod (← asInt a) (imm + 1))
   -- `primShrW`: the shift to the right by the immediate
   | 116, [a] => return .int ((← asInt a).toNat >>> imm.toNat)
+  -- the apply worker's reads (lib/lrc/Prim.rsd `primOther`, `primLd8At`): the header's
+  -- object-field count, and the word at `8 + fw * i` — here the scalar lane at word offset
+  -- `i - size` (the semantics' fields are words)
+  | 165, [v] =>
+    match v with
+    | .ptr a => return .int ((← objAt a).objs.length : Int)
+    | _ => throw "other of a value that is not an object"
+  | 166, [v, i] =>
+    match v with
+    | .ptr a =>
+      let o ← objAt a
+      let k ← asInt i
+      let off := 8 * (k - (o.objs.length : Int))
+      if off < 0 then throw s!"ld8At of field index {k} of object {a} with {o.objs.length} fields"
+      else return .int ((o.scalars.lookup off.toNat).getD 0)
+    | _ => throw "ld8At of a value that is not an object"
   | _, _ => prim op args
 
 /-! ### The array primitives that count or allocate (lib/lrc/Prim.rsd `primArrGet` .. `primArrSlice`)
@@ -703,9 +902,10 @@ def arrAppend (mode : Mode) (k : Nat) (shape : Int) (a b : V) : M V := do
   decV mode k b
   return r
 
--- the primitives of this section
+-- the primitives of this section; NAT-0 shares this mode-aware entry because its number objects
+-- allocate and three Int conversions consume their argument
 def isArrOp (op : Nat) : Bool :=
-  (op >= 121 && op <= 126) || (op >= 57 && op <= 63) || (op >= 95 && op <= 98) || op == 55
+  (op >= 121 && op <= 126) || (op >= 57 && op <= 63) || (op >= 95 && op <= 98) || op == 55 || nat0Prim op
 
 def primArr (mode : Mode) (k : Nat) (op : Nat) (imm : Int) (args : List V) : M V := do
   if op = 121 then match args with
@@ -764,17 +964,18 @@ def primArr (mode : Mode) (k : Nat) (op : Nat) (imm : Int) (args : List V) : M V
   else if op = 55 then match args with
     | [a] => aUSize a
     | _ => throw s!"primitive {op} on {args.length} arguments has no meaning"
+  else if nat0Prim op then primNat0 mode k op imm args
   else throw s!"primitive {op} on {args.length} arguments has no meaning"
 
-def tagOfV (v : V) : M Nat :=
+def tagOfV (v : V) : M Int :=
   match v with
-  | .int n => pure n.toNat
-  | .box t => pure t
+  | .int n => pure n
+  | .box t => pure (t : Int)
   | .ptr a => do
     let o ← objAt a
     if isArrTag o.tag then throw s!"a case on object {a}, which is an array"
     if o.tag == Lrc.cloTag then throw s!"a case on object {a}, which is a closure"
-    return o.tag
+    return (o.tag : Int)
   | _ => throw "a case on a value without a tag"
 
 def bindAll (fr : Frame) : List Int → List V → M Frame
@@ -800,8 +1001,8 @@ inductive Task where
   | ap (fuel : Nat) (f : V) (args : List V)
   deriving Inhabited
 
-def findAlt (t : Nat) (alts : List Lrc.N) : Option Lrc.N :=
-  match alts.find? (fun alt => alt.op == Lrc.opAltCtor && alt.a.toNat == t) with
+def findAlt (t : Int) (alts : List Lrc.N) : Option Lrc.N :=
+  match alts.find? (fun alt => alt.op == Lrc.opAltCtor && alt.a == t) with
   | some alt => some alt
   | none => alts.find? Lrc.altIsDefault
 
@@ -854,7 +1055,7 @@ def exec (ds : List Lrc.Decl) (mode : Mode) : Nat → Task → M (List V)
       | .ptr a =>
         let o ← objAt a
         if isArrTag o.tag then throw s!"proj of object {a}, which is an array"
-        if o.tag == Lrc.cloTag then throw s!"proj of object {a}, which is a closure"
+        if o.rawClosure then throw s!"proj of object {a}, which is a closure"
         match o.objs.get? (Lrc.projIdx e) with
         | some v => return [v]
         | none => throw s!"proj of a missing field of object {a}"
@@ -863,7 +1064,7 @@ def exec (ds : List Lrc.Decl) (mode : Mode) : Nat → Task → M (List V)
       match ← fr.get (Lrc.sprojVar e) with
       | .ptr a =>
         let o ← objAt a
-        if o.tag == Lrc.cloTag then throw s!"sproj of object {a}, which is a closure"
+        if o.rawClosure then throw s!"sproj of object {a}, which is a closure"
         if Lrc.sprojN e != o.objs.length then throw s!"sproj with a wrong object-field count on object {a}"
         widthCheck a o (Lrc.sprojOff e) (Lrc.sprojWidth e)
         return [.int ((o.scalars.lookup (Lrc.sprojOff e)).getD 0)]
@@ -872,8 +1073,20 @@ def exec (ds : List Lrc.Decl) (mode : Mode) : Nat → Task → M (List V)
       let nImg := (← get).nImg
       let fuel' := if ownCall nImg e then fuel else fuel - 1 - Lrc.fapDepth e
       exec ds mode k (.call fuel' (Lrc.fapFn e) (← e.ys.mapM fr.get))
+    else if e.op == Lrc.opCInd then
+      -- The packed index selects a declaration and the call checks its arity.
+      match ← fr.get (Lrc.cindIdx e) with
+      | .int slot =>
+        if slot < 0 then throw s!"call_indirect of index {slot}"
+        match Lrc.cloDeclAt slot.toNat ds with
+        | some d =>
+          if d.xs.length != Lrc.cindArity e then throw s!"call_indirect of index {slot} with wrong arity"
+          exec ds mode k (.call (fuel - 1 - Lrc.cindDepth e) d.f (← (Lrc.cindArgs e).mapM fr.get))
+        | none => throw s!"call_indirect of missing index {slot}"
+      | _ => throw "call_indirect of a value that is no table index"
     else if e.op == Lrc.opPrim then
-      let args ← e.ys.mapM fr.get
+      let args0 ← e.ys.mapM fr.get
+      let args := if Lrc.primOp e == 164 then [.str e.s] ++ args0 else args0
       if isArrOp (Lrc.primOp e) then return [← primArr mode k (Lrc.primOp e) e.b args]
       else return [← primFact (Lrc.primOp e) e.b args]
     else if e.op == Lrc.opLit then return [.int e.a]
@@ -905,18 +1118,22 @@ def exec (ds : List Lrc.Decl) (mode : Mode) : Nat → Task → M (List V)
     else if e.op == Lrc.opBox then
       -- lean.h:290 `lean_box`, src/include/lean/lean.h:1948-1999 the typed variants: usize,
       -- uint64 and float box as `lean_alloc_ctor(0, 0, sizeof(word))` with the scalar stored, the
-      -- rest box as the tagged word.
+      -- rest box with the scalar payload as their object tag (`lean_obj_tag`).
       let n ← asInt (← fr.get (Lrc.boxVar e))
       let ty := Lrc.boxTy e
       if ty == Lrc.tyUSizeC then return [← allocScalar [n] []]
       if ty == Lrc.tyI64 then return [← allocScalar [] [(8, n)]]
       if ty == Lrc.tyFloatC then return [← allocScalar [] [(8, n)]]
-      return [.int (2 * n + 1)]
+      return [← boxScalar n]
     else if e.op == Lrc.opUnbox then
       -- `lean_unbox` and the typed variants; EmitC:515 reads the type off the bound variable,
       -- carried by the node.
       let ty := Lrc.unboxTy e
       match ← fr.get (Lrc.unboxVar e) with
+      | .box t =>
+        if ty == Lrc.tyUSizeC || ty == Lrc.tyI64 || ty == Lrc.tyFloatC then
+          throw s!"unbox of a tagged scalar {t} as a boxed {ty}"
+        return [.int t]
       | .int n =>
         if ty == Lrc.tyUSizeC || ty == Lrc.tyI64 || ty == Lrc.tyFloatC then
           throw s!"unbox of a tagged scalar {n} as a boxed {ty}"
@@ -973,7 +1190,7 @@ def exec (ds : List Lrc.Decl) (mode : Mode) : Nat → Task → M (List V)
       match ← fr.get n.a with
       | .ptr a =>
         let o ← objAt a
-        if o.tag == Lrc.cloTag then throw s!"sset on object {a}, which is a closure"
+        if o.rawClosure then throw s!"sset on object {a}, which is a closure"
         if mode == .counted && o.rc != 1 then throw s!"sset on object {a} with count {o.rc}"
         if Lrc.ssetN n != o.objs.length then throw s!"sset with a wrong object-field count on object {a}"
         let v ← asInt (← fr.get (Lrc.ssetArg n))
@@ -1144,10 +1361,10 @@ RC erasure (the theorem of "Counting Immutable Beans" that reference counting do
 pure result, for the instructions this IR has): whenever the counted run gives a value, the pure run
 gives the same observable value.
 
-Revision 2026-11-17 (cc). The unrestricted statement over every program is false; four
+Revision 2026-11-17. The unrestricted statement over every program is false; four
 counterexamples are the `#guard`s `cexIsShared`, `cexResetEscape`, `cexReuseTag` and
-`cexUndercount` below (the first three found by swe-semproof, residua swe/semproof
-reports/semproof-swe/QUESTIONS.md). `reset`, `reuse` and `isShared` observe the reference count, so
+`cexUndercount` below.
+`reset`, `reuse` and `isShared` observe the reference count, so
 their erasure holds only for programs whose counts are sound and that use them in the discipline
 the passes emit (Ullrich and de Moura, "Counting Immutable Beans", section 5: the theorem is about
 the output of RC insertion, not about every lambda-RC program). The statement is therefore stated
@@ -1167,7 +1384,7 @@ only copies an array), so no program of the fragment holds an array that is not 
 of the array primitives on real arrays is the hop statements' and the per-hop gate's, as for
 reset and reuse.
 
-Revision r2 2026-11-18 (swe-lrcrev2, LRC-REV2-0). The six new forms stay inside the fragment: none
+Revision r2 2026-11-18. The six new forms stay inside the fragment: none
 of them observes a count in the sense this statement measures (`runEntry .counted = .value t`
 implies the same pure value). `pap` and `box` only allocate, `unbox` and `uproj` only read, and
 `ap`'s exclusive/shared choice (apply.cpp `fix_args`: move the fields vs inc-then-dec) changes the
@@ -1180,12 +1397,17 @@ checks that the two agree on every code below 512) -/
 def consumes (op : Nat) : Bool :=
   op == 122 || op == 123 || op == 124 || op == 125
     || op == 58 || op == 59 || op == 60 || op == 63 || op == 95 || op == 96 || op == 98
+    || op == 182 || op == 183 || op == 184
 
-/-- `rcObsFreeDepth d n`: no `reset`, `reuse`, `isShared` node and no consuming primitive within depth `d` of `n`. -/
+/-- the primitive forms the erasure fragment excludes: the consuming ones, and revision 4's
+    whole heap-allocating NAT-0 batch pending a separate mode simulation for number objects -/
+def rcExcludedPrim (op : Nat) : Bool := consumes op || nat0Prim op
+
+/-- `rcObsFreeDepth d n`: no `reset`, `reuse`, `isShared` node and no reference-count-aware primitive within depth `d` of `n`. -/
 def rcObsFreeDepth : Nat → Lrc.N → Bool
   | 0, _ => true
   | k + 1, n =>
-    !(n.op == Lrc.opReset || n.op == Lrc.opReuse || n.op == Lrc.opIsShared || (n.op == Lrc.opPrim && consumes (Lrc.primOp n)))
+    !(n.op == Lrc.opReset || n.op == Lrc.opReuse || n.op == Lrc.opIsShared || (n.op == Lrc.opPrim && rcExcludedPrim (Lrc.primOp n)))
       && n.kids.all (rcObsFreeDepth k)
 
 /-- `n` has no node that observes the reference count, at any depth. -/
@@ -1262,7 +1484,7 @@ def garbageFreeRun (ds : List Lrc.Decl) (f : Nat) (args : List Int) (fuel steps 
   | .ok (rs, st) => some (garbageFree rs st steps)
   | .error _ => none
 
-/-! ## The r1 fragment and conservativity (r2, swe-lrcrev2)
+/-! ## The r1 fragment and conservativity (r2)
 
 The r1 IR is the fragment of the r2 IR without the six r2 forms, without a usize constructor
 area, and without an object of tag 245 (`LeanClosure`, which an r1 program could not make: its
@@ -1843,7 +2065,7 @@ def progHelpers : List Decl :=
 #guard Sem.runEntry progHelpers 21 [] 0 100 .counted 1 == .stop "refusal:fuel"
 #guard Sem.runEntry progHelpers 21 [] 1 100 .counted 1 == .value "4"
 
-/-! ### Revision 2 (swe-lrcrev2): the six forms of the `Lrc` section above
+/-! ### Revision 2: the six forms of the `Lrc` section above
 
 `pap`/`ap` as lean.h `lean_alloc_closure`/`lean_closure_set` and src/runtime/apply.cpp
 `lean_apply_n`; `box`/`unbox` as lean.h:290-291 and the typed variants
@@ -2001,6 +2223,44 @@ def wRefused (ty v rw : Int) (prefix_ : String) : Bool :=
 #guard wRefused 12 7 2 "sproj of 2 bytes at byte 0 of object"
 #guard wRefused 0 7 4 "sproj of 4 bytes at byte 0 of object"
 #guard wRefused 10 7 0 "sproj of 8 bytes at byte 0 of object"
+
+/-! ### Revision 4: NAT-0 fixed points
+
+These controls exercise the executable path, not only the primitive functions: a word becomes a
+NAT-0 number, the primitive runs through `primArr`, and the result is read back as a word or a
+decision. The first row crosses the small-Nat boundary, so the sum is a tag-250 object before
+`natToWord` reads it. -/
+def nat0BinWord (op : Nat) (a b : Int) : N :=
+  mkVDecl 1 tyI64 (mkLit a) (mkVDecl 2 tyObj (mkPrim 162 0 0 [1])
+    (mkVDecl 3 tyI64 (mkLit b) (mkVDecl 4 tyObj (mkPrim 162 0 0 [3])
+      (mkVDecl 5 tyObj (mkPrim op 0 0 [2, 4])
+        (mkVDecl 6 tyI64 (mkPrim 163 0 0 [5]) (mkRet [6]))))))
+def int0BinEq (op : Nat) (a b expect : Int) : N :=
+  mkVDecl 1 tyI64 (mkLit a) (mkVDecl 2 tyObj (mkPrim 186 0 0 [1])
+    (mkVDecl 3 tyI64 (mkLit b) (mkVDecl 4 tyObj (mkPrim 186 0 0 [3])
+      (mkVDecl 5 tyObj (mkPrim op 0 0 [2, 4])
+        (mkVDecl 6 tyI64 (mkLit expect) (mkVDecl 7 tyObj (mkPrim 186 0 0 [6])
+          (mkVDecl 8 tyI64 (mkPrim 178 0 0 [5, 7]) (mkRet [8]))))))))
+def int0UnaryNatWord (op : Nat) (a : Int) : N :=
+  mkVDecl 1 tyI64 (mkLit a) (mkVDecl 2 tyObj (mkPrim 186 0 0 [1])
+    (mkVDecl 3 tyObj (mkPrim op 0 0 [2])
+      (mkVDecl 4 tyI64 (mkPrim 163 0 0 [3]) (mkRet [4]))))
+def int0UnaryEq (op : Nat) (a expect : Int) : N :=
+  mkVDecl 1 tyI64 (mkLit a) (mkVDecl 2 tyObj (mkPrim 186 0 0 [1])
+    (mkVDecl 3 tyObj (mkPrim op 0 0 [2])
+      (mkVDecl 4 tyI64 (mkLit expect) (mkVDecl 5 tyObj (mkPrim 186 0 0 [4])
+        (mkVDecl 6 tyI64 (mkPrim 178 0 0 [3, 5]) (mkRet [6]))))))
+
+#guard Sem.runEntry (progOf (nat0BinWord 146 72057594037927935 1)) 0 [0] 10 1000 .counted == .value "72057594037927936"
+#guard Sem.runEntry (progOf (nat0BinWord 149 7 0)) 0 [0] 10 1000 .counted == .value "0"
+#guard Sem.runEntry (progOf (nat0BinWord 150 7 0)) 0 [0] 10 1000 .counted == .value "7"
+#guard Sem.runEntry (progOf (nat0BinWord 156 6 3)) 0 [0] 10 1000 .counted == .value "5"
+#guard Sem.runEntry (progOf (nat0BinWord 157 1 4)) 0 [0] 10 1000 .counted == .value "16"
+#guard Sem.runEntry (progOf (int0BinEq 174 (-7) 2 (-3))) 0 [0] 10 1000 .counted == .value "1"
+#guard Sem.runEntry (progOf (int0BinEq 176 (-7) 2 (-4))) 0 [0] 10 1000 .counted == .value "1"
+#guard Sem.runEntry (progOf (int0UnaryNatWord 184 (-7))) 0 [0] 10 1000 .counted == .value "0"
+#guard Sem.runEntry (progOf (int0UnaryNatWord 185 (-7))) 0 [0] 10 1000 .counted == .value "7"
+#guard Sem.runEntry (progOf (int0UnaryEq 183 0 (-1))) 0 [0] 10 1000 .counted == .value "1"
 
 end Lrc.SemControls
 

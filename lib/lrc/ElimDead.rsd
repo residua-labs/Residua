@@ -13,7 +13,11 @@ import Lib.Lrc.Prim
 namespace Lrc
 
 def edRefuses (e : N) : Bool :=
-  (e.op == opFap && !fapClosed e) || (e.op == opPrim && !primTotal (primOp e))
+  (e.op == opFap && !fapClosed e) || e.op == opCInd || (e.op == opPrim && !primTotal (primOp e))
+
+private def edMustKeep (keepRefusing : Bool) (papLimit : Nat) (e : N) : Bool :=
+  if papLimit == 0 then keepRefusing && edRefuses e
+  else e.op != opCtor && (e.op != opPap || e.ys.length >= papLimit)
 
 def edAnyUsed (used : VSet) : List Nat → Bool
   | [] => false
@@ -37,45 +41,65 @@ def edEraseBinds (used : VSet) (curr : N) : VSet :=
   let u0 := if curr.a >= 0 then vsErase used curr.a.toNat else used
   if curr.ys.isEmpty then u0 else vsEraseAll u0 (bindVars curr.ys)
 
+private def edMk (node : N) (used : VSet) : EdR := { node := node, used := used }
+
 mutual
--- ElimDeadVars:12 reshapeWithoutDead. `bsRev` holds the instructions before the terminal, the
--- last one first; `b` is the body built so far; `used` the free indices of `b`.
-partial def edReshape (keepRefusing : Bool) (bsRev : List N) (b : N) (used : VSet) : EdR :=
-  match bsRev with
-  | [] => { node := b, used := used }
-  | curr :: rest =>
-    let keep :=
-      if curr.op == opVDecl then
-        edAnyUsed used (bindVars (vdeclBinds curr)) || (keepRefusing && edRefuses (vdeclExpr curr))
-      else if curr.op == opJDecl then vsContains used (jdeclId curr)
-      else true
-    if !keep then edReshape keepRefusing rest b used
-    else if curr.op == opJDecl then
-      let rj := edWalk keepRefusing (jdeclBody curr)
-      let jFree := if curr.ys.isEmpty then rj.used else vsEraseAll rj.used (paramVars (jdeclParams curr))
-      edReshape keepRefusing rest (setBody (jdeclSetBody curr rj.node) b) (vsUnion (vsErase used (jdeclId curr)) jFree)
-    else
-      let used := if curr.op == opVDecl then edEraseBinds used curr else used
-      edReshape keepRefusing rest (setBody curr b) (collectFreeIndices curr used)
-
+-- ElimDeadVars:12 reshapeWithoutDead
 -- ElimDeadVars:32 FnBody.elimDead
-partial def edWalk (keepRefusing : Bool) (b : N) : EdR :=
-  let f := flatten b
-  if f.term.op == opCase then
-    let ra := edAlts keepRefusing (caseAlts f.term) [] (freeIdx f.term.a vsEmpty vsEmpty)
-    edReshape keepRefusing (edRev f.bs []) { f.term with kids := ra.alts } ra.used
-  else
-    edReshape keepRefusing (edRev f.bs []) f.term (freeIndices f.term)
+def edWalk (keepRefusing : Bool) (papLimit : Nat) : N → EdR
+  | ⟨op, a, b, c, d, ys, s, kids⟩ =>
+    let n : N := { op := op, a := a, b := b, c := c, d := d, ys := ys, s := s, kids := kids }
+    if op == opCase then
+      let ra := edAlts keepRefusing papLimit kids [] (freeIdx a vsEmpty vsEmpty)
+      { node := { n with kids := ra.alts }, used := ra.used }
+    else if isTerminal n then
+      { node := n, used := freeIndices n }
+    else
+      let r :=
+        if op == opVDecl || op == opJDecl then
+          match kids with
+          | _ :: k :: _ => edWalk keepRefusing papLimit k
+          | _ => { node := mkUnreachable, used := vsEmpty }
+        else
+          match kids with
+          | k :: _ => edWalk keepRefusing papLimit k
+          | [] => { node := mkUnreachable, used := vsEmpty }
+      let curr := setBody n mkUnreachable
+      let b := r.node
+      let used := r.used
+      let keep :=
+        if curr.op == opVDecl then
+          edAnyUsed used (bindVars (vdeclBinds curr)) || edMustKeep keepRefusing papLimit (vdeclExpr curr)
+        else if curr.op == opJDecl then vsContains used (jdeclId curr)
+        else true
+      if !keep then { node := b, used := used }
+      else if curr.op == opJDecl then
+        let rj := match kids with
+          | j :: _ => edWalk keepRefusing papLimit j
+          | [] => { node := mkUnreachable, used := vsEmpty }
+        let jFree := if curr.ys.isEmpty then rj.used else vsEraseAll rj.used (paramVars (jdeclParams curr))
+        { node := setBody (jdeclSetBody curr rj.node) b, used := vsUnion (vsErase used (jdeclId curr)) jFree }
+      else
+        let used := if curr.op == opVDecl then edEraseBinds used curr else used
+        edMk (setBody curr b) (collectFreeIndices curr used)
 
-partial def edAlts (keepRefusing : Bool) : List N → List N → VSet → EdAlts
+def edAlts (keepRefusing : Bool) (papLimit : Nat) : List N → List N → VSet → EdAlts
   | [], acc, used => { alts := edRev acc [], used := used }
-  | alt :: alts, acc, used =>
-    let r := edWalk keepRefusing (altBody alt)
-    edAlts keepRefusing alts (altSetBody alt r.node :: acc) (vsUnion used r.used)
+  | ⟨aop, aa, ab, ac, ad, ays, as_, akids⟩ :: alts, acc, used =>
+    let alt : N := { op := aop, a := aa, b := ab, c := ac, d := ad, ys := ays, s := as_, kids := akids }
+    let r := match akids with
+      | k :: _ => edWalk keepRefusing papLimit k
+      | [] => { node := mkUnreachable, used := vsEmpty }
+    edAlts keepRefusing papLimit alts (altSetBody alt r.node :: acc) (vsUnion used r.used)
 end
 
 def elimDeadBody (keepRefusing : Bool) (b : N) : N :=
-  (edWalk keepRefusing b).node
+  (edWalk keepRefusing 0 b).node
+
+-- For the direct r2 region, where no expression has an implicit variable operand
+-- (opAp is in the excluded apply worker). Oversized PAPs refuse in lowerR2.
+def elimDeadAllocations (papLimit : Nat) (b : N) : N :=
+  (edWalk true papLimit b).node
 
 -- ElimDeadVars:43 Decl.elimDead, as Lean has it
 def declElimDead (d : Decl) : Decl :=

@@ -8,20 +8,9 @@ Residua 是一个可以逐字节核对自身构建的编译器：提交的 WebAs
 
 更长远的设计是一门语言：程序与证明是同一依赖类型论中的项；本版本交付的是该设计的编译与命令行/文件执行部分。
 
-## 0.4 相对 0.3 的新内容
-
-| 方面 | 0.3 | 0.4 |
-|---|---|---|
-| 模块与 I/O | 仅单模块；无 `Proc` 宿主 | 跨模块 `import`、`Proc` `do` 记法、`glue/std/` 及 C11 + Wasmtime 的 `procwt` 宿主（`glue/host/procwt.c`） |
-| 语言 | `UInt64`、整数、数组、归纳类型 | + 全链路 IEEE-754 `Float`（`binary64`：`rsdc`、`.rscm`、`lambda-RC`、WebAssembly） |
-| 示例 | 单行 `rsd/examples/answer.rsd` | 多模块 `examples/app04/{Stats,Table,Main}.rsd`（`Float` 统计 + `String` 表格 + 文件 I/O） |
-| Seed 与编译器 | `19.9 MB` / `20.5 MB` wasm；重建 `20–45 min` | `12.5 MB` / `14.3 MB` wasm（`845b99ef…` / `b52b07d1…`）；`seed-host.c` 读取 `__heap_base`；Linux 重建 `105 s`、macOS `191 s` |
-| 映射表许可证 | `lib/AvlMap.rsd` 移植自 OCaml `stdlib/map.ml`（LGPL-2.1） | `lib/AvlMap.rsd` 移植自 Lean `v4.36.0` `Std.DTreeMap`（Apache-2.0） |
-| 规范 | 积/和/序列/分派复合 | + `lean/nf-compose/` 中的多跳（`HopCompose.lean`）与递归（`Rec.lean`、`NfRec/CheckedStatus.lean`）复合定理 |
-
 ## 状态
 
-研究性版本 **0.4**。当前可用：在 Linux x86-64 和 macOS arm64 上从提交的 seed 逐字节重建编译器；把使用 `Float`（`binary64`）、`String`、`Proc` `do` 记法与 `glue/std/` 的多模块 `.rsd` 程序编译为 WebAssembly 并在 `glue/host/procwt.c` 上运行；`rsd` 构建工具各动词（[docs/BUILD.zh-CN.md](docs/BUILD.zh-CN.md)）；带类型的内容地址格式；语法引擎；执行边界形式语义与 MST-NF 复合包（`lean/nf-compose/`，基于独立仓库 [residua-labs/MST-NF](https://github.com/residua-labs/MST-NF) 提交 `4432a34` 的钉住模型）。
+研究性版本 **0.41**。[发布说明](release/notes/0.41.zh-CN.md) 记录了进程入口的审计及相对 0.4 的变化。当前可用：在 Linux x86-64 和 macOS arm64 上从提交的 seed 逐字节重建编译器；把使用 `Float`（`binary64`）、`String`、`Proc` `do` 记法与 `glue/std/` 的多模块 `.rsd` 程序编译为 WebAssembly 并在 `glue/host/procwt.c` 上运行；`rsd` 构建工具各动词（[docs/BUILD.zh-CN.md](docs/BUILD.zh-CN.md)）；带类型的内容地址格式；语法引擎；执行边界形式语义与 MST-NF 复合包（`lean/nf-compose/`，基于独立仓库 [residua-labs/MST-NF](https://github.com/residua-labs/MST-NF) 提交 `4432a34` 的钉住模型）。
 
 尚不可用：证明检查（R-CIC 内核）、面向 `Float` 与 `Proc` 的独立 `.rmod` 编译（`release/GAPS.tsv`）、网络/子进程宿主服务、64 位 WebAssembly 寻址、结果发布/查询入口。完整图景与限制见 [docs/OVERVIEW.zh-CN.md](docs/OVERVIEW.zh-CN.md)。
 
@@ -39,7 +28,7 @@ Residua 是一个可以逐字节核对自身构建的编译器：提交的 WebAs
 
 ## 快速开始
 
-需要 C11 编译器（`cc`）、POSIX `sh`、`awk`、`curl`、`tar`（支持 `xz`）及 `sha256sum`（macOS 为 `shasum -a 256`）。不需要 Lean、Node、Python 或 OCaml。全程约 `3–6` 分钟（Linux x86-64 约 `193 s`，macOS arm64 约 `337 s`）。
+需要 C11 编译器（`cc`）、POSIX `sh`、`awk`、`curl`、`tar`（支持 `xz`）及 `sha256sum`（macOS 为 `shasum -a 256`）。不需要 Lean、Node、Python 或 OCaml。0.4 版的快速开始在 Linux x86-64 上用时约 `193 s`，在 macOS arm64 上用时约 `337 s`。
 
 在任意非 `.git` 目录下校验并解压源码归档：
 
@@ -186,7 +175,7 @@ theorem sum_mirror(t: Tree<Nat>): sum(mirror(t)) = sum(t) by {
 | `Nat` 上的 `a - b` | `nat_subtraction` | `Nat::sub(a, b)`，到 0 为止 |
 | `Int` 上的 `a / b` | `int_division` | `Int::tdiv(a, b)`（截断）或 `Int::ediv(a, b)`（欧几里得） |
 
-**状态。** 这套 Rust 拼写的证明表面语法还在开发中，不在 0.4 归档里。目前它是 Lean 4.14 的语法扩展：由原版 Lean 繁饰，上面的例子与其 Lean 写法的内核项相同。0.4 的编译器读的是自举表面，即 Lean 4.14 的子集（[docs/LANGUAGE.md](docs/LANGUAGE.md)）；编译器自身源码与快速开始中的多模块 `examples/app04/` 命令行程序均以它写成：
+**状态。** 这套 Rust 拼写的证明表面语法还在开发中，不在本版归档里。目前它是 Lean 4.14 的语法扩展：由原版 Lean 繁饰，上面的例子与其 Lean 写法的内核项相同。本版的编译器读的是自举表面，即 Lean 4.14 的子集（[docs/LANGUAGE.md](docs/LANGUAGE.md)）；编译器自身源码与快速开始中的多模块 `examples/app04/` 命令行程序均以它写成：
 
 ```lean
 -- examples/app04/Main.rsd（入口节选）
@@ -214,7 +203,7 @@ def main : Proc := do {
 | [0.1.2](https://github.com/residua-labs/Residua/releases/tag/rsd-0.1.2) | 2026-11-19 | `a3185221…` | 补丁：基准与差分测试套件随附 |
 | [0.2](https://github.com/residua-labs/Residua/releases/tag/rsd-0.2) | 2026-11-20 | `151bfd4f…` | q 格式 v1、语法引擎、效应语义 |
 | [0.3](https://github.com/residua-labs/Residua/releases/tag/rsd-0.3) | 2026-11-24 | `b07ae731…` | rsd 构建工具、UInt64、重切 seed、恢复套件、开源文档 |
-| [0.4](https://github.com/residua-labs/Residua/releases/tag/rsd-0.4) | 2026-11-25 | `d25d1c17…` | 模块、Proc 文件/命令行 I/O、Float（binary64）、app04 示例、更小更快的 seed、Apache-2.0 映射表 |
+| [0.4](https://github.com/residua-labs/Residua/releases/tag/rsd-0.4) | 2026-11-25 | 见发布页 | 模块、Proc 文件/命令行 I/O、Float（binary64）、app04 示例、更小更快的 seed、Apache-2.0 映射表 |
 
 完整历史：[CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md)。
 

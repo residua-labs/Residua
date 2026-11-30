@@ -463,12 +463,24 @@ structure WMod where
   lowData : List Int := []
   addr64 : Bool := false
   -- functions that the module holds in a table (one table of funcref, as large as the list, filled by an active
-  -- element segment at 0): functions that stay functions of their own (lib/lrc/Emit.rsd `keptFns`). No code of
-  -- the module reads the table. []: neither section, the bytes as before.
+  -- element segment at 0). Address-taken closure targets occupy the first slots. The remaining
+  -- slots hold functions kept by lib/lrc/Emit.rsd `keptFns`. []: neither section.
   kept : List Nat := []
+  -- arities of `call_indirect` signatures. One `(2+a i64) -> [i64]` type per arity stands
+  -- in the type section after the functions' own (index `fns.length` on), before the tag type
+  -- when `tags != 0`. []: the bytes as before.
+  indTys : List Nat := []
 
 def typeOf (f : WFn) : List Int :=
   96 :: lebU f.params.length ++ f.params ++ lebU f.results.length ++ f.results
+
+-- the type a `call_indirect` call names: base, fuel and `a` argument words in, one status word back
+def indTypeOf (a : Nat) : List Int :=
+  96 :: lebU (a + 2) ++ List.replicate (a + 2) vtI64 ++ [1, vtI64]
+
+def indTypesOf : List Nat → List Int → List Int
+  | [], acc => reverse acc
+  | a :: rest, acc => indTypesOf rest (revAppend (indTypeOf a) acc)
 
 def typesOf (fs : List WFn) (acc : List Int := []) : List Int :=
   match fs with
@@ -632,9 +644,11 @@ def encode (m : WMod) : List Int :=
   let elemSec := if m.kept.isEmpty then [] else wsec 9 ([1, 0, 65, 0, 11] ++ lebU m.kept.length ++ lebUs m.kept)
   let fns := m.fns
   let nFns := fns.length
-  let types := if tags == 0 then lebU nFns ++ typesOf fns else lebU (nFns + 1) ++ (typesOf fns ++ [96, 0, 0])
+  let indTs := indTypesOf m.indTys []
+  let types := lebU (nFns + m.indTys.length + (if tags == 0 then 0 else 1))
+    ++ (typesOf fns ++ (indTs ++ (if tags == 0 then [] else [96, 0, 0])))
   let funcSec := wsec 3 (lebU nFns ++ funcIdxs 0 fns)
-  let tagSec := if tags == 0 then [] else wsec 13 (lebU tags ++ tagEntries nFns tags)
+  let tagSec := if tags == 0 then [] else wsec 13 (lebU tags ++ tagEntries (nFns + m.indTys.length) tags)
   let dataSec := encodeDataSec p lowData addr64
   let cntBytes := lebU nFns
   let codeAcc := codesOf (revWFns fns []) 0 dataSec
@@ -668,6 +682,7 @@ structure WModP where
   lowData : List Int := []
   addr64 : Bool := false
   kept : List Nat := []
+  indTys : List Nat := []
 
 structure CodePackR where
   bytes : Int
@@ -764,9 +779,11 @@ def encodePacked (m : WModP) : List UInt32 :=
   let elemSec := if kept.isEmpty then [] else wsec 9 ([1, 0, 65, 0, 11] ++ lebU kept.length ++ lebUs kept)
   let fns := m.fns
   let nFns := fns.length
-  let types := if tags == 0 then lebU nFns ++ typesOfP fns else lebU (nFns + 1) ++ (typesOfP fns ++ [96, 0, 0])
+  let indTs := indTypesOf m.indTys []
+  let types := lebU (nFns + m.indTys.length + (if tags == 0 then 0 else 1))
+    ++ (typesOfP fns ++ (indTs ++ (if tags == 0 then [] else [96, 0, 0])))
   let funcSec := wsec 3 (lebU nFns ++ funcIdxsP 0 fns)
-  let tagSec := if tags == 0 then [] else wsec 13 (lebU tags ++ tagEntries nFns tags)
+  let tagSec := if tags == 0 then [] else wsec 13 (lebU tags ++ tagEntries (nFns + m.indTys.length) tags)
   let dataSec := encodeDataSec p lowData addr64
   let preSec :=
     magic
@@ -1896,7 +1913,7 @@ def sigOf : List (List Int) → Nat → List Int
   | _ :: ss, k + 1 => sigOf ss k
 
 -- The declared width in bits of the fixed-width scalar type that a type's stream begins with (tag 11 and its width
--- byte: contracts/tasks/WIRE-SEQ-0.md revision 2), 0 for any other type. `readTyD` gives such a type as the word it
+-- byte in the wire type table), 0 for any other type. `readTyD` gives such a type as the word it
 -- means, so whoever wants the width reads it here, beside it.
 def tyRawWidth : List Int → Int
   | 11 :: w :: _ => w
@@ -1918,6 +1935,31 @@ def readSigWs (g : Dg) : Nat → List Int → List (List Int)
     else
       let t := readTys g (r.n.toNat + 1) [] r.rest
       if t.ok != profile.cOk then [] else readTyWs g (r.n.toNat + 1) r.rest :: readSigWs g k t.rest
+
+-- The raw bytes one type stands on in the stream, before `readTyD` reads them as the cells they
+-- mean. An array kind (`10 k w T`) keeps its head here.
+def tyRawOf (g : Dg) (bs : List Int) : List Int :=
+  let t := readTyD g bs
+  if t.ok != profile.cOk then [] else bs.take (bs.length - t.rest.length)
+
+-- the raw types of each signature, in the stream `readSigs` reads (`readSigWs` beside it):
+-- `readTyD` has an array kind's `10` as the cells it means; the array bit an entry selects by
+-- (ARRAY-0 "The boundary") stands only in the bytes themselves
+def sigRawTys (g : Dg) : Nat → List (List Int) → List Int → List (List Int)
+  | 0, acc, _ => revW acc []
+  | k + 1, acc, rest =>
+    let t := readTyD g rest
+    if t.ok != profile.cOk then revW acc []
+    else sigRawTys g k ((rest.take (t.span.toNat)) :: acc) t.rest
+
+def readSigRaws (g : Dg) : Nat → List Int → List (List (List Int))
+  | 0, _ => []
+  | k + 1, rest =>
+    let r := readLeb rest
+    if r.ok != profile.cOk || r.n < 0 || r.n > (profile.arityMax : Int) then []
+    else
+      let t := readTys g (r.n.toNat + 1) [] r.rest
+      if t.ok != profile.cOk then [] else sigRawTys g (r.n.toNat + 1) [] r.rest :: readSigRaws g k t.rest
 
 -- The i-th type of a run of types.
 def nthTy (tg : Dg) : Nat → List Int → List Int
@@ -2317,6 +2359,47 @@ def fUnary (tag : Int) : Bool := tag >= 85 && tag <= 94
 def wfBinary (tag : Int) : Bool := tag >= 65 && (wBinary tag || fBinary tag)
 def wfUnary (tag : Int) : Bool := tag >= 75 && (tag == 75 || fUnary tag)
 
+-- ARRAY-0, docs/EMITTER.md A row: the typed array operators, tags 55 to 63 and 95 to 98.
+-- Each carries the sequence's type (a seq type `10 kind width T`) — `wToN` (56) is the one
+-- without — then that many children.
+def aTag (tag : Int) : Bool := (tag >= 55 && tag <= 63) || (tag >= 95 && tag <= 98)
+def aArgs (tag : Int) : Nat :=
+  if tag == 58 || tag == 62 || tag == 95 || tag == 98 then 2
+  else if tag == 63 || tag == 97 then 3
+  else 1
+
+-- the bytes a type stands on, a `54` reference resolved to its node's
+partial def aTyHd (g : Dg) (fuel : Nat) (bs : List Int) : List Int :=
+  match fuel with
+  | 0 => []
+  | f + 1 =>
+    match bs with
+    | 54 :: rb =>
+      let i := readLeb rb
+      if i.ok != profile.cOk || i.n < 0 then []
+      else
+        match dgAt g i.n.toNat with
+        | 0 :: _ :: _ :: _ :: body => aTyHd g f body
+        | _ => []
+    | _ => bs
+
+-- the canonical form an A operator's sequence type takes (ARRAY-0 "The canonical form"): kind 10
+-- holds bytes, width 8, element `11 8`; kind 12's width is its element's — `11 w`'s `w`, any
+-- other element's 0
+def aSeqCanon (g : Dg) (bs : List Int) : Bool :=
+  match aTyHd g 8 bs with
+  | 10 :: k :: w :: trest =>
+    (k == 10 || k == 12) &&
+    (if k == 10 then
+      w == 8 && (match aTyHd g 8 trest with | 11 :: 8 :: _ => true | _ => false)
+    else
+      match aTyHd g 8 trest with | 11 :: w' :: _ => w == w' | _ => w == 0)
+  | _ => false
+
+-- UTF-8 String extension: push, append, get, set, byte size.
+def stringWireArity (sub : Int) : Nat :=
+  if sub >= 0 && sub <= 2 then 2 else if sub == 3 then 3 else if sub == 4 then 1 else 0
+
 -- Present lowering uses the same walk with the W row disabled, including in code it skips.
 def skipEWith (g : Dg) (word64 : Bool) (fuel : Nat) (kind : Nat) (n : Nat) (rest : List Int) : Rd :=
   match fuel with
@@ -2387,6 +2470,18 @@ def skipEWith (g : Dg) (word64 : Bool) (fuel : Nat) (kind : Nat) (n : Nat) (rest
         else if tag == 50 then let t := skipTyD g bs; if t.ok != profile.cOk then t else rdUp (skipEWith g word64 k 2 3 t.rest)
         else if tag == 51 then let t := skipTyD g bs; if t.ok != profile.cOk then t else rdUp (skipEWith g word64 k 2 4 t.rest)
         else if tag == 52 then let r := readLeb bs; if r.ok != profile.cOk then r else rdUp (skipEWith g word64 k 1 0 r.rest)
+        else if word64 && tag == 56 then rdUp (skipEWith g word64 k 2 1 bs)
+        else if word64 && aTag tag then
+          let t := skipTyD g bs
+          if t.ok != profile.cOk then t
+          else if !(aSeqCanon g bs) then rdFail profile.cType bs
+          else rdUp (skipEWith g word64 k 2 (aArgs tag) t.rest)
+        else if word64 && tag == 99 then
+          match bs with
+          | sub :: args =>
+            let arity := stringWireArity sub
+            if arity == 0 then rdFail profile.cBody args else rdUp (skipEWith g word64 k 2 arity args)
+          | [] => rdFail profile.cTrunc []
         else if word64 && tag == 64 then rdLeaf (skipBytes 8 bs)
         else if word64 && wfUnary tag then rdUp (skipEWith g word64 k 2 1 bs)
         else if word64 && wfBinary tag then rdUp (skipEWith g word64 k 2 2 bs)

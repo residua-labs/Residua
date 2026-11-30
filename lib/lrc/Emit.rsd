@@ -19,13 +19,20 @@
 -- Under rsc's layer `narrow` an object field is 4 bytes and not 8 ("The width of an object field" below,
 -- docs/OBJECT-ABI.md "Narrow fields"); everything else of the object is as said here.
 --
--- Every IR variable x is wasm local x + 1: the parameters are numbered from 1 in order
--- (lib/lrc/NormIds.rsd), locals 0 and 1 are base and fuel. All locals are i64; a pointer is a
+-- Every IR variable x is wasm local x + 1. Before emission we number parameters from 1 in order
+-- (lib/lrc/NormIds.rsd), leaving locals 0 and 1 for base and fuel. All locals are i64; a pointer is a
 -- linear-memory offset. Only a memory32 instruction wraps it to i32.
 import RscBase
 import Lib.Lrc.FromWire
 
 namespace Lrc
+
+private def emParamIds : Nat → List Param → Bool
+  | _, [] => true
+  | i, p :: ps => p.x == i && emParamIds (i + 1) ps
+
+private def emNormalizeDecl (d : Decl) : Decl :=
+  if emParamIds 1 d.xs then d else declNormalizeIds d
 
 -- runtime functions (lib/rt/V1.rsd, in the order rsc/rsc.rsd links them)
 def rtAlloc : Nat := 0
@@ -60,6 +67,7 @@ def wXor : List Int := [133]
 def wShrU : List Int := [136]
 def wShrS : List Int := [135]
 def wI32Eqz : List Int := [69]
+def wI32And : List Int := [113]
 def wWrap : List Int := [167]
 def wExtend : List Int := [172]
 -- i64.load8_u, i64.store8, i64.load32_u, i64.store32 at a byte offset
@@ -71,6 +79,7 @@ def wLoad32S (off : Nat) : List Int := [52, 2] ++ lebU off
 def wStore32 (off : Nat) : List Int := [62, 2] ++ lebU off
 -- i64.load16_u at a byte offset; br_if; i64.shl; i64.div_u; a block that leaves one i64
 def wLoad16 (off : Nat) : List Int := [51, 1] ++ lebU off
+def wStore16 (off : Nat) : List Int := [61, 1] ++ lebU off
 def wBrIf (depth : Nat) : List Int := 13 :: lebU depth
 def wShl : List Int := [134]
 def wDivU : List Int := [128]
@@ -81,6 +90,10 @@ def wTryI64 : List Int := [6, 126]
 def wCatchAll : List Int := [25]
 def wThrow : List Int := [8, 0]
 def wUnreachable : List Int := [0]
+-- call_indirect (opcode 17), its operand the type index, then table 0
+def wCallInd (ty : Nat) : List Int := 17 :: lebU ty ++ [0]
+-- drop (opcode 26)
+def wDrop : List Int := [26]
 
 /-! ## How a function ends (`conv`)
 
@@ -127,6 +140,8 @@ structure Em where
   -- ("The stage's heap" below) and this is the wasm index of its refill function; its release
   -- of a dead object and its free follow at + 1 and + 2.
   heap : Nat
+  -- Wasm indices of push, append, get and set in the linked String runtime.
+  strFns : List Int := []
   -- how functions end ("How a function ends" above)
   conv : Nat
   -- the module's persistent string literals ("String literals as persistent objects" below)
@@ -148,6 +163,10 @@ structure Em where
   fw : Nat := 8
   addr64 : Bool := false
   closed : IMap := imEmpty
+  -- the type indices of `call_indirect` use the first extra type of the module and the
+  -- arities it has a type for, sorted. The type of arity a is `indBase` plus a's place in `indTys`.
+  indBase : Nat := 0
+  indTys : List Nat := []
   deriving Inhabited
 
 /-! ## Counting (EmitC:279 emitInc, EmitC:287 emitDec; lean.h `lean_inc_ref_n`, `lean_dec_ref`) -/
@@ -225,7 +244,7 @@ def emHeader (tag other : Nat) : Int :=
   let signedTag : Int := if tag >= 128 then (tag : Int) - 256 else (tag : Int)
   1 + (other : Int) * 281474976710656 + signedTag * 72057594037927936
 
-/-! ### The stage's heap (plan/Closure.lean `S.AllocatorRows`: size classes, a one-word header, the
+/-! ### The stage's heap (size classes, a one-word header, the
 limit checked once for a batch, the fast paths inline)
 
 After Lean's small object allocator (src/runtime/alloc.cpp: a free list for each size, 8 bytes
@@ -246,7 +265,7 @@ def hpTableBytes : Nat := 4104
 -- on one lattice through the whole heap; a tree built from keys in order then has the nodes of a path a power of
 -- two cells apart, and with a cell of 32 or 64 bytes those addresses fall into the same sets of the cache (rbtree
 -- in int32 with nodes of 32 bytes: 1.6 times the time of the same code with nodes of 40 under node, 2.1 times
--- native; reports/backend-opt-fable/LAND-NARROW.md, LAND-COLOUR.md). This is the slab allocator's colouring
+-- native). This is the slab allocator's colouring
 -- (Bonwick, The Slab Allocator, USENIX Summer 1994, section 4.1: a different offset for each slab), had from the
 -- chunk's size.
 def hpChunk : Nat := 65752
@@ -330,6 +349,7 @@ and run by instruments/lrc-host/Interp.rsd. -/
 
 def tagArr : Nat := 246
 def tagSArr : Nat := 248
+def tagString : Nat := 249
 def hpBigAt : Int := 4104
 def hpTableBytesA : Nat := 4616
 def wGeU : List Int := [90]
@@ -343,6 +363,60 @@ def arrFnSet (heap : Nat) : Nat := heap + 5
 def arrFnOfList (heap : Nat) : Nat := heap + 6
 def arrFnToList (heap : Nat) : Nat := heap + 7
 def arrFnSlice (heap : Nat) : Nat := heap + 8
+def arrFnMk (heap : Nat) : Nat := heap + 9
+def arrFnAppend (heap : Nat) : Nat := heap + 10
+def arrFnSetW (heap : Nat) : Nat := heap + 11
+def arrFnPushW (heap : Nat) : Nat := heap + 12
+def arrFnSliceW (heap : Nat) : Nat := heap + 13
+def arrFnOfListW (heap : Nat) : Nat := heap + 14
+def arrFnToListW (heap : Nat) : Nat := heap + 15
+def arrFnNewW (heap : Nat) : Nat := heap + 16
+
+-- an element's byte width as the A row's immediates carry it: 0 the object elements of a 246 array
+-- (one word each, shifted by three), else 1, 2, 4 or 8 of a ScalarArray. `aElemLog2` is its shift.
+def aElemLog2 (w : Int) : Int := if w == 1 then 0 else if w == 2 then 1 else if w == 4 then 2 else 3
+
+-- load and store of an element of byte width `w` at byte offset `off`
+def wLoadE (w : Int) (off : Nat) : List Int :=
+  if w == 1 then wLoad8 off else if w == 2 then wLoad16 off else if w == 4 then wLoad32 off else i64LoadAt (off : Int)
+def wStoreE (w : Int) (off : Nat) : List Int :=
+  if w == 1 then wStore8 off else if w == 2 then wStore16 off else if w == 4 then wStore32 off else i64StoreAt (off : Int)
+
+-- the store of an element whose byte width is in local `w` (a runtime word): the value in local `v`,
+-- the element at `a` — the array's word plus the index times the width, the elements 24 bytes on
+def wStoreDyn (addr64 : Bool) (w a v : Nat) : List Int :=
+  lg w ++ i64Const 1 ++ wEq ++ wIf
+    ++ lg a ++ wasmAddr addr64 ++ lg v ++ wStore8 24
+  ++ wElse ++ lg w ++ i64Const 2 ++ wEq ++ wIf
+    ++ lg a ++ wasmAddr addr64 ++ lg v ++ wStore16 24
+  ++ wElse ++ lg w ++ i64Const 4 ++ wEq ++ wIf
+    ++ lg a ++ wasmAddr addr64 ++ lg v ++ wStore32 24
+  ++ wElse ++ lg a ++ wasmAddr addr64 ++ lg v ++ i64StoreAt 24
+  ++ wEnd ++ wEnd ++ wEnd
+
+-- the element loaded the same way, into local `e`
+def wLoadDyn (addr64 : Bool) (w a e : Nat) : List Int :=
+  lg w ++ i64Const 1 ++ wEq ++ wIf
+    ++ lg a ++ wasmAddr addr64 ++ wLoad8 24 ++ ls e
+  ++ wElse ++ lg w ++ i64Const 2 ++ wEq ++ wIf
+    ++ lg a ++ wasmAddr addr64 ++ wLoad16 24 ++ ls e
+  ++ wElse ++ lg w ++ i64Const 4 ++ wEq ++ wIf
+    ++ lg a ++ wasmAddr addr64 ++ wLoad32 24 ++ ls e
+  ++ wElse ++ lg a ++ wasmAddr addr64 ++ i64LoadAt 24 ++ ls e
+  ++ wEnd ++ wEnd ++ wEnd
+
+-- `n` bytes of the array in local `src`, from byte offset in local `fr0` of its elements, into those of
+-- the array in local `dst`. i and t are scratch (t is the one-byte element).
+def wByteCopy (addr64 : Bool) (src dst fr0 n i t : Nat) : List Int :=
+  i64Const 0 ++ ls i
+    ++ wBlock ++ wLoop
+      ++ lg i ++ lg n ++ wLtU ++ wI32Eqz ++ wBrIf 1
+      ++ lg dst ++ lg i ++ wAdd ++ wasmAddr addr64
+        ++ lg src ++ lg fr0 ++ lg i ++ wAdd ++ wAdd ++ wasmAddr addr64 ++ wLoad8 24
+      ++ wStore8 24
+      ++ lg i ++ i64Const 1 ++ wAdd ++ ls i
+      ++ wBr 0
+    ++ wEnd ++ wEnd
 
 -- is the value in local x an array: a pointer whose tag is 246 or more (leaves an i32)
 def wIsArr (addr64 : Bool) (x : Nat) : List Int :=
@@ -368,11 +442,29 @@ def wUndoInc (addr64 : Bool) (x t : Nat) : List Int :=
 def wTagOfShape (s : Nat) : List Int :=
   i64Const (tagSArr : Int) ++ i64Const (tagArr : Int) ++ lg s ++ wEqz ++ wSelect
 
--- The cell in local o back on its free list: the list of its size, or for a cell without one the list of its capacity.
-def hpPushA (addr64 : Bool) (o a : Nat) : List Int :=
+-- Large strings share array slabs whose payload can hold an extra word and the string bytes.
+-- Given the capacity on the stack, compute log2(ceilPow2(capacity + 8) / 8).
+def stringSlabClass (capacity : List Int) : List Int :=
+  i64Const 61 ++ capacity ++ i64Const 7 ++ wAdd ++ [121] ++ wSub
+
+-- The cell in local o back on its free list: the list of its size, or for a cell without one the list of its capacity
+-- (for strings, `stringSlabClass`; for A-row arrays, `(cap * w) >> 3`, so widths 1/2/4/8 never share a bucket).
+def hpPushA (addr64 : Bool) (o a : Nat) (hasA : Bool := false) (strings : Bool := false) : List Int :=
+  let arrClass : List Int :=
+    (if hasA then
+       lg o ++ wasmAddr addr64 ++ wLoad8 6 ++ ls a
+       ++ lg o ++ wasmAddr addr64 ++ i64LoadAt 16
+       ++ (lg a ++ wEqz ++ wIfI64 ++ i64Const 8 ++ wElse ++ lg a ++ wEnd)
+       ++ wMul ++ i64Const 3 ++ wShrU
+     else lg o ++ wasmAddr addr64 ++ i64LoadAt 16) ++ wCtz
   lg o ++ wasmAddr addr64 ++ wLoad16 4 ++ ls a
     ++ lg a ++ wEqz ++ wIf
-      ++ lg o ++ wasmAddr addr64 ++ i64LoadAt 16 ++ wCtz ++ i64Const 3 ++ wShl ++ i64Const hpBigAt ++ wAdd ++ ls a
+      ++ (if strings then
+            lg o ++ wasmAddr addr64 ++ wLoad8 7 ++ i64Const (tagString : Int) ++ wEq ++ wIfI64
+              ++ stringSlabClass (ldWAt addr64 o 16)
+            ++ wElse ++ arrClass ++ wEnd
+          else arrClass)
+      ++ i64Const 3 ++ wShl ++ i64Const hpBigAt ++ wAdd ++ ls a
     ++ wEnd
     ++ blkGetAt addr64 hpTable ++ lg a ++ wAdd ++ ls a
     ++ lg o ++ wasmAddr addr64 ++ lg a ++ wasmAddr addr64 ++ i64LoadAt 0 ++ i64StoreAt 0
@@ -392,8 +484,8 @@ def relElems (addr64 : Bool) : List Int :=
     ++ wEnd ++ wEnd
   ++ wEnd
 
--- `arr`: the module has arrays, whose elements are released too and whose cells may be large
-def heapReleaseOf (addr64 : Bool) (arr : Bool) (fw : Nat) : WFn :=
+-- Arrays own their elements. Both arrays and strings can occupy large cells.
+def heapReleaseOf (addr64 : Bool) (arr : Bool) (fw : Nat) (hasA : Bool := false) (strings : Bool := false) : WFn :=
   { params := emI64s 2, results := [], locals := emI64s 7,
     code :=
       lg 1 ++ ls 2
@@ -401,7 +493,14 @@ def heapReleaseOf (addr64 : Bool) (arr : Bool) (fw : Nat) : WFn :=
       ++ wLoop
         ++ lg 2 ++ ls 3
         ++ lg 3 ++ wasmAddr addr64 ++ wLoad32 0 ++ (if addr64 then i64Const 3 ++ wShl else []) ++ ls 2
-        ++ lg 3 ++ wasmAddr addr64 ++ wLoad8 6 ++ ls 4
+        -- lean_del_core's switch: only a constructor's tag (below 246's) has object fields at `other`;
+        -- a scalar array carries its element byte width there and is freed with no walk (relElems
+        -- covers the object array, 246, below; strings write 0)
+        ++ (if arr then
+              lg 3 ++ wasmAddr addr64 ++ wLoad8 7 ++ i64Const (tagArr : Int) ++ wGeU
+                ++ wIfI64 ++ i64Const 0 ++ wElse ++ lg 3 ++ wasmAddr addr64 ++ wLoad8 6 ++ wEnd
+            else lg 3 ++ wasmAddr addr64 ++ wLoad8 6)
+        ++ ls 4
         ++ i64Const 0 ++ ls 5
         ++ wBlock ++ wLoop
           ++ lg 5 ++ lg 4 ++ wLtU ++ wI32Eqz ++ wBrIf 1
@@ -410,7 +509,8 @@ def heapReleaseOf (addr64 : Bool) (arr : Bool) (fw : Nat) : WFn :=
           ++ lg 5 ++ i64Const 1 ++ wAdd ++ ls 5
           ++ wBr 0
         ++ wEnd ++ wEnd
-        ++ (if arr then relElems addr64 ++ hpPushA addr64 3 8 else hpPush addr64 3 8)
+        ++ (if arr then relElems addr64 else [])
+        ++ (if arr || strings then hpPushA addr64 3 8 hasA strings else hpPush addr64 3 8)
         ++ lg 2 ++ wEqz ++ wI32Eqz ++ wBrIf 0
       ++ wEnd
       ++ [opEnd] }
@@ -419,16 +519,16 @@ def heapReleaseOf (addr64 : Bool) (arr : Bool) (fw : Nat) : WFn :=
 def heapFree (addr64 : Bool) : WFn :=
   { params := emI64s 2, results := [], locals := emI64s 1, code := hpPush addr64 1 2 ++ [opEnd] }
 
-def heapFreeA (addr64 : Bool) : WFn :=
-  { params := emI64s 2, results := [], locals := emI64s 1, code := hpPushA addr64 1 2 ++ [opEnd] }
+def heapFreeA (addr64 : Bool) (hasA : Bool := false) (strings : Bool := false) : WFn :=
+  { params := emI64s 2, results := [], locals := emI64s 1, code := hpPushA addr64 1 2 hasA strings ++ [opEnd] }
 
--- the heap's functions, in the order `Em.heap` names them
--- new(base, cap, tag): an array cell of capacity cap with no element
+-- new(base, cap, tag): allocate an array or string cell. The caller initializes the payload.
 -- locals: 3 its bytes, 4 the table, 5 the cell, 6 its list
-def arrNewFn (addr64 : Bool) (heap : Nat) : WFn :=
+def heapSequenceNew (addr64 : Bool) (heap : Nat) (strings : Bool) : WFn :=
   { params := emI64s 3, results := [vtI64], locals := emI64s 4,
     code :=
-      lg 1 ++ i64Const 3 ++ wShl ++ i64Const 24 ++ wAdd ++ ls 3
+      (if strings then lg 1 ++ i64Const 39 ++ wAdd ++ i64Const (-8) ++ wAnd
+        else lg 1 ++ i64Const 3 ++ wShl ++ i64Const 24 ++ wAdd) ++ ls 3
       ++ blkGetAt addr64 hpTable ++ ls 4
       -- no table yet: a refill makes it, and the cell it gives goes back on its list
       ++ lg 4 ++ wEqz ++ wIf
@@ -439,7 +539,9 @@ def arrNewFn (addr64 : Bool) (heap : Nat) : WFn :=
         ++ lg 4 ++ wasmAddr addr64 ++ lg 5 ++ i64StoreAt 32
       ++ wEnd
       ++ lg 3 ++ i64Const 4096 ++ wGtU ++ wIf
-        ++ lg 4 ++ lg 1 ++ wCtz ++ i64Const 3 ++ wShl ++ wAdd ++ i64Const hpBigAt ++ wAdd ++ ls 6
+        ++ (if strings then i64Const 8 ++ stringSlabClass (lg 1) ++ wShl ++ i64Const 24 ++ wAdd ++ ls 3 else [])
+        ++ lg 4 ++ (if strings then stringSlabClass (lg 1) else lg 1 ++ wCtz)
+        ++ i64Const 3 ++ wShl ++ wAdd ++ i64Const hpBigAt ++ wAdd ++ ls 6
         ++ lg 6 ++ wasmAddr addr64 ++ i64LoadAt 0 ++ ls 5
         ++ lg 5 ++ wEqz ++ wIf
           ++ lg 0 ++ lg 3 ++ callFn rtBump ++ ls 5
@@ -462,6 +564,12 @@ def arrNewFn (addr64 : Bool) (heap : Nat) : WFn :=
       ++ lg 5 ++ wasmAddr addr64 ++ i64Const 0 ++ i64StoreAt 8
       ++ lg 5 ++ wasmAddr addr64 ++ lg 1 ++ i64StoreAt 16
       ++ lg 5 ++ [opEnd] }
+
+def arrNewFn (addr64 : Bool) (heap : Nat) : WFn :=
+  heapSequenceNew addr64 heap false
+
+def stringNewFn (addr64 : Bool) (heap : Nat) : WFn :=
+  heapSequenceNew addr64 heap true
 
 -- Elements 0 .. n-1 of the array in local `dst` from the elements of the array in local `src`, the first of them at the
 -- index in local `from1`; when local `obj` is not 0 each is counted once more. i, e and t are scratch.
@@ -703,12 +811,377 @@ def arrSliceFn (addr64 : Bool) (heap : Nat) : WFn :=
       ++ lg 7 ++ wasmAddr addr64 ++ lg 5 ++ i64StoreAt 8
       ++ lg 7 ++ [opEnd] }
 
+-- mk(base, n, v, tag, w): the array of n times v (lean.h `lean_mk_array`; the A row's `aMk`). The
+-- value is stored n times: its caller's reference is the first slot's, the other slots' are counted
+-- here; when n is 0 an owned object element is released. The tag is the array's own (246 object
+-- cells, 248 scalar) and `w` its elements' byte width. Locals: 5 the result, 6 i, 7 an address, 8 scratch.
+def arrMkFn (addr64 : Bool) (heap : Nat) : WFn :=
+  { params := emI64s 5, results := [vtI64], locals := emI64s 4,
+    code :=
+      lg 4 ++ wEqz ++ wIfI64 ++ i64Const 8 ++ wElse ++ lg 4 ++ wEnd ++ ls 4
+      ++ lg 0 ++ lg 1 ++ lg 3 ++ lg 4 ++ callFn (arrFnNewW heap) ++ ls 5
+      ++ lg 5 ++ wEqz ++ wIf ++ i64Const 0 ++ wReturn ++ wEnd
+      ++ lg 1 ++ wEqz ++ lg 3 ++ i64Const (tagArr : Int) ++ wEq ++ wI32And ++ wIf ++ emDecLoc addr64 heap 8 2 true ++ wEnd
+      ++ i64Const 0 ++ ls 6
+      ++ wBlock ++ wLoop
+        ++ lg 6 ++ lg 1 ++ wLtU ++ wI32Eqz ++ wBrIf 1
+        ++ lg 3 ++ i64Const (tagArr : Int) ++ wEq ++ lg 6 ++ i64Const 0 ++ wGtU ++ wI32And ++ wIf ++ wIncLoc addr64 2 7 ++ wEnd
+        ++ lg 5 ++ lg 6 ++ lg 4 ++ wMul ++ wAdd ++ ls 7
+        ++ wStoreDyn addr64 4 7 2
+        ++ lg 6 ++ i64Const 1 ++ wAdd ++ ls 6
+        ++ wBr 0
+      ++ wEnd ++ wEnd
+      ++ lg 5 ++ wasmAddr addr64 ++ lg 1 ++ i64StoreAt 8
+      ++ lg 5 ++ [opEnd] }
+
+-- append(base, a, b, tag, w): the array of a's elements then b's (lean.h `lean_array_append`; the
+-- A row's `aAppend`; `a` is owned, `b` borrowed). The tag is the array's own and `w` its elements'
+-- byte width. Locals: 5 a's size, 6 b's, 7 the result, 8 i, 9 the element, 10 whether the cells are
+-- objects, 11 scratch, 12 bytes, 13 dst+off, 14 zero.
+def arrAppendFn (addr64 : Bool) (heap : Nat) : WFn :=
+  { params := emI64s 5, results := [vtI64], locals := emI64s 10,
+    code :=
+      lg 4 ++ wEqz ++ wIfI64 ++ i64Const 8 ++ wElse ++ lg 4 ++ wEnd ++ ls 4
+      ++ (lg 1 ++ i64Const 1 ++ wAnd ++ wEqz ++ wIfI64 ++ ldWAt addr64 1 8 ++ wElse ++ i64Const 0 ++ wEnd) ++ ls 5
+      ++ (lg 2 ++ i64Const 1 ++ wAnd ++ wEqz ++ wIfI64 ++ ldWAt addr64 2 8 ++ wElse ++ i64Const 0 ++ wEnd) ++ ls 6
+      ++ lg 3 ++ i64Const (tagArr : Int) ++ wEq ++ wExtend ++ ls 10
+      ++ i64Const 0 ++ ls 14
+      ++ lg 0 ++ lg 5 ++ lg 6 ++ wAdd ++ lg 3 ++ lg 4 ++ callFn (arrFnNewW heap) ++ ls 7
+      ++ lg 7 ++ wEqz ++ wIf ++ i64Const 0 ++ wReturn ++ wEnd
+      ++ lg 10 ++ wEqz ++ wI32Eqz ++ wIf
+        ++ wArrCopy addr64 1 7 5 14 10 8 9 11
+        ++ lg 7 ++ lg 5 ++ i64Const 3 ++ wShl ++ wAdd ++ ls 13
+        ++ wArrCopy addr64 2 13 6 14 10 8 9 11
+      ++ wElse
+        ++ lg 5 ++ lg 4 ++ wMul ++ ls 12
+        ++ wByteCopy addr64 1 7 14 12 8 11
+        ++ lg 7 ++ lg 12 ++ wAdd ++ ls 13
+        ++ lg 6 ++ lg 4 ++ wMul ++ ls 12
+        ++ wByteCopy addr64 2 13 14 12 8 11
+      ++ wEnd
+      ++ lg 7 ++ wasmAddr addr64 ++ lg 5 ++ lg 6 ++ wAdd ++ i64StoreAt 8
+      ++ emDecLoc addr64 heap 11 1 true
+      ++ lg 7 ++ [opEnd] }
+
+-- newW(base, cap, tag, w): `arrNewFn` with `cap` rounded up to `4 * 2^k` (`>= 4`), the cell
+-- `cap * w + 24` bytes, the header's `other` the element's byte width w when the tag is 248's,
+-- and big-cell freelists indexed by `(cap * w) >> 3`. Locals: 4 the bytes, 5 the table, 6 the cell, 7 its list.
+def arrNewFnW (addr64 : Bool) (heap : Nat) : WFn :=
+  { params := emI64s 4, results := [vtI64], locals := emI64s 4,
+    code :=
+      lg 3 ++ wEqz ++ wIfI64 ++ i64Const 8 ++ wElse ++ lg 3 ++ wEnd ++ ls 3
+      ++ lg 1 ++ i64Const 281474976710656 ++ wGtU ++ wIf ++ i64Const 281474976710656 ++ ls 1 ++ wEnd
+      ++ i64Const 4 ++ ls 7
+      ++ wBlock ++ wLoop
+        ++ lg 7 ++ lg 1 ++ wGeU ++ wBrIf 1
+        ++ lg 7 ++ i64Const 1 ++ wShl ++ ls 7
+        ++ wBr 0
+      ++ wEnd ++ wEnd
+      ++ lg 7 ++ ls 1
+      ++ lg 1 ++ lg 3 ++ wMul ++ i64Const 24 ++ wAdd ++ i64Const 7 ++ wAdd ++ i64Const (-8) ++ wAnd ++ ls 4
+      ++ blkGetAt addr64 hpTable ++ ls 5
+      ++ lg 5 ++ wEqz ++ wIf
+        ++ lg 0 ++ i64Const 32 ++ callFn heap ++ ls 6
+        ++ lg 6 ++ wEqz ++ wIf ++ i64Const 0 ++ wReturn ++ wEnd
+        ++ blkGetAt addr64 hpTable ++ ls 5
+        ++ lg 6 ++ wasmAddr addr64 ++ lg 5 ++ wasmAddr addr64 ++ i64LoadAt 32 ++ i64StoreAt 0
+        ++ lg 5 ++ wasmAddr addr64 ++ lg 6 ++ i64StoreAt 32
+      ++ wEnd
+      ++ lg 4 ++ i64Const 4096 ++ wGtU ++ wIf
+        ++ lg 5 ++ lg 1 ++ lg 3 ++ wMul ++ i64Const 3 ++ wShrU ++ wCtz ++ i64Const 3 ++ wShl ++ wAdd ++ i64Const hpBigAt ++ wAdd ++ ls 7
+        ++ lg 7 ++ wasmAddr addr64 ++ i64LoadAt 0 ++ ls 6
+        ++ lg 6 ++ wEqz ++ wIf
+          ++ lg 0 ++ lg 4 ++ callFn rtBump ++ ls 6
+          ++ lg 6 ++ wEqz ++ wIf ++ i64Const 0 ++ wReturn ++ wEnd
+        ++ wElse
+          ++ lg 7 ++ wasmAddr addr64 ++ lg 6 ++ wasmAddr addr64 ++ i64LoadAt 0 ++ i64StoreAt 0
+        ++ wEnd
+        ++ lg 6 ++ wasmAddr addr64 ++ lg 2 ++ i64Const 56 ++ wShl ++ i64Const 1 ++ wOr ++ i64StoreAt 0
+      ++ wElse
+        ++ lg 5 ++ lg 4 ++ wAdd ++ ls 7
+        ++ lg 7 ++ wasmAddr addr64 ++ i64LoadAt 0 ++ ls 6
+        ++ lg 6 ++ wEqz ++ wIf
+          ++ lg 0 ++ lg 4 ++ callFn heap ++ ls 6
+          ++ lg 6 ++ wEqz ++ wIf ++ i64Const 0 ++ wReturn ++ wEnd
+        ++ wElse
+          ++ lg 7 ++ wasmAddr addr64 ++ lg 6 ++ wasmAddr addr64 ++ i64LoadAt 0 ++ i64StoreAt 0
+        ++ wEnd
+        ++ lg 6 ++ wasmAddr addr64 ++ lg 2 ++ i64Const 56 ++ wShl ++ lg 4 ++ i64Const 32 ++ wShl ++ wOr ++ i64Const 1 ++ wOr ++ i64StoreAt 0
+      ++ wEnd
+      ++ lg 6 ++ wasmAddr addr64 ++ i64Const 0 ++ i64StoreAt 8
+      ++ lg 6 ++ wasmAddr addr64 ++ lg 1 ++ i64StoreAt 16
+      ++ lg 6 ++ wasmAddr addr64
+        ++ lg 2 ++ i64Const (tagSArr : Int) ++ wEq ++ wIfI64 ++ lg 3 ++ wElse ++ i64Const 0 ++ wEnd
+        ++ wStore8 6
+      ++ lg 6 ++ [opEnd] }
+
+-- setW(base, a, i, v, w): the array of `a` with element i replaced by v, the elements `w` bytes
+-- each (the A row's `aSet`; a is always one array, the bound checked by its caller). `w` of 0 is an
+-- object array's, eight bytes an element. Locals: 5 its size, 6 the result, 7 the old element,
+-- 8 its address, 9 scratch, 10 whether the elements are objects, 11 zero, 12 the bytes.
+def arrSetWFn (addr64 : Bool) (heap : Nat) : WFn :=
+  { params := emI64s 5, results := [vtI64], locals := emI64s 8,
+    code :=
+      lg 4 ++ wEqz ++ wExtend ++ ls 10
+      ++ lg 4 ++ wEqz ++ wIfI64 ++ i64Const 8 ++ wElse ++ lg 4 ++ wEnd ++ ls 4
+      ++ lg 1 ++ lg 2 ++ lg 4 ++ wMul ++ wAdd ++ ls 8
+      ++ wLoadDyn addr64 4 8 7
+      ++ lg 1 ++ wasmAddr addr64 ++ wLoad32 0 ++ i64Const 1 ++ wEq ++ wIf
+        -- nothing else holds it: written in place, the old element released
+        ++ wStoreDyn addr64 4 8 3
+        ++ lg 10 ++ wEqz ++ wI32Eqz ++ wIf ++ emDecLoc addr64 heap 9 7 true ++ wEnd
+        ++ lg 1 ++ wReturn
+      ++ wEnd
+      -- a copy, each element counted once more; the old element at the index is not kept
+      ++ ldWAt addr64 1 8 ++ ls 5
+      ++ lg 0 ++ ldWAt addr64 1 16
+        ++ lg 10 ++ wEqz ++ wI32Eqz ++ wIfI64 ++ i64Const (tagArr : Int) ++ wElse ++ i64Const (tagSArr : Int) ++ wEnd
+        ++ lg 4 ++ callFn (arrFnNewW heap) ++ ls 6
+      ++ lg 6 ++ wEqz ++ wIf ++ i64Const 0 ++ wReturn ++ wEnd
+      ++ i64Const 0 ++ ls 11
+      ++ lg 10 ++ wEqz ++ wI32Eqz ++ wIf
+        ++ wArrCopy addr64 1 6 5 11 10 12 9 8
+      ++ wElse
+        ++ lg 5 ++ lg 4 ++ wMul ++ ls 12
+        ++ i64Const 0 ++ ls 7
+        ++ wByteCopy addr64 1 6 7 12 11 9
+      ++ wEnd
+      ++ lg 10 ++ wEqz ++ wI32Eqz ++ wIf ++ wUndoInc addr64 7 9 ++ wEnd
+      ++ lg 6 ++ lg 2 ++ lg 4 ++ wMul ++ wAdd ++ ls 8
+      ++ wStoreDyn addr64 4 8 3
+      ++ lg 6 ++ wasmAddr addr64 ++ lg 5 ++ i64StoreAt 8
+      ++ wDecShared addr64 1 9
+      ++ lg 6 ++ [opEnd] }
+
+-- pushW(base, a, v, w): the array of a's elements and v appended, elements `w` bytes (the A row's
+-- `aPush`); `w` of 0 is an object array's, eight bytes an element. Locals: 4 the size, 5 the
+-- capacity, 6 the result, 7 8 9 scratch, 10 whether the elements are objects, 11 zero.
+def arrPushWFn (addr64 : Bool) (heap : Nat) : WFn :=
+  { params := emI64s 4, results := [vtI64], locals := emI64s 8,
+    code :=
+      lg 3 ++ wEqz ++ wExtend ++ ls 10
+      ++ lg 3 ++ wEqz ++ wIfI64 ++ i64Const 8 ++ wElse ++ lg 3 ++ wEnd ++ ls 3
+      -- on the empty list: an array of one element
+      ++ lg 1 ++ i64Const 1 ++ wEq ++ wIf
+        ++ lg 0 ++ i64Const 4
+          ++ lg 10 ++ wEqz ++ wI32Eqz ++ wIfI64 ++ i64Const (tagArr : Int) ++ wElse ++ i64Const (tagSArr : Int) ++ wEnd
+          ++ lg 3 ++ callFn (arrFnNewW heap) ++ ls 6
+        ++ lg 6 ++ wEqz ++ wIf ++ i64Const 0 ++ wReturn ++ wEnd
+        ++ lg 6 ++ wasmAddr addr64 ++ i64Const 1 ++ i64StoreAt 8
+        ++ lg 6 ++ ls 7
+        ++ wStoreDyn addr64 3 7 2
+        ++ lg 6 ++ wReturn
+      ++ wEnd
+      ++ ldWAt addr64 1 8 ++ ls 4 ++ ldWAt addr64 1 16 ++ ls 5
+      ++ i64Const 0 ++ ls 11
+      ++ lg 1 ++ wasmAddr addr64 ++ wLoad32 0 ++ i64Const 1 ++ wEq ++ wIf
+        -- nothing else holds it: in place while there is room
+        ++ lg 4 ++ lg 5 ++ wLtU ++ wIf
+          ++ lg 1 ++ lg 4 ++ lg 3 ++ wMul ++ wAdd ++ ls 7
+          ++ wStoreDyn addr64 3 7 2
+          ++ lg 1 ++ wasmAddr addr64 ++ i64Const 1 ++ lg 4 ++ wAdd ++ i64StoreAt 8
+          ++ lg 1 ++ wReturn
+        ++ wEnd
+        -- no room: a cell of twice the capacity (at least 4), the elements move, the old cell is freed
+        ++ lg 0 ++ (lg 5 ++ wEqz ++ wIfI64 ++ i64Const 4 ++ wElse ++ lg 5 ++ i64Const 1 ++ wShl ++ wEnd)
+          ++ lg 1 ++ wasmAddr addr64 ++ wLoad8 7 ++ lg 3 ++ callFn (arrFnNewW heap) ++ ls 6
+        ++ lg 6 ++ wEqz ++ wIf ++ i64Const 0 ++ wReturn ++ wEnd
+        ++ lg 10 ++ wEqz ++ wI32Eqz ++ wIf
+          ++ wArrCopy addr64 1 6 4 11 11 7 8 9
+        ++ wElse
+          ++ lg 4 ++ lg 3 ++ wMul ++ ls 8
+          ++ i64Const 0 ++ ls 7
+          ++ wByteCopy addr64 1 6 7 8 9 11
+        ++ wEnd
+        ++ hpPushA addr64 1 9 true
+      ++ wElse
+        -- something else holds it: a copy, each element counted once more, and this reference given up
+        ++ lg 0 ++ lg 5 ++ (lg 5 ++ wEqz ++ wIfI64 ++ i64Const 4 ++ wElse ++ lg 5 ++ i64Const 1 ++ wShl ++ wEnd) ++ lg 4 ++ lg 5 ++ wLtU ++ wSelect
+          ++ lg 1 ++ wasmAddr addr64 ++ wLoad8 7 ++ lg 3 ++ callFn (arrFnNewW heap) ++ ls 6
+        ++ lg 6 ++ wEqz ++ wIf ++ i64Const 0 ++ wReturn ++ wEnd
+        ++ lg 10 ++ wEqz ++ wI32Eqz ++ wIf
+          ++ wArrCopy addr64 1 6 4 11 10 7 8 9
+        ++ wElse
+          ++ lg 4 ++ lg 3 ++ wMul ++ ls 8
+          ++ i64Const 0 ++ ls 7
+          ++ wByteCopy addr64 1 6 7 8 9 11
+        ++ wEnd
+        ++ wDecShared addr64 1 9
+      ++ wEnd
+      ++ lg 6 ++ lg 4 ++ lg 3 ++ wMul ++ wAdd ++ ls 7
+      ++ wStoreDyn addr64 3 7 2
+      ++ lg 6 ++ wasmAddr addr64 ++ lg 4 ++ i64Const 1 ++ wAdd ++ i64StoreAt 8
+      ++ lg 6 ++ [opEnd] }
+
+-- sliceW(base, a, lo, hi, w): the array of a's elements from index lo up to hi, both clamped unsigned
+-- into a's range, the elements `w` bytes (the A row's `aSlice`, and `aPop` through it); `w` of 0 is an
+-- object array's, eight bytes an element. Always returns an array object (size 0 when empty).
+-- Locals: 5 the size, 6 the number taken, 7 the capacity, 8 the result, 9 10 scratch, 11 whether the elements are objects, 12 bytes.
+def arrSliceWFn (addr64 : Bool) (heap : Nat) : WFn :=
+  let tagCode := lg 11 ++ wEqz ++ wI32Eqz ++ wIfI64 ++ i64Const (tagArr : Int) ++ wElse ++ i64Const (tagSArr : Int) ++ wEnd
+  let emptyRet := lg 0 ++ i64Const 4 ++ tagCode ++ lg 4 ++ callFn (arrFnNewW heap) ++ wReturn
+  { params := emI64s 5, results := [vtI64], locals := emI64s 8,
+    code :=
+      lg 4 ++ wEqz ++ wExtend ++ ls 11
+      ++ lg 4 ++ wEqz ++ wIfI64 ++ i64Const 8 ++ wElse ++ lg 4 ++ wEnd ++ ls 4
+      ++ lg 1 ++ i64Const 1 ++ wEq ++ wIf ++ emptyRet ++ wEnd
+      ++ ldWAt addr64 1 8 ++ ls 5
+      ++ lg 2 ++ lg 5 ++ wGtU ++ wIf ++ lg 5 ++ ls 2 ++ wEnd
+      ++ lg 3 ++ lg 5 ++ wGtU ++ wIf ++ lg 5 ++ ls 3 ++ wEnd
+      ++ lg 2 ++ lg 3 ++ wGeU ++ wIf ++ emptyRet ++ wEnd
+      ++ lg 3 ++ lg 2 ++ wSub ++ ls 6
+      ++ i64Const 4 ++ ls 7
+      ++ wBlock ++ wLoop
+        ++ lg 7 ++ lg 6 ++ wGeU ++ wBrIf 1
+        ++ lg 7 ++ i64Const 1 ++ wShl ++ ls 7
+        ++ wBr 0
+      ++ wEnd ++ wEnd
+      ++ lg 0 ++ lg 7 ++ tagCode ++ lg 4 ++ callFn (arrFnNewW heap) ++ ls 8
+      ++ lg 8 ++ wEqz ++ wIf ++ i64Const 0 ++ wReturn ++ wEnd
+      ++ lg 11 ++ wEqz ++ wI32Eqz ++ wIf
+        ++ wArrCopy addr64 1 8 6 2 11 9 10 12
+      ++ wElse
+        ++ lg 2 ++ lg 4 ++ wMul ++ ls 12
+        ++ lg 6 ++ lg 4 ++ wMul ++ ls 5
+        ++ wByteCopy addr64 1 8 12 5 9 10
+      ++ wEnd
+      ++ lg 8 ++ wasmAddr addr64 ++ lg 6 ++ i64StoreAt 8
+      ++ lg 8 ++ [opEnd] }
+
+-- ofListW(base, xs, tag, w): the array of a list's elements, the elements `w` bytes (the A row's
+-- `aOfList`); always returns an array object (size 0 when `xs` is empty). `tag` is the array's own
+-- (246 object cells, 248 scalar) and `w` of 0 an object array's, eight bytes an element.
+-- Locals: 4 the number of cells, 5 the capacity, 6 the result, 7 an index, 8 a head, 9 a tail,
+-- 10 whether the cell is ours alone so far, 11 scratch, 12 whether the elements are objects, 13 a cell, 14 narrow head.
+def arrOfListWFn (addr64 : Bool) (heap : Nat) (fw : Nat := 8) : WFn :=
+  let tail := if fw == 4 then lg 13 ++ wWrap ++ fldLoad fw 12
+    else lg 13 ++ i64Const 8 ++ wAdd ++ lg 12 ++ i64Const 3 ++ wShl ++ wAdd ++ wasmAddr addr64 ++ i64LoadAt 0
+  { params := emI64s 4, results := [vtI64], locals := emI64s (if fw == 4 then 11 else 10),
+    code :=
+      lg 3 ++ wEqz ++ wExtend ++ ls 12
+      ++ lg 3 ++ wEqz ++ wIfI64 ++ i64Const 8 ++ wElse ++ lg 3 ++ wEnd ++ ls 3
+      ++ lg 1 ++ i64Const 1 ++ wEq ++ wIf ++ lg 0 ++ i64Const 4 ++ lg 2 ++ lg 3 ++ callFn (arrFnNewW heap) ++ wReturn ++ wEnd
+      ++ wIsArr addr64 1 ++ wIf ++ lg 1 ++ wReturn ++ wEnd
+      ++ i64Const 0 ++ ls 4 ++ lg 1 ++ ls 13
+      ++ wBlock ++ wLoop
+        ++ lg 13 ++ i64Const 1 ++ wEq ++ wBrIf 1
+        ++ lg 4 ++ i64Const 1 ++ wAdd ++ ls 4
+        ++ tail ++ ls 13
+        ++ wBr 0
+      ++ wEnd ++ wEnd
+      ++ i64Const 4 ++ ls 5
+      ++ wBlock ++ wLoop
+        ++ lg 5 ++ lg 4 ++ wGeU ++ wBrIf 1
+        ++ lg 5 ++ i64Const 1 ++ wShl ++ ls 5
+        ++ wBr 0
+      ++ wEnd ++ wEnd
+      ++ lg 0 ++ lg 5 ++ lg 2 ++ lg 3 ++ callFn (arrFnNewW heap) ++ ls 6
+      ++ lg 6 ++ wEqz ++ wIf ++ i64Const 0 ++ wReturn ++ wEnd
+      ++ lg 6 ++ wasmAddr addr64 ++ lg 4 ++ i64StoreAt 8
+      ++ i64Const 1 ++ ls 10 ++ lg 1 ++ ls 13 ++ i64Const 0 ++ ls 7
+      ++ wBlock ++ wLoop
+        ++ lg 13 ++ i64Const 1 ++ wEq ++ wBrIf 1
+        ++ tail ++ ls 9
+        ++ (if fw == 4 then
+              lg 13 ++ wWrap ++ fldLoad fw 8 ++ ls 14
+              ++ lg 12 ++ wEqz ++ wIfI64
+                ++ lg 14 ++ i64Const 1 ++ wAnd ++ wEqz ++ wIfI64 ++ lg 14 ++ wWrap ++ i64LoadAt 8 ++ wElse ++ lg 14 ++ i64Const 1 ++ wShrU ++ wEnd
+              ++ wElse ++ lg 14 ++ wEnd ++ ls 8
+            else lg 13 ++ i64Const 16 ++ wAdd ++ lg 12 ++ i64Const 3 ++ wShl ++ wSub ++ wasmAddr addr64 ++ i64LoadAt 0 ++ ls 8)
+        ++ lg 6 ++ lg 7 ++ lg 3 ++ wMul ++ wAdd ++ ls 11
+        ++ wStoreDyn addr64 3 11 8
+        ++ lg 7 ++ i64Const 1 ++ wAdd ++ ls 7
+        ++ lg 10 ++ lg 13 ++ wasmAddr addr64 ++ wLoad32 0 ++ i64Const 1 ++ wEq ++ wExtend ++ wAnd ++ wEqz ++ wI32Eqz ++ wIf
+          ++ hpPushA addr64 13 11 true
+          ++ (if fw == 4 then lg 12 ++ wEqz ++ wIf ++ emDecLoc false heap 11 14 true ++ wEnd else [])
+        ++ wElse
+          ++ lg 12 ++ wEqz ++ wI32Eqz ++ wIf ++ wIncLoc addr64 8 11 ++ wEnd
+          ++ lg 10 ++ wEqz ++ wI32Eqz ++ wIf ++ wDecShared addr64 13 11 ++ i64Const 0 ++ ls 10 ++ wEnd
+        ++ wEnd
+        ++ lg 9 ++ ls 13
+        ++ wBr 0
+      ++ wEnd ++ wEnd
+      ++ lg 6 ++ [opEnd] }
+
+-- toListW(base, a, w): the list of an array's elements, the elements `w` bytes (the A row's
+-- `aToList`); any other value as it is. The cell built for an object element holds the object at 8
+-- (two fields), a scalar element's word at 16 (one field; under narrow fields, 16-byte cell with boxed head).
+-- Locals: 3 the size, 4 whether nothing else holds the array, 5 whether the elements are objects, 6 the list so far,
+-- 7 an index, 8 an element, 9 a cell, 10 the table, 11 its address, 12 scratch.
+def arrToListWFn (addr64 : Bool) (heap : Nat) (fw : Nat := 8) : WFn :=
+  let cell16W :=
+    blkGet hpTable ++ i64Const 16 ++ wAdd ++ ls 10
+      ++ lg 10 ++ wWrap ++ i64LoadAt 0 ++ ls 9
+      ++ lg 9 ++ wEqz ++ wIf
+        ++ lg 0 ++ i64Const 16 ++ callFn heap ++ ls 9
+        ++ lg 9 ++ wEqz ++ wIf ++ i64Const 0 ++ wReturn ++ wEnd
+      ++ wElse
+        ++ lg 10 ++ wWrap ++ lg 9 ++ wWrap ++ i64LoadAt 0 ++ i64StoreAt 0
+      ++ wEnd
+  { params := emI64s 3, results := [vtI64], locals := emI64s 10,
+    code :=
+      wIsArr addr64 1 ++ wI32Eqz ++ wIf ++ lg 1 ++ wReturn ++ wEnd
+      ++ ldWAt addr64 1 8 ++ ls 3
+      ++ lg 1 ++ wasmAddr addr64 ++ wLoad32 0 ++ i64Const 1 ++ wEq ++ wExtend ++ ls 4
+      ++ lg 2 ++ wEqz ++ wExtend ++ ls 5
+      ++ lg 2 ++ wEqz ++ wIfI64 ++ i64Const 8 ++ wElse ++ lg 2 ++ wEnd ++ ls 2
+      ++ i64Const 1 ++ ls 6 ++ lg 3 ++ ls 7
+      ++ wBlock ++ wLoop
+        ++ lg 7 ++ wEqz ++ wBrIf 1
+        ++ lg 7 ++ i64Const 1 ++ wSub ++ ls 7
+        ++ lg 1 ++ lg 7 ++ lg 2 ++ wMul ++ wAdd ++ ls 11
+        ++ wLoadDyn addr64 2 11 8
+        ++ lg 4 ++ wEqz ++ wExtend ++ lg 5 ++ wAnd ++ wEqz ++ wI32Eqz ++ wIf ++ wIncLoc addr64 8 12 ++ wEnd
+        ++ (if fw == 4 then
+              lg 5 ++ wEqz ++ wIf
+                ++ lg 8 ++ i64Const 31 ++ wShrU ++ wEqz ++ wIf
+                  ++ lg 8 ++ i64Const 1 ++ wShl ++ i64Const 1 ++ wOr ++ ls 8
+                ++ wElse
+                  ++ cell16W
+                  ++ lg 9 ++ wWrap ++ i64Const (emHeader 0 0 + 16 * 4294967296) ++ i64StoreAt 0
+                  ++ lg 9 ++ wWrap ++ lg 8 ++ scStore fw 8
+                  ++ lg 9 ++ ls 8
+                ++ wEnd
+              ++ wEnd
+              ++ cell16W
+              ++ lg 9 ++ wWrap ++ i64Const (emHeader 1 2 + 16 * 4294967296) ++ i64StoreAt 0
+              ++ lg 9 ++ wWrap ++ lg 8 ++ fldStore fw 8
+              ++ lg 9 ++ wWrap ++ lg 6 ++ fldStore fw 12
+            else
+              -- a cell of 24 bytes, as `emAllocObj` takes one
+              blkGetAt addr64 hpTable ++ ls 10
+              ++ lg 10 ++ wasmAddr addr64 ++ i64LoadAt 24 ++ ls 9
+              ++ lg 9 ++ wEqz ++ wIf
+                ++ lg 0 ++ i64Const 24 ++ callFn heap ++ ls 9
+                ++ lg 9 ++ wEqz ++ wIf ++ i64Const 0 ++ wReturn ++ wEnd
+              ++ wElse
+                ++ lg 10 ++ wasmAddr addr64 ++ lg 9 ++ wasmAddr addr64 ++ i64LoadAt 0 ++ i64StoreAt 24
+              ++ wEnd
+              ++ lg 5 ++ wEqz ++ wI32Eqz ++ wIf
+                ++ lg 9 ++ wasmAddr addr64 ++ i64Const (emHeader 1 2 + 24 * 4294967296) ++ i64StoreAt 0
+                ++ lg 9 ++ wasmAddr addr64 ++ lg 8 ++ i64StoreAt 8
+                ++ lg 9 ++ wasmAddr addr64 ++ lg 6 ++ i64StoreAt 16
+              ++ wElse
+                -- a scalar cell: one object field, the tail at 8; the element word sits at 16
+                ++ lg 9 ++ wasmAddr addr64 ++ i64Const (emHeader 1 1 + 24 * 4294967296) ++ i64StoreAt 0
+                ++ lg 9 ++ wasmAddr addr64 ++ lg 6 ++ i64StoreAt 8
+                ++ lg 9 ++ wasmAddr addr64 ++ lg 8 ++ i64StoreAt 16
+              ++ wEnd)
+        ++ lg 9 ++ ls 6
+        ++ wBr 0
+      ++ wEnd ++ wEnd
+      ++ lg 4 ++ wEqz ++ wIf ++ wDecShared addr64 1 12 ++ wElse ++ hpPushA addr64 1 12 true ++ wEnd
+      ++ lg 6 ++ [opEnd] }
+
 -- the heap's functions of a module, the arrays' after them when it has arrays; `heap` is the wasm index of the first
 -- (`fw`: the bytes of an object field; the release of an object and the two functions that read or build list cells take it)
-def heapFnsFor (arr : Bool) (heap : Nat) (fw : Nat := 8) (addr64 : Bool := false) : List WFn :=
-  if arr then [heapRefillOf addr64 hpTableBytesA, heapReleaseOf addr64 true fw, heapFreeA addr64, arrNewFn addr64 heap, arrPushFn addr64 heap, arrSetFn addr64 heap,
+def heapFnsFor (arr : Bool) (heap : Nat) (fw : Nat := 8) (addr64 : Bool := false) (hasA : Bool := false) (strings : Bool := false) : List WFn :=
+  if arr then [heapRefillOf addr64 hpTableBytesA, heapReleaseOf addr64 true fw hasA strings, heapFreeA addr64 hasA strings, arrNewFn addr64 heap, arrPushFn addr64 heap, arrSetFn addr64 heap,
                arrOfListFn addr64 heap fw, arrToListFn addr64 heap fw, arrSliceFn addr64 heap]
-  else [heapRefillOf addr64 hpTableBytes, heapReleaseOf addr64 false fw, heapFree addr64]
+               ++ (if hasA then [arrMkFn addr64 heap, arrAppendFn addr64 heap, arrSetWFn addr64 heap, arrPushWFn addr64 heap,
+                                 arrSliceWFn addr64 heap, arrOfListWFn addr64 heap fw, arrToListWFn addr64 heap fw, arrNewFnW addr64 heap] else [])
+  else if strings then [heapRefillOf addr64 hpTableBytesA, heapReleaseOf addr64 false fw false true, heapFreeA addr64 false true]
+  else [heapRefillOf addr64 hpTableBytes, heapReleaseOf addr64 false fw false false, heapFree addr64]
 
 -- An object of `bytes` bytes with its header into local d; a failed allocation ends the run
 -- with the capacity status. With the runtime's allocator the call is `storageAlloc`'s
@@ -1185,7 +1658,7 @@ def clRevDecls : List Decl → List Decl → List Decl
 def clDropClosedRev (nMin : Nat) (refs : VSet) : List Decl → List Decl
   | [] => []
   | d :: ds =>
-    if !d.ext && d.f >= nMin && (vsContains refs d.f || declIsClosed d) then clDropClosedRev nMin refs ds
+    if !d.ext && d.cloSlot.isNone && d.f >= nMin && (vsContains refs d.f || declIsClosed d) then clDropClosedRev nMin refs ds
     else d :: ds
 
 def clTrimTailV (nMin : Nat) (refs : VSet) (decls : List Decl) : List Decl :=
@@ -1292,6 +1765,7 @@ def emFloat (p a b d : Nat) : List Int :=
 def emPrim (em : Em) (p : Nat) (imm : Int) (ys : List Int) (d : Nat) : Code :=
   let a := loc1 (intAt 0 ys).toNat
   let b := loc1 (intAt 1 ys).toNat
+  let c := loc1 (intAt 2 ys).toNat
   if p == primAddW then codeOk (lg a ++ lg b ++ [124] ++ ls d)
   else if p == primSubW then codeOk (lg a ++ lg b ++ [125] ++ ls d)
   else if p == primMulW then codeOk (lg a ++ lg b ++ wMul ++ ls d)
@@ -1327,10 +1801,24 @@ def emPrim (em : Em) (p : Nat) (imm : Int) (ys : List Int) (d : Nat) : Code :=
   -- the refusal's detail is the immediate; none is the mismatch of `unwrap` on an absent option
   else if p == primFail then codeOk (emRefuse em.addr64 em.conv profile.tagStuck (if imm == 0 then stTypeMismatch else imm))
   else if p == primStrEq then codeOk (emStrEq em.addr64 a b d em.t0 em.t1)
+  else if p == primStrLength then codeOk (ldWAt em.addr64 a 24 ++ ls d)
+  else if p == primStrByteSize then codeOk (ldWAt em.addr64 a 8 ++ i64Const 1 ++ wSub ++ ls d)
+  else if p >= primStrPush && p <= primStrSet then
+    let index := (em.strFns.drop (p - primStrPush)).headD (-1)
+    if index < 0 then codeFail
+    else
+      let call := lg 0 ++ emArgs ys ++ callFn index.toNat ++ ls d
+      codeOk (if p == primStrGet then call else call ++ lg d ++ wEqz ++ wIf ++ emCapacity em.conv ++ wEnd)
   -- a magnitude's word (lean.h `lean_is_scalar`, `lean_box`, `lean_unbox`), and words as unsigned numbers
   else if p == primIsScalar then codeOk (lg a ++ i64Const 1 ++ wAnd ++ ls d)
   else if p == primBox then codeOk (lg a ++ i64Const 1 ++ wShl ++ i64Const 1 ++ wOr ++ ls d)
   else if p == primUnbox then codeOk (lg a ++ i64Const 1 ++ wShrU ++ ls d)
+  -- the apply worker reads the header's field count (byte 6, lean.h
+  -- `lean_ctor_num_objs`), and the word at `8 + fw * i` for a runtime index i — a closure's
+  -- packed word stands past its `num_fixed` fields
+  else if p == primOther then codeOk (lg a ++ wasmAddr em.addr64 ++ wLoad8 6 ++ ls d)
+  else if p == primLd8At then
+    codeOk (lg a ++ lg b ++ i64Const (fldShift em.fw) ++ wShl ++ wAdd ++ wasmAddr em.addr64 ++ i64LoadAt 8 ++ ls d)
   -- an integer's word (lean.h `lean_box` and `lean_unbox` of a signed number)
   -- With narrow fields the word is the 32 bits a field keeps, with zeros above them wherever it stands (two words
   -- of one integer are then equal, as the short forms take it), and the number comes back from those bits with
@@ -1350,6 +1838,56 @@ def emPrim (em : Em) (p : Nat) (imm : Int) (ys : List Int) (d : Nat) : Code :=
     codeOk (lg a ++ lg b ++ i64Const 3 ++ wShl ++ wAdd ++ wasmAddr em.addr64 ++ i64LoadAt 24 ++ ls d ++ (if imm == 0 then [] else wIncLoc em.addr64 d em.t0))
   else if p == primArrPush || p == primArrSet || p == primArrOfList || p == primArrToList || p == primArrSlice then
     (if em.heap == 0 then codeFail else codeOk (emArrCall em p imm ys d))
+  -- the A row's own (ARRAY-0): the array is always one, no form test; the immediate is the
+  -- element's byte width (0 object cells, else a ScalarArray's). `aUSize` the size word;
+  -- `aEmpty` an array of the capacity asked for; `aPop` a slice without the last element;
+  -- `aMk` and `aAppend` the heap's functions, the W prims their byte-width forms
+  else if p == primArrUSize then
+    codeOk (lg a ++ i64Const 1 ++ wAnd ++ wEqz ++ wIfI64 ++ lg a ++ wasmAddr em.addr64 ++ i64LoadAt 8 ++ wElse ++ i64Const 0 ++ wEnd ++ ls d)
+  else if p == primArrEmpty || p == primArrSink then
+    -- the capacity asked for is a hint (ARRAY-0 item 0b): a cell it cannot hold is the empty array, never a refusal
+    (if em.heap == 0 then codeFail else codeOk (lg 0 ++ lg a ++ i64Const ((if imm == 0 then tagArr else tagSArr : Nat) : Int) ++ i64Const imm ++ callFn (arrFnNewW em.heap) ++ ls d ++ lg d ++ wEqz ++ wIf ++ i64Const 1 ++ ls d ++ wEnd))
+  else if p == primArrMk then
+    (if em.heap == 0 then codeFail else codeOk (lg 0 ++ lg a ++ lg b ++ i64Const ((if imm == 0 then tagArr else tagSArr : Nat) : Int) ++ i64Const imm ++ callFn (arrFnMk em.heap) ++ ls d ++ lg d ++ wEqz ++ wIf ++ emCapacity em.conv ++ wEnd))
+  else if p == primArrPop then
+    (if em.heap == 0 then codeFail
+     else codeOk (lg a ++ ls em.t1
+       ++ (lg em.t1 ++ i64Const 1 ++ wAnd ++ wEqz ++ wIfI64 ++ lg em.t1 ++ wasmAddr em.addr64 ++ i64LoadAt 8 ++ wElse ++ i64Const 0 ++ wEnd) ++ ls em.t0
+       ++ lg em.t0 ++ i64Const 1 ++ wSub ++ i64Const 0 ++ lg em.t0 ++ i64Const 0 ++ wGtU ++ wSelect ++ ls em.t0
+       ++ lg 0 ++ lg em.t1 ++ i64Const 0 ++ lg em.t0 ++ i64Const imm ++ callFn (arrFnSliceW em.heap) ++ ls d
+       ++ lg d ++ wEqz ++ wIf ++ emCapacity em.conv ++ wEnd
+       ++ emDecLoc em.addr64 em.heap em.t0 em.t1 true))
+  else if p == primArrAppend then
+    (if em.heap == 0 then codeFail else codeOk (lg 0 ++ lg a ++ lg b ++ i64Const ((if imm == 0 then tagArr else tagSArr : Nat) : Int) ++ i64Const imm ++ callFn (arrFnAppend em.heap) ++ ls d ++ lg d ++ wEqz ++ wIf ++ emCapacity em.conv ++ wEnd))
+  else if p == primArrGetW then
+    codeOk (lg a ++ lg b ++ i64Const (aElemLog2 imm) ++ wShl ++ wAdd ++ wasmAddr em.addr64 ++ wLoadE imm 24 ++ ls d ++ (if imm == 0 then wIncLoc em.addr64 d em.t0 else []))
+  else if p == primArrSetW then
+    (if em.heap == 0 then codeFail else codeOk (lg 0 ++ lg a ++ lg b ++ lg c ++ i64Const imm ++ callFn (arrFnSetW em.heap) ++ ls d ++ lg d ++ wEqz ++ wIf ++ emCapacity em.conv ++ wEnd))
+  else if p == primArrSetWUniq then
+    (if imm != 0 then
+      codeOk (lg a ++ lg b ++ i64Const (aElemLog2 imm) ++ wShl ++ wAdd ++ wasmAddr em.addr64 ++ lg c ++ wStoreE imm 24 ++ lg a ++ ls d)
+     else if em.heap == 0 then codeFail
+     else codeOk (lg a ++ lg b ++ i64Const 3 ++ wShl ++ wAdd ++ ls em.t0
+       ++ lg em.t0 ++ wasmAddr em.addr64 ++ i64LoadAt 24 ++ ls em.t1
+       ++ lg em.t0 ++ wasmAddr em.addr64 ++ lg c ++ i64StoreAt 24
+       ++ emDecLoc em.addr64 em.heap em.t0 em.t1 true
+       ++ lg a ++ ls d))
+  else if p == primArrSwapUniq then
+    codeOk (lg a ++ lg b ++ i64Const (aElemLog2 imm) ++ wShl ++ wAdd ++ wasmAddr em.addr64 ++ wLoadE imm 24 ++ ls em.t0
+      ++ lg a ++ lg c ++ i64Const (aElemLog2 imm) ++ wShl ++ wAdd ++ wasmAddr em.addr64 ++ wLoadE imm 24 ++ ls em.t1
+      ++ lg a ++ lg b ++ i64Const (aElemLog2 imm) ++ wShl ++ wAdd ++ wasmAddr em.addr64 ++ lg em.t1 ++ wStoreE imm 24
+      ++ lg a ++ lg c ++ i64Const (aElemLog2 imm) ++ wShl ++ wAdd ++ wasmAddr em.addr64 ++ lg em.t0 ++ wStoreE imm 24
+      ++ lg a ++ ls d)
+  else if p == primFuelGt then
+    codeOk (lg em.fuel ++ lg a ++ wGtU ++ wExtend ++ ls d)
+  else if p == primArrPushW then
+    (if em.heap == 0 then codeFail else codeOk (lg 0 ++ lg a ++ lg b ++ i64Const imm ++ callFn (arrFnPushW em.heap) ++ ls d ++ lg d ++ wEqz ++ wIf ++ emCapacity em.conv ++ wEnd))
+  else if p == primArrSliceW then
+    (if em.heap == 0 then codeFail else codeOk (lg 0 ++ lg a ++ lg b ++ lg c ++ i64Const imm ++ callFn (arrFnSliceW em.heap) ++ ls d ++ lg d ++ wEqz ++ wIf ++ emCapacity em.conv ++ wEnd))
+  else if p == primArrOfListW then
+    (if em.heap == 0 then codeFail else codeOk (lg 0 ++ lg a ++ i64Const ((if imm == 0 then tagArr else tagSArr : Nat) : Int) ++ i64Const imm ++ callFn (arrFnOfListW em.heap) ++ ls d ++ lg d ++ wEqz ++ wIf ++ emCapacity em.conv ++ wEnd))
+  else if p == primArrToListW then
+    (if em.heap == 0 then codeFail else codeOk (wIsArr em.addr64 a ++ wIf ++ lg 0 ++ lg a ++ i64Const imm ++ callFn (arrFnToListW em.heap) ++ ls d ++ lg d ++ wEqz ++ wIf ++ emCapacity em.conv ++ wEnd ++ wElse ++ lg a ++ ls d ++ wEnd))
   else codeFail
 
 /-! ## Expressions (EmitC:503 emitVDecl) -/
@@ -1366,6 +1904,13 @@ def emResults (addr64 : Bool) : Nat → List Int → List Int
 def emPops : List Int → List Int
   | x :: ty :: rest => emPops rest ++ (if tyIsIrr ty then [] else ls (loc1 x.toNat))
   | _ => []
+
+-- the type index of arity a in `em.indTys`, -1 when the module has no type for it
+def emIndTyGo : List Nat → Nat → Nat → Int
+  | [], _, _ => -1
+  | t :: ts, i, a => if t == a then (i : Int) else emIndTyGo ts (i + 1) a
+
+def emIndTy (em : Em) (a : Nat) : Int := emIndTyGo em.indTys em.indBase a
 
 -- (`same`: the callee runs at this function's fuel, lib/lrc/Ir.rsd `fapSame`)
 def emCall (em : Em) (f : Nat) (same : Bool) (depth : Nat) (ys : List Int) : List Int :=
@@ -1398,6 +1943,18 @@ def emExpr (em : Em) (binds : List Int) (e : N) : Code :=
     if ca >= 0 then codeOk (i64Const ca ++ ls z)
     else codeOk (emCall em (fapFn e) (fapSame e) (fapDepth e) e.ys ++ (if em.conv == 0 then emResults em.addr64 0 binds else emPops binds))
   else if e.op == opPrim then emPrim em (primOp e) e.b e.ys z
+  else if e.op == opCInd then
+    -- apply.cpp's `FN_a(...)`: the callee runs at this body's fuel less one call
+    -- and the depth of any inlined calls. Its entry is the packed table slot.
+    -- Under conv 0 the call returns a status. Under conv 1 it returns one word.
+    let ty := emIndTy em (cindArity e)
+    let args := cindArgs e
+    let pops := emPops binds
+    if ty < 0 || args.length != cindArity e || binds.length > 2 then codeFail
+    else codeOk (lg 0 ++ lg em.fuel ++ i64Const (1 + cindDepth e) ++ wSub ++ emArgs args
+                   ++ lg (loc1 (cindIdx e)) ++ wWrap ++ wCallInd ty.toNat
+                   ++ (if em.conv == 0 then prop em.t0 ++ emResults em.addr64 0 binds
+                       else if pops.isEmpty then wDrop else pops))
   else if e.op == opIsShared then codeOk (emIsShared em.addr64 (loc1 (isSharedVar e)) ++ ls z)
   else codeFail
 
@@ -1511,6 +2068,33 @@ def emTestCase (n : N) : Bool :=
   n.ys.isEmpty && emIsTest e && k.op == opCase && k.a == n.a && tyIsScalar (caseTy k) && (emTwo (caseAlts k)).ok
     && !hasFreeVar (emTwo (caseAlts k)).zero n.a.toNat && !hasFreeVar (emTwo (caseAlts k)).one n.a.toNat
 
+def emAltsSplit : List N → List N → Option N → List N × Option N
+  | [], ctorsRev, defAlt => (ctorsRev.reverse, defAlt)
+  | alt :: alts, ctorsRev, defAlt =>
+    if altIsDefault alt then emAltsSplit alts ctorsRev (match defAlt with | some d => some d | none => some alt)
+    else emAltsSplit alts (alt :: ctorsRev) defAlt
+
+def emAltsMerge : List N → List N → List N
+  | [], ys => ys
+  | xs, [] => xs
+  | x :: xs, y :: ys =>
+    if x.a <= y.a then x :: emAltsMerge xs (y :: ys)
+    else y :: emAltsMerge (x :: xs) ys
+
+partial def emAltsSort (len : Nat) (xs : List N) : List N :=
+  if len <= 1 then xs
+  else
+    let half := len / 2
+    emAltsMerge (emAltsSort half (xs.take half)) (emAltsSort (len - half) (xs.drop half))
+
+def emAltsDistinctFrom (prev : Int) : List N → Bool
+  | [] => true
+  | alt :: alts => alt.a > prev && emAltsDistinctFrom alt.a alts
+
+def emAltsDistinctNonNeg : List N → Bool
+  | [] => false
+  | alt :: alts => alt.a >= 0 && emAltsDistinctFrom alt.a alts
+
 mutual
 partial def emBody (em : Em) (labels : List Lbl) (n : N) : Code :=
   if n.op == opVDecl then
@@ -1519,12 +2103,13 @@ partial def emBody (em : Em) (labels : List Lbl) (n : N) : Code :=
     let binds := vdeclBinds n
     -- a call of the function itself whose results are returned at once is a jump to its start
     -- (EmitC:551 emitTailCall): the callee would run at fuel - 1 and refuse at zero
-    if e.op == opFap && fapFn e == em.self && fapDepth e == 0 && k.op == opRet && retsBinds (liveBinds binds) (retArgs k)
+    if e.op == opFap && fapFn e == em.self && k.op == opRet && retsBinds (liveBinds binds) (retArgs k)
         && e.ys.length == em.params.length then
-      codeOk ((if isOwnFn em.nImg em.self || fapSame e then []
+      let depth := fapDepth e
+      codeOk ((if isOwnFn em.nImg em.self || fapSame e || e.c == 2 then []
           -- the test is left out where the fuel is known to be above 1 (lib/lrc/GuardElim.rsd `fuelKnown`)
-          else (if e.c == 1 then [] else lg em.fuel ++ i64Const 2 ++ wLtU ++ wIf ++ emRefuse em.addr64 em.conv profile.tagFuel profile.detNone ++ wEnd)
-            ++ lg em.fuel ++ i64Const 1 ++ wSub ++ ls em.fuel)
+          else (if e.c == 1 && depth == 0 then [] else lg em.fuel ++ i64Const (2 + depth : Nat) ++ wLtU ++ wIf ++ emRefuse em.addr64 em.conv profile.tagFuel profile.detNone ++ wEnd)
+            ++ lg em.fuel ++ i64Const (1 + depth : Nat) ++ wSub ++ ls em.fuel)
         ++ emArgs e.ys ++ emSetParams em.params ++ wBr (labelDepth (-2) labels))
     else if e.op == opFap && !fapCold e && imContains em.inlAt (fapFn e) then
       -- the one call of a function that is written here ("A function with one caller"); a call marked cold is a call
@@ -1617,26 +2202,53 @@ partial def emBody (em : Em) (labels : List Lbl) (n : N) : Code :=
   else codeFail
 
 -- the alternatives as a chain of tests on the tag in local t; the last one needs no test
-partial def emAlts (em : Em) (labels : List Lbl) (t : Nat) : List N → Code
+partial def emAltsLinear (em : Em) (labels : List Lbl) (t : Nat) : List N → Code
   | [] => codeOk (emRefuse em.addr64 em.conv profile.tagStuck stTypeMismatch)
   | [alt] => emBody em labels (altBody alt)
   | alt :: alts =>
     -- a default before the end: the constructors are tested first
-    if altIsDefault alt then emAlts em labels t (alts ++ [alt])
+    if altIsDefault alt then emAltsLinear em labels t (alts ++ [alt])
     else
       let a := emBody em (lblAnon :: labels) (altBody alt)
-      let r := emAlts em (lblAnon :: labels) t alts
+      let r := emAltsLinear em (lblAnon :: labels) t alts
       { ok := a.ok && r.ok, code := (lg t ++ i64Const alt.a ++ wEq ++ wIf) ++ (a.code ++ (wElse ++ (r.code ++ wEnd))) }
+partial def emAltsLeaf (em : Em) (labels : List Lbl) (t : Nat) : List N → Code
+  | [] => codeOk (wBr (labelDepth (-4) labels))
+  | alt :: alts =>
+    let a := emBody em (lblAnon :: labels) (altBody alt)
+    let r := emAltsLeaf em (lblAnon :: labels) t alts
+    { ok := a.ok && r.ok, code := (lg t ++ i64Const alt.a ++ wEq ++ wIf) ++ (a.code ++ (wElse ++ (r.code ++ wEnd))) }
+partial def emAltsTree (em : Em) (labels : List Lbl) (t : Nat) (len : Nat) (alts : List N) : Code :=
+  if len <= 3 then emAltsLeaf em labels t alts
+  else
+    let half := len / 2
+    let left := alts.take half
+    let right := alts.drop half
+    match right with
+    | [] => emAltsLeaf em labels t left
+    | pivot :: _ =>
+      let l := emAltsTree em (lblAnon :: labels) t half left
+      let r := emAltsTree em (lblAnon :: labels) t (len - half) right
+      { ok := l.ok && r.ok, code := (lg t ++ i64Const pivot.a ++ wLtU ++ wIf) ++ (l.code ++ (wElse ++ (r.code ++ wEnd))) }
+partial def emAlts (em : Em) (labels : List Lbl) (t : Nat) (alts : List N) : Code :=
+  let (ctors, defAlt) := emAltsSplit alts [] none
+  let len := ctors.length
+  if len < 8 then emAltsLinear em labels t alts
+  else
+    let sorted := emAltsSort len ctors
+    if !emAltsDistinctNonNeg sorted then emAltsLinear em labels t alts
+    else
+      let tCode := emAltsTree em ({ j := -4, ps := [] } :: labels) t len sorted
+      let dCode := match defAlt with
+        | some d => emBody em labels (altBody d)
+        | none => codeOk (emRefuse em.addr64 em.conv profile.tagStuck stTypeMismatch)
+      { ok := tCode.ok && dCode.ok, code := wBlock ++ (tCode.code ++ (wEnd ++ dCode.code)) }
 end
 
 /-! ## Functions -/
 
 -- The internal function of a declaration. Its parameters are the declaration's, each one word.
 -- The body is a loop only so that a call of itself in tail position can jump to its start.
--- the number of result words that exist
-def liveCount : List Int → Nat
-  | [] => 0
-  | t :: ts => (if tyIsIrr t then 0 else 1) + liveCount ts
 
 /-! ### A function with one caller
 
@@ -1645,7 +2257,7 @@ written at that place and not called: what GCC does under `-finline-functions-ca
 where the functions are written, and not by a pass: the body is a loop, and the IR has no loop inside a body
 (a join point is entered from outside its own body only, IR/Basic.lean:252). A wasm engine does not do it for
 us where the caller is large: V8's budget for a caller of S bytes is 1.1 S, and a C compiler does it only for
-a function with one caller (reports/backend-opt-fable/LAND-PACKW.md, "Not taken" 2).
+a function with one caller, as observed in the native benchmark.
 
 The callee's variables and join points are renumbered into a region of the caller's locals that nothing else
 uses (lib/lrc/NormIds.rsd `normParams`, `normGo`); the region's first local holds the callee's fuel. The callee
@@ -1678,7 +2290,7 @@ partial def inlGo (self nps : Nat) (n : N) (w : InlW) : InlW :=
     let k := bodyOf n
     if e.op == opFap then
       -- the test of `emBody` for a jump to the function's start
-      if fapFn e == self && fapDepth e == 0 && k.op == opRet && retsBinds (liveBinds (vdeclBinds n)) (retArgs k) && e.ys.length == nps then
+      if fapFn e == self && k.op == opRet && retsBinds (liveBinds (vdeclBinds n)) (retArgs k) && e.ys.length == nps then
         { w with loop := true }
       else if fapClosed e then inlGo self nps k w
       else if fapCold e then inlGo self nps k { w with cold := (fapFn e : Int) :: w.cold }
@@ -1736,7 +2348,7 @@ def inlVars (d : Decl) : Nat :=
 
 -- is d written at its one call
 def inlIs (nImg : Nat) (c : InlC) (d : Decl) : Bool :=
-  !d.ext && !isOwnFn nImg d.f && imFind c.cnt d.f == 1 && imContains c.loops d.f && inlVars d <= inlLimit
+  !d.ext && d.cloSlot.isNone && !isOwnFn nImg d.f && imFind c.cnt d.f == 1 && imContains c.loops d.f && inlVars d <= inlLimit
 
 -- The table. tab: the declarations. reg: for each function written at its call the first local of its region in
 -- its caller. extra: for each caller the locals its regions take; they follow its two scratch locals. cold: the
@@ -1749,36 +2361,59 @@ structure Inl where
 
 def inlNone : Inl := { tab := dtOfList [], reg := imEmpty, extra := imEmpty, cold := imEmpty }
 
+private partial def emSizeUpTo (limit size : Nat) : List N → Nat
+  | [] => size
+  | n :: rest =>
+    if size >= limit then limit + 1
+    else
+      let work := if n.op == opJDecl then jdeclBody n :: bodyOf n :: rest
+        else if n.op == opCase then (caseAlts n).map altBody ++ rest
+        else if isTerminal n then rest
+        else bodyOf n :: rest
+      emSizeUpTo limit (size + 1) work
+
 structure InlR where
   next : Nat
   reg : IMap
+  remaining : Option Nat := none
 
 -- the regions of the functions that one body calls
 def inlRegions (nImg : Nat) (c : InlC) (tab : DeclTab) : List Int → InlR → InlR
   | [], r => r
   | f :: fs, r =>
+    if r.remaining.getD 1 == 0 then r else
     match dtFind tab f.toNat with
     | some d =>
-      if !d.ext && !isOwnFn nImg d.f && imFind c.cnt d.f == 1 && imContains c.loops d.f && !imContains r.reg d.f then
+      if !d.ext && d.cloSlot.isNone && !isOwnFn nImg d.f && imFind c.cnt d.f == 1 && imContains c.loops d.f && !imContains r.reg d.f then
         let nv := inlVars d
-        if nv <= inlLimit then
+        let cap := r.remaining.getD 0
+        let cost := if r.remaining.isSome then max (nv + 1) (emSizeUpTo cap 0 [d.body] + 1) else 0
+        if nv <= inlLimit && cost <= cap then
           -- the region: one local for the callee's fuel, then one for each of its indices
-          inlRegions nImg c tab fs { next := r.next + nv + 1, reg := imInsert r.reg d.f r.next }
+          inlRegions nImg c tab fs {
+            next := r.next + nv + 1, reg := imInsert r.reg d.f r.next,
+            remaining := match r.remaining with
+              | some c => some (c - cost)
+              | none => none }
         else inlRegions nImg c tab fs r
       else inlRegions nImg c tab fs r
     | none => inlRegions nImg c tab fs r
 
-def inlTable (nImg : Nat) (c : InlC) (tab : DeclTab) : List Decl → List (List Int) → Inl → Inl
+def inlTable (nImg : Nat) (c : InlC) (tab : DeclTab)
+    (callerLimit : Option Nat) : List Decl → List (List Int) → Inl → Inl
   | [], _, t => t
   | g :: gs, cs, t =>
     let calls := cs.headD []
     let csRest := cs.drop 1
     -- one level: what a function that is itself written at its call calls stays a call
-    if g.ext || inlIs nImg c g then inlTable nImg c tab gs csRest t
+    if g.ext || inlIs nImg c g then inlTable nImg c tab callerLimit gs csRest t
     else
-      let first := declMaxIndex g + 4
-      let r := inlRegions nImg c tab calls { next := first, reg := t.reg }
-      inlTable nImg c tab gs csRest { t with reg := r.reg, extra := (if r.next > first then imInsert t.extra g.f (r.next - first) else t.extra) }
+      let first := declMaxIndex (emNormalizeDecl g) + 4
+      let remaining : Option Nat := match callerLimit with
+        | some cap => some (cap - max (first - g.xs.length) (emSizeUpTo cap 0 [g.body]))
+        | none => none
+      let r := inlRegions nImg c tab calls { next := first, reg := t.reg, remaining := remaining }
+      inlTable nImg c tab callerLimit gs csRest { t with reg := r.reg, extra := (if r.next > first then imInsert t.extra g.f (r.next - first) else t.extra) }
 
 def inlKeepBodies (reg : IMap) : List Decl → List Decl
   | [] => []
@@ -1786,12 +2421,12 @@ def inlKeepBodies (reg : IMap) : List Decl → List Decl
     (if imContains reg d.f then d else { d with body := mkUnreachable }) :: inlKeepBodies reg ds
 
 -- (conv 0, the runtime's way of ending a function, has its results in the result block: nothing is written in place)
-def inlOf (conv nImg : Nat) (decls : List Decl) : Inl :=
+def inlOf (conv nImg : Nat) (decls : List Decl) (callerLimit : Option Nat) : Inl :=
   if conv == 0 then inlNone
   else
     let tab := dtOfList decls
     let c := inlCounts decls { cnt := imEmpty, loops := imEmpty, cold := imEmpty, callsRev := [] }
-    let res := inlTable nImg c tab decls c.callsRev.reverse { tab := tab, reg := imEmpty, extra := imEmpty, cold := c.cold }
+    let res := inlTable nImg c tab callerLimit decls c.callsRev.reverse { tab := tab, reg := imEmpty, extra := imEmpty, cold := c.cold }
     { res with tab := dtOfList (inlKeepBodies res.reg decls) }
 
 mutual
@@ -1816,24 +2451,25 @@ def kfDecls : List Decl → VSet → VSet
 -- code reads: a C compiler that takes the module through wasm2c then sees the function's address taken and keeps
 -- it a function too. GCC at -O2 otherwise writes a function with one caller back into that caller
 -- (-finline-functions-called-once, whatever the size), and the caller's frame is the worst path's again
--- (reports/backend-opt-fable/LAND-SPLIT.md: cfold's frame stayed 144 bytes until the parts were kept).
+-- (in the measured build, cfold's frame stayed 144 bytes until the parts were kept).
 -- Only the parts: a function whose address is taken loses what GCC does for a function it sees whole, and a
--- function that hot code calls was a third slower for it (the same report, "Not taken").
+-- function that hot code calls ran a third slower when compiled that way.
 def keptFns (decls : List Decl) : List Nat := vsToList (kfDecls decls vsEmpty)
 
 -- Has function d no call left: it is written at its one call, it is no image function (those have a public
 -- entry) and none of the stage's list functions, and no call marked cold calls it.
 def inlDead (inl : Inl) (nImg : Nat) (d : Decl) : Bool :=
-  d.f >= nImg + nHelpers && imContains inl.reg d.f && !imContains inl.cold d.f
+  d.cloSlot.isNone && d.f >= nImg + nHelpers && imContains inl.reg d.f && !imContains inl.cold d.f
 
 -- such a function's place in the module: its number stays, and what is there never runs
 def emDeadFn (conv : Nat) (d : Decl) : WFn :=
   { params := emI64s (2 + d.xs.length), results := (if conv == 0 then [vtI64] else emI64s (liveCount d.rets)), locals := [],
     code := wUnreachable ++ [opEnd] }
 
-def emDeclWithMaxG (inl : Inl) (fnBase nImg heap conv : Nat) (lits : List Int) (closed : IMap) (d : Decl) (nvars fw : Nat) (addr64 : Bool) : Code :=
+def emDeclWithMaxG (inl : Inl) (fnBase nImg heap conv : Nat) (lits : List Int) (closed : IMap) (d : Decl) (nvars fw : Nat) (addr64 : Bool) (strFns : List Int := []) (indBase : Nat := 0) (indTys : List Nat := []) : Code :=
   let em : Em := { self := d.f, fnBase := fnBase, params := d.xs, nImg := nImg, heap := heap, conv := conv, lits := lits, t0 := nvars + 2, t1 := nvars + 3,
-                   fw := fw, addr64 := addr64, closed := closed, inlTab := inl.tab, inlAt := inl.reg }
+                   fw := fw, addr64 := addr64, closed := closed, strFns := strFns, inlTab := inl.tab, inlAt := inl.reg,
+                   indBase := indBase, indTys := indTys }
   let b := emBody em [{ j := -2, ps := [] }] d.body
   let entry := if isOwnFn nImg d.f then [] else if conv == 0 && !addr64 then fuelPrologue
     else lg 1 ++ wEqz ++ wIf ++ emRefuse addr64 conv profile.tagFuel profile.detNone ++ wEnd
@@ -1841,10 +2477,11 @@ def emDeclWithMaxG (inl : Inl) (fnBase nImg heap conv : Nat) (lits : List Int) (
   -- every path of the loop returns, jumps to its start or refuses; what follows it is never run
   { ok := b.ok, code := (entry ++ wLoop) ++ (b.code ++ post) }
 
-def emDeclWithMax (inl : Inl) (fnBase nImg heap conv : Nat) (lits : List Int) (d : Decl) (nvars fw : Nat) (addr64 : Bool) : Code :=
-  emDeclWithMaxG inl fnBase nImg heap conv lits imEmpty d nvars fw addr64
+def emDeclWithMax (inl : Inl) (fnBase nImg heap conv : Nat) (lits : List Int) (d : Decl) (nvars fw : Nat) (addr64 : Bool) (strFns : List Int := []) : Code :=
+  emDeclWithMaxG inl fnBase nImg heap conv lits imEmpty d nvars fw addr64 strFns
 
 def emDeclI (inl : Inl) (fnBase nImg heap conv : Nat) (lits : List Int) (d : Decl) (fw : Nat) (addr64 : Bool) : Code :=
+  let d := emNormalizeDecl d
   emDeclWithMax inl fnBase nImg heap conv lits d (declMaxIndex d) fw addr64
 
 def emWFnOfCode (inl : Inl) (conv : Nat) (d : Decl) (nvars : Nat) (code : List Int) : WFn :=
@@ -1853,6 +2490,7 @@ def emWFnOfCode (inl : Inl) (conv : Nat) (d : Decl) (nvars : Nat) (code : List I
     locals := emI64s (nvars - d.xs.length + 2 + (if extra < 0 then 0 else extra.toNat)), code := code }
 
 def emDeclFnI (inl : Inl) (fnBase nImg heap conv : Nat) (lits : List Int) (d : Decl) (fw : Nat) (addr64 : Bool) : WFn :=
+  let d := emNormalizeDecl d
   let nvars := declMaxIndex d
   emWFnOfCode inl conv d nvars (emDeclWithMax inl fnBase nImg heap conv lits d nvars fw addr64).code
 
@@ -1929,7 +2567,7 @@ def emPublicG (addr64 : Bool) (staticEnd : Int) (fnBase heap conv f : Nat) (sg :
   let words := flatWords sg.params
   let st := 2 + words
   let args := pubArgs 2 sg.params
-  let call := lg 0 ++ lg 1 ++ (if args.isEmpty then i64Const 1 else args) ++ callFn (fnBase + f)
+  let call := lg 0 ++ lg 1 ++ (if args.isEmpty && ps.length == 1 then i64Const 1 else args) ++ callFn (fnBase + f)
   -- with convention 1 the entry is where a refusal is caught: its status is in the block
   let run0 := if conv == 0 then call
     else wTryI64 ++ call ++ pubStore addr64 (st + 1) (liveCount sg.result) ++ i64Const 0 ++ wCatchAll ++ blkGetAt addr64 offStatus ++ wEnd
@@ -1956,6 +2594,44 @@ def emPublicG (addr64 : Bool) (staticEnd : Int) (fnBase heap conv f : Nat) (sg :
 def emPublic (addr64 : Bool) (fnBase heap conv f : Nat) (sg : SigR) (ps : List Param) : WFn :=
   emPublicG addr64 profile.heapAt fnBase heap conv f sg ps
 
+-- A catch-all branches to the enclosing void block. The normal result
+-- branches past recovery through the outer i64 block.
+def pubTryTable (run recover : List Int) : List Int :=
+  [2, vtI64] ++ wBlock ++ [31, vtI64, 1, 2, 0] ++ run ++ wEnd
+    ++ wBr 1 ++ wEnd ++ recover ++ wEnd
+
+def emPublicWords (addr64 modernExceptions : Bool) (staticEnd : Int) (fnBase heap conv f : Nat)
+    (params : List (List Int)) (result : List Int) (passUnit : Bool) (ps : List Param) : WFn :=
+  let words := flatWords params
+  let st := 2 + words
+  let args := pubArgs 2 params
+  let call := lg 0 ++ lg 1 ++ (if passUnit && args.isEmpty && ps.length == 1 then i64Const 1 else args) ++ callFn (fnBase + f)
+  -- with convention 1 the entry is where a refusal is caught: its status is in the block
+  let body := call ++ pubStore addr64 (st + 1) (liveCount result) ++ i64Const 0
+  let recover := blkGetAt addr64 offStatus
+  let run0 := if conv == 0 then call
+    else if modernExceptions then pubTryTable body recover
+    else wTryI64 ++ body ++ wCatchAll ++ recover ++ wEnd
+  let run :=
+    if staticEnd <= profile.heapAt then run0
+    else
+      lg 1 ++ wEqz ++ wIfI64
+        ++ blkSetAt addr64 offStatus (i64Const profile.tagFuel) ++ blkSetAt addr64 offDetail (i64Const (abiDetailBase + profile.detNone)) ++ i64Const profile.tagFuel
+      ++ wElse
+        ++ blkGetAt addr64 offLimit ++ i64Const staticEnd ++ wLtU ++ wIfI64
+          ++ blkSetAt addr64 offStatus (i64Const profile.tagCapacity) ++ blkSetAt addr64 offDetail (i64Const (abiDetailBase + profile.detGrow)) ++ i64Const profile.tagCapacity
+        ++ wElse
+          ++ blkGetAt addr64 offBump ++ i64Const staticEnd ++ wLtU
+          ++ wIf ++ blkSetAt addr64 offBump (i64Const staticEnd) ++ wEnd
+          ++ run0
+        ++ wEnd
+      ++ wEnd
+  { params := emI64s (2 + words), results := [vtI64], locals := [vtI64, vtI64],
+    code := run ++ ls st
+      ++ pubDrops addr64 heap (st + 1) 2 (flatTs params) ps
+      ++ lg st ++ wEqz ++ wIf ++ catRev (pubMoves addr64 0 0 result) [] ++ wEnd
+      ++ lg st ++ [opEnd] }
+
 -- a function the stage does not hold (a reserved form, or a helper of one): its entry refuses
 -- with the capacity status and the representation detail, as the present emitter refuses a list
 -- operator on the arena (rsc/rsc.rsd, `detRepr`)
@@ -1977,25 +2653,33 @@ def declXs (xs : List Param) (t : Nat) (all : List Decl) : List Param :=
   | none => xs
 
 mutual
--- does a body have an array primitive
-partial def arrUseGo (n : N) : Bool :=
+partial def usesPrimRange (lo hi : Nat) (n : N) : Bool :=
   if n.op == opVDecl then
     let e := vdeclExpr n
-    (e.op == opPrim && primOp e >= primIsArr && primOp e <= primArrSlice) || arrUseGo (bodyOf n)
-  else if n.op == opJDecl then arrUseGo (jdeclBody n) || arrUseGo (bodyOf n)
-  else if n.op == opCase then arrUseAlts (caseAlts n)
+    (e.op == opPrim && primOp e >= lo && primOp e <= hi) || usesPrimRange lo hi (bodyOf n)
+  else if n.op == opJDecl then usesPrimRange lo hi (jdeclBody n) || usesPrimRange lo hi (bodyOf n)
+  else if n.op == opCase then altsUsePrimRange lo hi (caseAlts n)
   else if n.op == opJmp || n.op == opRet || n.op == opUnreachable then false
-  else arrUseGo (bodyOf n)
-partial def arrUseAlts : List N → Bool
+  else usesPrimRange lo hi (bodyOf n)
+partial def altsUsePrimRange (lo hi : Nat) : List N → Bool
   | [] => false
-  | alt :: alts => arrUseGo (altBody alt) || arrUseAlts alts
+  | alt :: alts => usesPrimRange lo hi (altBody alt) || altsUsePrimRange lo hi alts
 end
 
 -- Does a function of the image have one. The stage's own functions are not asked: the two that
 -- test for an array (lib/lrc/FromWire.rsd `declLenA`) are in every module and need nothing of the heap.
-def declsUseArr (nImg : Nat) : List Decl → Bool
+def declsUsePrimRange (nImg lo hi : Nat) : List Decl → Bool
   | [] => false
-  | d :: ds => (!d.ext && !isOwnFn nImg d.f && arrUseGo d.body) || declsUseArr nImg ds
+  | d :: ds => (!d.ext && !isOwnFn nImg d.f && usesPrimRange lo hi d.body) || declsUsePrimRange nImg lo hi ds
+
+def declsUseA (nImg : Nat) (ds : List Decl) : Bool :=
+  declsUsePrimRange nImg primArrUSize primArrToListW ds || declsUsePrimRange nImg primArrSink primArrSink ds
+
+def declsUseArr (nImg : Nat) (ds : List Decl) : Bool :=
+  declsUsePrimRange nImg primIsArr primArrSlice ds || declsUseA nImg ds
+
+def declsUseStringRuntime (nImg : Nat) (ds : List Decl) : Bool :=
+  declsUsePrimRange nImg primStrPush primStrSet ds
 
 structure EmitR where
   ok : Bool
@@ -2004,6 +2688,14 @@ structure EmitR where
   publics : List WFn
   internals : List WFn
   deriving Inhabited
+
+-- Flattened public ABI after resolving the source's signature.
+structure EmitSig where
+  params : List (List Int) := []
+  result : List Int := []
+  parameterWords : Nat := 0
+  refuse : Bool := false
+  passUnit : Bool := true
 
 -- the words of a public entry's parameters: the boundary's (lib/lrc/FromWire.rsd `fwSigB`)
 def sigWords (g : Dg) (sig : List Int) : Nat :=
@@ -2018,33 +2710,34 @@ def pubPair (pubMap : ITree) (f : Nat) : List Int :=
   let hit := itFind pubMap (f : Int)
   if hit >= 0 then [(f : Int), hit] else []
 
-def emitFnsGoMG (inl : Inl) (tab : DeclTab) (g : Dg) (sigs : List (List Int)) (sigIdx : Nat) (sigsTail : List (List Int)) (rtBase n heap conv : Nat) (lits : List Int) (closed : IMap) (staticEnd : Int) (pubsAll : List Int) (pubMap : ITree) (hasPubMap : Bool) (fw : Nat) (addr64 : Bool) : List Decl → List WFn → List WFn → EmitR
+def emitFnsGoWith (inl : Inl) (tab : DeclTab) (emptySig : EmitSig) (sigs : List EmitSig) (sigIdx : Nat) (sigsTail : List EmitSig) (rtBase n heap conv : Nat) (lits : List Int) (closed : IMap) (staticEnd : Int) (pubsAll : List Int) (pubMap : ITree) (hasPubMap : Bool) (fw : Nat) (addr64 modernExceptions : Bool) (strFns : List Int) (indBase : Nat) (indTys : List Nat) : List Decl → List WFn → List WFn → EmitR
   | [], pubAcc, intAcc => { ok := true, fn := 0, publics := pubAcc.reverse, internals := intAcc.reverse }
   | d :: ds, pubAcc, intAcc =>
     let isNextSig := d.f == sigIdx
     let nextSigIdx := if isNextSig then sigIdx + 1 else sigIdx
     let nextSigsTail := if isNextSig then sigsTail.drop 1 else sigsTail
     if d.ext then
-      let sig := if isNextSig then sigsTail.headD [] else sigOf sigs d.f
-      emitFnsGoMG inl tab g sigs nextSigIdx nextSigsTail rtBase n heap conv lits closed staticEnd pubsAll pubMap hasPubMap fw addr64 ds
-        (emRefusing addr64 (sigWords g sig) :: pubAcc) (emRefusing addr64 0 :: intAcc)
+      let sig := if isNextSig then sigsTail.headD emptySig else sigs.getD d.f emptySig
+      emitFnsGoWith inl tab emptySig sigs nextSigIdx nextSigsTail rtBase n heap conv lits closed staticEnd pubsAll pubMap hasPubMap fw addr64 modernExceptions strFns indBase indTys ds
+        (emRefusing addr64 sig.parameterWords :: pubAcc) (emRefusing addr64 0 :: intAcc)
     else if d.f >= n && (imContains closed d.f || inlDead inl n d) then
-      emitFnsGoMG inl tab g sigs nextSigIdx nextSigsTail rtBase n heap conv lits closed staticEnd pubsAll pubMap hasPubMap fw addr64 ds
+      emitFnsGoWith inl tab emptySig sigs nextSigIdx nextSigsTail rtBase n heap conv lits closed staticEnd pubsAll pubMap hasPubMap fw addr64 modernExceptions strFns indBase indTys ds
         pubAcc (emDeadFn conv d :: intAcc)
     else
+      let d := emNormalizeDecl d
       let nvars := declMaxIndex d
-      let c := emDeclWithMaxG inl (rtBase + n) n heap conv lits closed d nvars fw addr64
+      let c := emDeclWithMaxG inl (rtBase + n) n heap conv lits closed d nvars fw addr64 strFns indBase indTys
       if !c.ok then { ok := false, fn := d.f, publics := [], internals := [] }
       else if d.f >= n then
         let intFn := emWFnOfCode inl conv d nvars c.code
-        emitFnsGoMG inl tab g sigs nextSigIdx nextSigsTail rtBase n heap conv lits closed staticEnd pubsAll pubMap hasPubMap fw addr64 ds pubAcc (intFn :: intAcc)
+        emitFnsGoWith inl tab emptySig sigs nextSigIdx nextSigsTail rtBase n heap conv lits closed staticEnd pubsAll pubMap hasPubMap fw addr64 modernExceptions strFns indBase indTys ds pubAcc (intFn :: intAcc)
       else
-        let sig := if isNextSig then sigsTail.headD [] else sigOf sigs d.f
+        let sig := if isNextSig then sigsTail.headD emptySig else sigs.getD d.f emptySig
         -- a sum in the signature: the boundary's words are not the stage's (lib/lrc/FromWire.rsd
         -- `tyHasSumWord`); the function is there for the image's own calls, its public entry refuses
-        if sigHasSumWord g (sigCount sig) (sigParams sig) then
+        if sig.refuse then
           let intFn := emWFnOfCode inl conv d nvars c.code
-          emitFnsGoMG inl tab g sigs nextSigIdx nextSigsTail rtBase n heap conv lits closed staticEnd pubsAll pubMap hasPubMap fw addr64 ds
+          emitFnsGoWith inl tab emptySig sigs nextSigIdx nextSigsTail rtBase n heap conv lits closed staticEnd pubsAll pubMap hasPubMap fw addr64 modernExceptions strFns indBase indTys ds
             (emRefusing addr64 0 :: pubAcc) (intFn :: intAcc)
         else
         -- the entry runs the function's boundary twin when it has one (lib/lrc/FromWire.rsd "The boundary"):
@@ -2053,32 +2746,59 @@ def emitFnsGoMG (inl : Inl) (tab : DeclTab) (g : Dg) (sigs : List (List Int)) (s
         let pubs := if hasPubMap then pubPair pubMap d.f else pubsAll
         let t := pubEntry pubs d.f
         let intFn := emWFnOfCode inl conv d nvars c.code
-        emitFnsGoMG inl tab g sigs nextSigIdx nextSigsTail rtBase n heap conv lits closed staticEnd pubsAll pubMap hasPubMap fw addr64 ds
-          (emPublicG addr64 staticEnd (rtBase + n) heap conv t (fwSigB g sig) (declXsTab d.xs d.f t tab) :: pubAcc) (intFn :: intAcc)
+        let pubFn := if modernExceptions then
+            emPublicWords addr64 true staticEnd (rtBase + n) heap conv t sig.params sig.result sig.passUnit (declXsTab d.xs d.f t tab)
+          else
+            emPublicG addr64 staticEnd (rtBase + n) heap conv t { ok := true, params := sig.params, result := sig.result, ptys := [], rty := [] } (declXsTab d.xs d.f t tab)
+        emitFnsGoWith inl tab emptySig sigs nextSigIdx nextSigsTail rtBase n heap conv lits closed staticEnd pubsAll pubMap hasPubMap fw addr64 modernExceptions strFns indBase indTys ds
+          (pubFn :: pubAcc) (intFn :: intAcc)
 
-def emitFnsGoM (inl : Inl) (tab : DeclTab) (g : Dg) (sigs : List (List Int)) (sigIdx : Nat) (sigsTail : List (List Int)) (rtBase n heap conv : Nat) (lits : List Int) (pubsAll : List Int) (pubMap : ITree) (hasPubMap : Bool) (fw : Nat) (addr64 : Bool) (ds : List Decl) (pubAcc intAcc : List WFn) : EmitR :=
-  emitFnsGoMG inl tab g sigs sigIdx sigsTail rtBase n heap conv lits imEmpty profile.heapAt pubsAll pubMap hasPubMap fw addr64 ds pubAcc intAcc
+def emitFnsTyped (inl : Inl) (tab : DeclTab) (sigs : List EmitSig)
+    (rtBase n heap conv : Nat) (lits : List Int) (closed : IMap) (staticEnd : Int) (pubMap : ITree) (fw : Nat) (addr64 : Bool)
+    (ds : List Decl) (strFns : List Int := []) (indBase : Nat := 0) (indTys : List Nat := []) : EmitR :=
+  emitFnsGoWith inl tab {} sigs 0 sigs rtBase n heap conv lits closed staticEnd [] pubMap true fw addr64 true strFns indBase indTys ds [] []
 
-def emitFnsGo (inl : Inl) (tab : DeclTab) (g : Dg) (sigs : List (List Int)) (sigIdx : Nat) (sigsTail : List (List Int)) (rtBase n heap conv : Nat) (lits : List Int) (pubs : List Int) (fw : Nat) (addr64 : Bool) (ds : List Decl) (pubAcc intAcc : List WFn) : EmitR :=
-  emitFnsGoM inl tab g sigs sigIdx sigsTail rtBase n heap conv lits pubs (pubMapOf pubs it0) true fw addr64 ds pubAcc intAcc
+-- A signature of the wire as an entry's words (what `emitFnsGoWith` reads of a signature). The loop takes the
+-- signatures in this form: a function parameter that decodes them and a type parameter for what it decodes are
+-- forms the hosts' front ends do not take.
+def emSigOfWire (g : Dg) (sig : List Int) : EmitSig :=
+  let sg := fwSigB g sig
+  { params := sg.params, result := sg.result,
+    parameterWords := if sg.ok then flatWords sg.params else sigCount sig,
+    refuse := sigHasSumWord g (sigCount sig) (sigParams sig) }
+
+def emSigsOfWire (g : Dg) : List (List Int) → List EmitSig
+  | [] => []
+  | sig :: sigs => emSigOfWire g sig :: emSigsOfWire g sigs
+
+def emitFnsGoMG (inl : Inl) (tab : DeclTab) (g : Dg) (sigs : List (List Int)) (sigIdx : Nat) (sigsTail : List (List Int)) (rtBase n heap conv : Nat) (lits : List Int) (closed : IMap) (staticEnd : Int) (pubsAll : List Int) (pubMap : ITree) (hasPubMap : Bool) (fw : Nat) (addr64 : Bool) (strFns : List Int) (indBase : Nat) (indTys : List Nat) (ds : List Decl) (pubAcc intAcc : List WFn) : EmitR :=
+  emitFnsGoWith inl tab (emSigOfWire g []) (emSigsOfWire g sigs) sigIdx (emSigsOfWire g sigsTail)
+    rtBase n heap conv lits closed staticEnd pubsAll pubMap hasPubMap fw addr64 false strFns indBase indTys
+    ds pubAcc intAcc
+
+def emitFnsGoM (inl : Inl) (tab : DeclTab) (g : Dg) (sigs : List (List Int)) (sigIdx : Nat) (sigsTail : List (List Int)) (rtBase n heap conv : Nat) (lits : List Int) (pubsAll : List Int) (pubMap : ITree) (hasPubMap : Bool) (fw : Nat) (addr64 : Bool) (ds : List Decl) (pubAcc intAcc : List WFn) (strFns : List Int := []) (indBase : Nat := 0) (indTys : List Nat := []) : EmitR :=
+  emitFnsGoMG inl tab g sigs sigIdx sigsTail rtBase n heap conv lits imEmpty profile.heapAt pubsAll pubMap hasPubMap fw addr64 strFns indBase indTys ds pubAcc intAcc
+
+def emitFnsGo (inl : Inl) (tab : DeclTab) (g : Dg) (sigs : List (List Int)) (sigIdx : Nat) (sigsTail : List (List Int)) (rtBase n heap conv : Nat) (lits : List Int) (pubs : List Int) (fw : Nat) (addr64 : Bool) (ds : List Decl) (pubAcc intAcc : List WFn) (strFns : List Int := []) (indBase : Nat := 0) (indTys : List Nat := []) : EmitR :=
+  emitFnsGoM inl tab g sigs sigIdx sigsTail rtBase n heap conv lits pubs (pubMapOf pubs it0) true fw addr64 ds pubAcc intAcc strFns indBase indTys
 
 -- The image's functions: n public entries, then the internal functions in the image's order, the
 -- stage's own list functions (index n and up, no entry) after them. `pubs` gives the boundary
 -- twins (pairs: function, twin's place), `all` is the whole list of declarations.
 -- `rtBase` is the number of runtime functions before them in the module; `heap` is `Em.heap`, `fw` is `Em.fw`.
-def emitFnsStreamG (inl : Inl) (tab : DeclTab) (g : Dg) (sigs : List (List Int)) (rtBase n heap conv : Nat) (lits : List Int) (closed : IMap) (staticEnd : Int) (pubMap : ITree) (fw : Nat) (addr64 : Bool) (ds : List Decl) : EmitR :=
-  emitFnsGoMG inl tab g sigs 0 sigs rtBase n heap conv lits closed staticEnd [] pubMap true fw addr64 ds [] []
+def emitFnsStreamG (inl : Inl) (tab : DeclTab) (g : Dg) (sigs : List (List Int)) (rtBase n heap conv : Nat) (lits : List Int) (closed : IMap) (staticEnd : Int) (pubMap : ITree) (fw : Nat) (addr64 : Bool) (ds : List Decl) (strFns : List Int := []) (indBase : Nat := 0) (indTys : List Nat := []) : EmitR :=
+  emitFnsGoMG inl tab g sigs 0 sigs rtBase n heap conv lits closed staticEnd [] pubMap true fw addr64 strFns indBase indTys ds [] []
 
-def emitFnsStream (inl : Inl) (tab : DeclTab) (g : Dg) (sigs : List (List Int)) (rtBase n heap conv : Nat) (lits : List Int) (pubMap : ITree) (fw : Nat) (addr64 : Bool) (ds : List Decl) : EmitR :=
-  emitFnsStreamG inl tab g sigs rtBase n heap conv lits imEmpty profile.heapAt pubMap fw addr64 ds
+def emitFnsStream (inl : Inl) (tab : DeclTab) (g : Dg) (sigs : List (List Int)) (rtBase n heap conv : Nat) (lits : List Int) (pubMap : ITree) (fw : Nat) (addr64 : Bool) (ds : List Decl) (strFns : List Int := []) (indBase : Nat := 0) (indTys : List Nat := []) : EmitR :=
+  emitFnsStreamG inl tab g sigs rtBase n heap conv lits imEmpty profile.heapAt pubMap fw addr64 ds strFns indBase indTys
 
-def emitFnsI (inl : Inl) (g : Dg) (sigs : List (List Int)) (rtBase n heap conv : Nat) (lits : List Int) (pubs : List Int) (all : List Decl) (fw : Nat) (addr64 : Bool) (ds : List Decl) : EmitR :=
+def emitFnsI (inl : Inl) (g : Dg) (sigs : List (List Int)) (rtBase n heap conv : Nat) (lits : List Int) (pubs : List Int) (all : List Decl) (fw : Nat) (addr64 : Bool) (ds : List Decl) (strFns : List Int := []) (indBase : Nat := 0) (indTys : List Nat := []) : EmitR :=
   let tab := if conv == 0 then dtOfList (inlKeepBodies imEmpty all) else inl.tab
-  emitFnsGoM inl tab g sigs 0 sigs rtBase n heap conv lits pubs (pubMapOf pubs it0) true fw addr64 ds [] []
+  emitFnsGoM inl tab g sigs 0 sigs rtBase n heap conv lits pubs (pubMapOf pubs it0) true fw addr64 ds [] [] strFns indBase indTys
 
 -- (`all` gives the table of the functions that are written at their one call, "A function with one caller")
-def emitFnsFor (g : Dg) (sigs : List (List Int)) (rtBase n heap conv : Nat) (lits : List Int) (pubs : List Int) (all : List Decl) (fw : Nat) (addr64 : Bool) (ds : List Decl) : EmitR :=
-  emitFnsI (inlOf conv n all) g sigs rtBase n heap conv lits pubs all fw addr64 ds
+def emitFnsFor (g : Dg) (sigs : List (List Int)) (rtBase n heap conv : Nat) (lits : List Int) (pubs : List Int) (all : List Decl) (fw : Nat) (addr64 : Bool) (ds : List Decl) (strFns : List Int := []) (indBase : Nat := 0) (indTys : List Nat := []) : EmitR :=
+  emitFnsI (inlOf conv n all none) g sigs rtBase n heap conv lits pubs all fw addr64 ds strFns indBase indTys
 def emitFns (g : Dg) (sigs : List (List Int)) (rtBase n heap conv : Nat) (lits : List Int) (pubs : List Int) (all : List Decl) (fw : Nat) (ds : List Decl) : EmitR :=
   emitFnsFor g sigs rtBase n heap conv lits pubs all fw false ds
 
@@ -2092,7 +2812,7 @@ structure EmitOneR where
 
 def emitOneDeclG (inl : Inl) (tab : DeclTab) (g : Dg) (sigs : List (List Int))
     (sigIdx : Nat) (sigsTail : List (List Int)) (rtBase n heap conv : Nat)
-    (lits : List Int) (closed : IMap) (staticEnd : Int) (pubMap : ITree) (fw : Nat) (addr64 : Bool) (d : Decl) : EmitOneR :=
+    (lits : List Int) (closed : IMap) (staticEnd : Int) (pubMap : ITree) (fw : Nat) (addr64 : Bool) (d : Decl) (strFns : List Int := []) (indBase : Nat := 0) (indTys : List Nat := []) : EmitOneR :=
   let isNextSig := d.f == sigIdx
   let nextSigIdx := if isNextSig then sigIdx + 1 else sigIdx
   let nextSigsTail := if isNextSig then sigsTail.drop 1 else sigsTail
@@ -2105,8 +2825,9 @@ def emitOneDeclG (inl : Inl) (tab : DeclTab) (g : Dg) (sigs : List (List Int))
     { ok := true, fn := 0, nextSigIdx := nextSigIdx, nextSigsTail := nextSigsTail,
       pub := [], intFn := emDeadFn conv d }
   else
+    let d := emNormalizeDecl d
     let nvars := declMaxIndex d
-    let c := emDeclWithMaxG inl (rtBase + n) n heap conv lits closed d nvars fw addr64
+    let c := emDeclWithMaxG inl (rtBase + n) n heap conv lits closed d nvars fw addr64 strFns indBase indTys
     if !c.ok then
       { ok := false, fn := d.f, nextSigIdx := nextSigIdx, nextSigsTail := nextSigsTail, pub := [], intFn := emptyFn }
     else if d.f >= n then

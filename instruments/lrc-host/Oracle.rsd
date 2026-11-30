@@ -3,6 +3,7 @@
 -- compared with the pass it was ported from, run by stock Lean on the same input. It also converts
 -- Lean's compiled declarations into LRC IR, as a corpus for the passes that need no caller or callee.
 -- Appended after the LRC modules by instruments/lrc-host/Diff.rsd; never imported by rsc.
+-- provenance: ours (searched: leanprover/lean4@v4.14.0 src/lean/Lean/Compiler/IR/Basic.lean:1-260: bidirectional converter between LRC IR and Lean.IR.Decl for differential pass checks; no upstream converter exists for LRC IR)
 open Lean IR
 
 namespace Lrc.Host
@@ -35,6 +36,7 @@ def toInfo (i : Lrc.CtorInfo) : IR.CtorInfo :=
   { name := name, cidx := i.cidx, size := i.size, usize := 0, ssize := i.ssize }
 
 def fnName (f : Nat) : Name := Name.mkSimple s!"f{f}"
+def closedFnName (f : Nat) : Name := Name.mkSimple s!"fc{f}"
 def primName (e : Lrc.N) : Name := Name.mkSimple s!"prim_{e.a}_{e.b}_{e.c}"
 
 def toParam (p : Lrc.Param) : IR.Param := { x := toVar p.x, borrow := p.borrow, ty := toTy p.ty }
@@ -47,7 +49,8 @@ def toExpr (e : Lrc.N) : Except String IR.Expr :=
     pure (.reuse (toVar (Lrc.reuseVar e)) (toInfo (Lrc.infoOf e)) (Lrc.reuseUpdt e) (toArgs (Lrc.reuseArgs e)))
   else if e.op == Lrc.opProj then pure (.proj (Lrc.projIdx e) (toVar (Lrc.projVar e)))
   else if e.op == Lrc.opSProj then pure (.sproj (Lrc.sprojN e) (Lrc.sprojOff e) (toVar (Lrc.sprojVar e)))
-  else if e.op == Lrc.opFap then pure (.fap (fnName (Lrc.fapFn e)) (toArgs e.ys))
+  else if e.op == Lrc.opFap then
+    pure (.fap (if Lrc.fapClosed e then closedFnName (Lrc.fapFn e) else fnName (Lrc.fapFn e)) (toArgs e.ys))
   else if e.op == Lrc.opPrim then pure (.fap (primName e) (toArgs e.ys))
   else if e.op == Lrc.opLit then
     pure (if e.a >= 0 then .lit (.num e.a.toNat) else .lit (.str s!"int:{e.a}"))
@@ -289,6 +292,9 @@ def canonFap (c : Name) (ys : Array Arg) : Except String Lrc.N := do
         | some a, some b, some c => return Lrc.mkPrim a b c (ofArgs ys)
         | _, _, _ => throw s!"canon: {s}"
       | _ => throw s!"canon: {s}"
+    else if s.startsWith "fc" then
+      if ys.isEmpty then return Lrc.mkFapClosed (← numAfter "fc" s).toNat
+      else throw s!"canon: closed call {s} with args"
     else return Lrc.mkFap (← numAfter "f" s).toNat (ofArgs ys)
   | _ => throw s!"canon: function name {c}"
 
@@ -399,6 +405,24 @@ def primDecls (ds : Array IR.Decl) : Array IR.Decl := Id.run do
     IR.Decl.extern c ((List.range n).map (fun i => ({ x := { idx := i + 1 }, borrow := !Lrc.primOwned op i, ty := .tobject } : IR.Param))).toArray
       .tobject { entries := [] }
 
+-- closed-cell calls (`fc<n>`), as nullary extern declarations for Lean's environment
+partial def closedOfBody (b : FnBody) (acc : Array Name) : Array Name :=
+  match b with
+  | .vdecl _ _ (.fap c _) k =>
+    let acc := if c.toString.startsWith "fc" && !acc.any (· == c) then acc.push c else acc
+    closedOfBody k acc
+  | .jdecl _ _ v k => closedOfBody k (closedOfBody v acc)
+  | .case _ _ _ alts => alts.foldl (fun acc alt => closedOfBody alt.body acc) acc
+  | other => if other.isTerminal then acc else closedOfBody other.body acc
+
+def closedDecls (ds : Array IR.Decl) : Array IR.Decl := Id.run do
+  let mut acc : Array Name := #[]
+  for d in ds do
+    match d with
+    | .fdecl (body := b) .. => acc := closedOfBody b acc
+    | _ => pure ()
+  return acc.map fun c => IR.Decl.extern c #[] .tobject { entries := [] }
+
 def runM (env : Environment) (x : CompilerM α) : Except String α :=
   match (x.run {}).run { env := env } with
   | .ok a _ => .ok a
@@ -414,7 +438,7 @@ def stage (env : Environment) (p : Prog) : Except String Staged := do
   -- a declaration without a body that has no Lean form (a reserved form's place holder, which
   -- nothing calls) is left out of the environment
   let extDecls := exts.filterMap (fun d => (toDecl d).toOption)
-  let env := (extDecls.toArray ++ primDecls init).foldl Lean.IR.addDeclAux env
+  let env := (extDecls.toArray ++ primDecls init ++ closedDecls init).foldl Lean.IR.addDeclAux env
   -- Lean's own names are written in full: inside this namespace a port's `Lrc.elimDeadBranches` would be found first
   let edb ← runM env (Lean.IR.elimDeadBranches init)
   let pp1 := edb.map IR.Decl.pushProj
@@ -540,5 +564,148 @@ def leanCorpus (env : Environment) (limit : Nat) (group : Nat := 50) : List Prog
       | .error _ => pure ()
   if !cur.isEmpty then out := { name := s!"lean{out.length}", decls := cur.reverse } :: out
   return out.reverse
+
+
+/-! ## NAT-0: stock Lean values on the C number library's vector inputs -/
+
+inductive Nat0Kind where
+  | nat | int | word
+  deriving Inhabited
+
+abbrev Nat0Value := Nat0Kind × Int
+
+structure Nat0Row where
+  op : Nat
+  args : List Nat0Value
+  result : Nat0Value
+  literal : Option (Int × String) := none
+
+def oracleSignedWord (u : UInt64) : Int :=
+  if u.toNat < 2 ^ 63 then u.toNat else (u.toNat : Int) - 2 ^ 64
+
+def oracleWordBits (n : Int) : UInt64 := (n % (2 ^ 64 : Int)).toNat.toUInt64
+def oracleBit (b : Bool) : Int := if b then 1 else 0
+
+def nat0NatBin (op : Nat) (f : Nat → Nat → Nat) (a b : Int) : Nat0Row :=
+  { op := op, args := [(.nat, a), (.nat, b)], result := (.nat, f a.toNat b.toNat) }
+
+def nat0NatCmp (op : Nat) (f : Nat → Nat → Bool) (a b : Int) : Nat0Row :=
+  { op := op, args := [(.nat, a), (.nat, b)], result := (.word, oracleBit (f a.toNat b.toNat)) }
+
+def nat0IntBin (op : Nat) (f : Int → Int → Int) (a b : Int) : Nat0Row :=
+  { op := op, args := [(.int, a), (.int, b)], result := (.int, f a b) }
+
+def nat0IntCmp (op : Nat) (f : Int → Int → Bool) (a b : Int) : Nat0Row :=
+  { op := op, args := [(.int, a), (.int, b)], result := (.word, oracleBit (f a b)) }
+
+def nat0Unary (op : Nat) (arg result : Nat0Value) : Nat0Row :=
+  { op := op, args := [arg], result := result }
+
+def leanNat0Vector (name : String) (xs : List Int) : Option Nat0Row :=
+  match name, xs with
+  | "nat_add", [a, b] => some (nat0NatBin Lrc.primNatAdd Nat.add a b)
+  | "nat_sub", [a, b] => some (nat0NatBin Lrc.primNatSub Nat.sub a b)
+  | "nat_mul", [a, b] => some (nat0NatBin Lrc.primNatMul Nat.mul a b)
+  | "nat_div", [a, b] => some (nat0NatBin Lrc.primNatDiv Nat.div a b)
+  | "nat_mod", [a, b] => some (nat0NatBin Lrc.primNatMod Nat.mod a b)
+  | "nat_eq", [a, b] => some (nat0NatCmp Lrc.primNatDecEq (· == ·) a b)
+  | "nat_lt", [a, b] => some (nat0NatCmp Lrc.primNatDecLt (fun x y => decide (x < y)) a b)
+  | "nat_le", [a, b] => some (nat0NatCmp Lrc.primNatDecLe (fun x y => decide (x <= y)) a b)
+  | "nat_land", [a, b] => some (nat0NatBin Lrc.primNatLand Nat.land a b)
+  | "nat_lor", [a, b] => some (nat0NatBin Lrc.primNatLor Nat.lor a b)
+  | "nat_xor", [a, b] => some (nat0NatBin Lrc.primNatXor Nat.xor a b)
+  | "nat_shl", [a, b] => some (nat0NatBin Lrc.primNatShiftLeft Nat.shiftLeft a b)
+  | "nat_shr", [a, b] => some (nat0NatBin Lrc.primNatShiftRight Nat.shiftRight a b)
+  | "nat_pow", [a, b] => some (nat0NatBin Lrc.primNatPow Nat.pow a b)
+  | "nat_gcd", [a, b] => some (nat0NatBin Lrc.primNatGcd Nat.gcd a b)
+  | "nat_log2", [a] => some (nat0Unary Lrc.primNatLog2 (.nat, a) (.nat, Nat.log2 a.toNat))
+  | "u64_of", [a] => some (nat0Unary Lrc.primNatToWord (.nat, a) (.word, oracleSignedWord a.toNat.toUInt64))
+  | "u64nat", [a] => some (nat0Unary Lrc.primNatOfWord (.word, oracleSignedWord (oracleWordBits a)) (.nat, (oracleWordBits a).toNat))
+  | "i64int", [a] => some (nat0Unary Lrc.primIntOfWord (.word, a) (.int, oracleSignedWord (oracleWordBits a)))
+  | "int_neg", [a] => some (nat0Unary Lrc.primIntNeg (.int, a) (.int, -a))
+  | "int_add", [a, b] => some (nat0IntBin Lrc.primIntAdd Int.add a b)
+  | "int_sub", [a, b] => some (nat0IntBin Lrc.primIntSub Int.sub a b)
+  | "int_mul", [a, b] => some (nat0IntBin Lrc.primIntMul Int.mul a b)
+  | "int_div", [a, b] => some (nat0IntBin Lrc.primIntTDiv Int.tdiv a b)
+  | "int_mod", [a, b] => some (nat0IntBin Lrc.primIntTMod Int.tmod a b)
+  | "int_ediv", [a, b] => some (nat0IntBin Lrc.primIntEDiv Int.ediv a b)
+  | "int_emod", [a, b] => some (nat0IntBin Lrc.primIntEMod Int.emod a b)
+  | "int_eq", [a, b] => some (nat0IntCmp Lrc.primIntDecEq (· == ·) a b)
+  | "int_lt", [a, b] => some (nat0IntCmp Lrc.primIntDecLt (fun x y => decide (x < y)) a b)
+  | "int_le", [a, b] => some (nat0IntCmp Lrc.primIntDecLe (fun x y => decide (x <= y)) a b)
+  | "int_nonneg", [a] => some (nat0Unary Lrc.primIntDecNonneg (.int, a) (.word, oracleBit (decide (a >= 0))))
+  | "nat_int", [a] => some (nat0Unary Lrc.primIntOfNat (.nat, a) (.int, Int.ofNat a.toNat))
+  | "int_nat", [a] => some (nat0Unary Lrc.primIntToNat (.int, a) (.nat, a.toNat))
+  | _, _ => none
+
+-- Use the same input vectors for the additional operations. The word rows
+-- compare the actual raw-word arms on inputs representable as UInt64.
+def leanNat0Extras (name : String) (xs : List Int) : List Nat0Row :=
+  match name, xs with
+  | "nat_int", [a] => [nat0Unary Lrc.primIntNegSucc (.nat, a) (.int, Int.negSucc a.toNat)]
+  | "int_nat", [a] => [nat0Unary Lrc.primIntNatAbs (.int, a) (.nat, a.natAbs)]
+  | _, [a, b] =>
+    if a < 0 || b < 0 || a >= 2 ^ 64 || b >= 2 ^ 64 then []
+    else
+      let x := a.toNat.toUInt64
+      let y := b.toNat.toUInt64
+      let args := [(Nat0Kind.word, oracleSignedWord x), (.word, oracleSignedWord y)]
+      match name with
+      | "nat_lt" => [{ op := Lrc.primWLt, args := args, result := (.word, oracleBit (decide (x < y))) }]
+      | "nat_le" => [{ op := Lrc.primWLe, args := args, result := (.word, oracleBit (decide (x <= y))) }]
+      | "nat_xor" => [{ op := Lrc.primWXor, args := args, result := (.word, oracleSignedWord (x ^^^ y)) }]
+      | _ => []
+  | _, _ => []
+
+def parseNat0Hex (s : String) : Option Int := do
+  let neg := s.startsWith "-"
+  let ds := (if neg then s.drop 1 else s).data
+  if ds.isEmpty then none else do
+    let n ← ds.foldlM (fun (n : Nat) c =>
+      let k := c.toNat
+      if 48 <= k && k <= 57 then some (n * 16 + k - 48)
+      else if 97 <= k && k <= 102 then some (n * 16 + k - 87)
+      else none) 0
+    return if neg then -(n : Int) else (n : Int)
+
+def nat0LiteralRows : List Nat0Row :=
+  let rows : List (Int × String × Nat0Value) :=
+    [(0, "0", (.nat, 0)),
+     (0, "ffffffffffffff", (.nat, 2 ^ 56 - 1)),
+     (0, "100000000000000", (.nat, 2 ^ 56)),
+     (0, "100000000000001", (.nat, 2 ^ 56 + 1)),
+     (0, "7fffffffffffffff", (.nat, 2 ^ 63 - 1)),
+     (0, "8000000000000000", (.nat, 2 ^ 63)), (0, "100000000000000000000000000000001", (.nat, 2 ^ 128 + 1)),
+     (1, "80000000", (.int, 2 ^ 31)), (2, "80000000", (.int, -(2 ^ 31))),
+     (2, "80000001", (.int, -(2 ^ 31) - 1))]
+  rows.map fun (k, h, r) => { op := Lrc.primNatLit, args := [], result := r, literal := some (k, h) }
+
+-- Read operands from the existing library vectors. The result columns are
+-- deliberately unused: Int.toNat, for instance, differs from their legacy
+-- signed-magnitude conversion. An unknown or malformed row fails the check.
+def leanRows (path : String) : IO (Array Nat0Row × Nat × Nat) := do
+  let mut rows := #[]
+  let mut inputs := 0
+  let mut skipped := 0
+  let mut lineNo := 0
+  for line in (← IO.FS.readFile path).splitOn "\n" do
+    lineNo := lineNo + 1
+    let l := line.trim
+    if l.isEmpty || l.startsWith "#" then continue
+    let fields := (l.splitOn " ").filter (!·.isEmpty)
+    let name := fields.headD ""
+    if ["nat_succ", "nat_omul", "fits", "to_dec", "from_dec", "u8_of",
+        "u16_of", "u32_of", "usz_of", "i8_of", "usznat"].contains name then
+      skipped := skipped + 1
+      continue
+    let unary := ["nat_log2", "u64_of", "u64nat", "i64int", "int_neg", "int_nonneg", "nat_int", "int_nat"].contains name
+    let rawArgs := fields.tail.take (if unary then 1 else 2)
+    let some xs := rawArgs.mapM parseNat0Hex |
+      throw (IO.userError s!"{path}:{lineNo}: invalid NAT-0 operand")
+    let some row := leanNat0Vector name xs |
+      throw (IO.userError s!"{path}:{lineNo}: unknown or malformed NAT-0 vector {name}")
+    rows := rows.push row ++ (leanNat0Extras name xs).toArray
+    inputs := inputs + 1
+  return (rows ++ nat0LiteralRows.toArray, inputs, skipped)
 
 end Lrc.Host

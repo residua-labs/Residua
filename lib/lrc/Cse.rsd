@@ -25,6 +25,7 @@
 -- (deriv's `d "x" x`, written twice in its source).
 import Lib.Lrc.NormIds
 import Lib.Lrc.Prim
+import Lib.Lrc.CallGraph
 
 namespace Lrc
 
@@ -122,9 +123,53 @@ structure CsAvail where
   defs : NTree
   byHash : NTree
   cells : List N
+  writeCounts : Option ITree := none
+  hasLateWrite : Bool := false
+  hasLateTag : Bool := false
+  fresh : VSet := vsEmpty
+  readHashes : LTree := lt0
+  readVars : LTree := lt0
+  hasMutable : Bool := false
   deriving Inhabited
 
 def csAvail0 : CsAvail := { defs := nt0, byHash := nt0, cells := [] }
+
+def csIsWrite (n : N) : Bool :=
+  n.op == opSet || n.op == opSSet || n.op == opSetTag || n.op == opUSet
+
+def csIsPurePrim (p : Nat) : Bool :=
+  (p >= primAdd && p <= primNot) || (p >= primWAdd && p <= primFBits)
+    || p == primAddW || p == primSubW || p == primMulW || p == primMask
+    || p == primIsScalar || p == primBox || p == primUnbox
+    || p == primShrW || p == primDivU || p == primRemU
+    || p == primBoxS || p == primUnboxS
+
+def csMayReadHeap (e : N) : Bool :=
+  e.op == opProj || e.op == opSProj || e.op == opUProj || e.op == opFap
+    || (e.op == opPrim && !csIsPurePrim (primOp e))
+
+def csHasArg (x : Int) : List Int → Bool
+  | [] => false
+  | y :: ys => y == x || csHasArg x ys
+
+def csReadsVar (e : N) (x : Int) : Bool :=
+  csMayReadHeap e && csHasArg x e.ys
+
+def csEraseVar (s : VSet) (y : Int) : VSet :=
+  if y >= 0 then vsErase s y.toNat else s
+
+def csEraseArgs : VSet → List Int → VSet
+  | s, [] => s
+  | s, y :: ys => csEraseArgs (csEraseVar s y) ys
+
+def csEscapeVar (av : CsAvail) (y : Int) : CsAvail :=
+  if vsIsEmpty av.fresh then av else { av with fresh := csEraseVar av.fresh y }
+
+def csEscapeVars (av : CsAvail) (ys : List Int) : CsAvail :=
+  if vsIsEmpty av.fresh then av else { av with fresh := csEraseArgs av.fresh ys }
+
+def csAddFresh (av : CsAvail) (x : Int) : CsAvail :=
+  { av with fresh := vsInsertI av.fresh x }
 
 def csClip (x : Int) : Int :=
   let m := x % 1073741789
@@ -141,12 +186,129 @@ def csHash (e : N) : Int :=
 def csAddDef (defs : NTree) (p : N) : NTree :=
   if p.ys.isEmpty then ntPut defs p.a [vdeclExpr p] else defs
 
+def csRecordReads (av : CsAvail) (h v : Int) : List Int → CsAvail
+  | [] => av
+  | y :: rest =>
+    if y >= 0 then
+      let av1 := { av with
+        readHashes := ltPut av.readHashes y (h :: ltFind av.readHashes y),
+        readVars := if v >= 0 then ltPut av.readVars y (v :: ltFind av.readVars y) else av.readVars }
+      csRecordReads av1 h v rest
+    else csRecordReads av h v rest
+
 def csAddKey (av : CsAvail) (p : N) : CsAvail :=
-  let h := csHash (vdeclExpr p)
-  { av with defs := csAddDef av.defs p, byHash := ntPut av.byHash h (p :: ntFind av.byHash h) }
+  let e := vdeclExpr p
+  let h := csHash e
+  let av1 := { av with defs := csAddDef av.defs p, byHash := ntPut av.byHash h (p :: ntFind av.byHash h) }
+  if csMayReadHeap e then
+    let v := if p.ys.isEmpty then p.a else -1
+    csRecordReads { av1 with hasMutable := true } h v e.ys
+  else av1
 
 def csAddCell (av : CsAvail) (p : N) : CsAvail :=
   { av with defs := csAddDef av.defs p, cells := p :: av.cells }
+
+def csFilterVar (x : Int) : List N → List N
+  | [] => []
+  | p :: ps => if csReadsVar (vdeclExpr p) x then csFilterVar x ps else p :: csFilterVar x ps
+
+def csDropHashes (x : Int) (byHash : NTree) : List Int → NTree
+  | [] => byHash
+  | h :: hs =>
+    let byHash1 := ntPut byHash h (csFilterVar x (ntFind byHash h))
+    csDropHashes x byHash1 hs
+
+def csDropDefs (defs : NTree) : List Int → NTree
+  | [] => defs
+  | v :: vs => csDropDefs (ntPut defs v []) vs
+
+def csKeepPureBinds : List N → List N
+  | [] => []
+  | p :: ps => if csMayReadHeap (vdeclExpr p) then csKeepPureBinds ps else p :: csKeepPureBinds ps
+
+def csKeepPureDefs : List N → List N
+  | [] => []
+  | e :: es =>
+    if csMayReadHeap e || (e.op == opCtor && (infoOf e).isRef) then csKeepPureDefs es
+    else e :: csKeepPureDefs es
+
+partial def ntFilterBinds (t : NTree) : NTree :=
+  if t.tag == 0 then t
+  else
+    let l1 := match t.left with | [] => [] | l :: _ => [ntFilterBinds l]
+    let r1 := match t.right with | [] => [] | r :: _ => [ntFilterBinds r]
+    { t with vals := csKeepPureBinds t.vals, left := l1, right := r1 }
+
+partial def ntFilterDefs (t : NTree) : NTree :=
+  if t.tag == 0 then t
+  else
+    let l1 := match t.left with | [] => [] | l :: _ => [ntFilterDefs l]
+    let r1 := match t.right with | [] => [] | r :: _ => [ntFilterDefs r]
+    { t with vals := csKeepPureDefs t.vals, left := l1, right := r1 }
+
+def csDropAllMutable (av : CsAvail) : CsAvail :=
+  if !av.hasMutable && av.cells.isEmpty then av
+  else
+    { av with
+      defs := ntFilterDefs av.defs,
+      byHash := ntFilterBinds av.byHash,
+      cells := [],
+      readHashes := lt0,
+      readVars := lt0,
+      hasMutable := false }
+
+def csDropWrite (av : CsAvail) (x : Int) : CsAvail :=
+  if vsContainsI av.fresh x then
+    let hs := ltFind av.readHashes x
+    let vs := ltFind av.readVars x
+    if hs.isEmpty && vs.isEmpty then av
+    else
+      { av with
+        defs := csDropDefs av.defs vs,
+        byHash := csDropHashes x av.byHash hs,
+        readHashes := ltPut av.readHashes x [],
+        readVars := ltPut av.readVars x [] }
+  else csDropAllMutable av
+
+def csDropVarArg (av : CsAvail) (y : Int) : CsAvail :=
+  if y >= 0 then csDropWrite av y else av
+
+def csDropUnknownArgs (av : CsAvail) : List Int → CsAvail
+  | [] => av
+  | y :: ys => csDropUnknownArgs (csDropVarArg av y) ys
+
+def csDropParamArgs (av : CsAvail) : List Int → List Param → CsAvail
+  | [], _ => av
+  | ys, [] => csDropUnknownArgs av ys
+  | y :: ys, p :: ps =>
+    let av1 := if tyIsObj p.ty then csDropVarArg av y else av
+    csDropParamArgs av1 ys ps
+
+-- In counted IR, these operators can update their receiver in place. An owned
+-- element or conversion input is not a write target.
+private def csPrimMutates (p : Nat) : Bool :=
+  p == primArrPush || p == primArrSet || p == primArrPop || p == primArrAppend
+    || p == primArrPushW || p == primArrSetW || p == 63 || p == 95 || p == 96 || p == 98
+    || p == primStrPush || p == primStrAppend || p == primStrSet
+
+def csDropFapArgs (tab : DeclTab) (writes : VSet) (av : CsAvail) (e : N) : CsAvail :=
+  match dtFind tab (fapFn e) with
+  | some d => if vsContains writes d.f then csDropParamArgs av e.ys d.xs else av
+  | none => csDropUnknownArgs av e.ys
+
+def csDropCallsite (counted : Bool) (tab : DeclTab) (writes : VSet) (av : CsAvail) (e : N) : CsAvail :=
+  if e.op == opFap then csDropFapArgs tab writes av e
+  else if counted && e.op == opPrim && csPrimMutates (primOp e) then csDropVarArg av (intAt 0 e.ys)
+  else av
+
+def csDropFactFor (x : Int) : List Int → List Int
+  | y :: tid :: c :: sz :: ss :: rest =>
+    if x == y then csDropFactFor x rest
+    else y :: tid :: c :: sz :: ss :: csDropFactFor x rest
+  | _ => []
+
+def csDropFact (facts : List Int) (fresh : VSet) (x : Int) : List Int :=
+  if vsContainsI fresh x then csDropFactFor x facts else []
 
 /-! ## A constructor rebuilt from the object it was matched from (DiscrM.lean:107) -/
 
@@ -237,6 +399,77 @@ partial def csLitRun (x : Int) (avail : CsAvail) (m : IMap) (n : N) : CsLitRun :
     { ok := r.ok && (csDef v avail).op == opLit, key := n.b :: n.c :: n.d :: v :: r.key, rest := r.rest }
   else { ok := true, key := [], rest := n }
 
+structure CsScanItem where
+  node : N
+  fresh : VSet
+  deriving Inhabited
+
+def csPushAlts : List N → List CsScanItem → List CsScanItem
+  | [], work => work
+  | alt :: rest, work => csPushAlts rest ({ node := altBody alt, fresh := vsEmpty } :: work)
+
+-- Constructor substitutions remove the leading scalar stores with the allocation.
+private partial def csSkipInit (x : Int) (n : N) (bytes : Nat) : N × Nat :=
+  if n.op == opSSet && n.a == x then csSkipInit x (bodyOf n) (bytes + tyWidth n.d) else (n, bytes)
+
+private partial def csMayWrite (counted : Bool) : List CsScanItem → Bool
+  | [] => false
+  | item :: work =>
+    let n := item.node
+    if n.op == opVDecl then
+      let e := vdeclExpr n
+      if e.op == opReuse || e.op == opReset || e.op == opAp || e.op == opIsShared
+          || (counted && e.op == opPrim && csPrimMutates (primOp e)) then true
+      else
+        let fresh := csEraseArgs item.fresh e.ys
+        let info := infoOf e
+        if e.op == opCtor && info.isRef && n.ys.isEmpty then
+          let (next, bytes) := csSkipInit n.a (bodyOf n) 0
+          -- A later store prevents closed-cell sharing. An incomplete leading run also
+          -- prevents rebuilding this cell as the case subject using csRun.
+          let fresh := if bytes < info.ssize then vsInsertI fresh n.a else fresh
+          csMayWrite counted ({ node := next, fresh := fresh } :: work)
+        else csMayWrite counted ({ node := bodyOf n, fresh := fresh } :: work)
+    else if n.op == opJDecl then
+      csMayWrite counted ({ node := jdeclBody n, fresh := vsEmpty } :: { node := bodyOf n, fresh := vsEmpty } :: work)
+    else if n.op == opCase then
+      csMayWrite counted (csPushAlts (caseAlts n) work)
+    else if isTerminal n then csMayWrite counted work
+    else if n.op == opSSet && vsContainsI item.fresh n.a then
+      csMayWrite counted ({ item with node := bodyOf n } :: work)
+    else csIsWrite n || n.op == opInc || n.op == opDec || n.op == opDel
+      || csMayWrite counted ({ item with node := bodyOf n } :: work)
+
+-- Propagate writes from the instruction or unknown body to its callers, including within
+-- recursive components. Function numbers serve as keys even when declarations are sparse.
+private partial def csPropagateWrites (callers : LTree) (writes : VSet) : List Int → VSet
+  | [] => writes
+  | f :: rest =>
+    if vsContainsI writes f then csPropagateWrites callers writes rest
+    else csPropagateWrites callers (vsInsertI writes f) (ltFind callers f ++ rest)
+
+-- one declaration's callees: each gets the declaration as a caller; a callee outside the table is a seed
+private def csWriteEdges (tab : DeclTab) (df : Int) : List Int → LTree → List Int → LTree × List Int
+  | [], callers, seeds => (callers, seeds)
+  | f :: fs, callers, seeds =>
+    let callers := ltPut callers f (df :: ltFind callers f)
+    let seeds := if (dtFind tab f.toNat).isNone then f :: seeds else seeds
+    csWriteEdges tab df fs callers seeds
+
+-- every declaration in order: one that may write (or is outside) is a seed, any other gives its edges
+private def csWriteScan (counted : Bool) (tab : DeclTab) : List Decl → LTree → List Int → LTree × List Int
+  | [], callers, seeds => (callers, seeds)
+  | d :: ds, callers, seeds =>
+    if d.ext || csMayWrite counted [{ node := d.body, fresh := vsEmpty }] then
+      csWriteScan counted tab ds callers ((d.f : Int) :: seeds)
+    else
+      let r := csWriteEdges tab (d.f : Int) (cgCallees d.body []) callers seeds
+      csWriteScan counted tab ds r.1 r.2
+
+private def csWriteTable (counted : Bool) (tab : DeclTab) (decls : List Decl) : VSet :=
+  let r := csWriteScan counted tab decls lt0 []
+  csPropagateWrites r.1 vsEmpty r.2
+
 mutual
 -- does the code write to x
 partial def csWrites (x : Int) (n : N) : Bool :=
@@ -244,11 +477,55 @@ partial def csWrites (x : Int) (n : N) : Bool :=
   else if n.op == opJDecl then csWrites x (jdeclBody n) || csWrites x (bodyOf n)
   else if n.op == opCase then csWritesAlts x (caseAlts n)
   else if n.op == opRet || n.op == opJmp || n.op == opUnreachable then false
-  else ((n.op == opSet || n.op == opSSet || n.op == opSetTag) && n.a == x) || csWrites x (bodyOf n)
+  else (csIsWrite n && n.a == x) || csWrites x (bodyOf n)
 partial def csWritesAlts (x : Int) : List N → Bool
   | [] => false
   | alt :: alts => csWrites x (altBody alt) || csWritesAlts x alts
 end
+
+structure CsScan where
+  counts : ITree
+  hasLateWrite : Bool
+  hasLateTag : Bool
+  deriving Inhabited
+
+-- Scan the original body once. The pending list holds join continuations and case arms
+-- so long linear instruction sequences use a constant native stack.
+private partial def csScanDecl (st : CsScan) : List CsScanItem → CsScan
+  | [] => st
+  | item :: pending =>
+    let n := item.node
+    if n.op == opVDecl then
+      let e := vdeclExpr n
+      let f1 := csEraseArgs item.fresh e.ys
+      let f2 := if e.op == opCtor && (infoOf e).isRef && n.ys.isEmpty then vsInsertI f1 n.a else f1
+      let st1 := if e.op == opReuse then { st with hasLateWrite := true, hasLateTag := true } else st
+      csScanDecl st1 ({ node := bodyOf n, fresh := f2 } :: pending)
+    else if n.op == opJDecl then
+      csScanDecl st ({ node := jdeclBody n, fresh := vsEmpty } :: { node := bodyOf n, fresh := vsEmpty } :: pending)
+    else if n.op == opCase then
+      csScanDecl st (csPushAlts (caseAlts n) pending)
+    else if n.op == opRet || n.op == opJmp || n.op == opUnreachable then
+      csScanDecl st pending
+    else
+      let st1 :=
+        if csIsWrite n then
+          let c := itFind st.counts n.a
+          let counts1 := itPut st.counts n.a ((if c < 0 then 0 else c) + 1)
+          let late := st.hasLateWrite || !vsContainsI item.fresh n.a || n.op == opSetTag
+          let lateTag := st.hasLateTag || n.op == opSetTag
+          { counts := counts1, hasLateWrite := late, hasLateTag := lateTag }
+        else st
+      let f1 := if n.op == opSet then csEraseArgs item.fresh n.ys else item.fresh
+      csScanDecl st1 ({ node := bodyOf n, fresh := f1 } :: pending)
+
+private def csWritesAfterInit (avail : CsAvail) (x : Int) (run : CsLitRun) : Bool :=
+  if avail.hasLateWrite then true
+  else
+    let mayWrite := match avail.writeCounts with
+      | none => true
+      | some counts => itFind counts x > (Int.ofNat (run.key.length / 4))
+    mayWrite && csWrites x run.rest
 
 -- the closed cell above of this constructor, these fields and these scalars; -1 for none
 def csFindCell (e : N) (ty : Int) (key : List Int) : List N → Int
@@ -261,60 +538,105 @@ def csFindCell (e : N) (ty : Int) (key : List Int) : List N → Int
 mutual
 -- `avail`: the bindings above on this path, the nearest first (CSE:18 State.map); `m`: the
 -- substitution (State.subst); `facts`: the constructors the path's cases have fixed
-partial def csGo (calls : Bool) (facts : List Int) (avail : CsAvail) (m : IMap) (n : N) : N :=
+partial def csGo (calls counted : Bool) (tab : DeclTab) (writes : VSet) (facts : List Int) (avail : CsAvail) (m : IMap) (n : N) : N :=
   if n.op == opVDecl then
     let e := renExpr m (vdeclExpr n)
     let info := infoOf e
     let x := if e.op == opCtor && info.isRef && n.ys.isEmpty then csDiscr e (bodyOf n) avail m else -1
     let run := csRun n.a x avail m (bodyOf n)
-    if x >= 0 && csFact x info facts && e.ys.length == info.size && csFieldsOf x avail 0 e.ys && run.ok && run.bytes == info.ssize then
-      csGo calls facts avail (imInsert m n.a.toNat x.toNat) run.rest
+    -- (not for an object whose alternative understates its cell, lib/lrc/Ir.rsd `CtorInfo.sizeOpen`: equal fields up
+    -- to the alternative's size do not make it the same object)
+    if x >= 0 && !info.sizeOpen && csFact x info facts && e.ys.length == info.size && csFieldsOf x avail 0 e.ys && run.ok && run.bytes == info.ssize then
+      csGo calls counted tab writes facts avail (imInsert m n.a.toNat x.toNat) run.rest
     else if e.op == opCtor && info.isRef && n.ys.isEmpty && csAllClosed avail e.ys then
       let lr := csLitRun n.a avail m (bodyOf n)
-      if lr.ok && !csWrites n.a lr.rest then
+      if lr.ok && !csWritesAfterInit avail n.a lr then
         let y := csFindCell e n.b lr.key avail.cells
-        if y >= 0 then csGo calls facts avail (imInsert m n.a.toNat y.toNat) lr.rest
-        else { n with kids := [e, csGo calls facts (csAddCell avail { n with kids := [e, { n0 opLit with ys := lr.key }] }) m (bodyOf n)] }
-      else { n with kids := [e, csGo calls facts avail m (bodyOf n)] }
+        if y >= 0 then csGo calls counted tab writes facts avail (imInsert m n.a.toNat y.toNat) lr.rest
+        else
+          let avail1 := csAddFresh (csEscapeVars (csAddCell avail { n with kids := [e, { n0 opLit with ys := lr.key }] }) e.ys) n.a
+          { n with kids := [e, csGo calls counted tab writes facts avail1 m (bodyOf n)] }
+      else
+        let avail1 := csAddFresh (csEscapeVars avail e.ys) n.a
+        { n with kids := [e, csGo calls counted tab writes facts avail1 m (bodyOf n)] }
     else if csKey calls e then
       match csFind e (csTypes (vdeclBinds n)) (ntFind avail.byHash (csHash e)) with
-      | some p => csGo calls facts avail (csSubst m (csVars (vdeclBinds n)) (csVars (vdeclBinds p))) (bodyOf n)
-      | none => { n with kids := [e, csGo calls facts (csAddKey avail { n with kids := [e, mkUnreachable] }) m (bodyOf n)] }
-    else { n with kids := [e, csGo calls facts avail m (bodyOf n)] }
+      | some p => csGo calls counted tab writes facts avail (csSubst m (csVars (vdeclBinds n)) (csVars (vdeclBinds p))) (bodyOf n)
+      | none =>
+        let avail1 := csAddKey avail { n with kids := [e, mkUnreachable] }
+        let avail2 := if e.op == opFap || e.op == opPrim then csEscapeVars avail1 e.ys else avail1
+        let avail3 := csDropCallsite counted tab writes avail2 e
+        { n with kids := [e, csGo calls counted tab writes facts avail3 m (bodyOf n)] }
+    else if e.op == opReuse then
+      let avail1 := csEscapeVars avail (reuseArgs e)
+      let avail2 := csDropWrite avail1 (intAt 0 e.ys)
+      let facts2 := csDropFact facts avail1.fresh (intAt 0 e.ys)
+      { n with kids := [e, csGo calls counted tab writes facts2 avail2 m (bodyOf n)] }
+    else if e.op == opCtor && info.isRef && n.ys.isEmpty then
+      let avail1 := csAddFresh (csEscapeVars avail e.ys) n.a
+      { n with kids := [e, csGo calls counted tab writes facts avail1 m (bodyOf n)] }
+    else
+      let avail1 := if e.op == opUProj || e.op == opIsShared then avail else csEscapeVars avail e.ys
+      let avail2 := csDropCallsite counted tab writes avail1 e
+      { n with kids := [e, csGo calls counted tab writes facts avail2 m (bodyOf n)] }
   else if n.op == opJDecl then
-    { n with kids := [csGo calls facts avail m (jdeclBody n), csGo calls facts avail m (bodyOf n)] }
+    let jAvail :=
+      if avail.hasLateWrite then { csDropAllMutable avail with fresh := vsEmpty }
+      else { avail with fresh := vsEmpty }
+    let jFacts := if avail.hasLateTag then [] else facts
+    { n with kids := [csGo calls counted tab writes jFacts jAvail m (jdeclBody n), csGo calls counted tab writes facts avail m (bodyOf n)] }
   else if n.op == opCase then
-    { n with a := renIdx m n.a, kids := csAlts calls facts avail m (renIdx m n.a) (tyIsObj (caseTy n)) (caseAlts n) }
+    { n with a := renIdx m n.a, kids := csAlts calls counted tab writes facts avail m (renIdx m n.a) (tyIsObj (caseTy n)) (caseAlts n) }
   else if n.op == opJmp then { n with ys := renArgs m n.ys }
   else if n.op == opRet then { n with ys := renArgs m n.ys }
   else if n.op == opUnreachable then n
-  else setBody (renIns m n) (csGo calls facts avail m (bodyOf n))
+  else
+    let ins := renIns m n
+    if csIsWrite ins then
+      let avail1 := if ins.op == opSet then csEscapeVar avail (setArg ins) else avail
+      let avail2 := csDropWrite avail1 ins.a
+      let facts2 := if ins.op == opSetTag then csDropFact facts avail1.fresh ins.a else facts
+      setBody ins (csGo calls counted tab writes facts2 avail2 m (bodyOf n))
+    else setBody ins (csGo calls counted tab writes facts avail m (bodyOf n))
 -- x: the case's subject; obj: it is an object, so an alternative fixes its constructor
-partial def csAlts (calls : Bool) (facts : List Int) (avail : CsAvail) (m : IMap) (x : Int) (obj : Bool) : List N → List N
+partial def csAlts (calls counted : Bool) (tab : DeclTab) (writes : VSet) (facts : List Int) (avail : CsAvail) (m : IMap) (x : Int) (obj : Bool) : List N → List N
   | [] => []
   | alt :: alts =>
     let facts2 := if obj && !altIsDefault alt then csBindFact x (infoOf alt) facts else facts
-    altSetBody alt (csGo calls facts2 avail m (altBody alt)) :: csAlts calls facts avail m x obj alts
+    altSetBody alt (csGo calls counted tab writes facts2 avail m (altBody alt)) :: csAlts calls counted tab writes facts avail m x obj alts
 end
 
 -- CSE:104 Decl.cse
-def declCse (calls : Bool) (d : Decl) : Decl :=
-  if d.ext || declIsClosed d then d else { d with body := csGo calls [] csAvail0 imEmpty d.body }
+def declCse (calls counted : Bool) (tab : DeclTab) (writes : VSet) (d : Decl) : Decl :=
+  if d.ext || declIsClosed d then d else
+    let sc := csScanDecl { counts := it0, hasLateWrite := false, hasLateTag := false } [{ node := d.body, fresh := vsEmpty }]
+    let avail := { csAvail0 with writeCounts := some sc.counts, hasLateWrite := sc.hasLateWrite, hasLateTag := sc.hasLateTag }
+    { d with body := csGo calls counted tab writes [] avail imEmpty d.body }
 
 def revCseDecls : List Decl → List Decl → List Decl
   | [], acc => acc
   | d :: ds, acc => revCseDecls ds (d :: acc)
 
-def cseGo (calls : Bool) : List Decl → List Decl → List Decl
+def cseGo (calls counted : Bool) (tab : DeclTab) (writes : VSet) : List Decl → List Decl → List Decl
   | [], acc => revCseDecls acc []
-  | d :: ds, acc => cseGo calls ds (declCse calls d :: acc)
+  | d :: ds, acc => cseGo calls counted tab writes ds (declCse calls counted tab writes d :: acc)
 
 -- `calls`: a second call of a function with the same arguments takes the first one's results.
 -- That is the pass as Lean has it. It can change how much a program allocates by more than a
 -- constant: `node (bottomUp k) (bottomUp k)` builds one subtree and shares it (binarytrees: 4406
 -- allocations become 455 at depth 6). The value is the same; a table that compares allocators
 -- must say which way it ran.
+private def cseCore (calls counted : Bool) (decls : List Decl) : List Decl :=
+  let tab := dtOfList decls
+  cseGo calls counted tab (csWriteTable counted tab decls) decls []
+
 def cse (calls : Bool) (decls : List Decl) : List Decl :=
-  cseGo calls decls []
+  cseCore calls true decls
+
+-- The counting pass sees the merged program. It preserves a live input to a
+-- copy-on-write operator, so reads through that input still see its old value.
+-- Statement writes can change that value even with several owners.
+def cseBeforeRC (calls : Bool) (decls : List Decl) : List Decl :=
+  cseCore calls false decls
 
 end Lrc

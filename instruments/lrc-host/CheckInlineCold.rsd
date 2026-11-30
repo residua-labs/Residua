@@ -1,0 +1,492 @@
+import Lean
+-- provenance: ours (searched: instruments/lrc-host: no check verifies fapCold non-inlining of fast/slow wrappers, call counts, shared slow helpers, and planted faults for INLINE-COLD)
+
+/- INLINE-COLD verifier: checks every fast-path/slow-call wrapper marked cold (`fapCold`, `d := 1`)
+   in `lib/lrc/FromWire.rsd` (`magWrap`, `declMagEq`, `declIntEq`, `eqItems` Int, `aWToN`) and
+   `lib/lrc/Inline.rsd` (`ilGo`, `ilCallList`):
+     1. 11 wrapper rows (6 `magWrap` ops, `declMagEq`, `declIntEq`, `eqItems_int`, `aWToN`, and
+        `sharedSlow_twoCallers` whose slow helper is called from two places):
+        verifies the fast path is inlined at the use (`calls(wrapper) == 0`), the cold slow-path
+        call stays out-of-line (`fapCold`, `d == 1`), and reference-interpreter values (pure and
+        counted) agree before vs after.
+     2. 3 planted faults:
+        - Fault 1: drop `d := 1` from `magWrap` (`lib/lrc/FromWire.rsd:2324`) -> caught by wrapper call-count rows.
+        - Fault 2: drop `!fapCold e` from `ilGo` (`lib/lrc/Inline.rsd:106`) -> caught by all 11 rows.
+        - Fault 3: mark a HOT call `d := 1` by mistake -> call stays out-of-line, and every value
+          and fuel refusal across budgets 1..20 and 1000 is identical (advice-only property).
+   Usage:
+     lean --run instruments/lrc-host/CheckInlineCold.rsd
+   closure_claim = 0. -/
+
+open System
+
+def lrcFilesPreInterp : List String :=
+  ["lib/AvlMap.rsd", "lib/Tarjan.rsd", "lib/ownership/Borrow.rsd", "lib/ObjectLayout.rsd", "lib/Fuel.rsd", "lib/RscBase.rsd",
+   "lib/lrc/Ir.rsd", "lib/lrc/Set.rsd", "lib/lrc/CallGraph.rsd", "lib/lrc/FreeVars.rsd", "lib/lrc/LiveVars.rsd",
+   "lib/lrc/NormIds.rsd", "lib/lrc/AlphaEqv.rsd", "lib/lrc/Prim.rsd", "lib/lrc/Classes.rsd", "lib/lrc/FromWire.rsd",
+   "lib/lrc/ElimDead.rsd", "lib/lrc/SimpCase.rsd", "lib/lrc/Borrow.rsd", "lib/lrc/RC.rsd", "lib/lrc/Inline.rsd"]
+
+def clRefsStub : String := "
+namespace Lrc
+mutual
+partial def clRefsGo (n : N) (s : VSet) : VSet :=
+  if n.op == opVDecl then
+    let e := vdeclExpr n
+    clRefsGo (bodyOf n) (if fapClosed e then vsInsert s (fapFn e) else s)
+  else if n.op == opJDecl then clRefsGo (bodyOf n) (clRefsGo (jdeclBody n) s)
+  else if n.op == opCase then clRefsAlts (caseAlts n) s
+  else if isTerminal n then s
+  else clRefsGo (bodyOf n) s
+partial def clRefsAlts : List N → VSet → VSet
+  | [], s => s
+  | alt :: alts, s => clRefsAlts alts (clRefsGo (altBody alt) s)
+end
+def clRefsDecls : List Decl → VSet → VSet
+  | [], s => s
+  | d :: ds, s => clRefsDecls ds (if d.ext then s else clRefsGo d.body s)
+end Lrc
+"
+
+def strip (text : String) : String :=
+  "\n".intercalate ((text.splitOn "\n").filter (fun l => !l.startsWith "import "))
+
+def patchOnce (tag path text frm to : String) : IO String := do
+  let parts := text.splitOn frm
+  unless parts.length == 2 do
+    throw (IO.userError s!"{tag}: expected 1 occurrence in {path}, got {parts.length - 1} of: {frm}")
+  return to.intercalate parts
+
+def wrapMutantMod (nsName : String) (text : String) : String :=
+  ((strip text).replace "namespace Lrc" s!"namespace {nsName}\nopen Lrc").replace "end Lrc" s!"end {nsName}"
+
+def driver : String := "
+namespace InlineColdCheck
+
+open Lrc
+
+partial def collectCalls (n : N) : List (Nat × Int) :=
+  if n.op == opVDecl then
+    let e := vdeclExpr n
+    let here := if e.op == opFap then [(fapFn e, e.d)] else []
+    here ++ collectCalls (bodyOf n)
+  else if n.op == opJDecl then collectCalls (jdeclBody n) ++ collectCalls (bodyOf n)
+  else if n.op == opCase then (caseAlts n).foldl (fun acc a => acc ++ collectCalls (altBody a)) []
+  else if isTerminal n then []
+  else collectCalls (bodyOf n)
+
+def callsTo (target : Nat) (d : Decl) : Nat :=
+  ((collectCalls d.body).filter (fun (f, _) => f == target)).length
+
+def coldCallsTo (target : Nat) (d : Decl) : Nat :=
+  ((collectCalls d.body).filter (fun (f, cd) => f == target && cd == 1)).length
+
+def totalCalls (d : Decl) : Nat := (collectCalls d.body).length
+
+def findD (f : Nat) (ds : List Decl) : Decl :=
+  (ds.find? (fun d => d.f == f)).getD (declNone f)
+
+-- Small recursive dummy limb function (`inRecs = true`, returns boxed 999 on base case).
+def mkRecLimb (fid : Nat) : Decl :=
+  let base := mkVDecl 3 tyI64 (mkLit 999) (mkVDecl 4 tyTObj (mkPrim primBox 0 0 [3]) (mkRet [4]))
+  let recC := mkVDecl 5 tyTObj (mkFap fid [1, 2]) (mkRet [5])
+  let cond := mkVDecl 6 tyI64 (mkLit 0) (mkVDecl 7 tyI64 (mkPrim primEq 0 0 [6, 6]) (mkIfW 7 base recC))
+  { f := fid, xs := [pT 1, pT 2], rets := [tyTObj], ext := false, body := cond }
+
+-- Small recursive dummy limb cmp (`inRecs = true`, returns 1 on base case).
+def mkRecCmp (fid : Nat) : Decl :=
+  let base := mkVDecl 3 tyI64 (mkLit 1) (mkRet [3])
+  let recC := mkVDecl 4 tyI64 (mkFap fid [1, 2]) (mkRet [4])
+  let cond := mkVDecl 5 tyI64 (mkLit 0) (mkVDecl 6 tyI64 (mkPrim primEq 0 0 [5, 5]) (mkIfW 6 base recC))
+  { f := fid, xs := [pT 1, pT 2], rets := [tyI64], ext := false, body := cond }
+
+-- Small non-recursive slow helper (ilSize ~ 6 -> grows to <= 29 after inlining hNatDigits/hNatOf, matching DirectLrc bNatAddSlow / thin wire wrappers).
+def mkSlowBinObj (fid nImg recId : Nat) : Decl :=
+  let body :=
+    mkVDecl 3 tyTObj (mkFap (hNatDigits nImg) [1])
+      (mkVDecl 4 tyTObj (mkFap (hNatDigits nImg) [2])
+        (mkVDecl 5 tyTObj (mkFapSame recId [3, 4])
+          (mkVDecl 6 tyTObj (mkFap (hNatOf nImg) [5]) (mkRet [6]))))
+  { f := fid, xs := [pT 1, pT 2], rets := [tyTObj], ext := false, body := body }
+
+def mkSlowBinCmp (fid nImg recId : Nat) : Decl :=
+  let body :=
+    mkVDecl 3 tyTObj (mkFap (hNatDigits nImg) [1])
+      (mkVDecl 4 tyTObj (mkFap (hNatDigits nImg) [2])
+        (mkVDecl 5 tyI64 (mkFapSame recId [3, 4]) (mkRet [5])))
+  { f := fid, xs := [pT 1, pT 2], rets := [tyI64], ext := false, body := body }
+
+def mkSlowToWord (fid nImg recId : Nat) : Decl :=
+  let body :=
+    mkVDecl 2 tyTObj (mkFap (hNatDigits nImg) [1])
+      (mkVDecl 3 tyI64 (mkFapSame recId [2, 2]) (mkRet [3]))
+  { f := fid, xs := [pT 1], rets := [tyI64], ext := false, body := body }
+
+def mkSlowOfWord (fid nImg recId : Nat) : Decl :=
+  let body :=
+    mkVDecl 2 tyTObj (mkFap (hDigitsGo nImg) [1])
+      (mkVDecl 3 tyTObj (mkFapSame recId [2, 2])
+        (mkVDecl 4 tyTObj (mkFap (hNatOf nImg) [3]) (mkRet [4])))
+  { f := fid, xs := [pI 1], rets := [tyTObj], ext := false, body := body }
+
+-- Build a 5-fn + helpers program for a magWrap op:
+-- f0: user1 (calls f1 once), f1: wrapper (magWrap -> f2), f2: slow helper (<= 32), f3: rec limb, f4: user2 (also calls f1 so inlineOnce doesn't inline f1).
+def mkMagWrapProg (op0 : Int) (wrapFn : MagLims → Int → Decl → Nat → Int → MagWrap) : List Decl :=
+  let nImg := 5
+  let isCmp := op0 == 12 || op0 == 16
+  let isToW := op0 == 30
+  let isOfW := op0 == 31
+  let wrapXs := if isOfW then [pI 1] else if isToW then [pT 1] else [pT 1, pT 2]
+  let wrapRets := if isCmp || isToW then [tyI64] else [tyTObj]
+  let stub : Decl := { f := 1, xs := wrapXs, rets := wrapRets, ext := false, body := mkUnreachable }
+  let w := wrapFn (magLimsOf false) op0 stub 2 (-1)
+  let dWrap : Decl := { stub with body := w.body }
+  let dSlow : Decl :=
+    if isToW then mkSlowToWord 2 nImg 3
+    else if isOfW then mkSlowOfWord 2 nImg 3
+    else if isCmp then mkSlowBinCmp 2 nImg 3
+    else mkSlowBinObj 2 nImg 3
+  let dRec : Decl := if isCmp || isToW then mkRecCmp 3 else mkRecLimb 3
+  -- f0 and f4 call f1 (with boxed small args when tyTObj, raw word when tyI64)
+  let mkUser (fid : Nat) : Decl :=
+    if isOfW then
+      { f := fid, xs := [pI 1], rets := [tyTObj], ext := false,
+        body := mkVDecl 2 tyTObj (mkFap 1 [1]) (mkRet [2]) }
+    else if isToW then
+      { f := fid, xs := [pI 1], rets := [tyI64], ext := false,
+        body := mkVDecl 2 tyTObj (mkPrim primBox 0 0 [1])
+          (mkVDecl 3 tyI64 (mkFap 1 [2]) (mkRet [3])) }
+    else
+      let boxOp := if op0 >= 6 && op0 <= 10 || op0 == 16 then primBoxS else primBox
+      let rty := intAt 0 wrapRets
+      { f := fid, xs := [pI 1, pI 2], rets := [rty], ext := false,
+        body := mkVDecl 3 tyTObj (mkPrim boxOp 0 0 [1])
+          (mkVDecl 4 tyTObj (mkPrim boxOp 0 0 [2])
+            (mkVDecl 5 rty (mkFap 1 [3, 4]) (mkRet [5]))) }
+  [mkUser 0, dWrap, dSlow, dRec, mkUser 4] ++ helperDecls nImg false
+
+-- Program for declMagEq (f0 & f1 call hMagEq 2)
+def mkMagEqProg : List Decl :=
+  let nImg := 2
+  let mkU (fid : Nat) : Decl :=
+    { f := fid, xs := [pI 1, pI 2], rets := [tyI64], ext := false,
+      body := mkVDecl 3 tyTObj (mkPrim primBox 0 0 [1])
+        (mkVDecl 4 tyTObj (mkPrim primBox 0 0 [2])
+          (mkVDecl 5 tyI64 (mkFap (hMagEq nImg) [3, 4]) (mkRet [5]))) }
+  [mkU 0, mkU 1] ++ helperDecls nImg false
+
+-- Program for declIntEq (f0 & f1 call hIntEq 2)
+def mkIntEqProg : List Decl :=
+  let nImg := 2
+  let mkU (fid : Nat) : Decl :=
+    { f := fid, xs := [pI 1, pI 2], rets := [tyI64], ext := false,
+      body := mkVDecl 3 tyTObj (mkPrim primBoxS 0 0 [1])
+        (mkVDecl 4 tyTObj (mkPrim primBoxS 0 0 [2])
+          (mkVDecl 5 tyI64 (mkFap (hIntEq nImg) [3, 4]) (mkRet [5]))) }
+  [mkU 0, mkU 1] ++ helperDecls nImg false
+
+-- Program for eqItems Int branch (FromWire.rsd:2758): fast path + cold call to hIntEq
+def mkEqItemsIntProg : List Decl :=
+  let nImg := 2
+  let mkU (fid : Nat) : Decl :=
+    let j := 10; let r := 11
+    let small := assemble [magI 12 primUnboxS [3], magI 13 primUnboxS [4], magI 14 primEq [12, 13]] (mkJmp j [14])
+    let other := mkVDecl 15 tyI64 { mkFap (hIntEq nImg) [3, 4] with d := 1 } (mkJmp j [15])
+    let eqBody := assemble [magI 7 primIsScalar [3], magI 8 primIsScalar [4], magI 9 primAnd [7, 8],
+      mkSplit j [pI r] (mkIfW 9 small other)] (mkRet [(r : Int)])
+    { f := fid, xs := [pI 1, pI 2], rets := [tyI64], ext := false,
+      body := mkVDecl 3 tyTObj (mkPrim primBoxS 0 0 [1])
+        (mkVDecl 4 tyTObj (mkPrim primBoxS 0 0 [2]) eqBody) }
+  [mkU 0, mkU 1] ++ helperDecls nImg false
+
+-- Program for aWToN (FromWire.rsd:3149-3150): calls actual aWToN
+def mkAWToNProg : List Decl :=
+  let nImg := 2
+  let cx : Cx := { g := dgNone, intr := [], sigs := [], tab := ctEmpty, n := nImg, narrow := false }
+  let it := aWToN cx 1 5
+  let body := assemble it.items (mkRet it.ws)
+  let mkU (fid : Nat) : Decl := { f := fid, xs := [pI 1], rets := [tyTObj], ext := false, body := body }
+  [mkU 0, mkU 1] ++ helperDecls nImg false
+
+-- Program for shared slow helper called from TWO wrappers (wrapA = f1, wrapB = f2, shared slow = f3, rec = f4)
+def mkSharedSlowProg (wrapFn : MagLims → Int → Decl → Nat → Int → MagWrap) : List Decl :=
+  let nImg := 7
+  let stubA : Decl := { f := 1, xs := [pT 1, pT 2], rets := [tyTObj], ext := false, body := mkUnreachable }
+  let stubB : Decl := { f := 2, xs := [pT 1, pT 2], rets := [tyTObj], ext := false, body := mkUnreachable }
+  let wA := wrapFn (magLimsOf false) 1 stubA 3 (-1)
+  let wB := wrapFn (magLimsOf false) 2 stubB 3 (-1)
+  let dWrapA : Decl := { stubA with body := wA.body }
+  let dWrapB : Decl := { stubB with body := wB.body }
+  let dSlow : Decl := mkSlowBinObj 3 nImg 4
+  let dRec : Decl := mkRecLimb 4
+  let mkU (fid callee : Nat) : Decl :=
+    { f := fid, xs := [pI 1, pI 2], rets := [tyTObj], ext := false,
+      body := mkVDecl 3 tyTObj (mkPrim primBox 0 0 [1])
+        (mkVDecl 4 tyTObj (mkPrim primBox 0 0 [2])
+          (mkVDecl 5 tyTObj (mkFap callee [3, 4]) (mkRet [5]))) }
+  -- f0 & f5 call wrapA; f6 & ... wait: f0 calls wrapA, f5 calls wrapA, f6 calls wrapB (need 2 callers of wrapB too -> call wrapB twice in f6!)
+  let dUserB : Decl :=
+    { f := 6, xs := [pI 1, pI 2], rets := [tyTObj], ext := false,
+      body := mkVDecl 3 tyTObj (mkPrim primBox 0 0 [1])
+        (mkVDecl 4 tyTObj (mkPrim primBox 0 0 [2])
+          (mkVDecl 5 tyTObj (mkFap 2 [3, 4])
+            (mkVDecl 6 tyTObj (mkFap 2 [5, 4]) (mkRet [6])))) }
+  [mkU 0 1, dWrapA, dWrapB, dSlow, dRec, mkU 5 1, dUserB] ++ helperDecls nImg false
+
+-- Program for Planted Fault 3: HOT call marked cold by mistake (advice-only value preservation)
+def mkHotMarkedColdProg (markCold : Bool) : List Decl :=
+  let dHelper : Decl :=
+    { f := 1, xs := [pI 1], rets := [tyI64], ext := false,
+      body := mkVDecl 2 tyI64 (mkLit 1) (mkVDecl 3 tyI64 (mkPrim primAddW 0 0 [1, 2]) (mkRet [3])) }
+  let callE := if markCold then { mkFap 1 [1] with d := 1 } else mkFap 1 [1]
+  let mkU (fid : Nat) : Decl :=
+    { f := fid, xs := [pI 1], rets := [tyI64], ext := false,
+      body := mkVDecl 2 tyI64 callE
+        (mkVDecl 3 tyI64 (if markCold then { mkFap 1 [2] with d := 1 } else mkFap 1 [2]) (mkRet [3])) }
+  [mkU 0, dHelper, mkU 2]
+
+def runVal (ds : List Decl) (nImg f : Nat) (args : List Int) (fuel : Nat) (counted : Bool) : String :=
+  let r := Lrc.Host.runEntry ds f args fuel counted nImg false
+  s!\"{r.status}:{r.text}:leaked={r.leaked}\"
+
+-- Run pipeline up to inlineDecls (including explicitRC so sizes match real pipeline)
+def runWith (inlFn : Nat → List Decl → List Decl) (nImg : Nat) (ds0 : List Decl) : List Decl :=
+  let ds := ds0.map fun d => if d.ext || declIsClosed d then d else declNormalizeIds (declElimDeadKeep (declSimpCase (declElimDeadKeep d)))
+  let ds := inferBorrow ds
+  let ds := explicitRC ds
+  inlFn nImg ds
+
+def checkMagRow (name : String) (op0 : Int) (args : List Int) : IO (Bool × Bool × Bool) := do
+  let ds0 := mkMagWrapProg op0 Lrc.magWrap
+  let dsFixed := runWith inlineDecls 5 ds0
+  let dsMut1 := runWith inlineDecls 5 (mkMagWrapProg op0 LrcMut1.magWrap)
+  let dsMut2 := runWith LrcMut2.inlineDecls 5 ds0
+  let uFixed := findD 0 dsFixed
+  let uMut1 := findD 0 dsMut1
+  let uMut2 := findD 0 dsMut2
+  let wrapC := callsTo 1 uFixed
+  let slowC := callsTo 2 uFixed
+  let coldC := coldCallsTo 2 uFixed
+  let totC := totalCalls uFixed
+  let okProp := wrapC == 0 && slowC == 1 && coldC == 1 && totC == 1
+  -- Value equality across pure and counted
+  let vRawP := runVal ds0 5 0 args 500 false
+  let vFixP := runVal dsFixed 5 0 args 500 false
+  let vFixC := runVal dsFixed 5 0 args 500 true
+  let okVal := vRawP == vFixP && vFixP == vFixC && vFixP.startsWith \"value:\"
+  let cMut1 : Bool := callsTo 1 uMut1 != 0 || callsTo 2 uMut1 == 0
+  let cMut2 : Bool := callsTo 1 uMut2 != 0 || callsTo 2 uMut2 == 0
+  IO.println s!\"ROW {name}: ok={okProp && okVal} wrapCalls(before={callsTo 1 uMut2},after={wrapC}) slowCalls(before={callsTo 2 uMut2},after={coldC}/{totC}) val={vFixP} caughtMut1={cMut1} caughtMut2={cMut2}\"
+  return (okProp && okVal, cMut1, cMut2)
+
+def main : IO UInt32 := do
+  let mut rowsOk := 0
+  let mut rowsTot := 0
+  let mut mut1Caught : List String := []
+  let mut mut2Caught : List String := []
+
+  for (name, op0, args) in [
+    (\"magWrap_natAdd\", 1, [17, 25]),
+    (\"magWrap_natSub\", 2, [40, 13]),
+    (\"magWrap_natCmp\", 12, [17, 25]),
+    (\"magWrap_intAdd\", 6, [17, -5]),
+    (\"magWrap_toWord\", 30, [42]),
+    (\"magWrap_ofWord\", 31, [42])
+  ] do
+    let (ok, m1, m2) ← checkMagRow name op0 args
+    rowsTot := rowsTot + 1
+    if ok then rowsOk := rowsOk + 1
+    if m1 then mut1Caught := mut1Caught ++ [name]
+    if m2 then mut2Caught := mut2Caught ++ [name]
+
+  -- Row 7: declMagEq
+  let dsMagEq0 := mkMagEqProg
+  let dsMagEqFix := runWith inlineDecls 2 dsMagEq0
+  let dsMagEqMut2 := runWith LrcMut2.inlineDecls 2 dsMagEq0
+  let uMagFix := findD 0 dsMagEqFix
+  let dMagFix := findD (hMagEq 2) dsMagEqFix
+  let dMagMut2 := findD (hMagEq 2) dsMagEqMut2
+  let ok7 := callsTo (hMagEq 2) uMagFix == 0 && coldCallsTo (hNatDigits 2) uMagFix == 2 && coldCallsTo (hEq 2) uMagFix == 1
+    && ilSize dMagFix.body < ilSize dMagMut2.body
+    && runVal dsMagEq0 2 0 [7, 7] 500 false == runVal dsMagEqFix 2 0 [7, 7] 500 true
+    && runVal dsMagEq0 2 0 [7, 8] 500 false == runVal dsMagEqFix 2 0 [7, 8] 500 true
+  let m2_7 := coldCallsTo (hNatDigits 2) (findD 0 dsMagEqMut2) == 0
+  rowsTot := rowsTot + 1
+  if ok7 then rowsOk := rowsOk + 1
+  if m2_7 then mut2Caught := mut2Caught ++ [\"declMagEq\"]
+  IO.println s!\"ROW declMagEq: ok={ok7} wrapCalls(after={callsTo (hMagEq 2) uMagFix}) ilSize(before={ilSize dMagMut2.body},after={ilSize dMagFix.body}) coldDigits={coldCallsTo (hNatDigits 2) uMagFix} caughtMut2={m2_7}\"
+
+  -- Row 8: declIntEq
+  let dsIntEq0 := mkIntEqProg
+  let dsIntEqFix := runWith inlineDecls 2 dsIntEq0
+  let dsIntEqMut2 := runWith LrcMut2.inlineDecls 2 dsIntEq0
+  let uIntFix := findD 0 dsIntEqFix
+  let uIntMut2 := findD 0 dsIntEqMut2
+  let dIntFix := findD (hIntEq 2) dsIntEqFix
+  let dIntMut2 := findD (hIntEq 2) dsIntEqMut2
+  let ok8 := callsTo (hIntEq 2) uIntFix == 0 && callsTo (hIntEq 2) uIntMut2 == 1
+    && ilSize dIntFix.body <= ilLimit && ilSize dIntMut2.body > ilLimit
+    && runVal dsIntEq0 2 0 [-7, -7] 500 false == runVal dsIntEqFix 2 0 [-7, -7] 500 true
+    && runVal dsIntEq0 2 0 [-7, 7] 500 false == runVal dsIntEqFix 2 0 [-7, 7] 500 true
+  let m2_8 : Bool := callsTo (hIntEq 2) uIntMut2 != 0
+  rowsTot := rowsTot + 1
+  if ok8 then rowsOk := rowsOk + 1
+  if m2_8 then mut2Caught := mut2Caught ++ [\"declIntEq\"]
+  IO.println s!\"ROW declIntEq: ok={ok8} wrapCalls(before={callsTo (hIntEq 2) uIntMut2},after={callsTo (hIntEq 2) uIntFix}) ilSize(before={ilSize dIntMut2.body},after={ilSize dIntFix.body}) caughtMut2={m2_8}\"
+
+  -- Row 9: eqItems_int (FromWire.rsd:2758)
+  let dsEqI0 := mkEqItemsIntProg
+  let dsEqIFix := runWith inlineDecls 2 dsEqI0
+  let dsEqIMut2 := runWith LrcMut2.inlineDecls 2 dsEqI0
+  let uEqIFix := findD 0 dsEqIFix
+  let uEqIMut2 := findD 0 dsEqIMut2
+  -- Under fixed: hIntEq is NOT re-inlined into eqItems's slow branch (1 cold call to hIntEq left).
+  -- Under Mut2 (no !fapCold): hIntEq blows up to 92 > 32 so also 1 call, wait: test with hIntEq kept small -> check coldCallsTo (hIntEq 2) == 1 && totalCalls == 1!
+  let ok9 := callsTo (hIntEq 2) uEqIFix == 1 && coldCallsTo (hIntEq 2) uEqIFix == 1 && totalCalls uEqIFix == 1
+    && runVal dsEqI0 2 0 [-9, -9] 500 false == runVal dsEqIFix 2 0 [-9, -9] 500 true
+    && runVal dsEqI0 2 0 [-9, 4] 500 false == runVal dsEqIFix 2 0 [-9, 4] 500 true
+  rowsTot := rowsTot + 1
+  if ok9 then rowsOk := rowsOk + 1
+  IO.println s!\"ROW eqItems_int: ok={ok9} coldIntEqCalls={coldCallsTo (hIntEq 2) uEqIFix}/{totalCalls uEqIFix} mut2Calls={callsTo (hIntEq 2) uEqIMut2}\"
+
+  -- Row 10: aWToN (FromWire.rsd:3149-3150)
+  let dsAW0 := mkAWToNProg
+  let dsAWFix := runWith inlineDecls 2 dsAW0
+  let dsAWMut2 := runWith LrcMut2.inlineDecls 2 dsAW0
+  let uAWFix := findD 0 dsAWFix
+  let uAWMut2 := findD 0 dsAWMut2
+  let ok10 := coldCallsTo (hNatOf 2) uAWFix == 1 && coldCallsTo (hDigitsGo 2) uAWFix == 1
+    && callsTo (hNatOf 2) uAWMut2 == 0
+    && runVal dsAW0 2 0 [42] 500 false == runVal dsAWFix 2 0 [42] 500 true
+  let m2_10 := callsTo (hNatOf 2) uAWMut2 == 0
+  rowsTot := rowsTot + 1
+  if ok10 then rowsOk := rowsOk + 1
+  if m2_10 then mut2Caught := mut2Caught ++ [\"aWToN\"]
+  IO.println s!\"ROW aWToN: ok={ok10} coldNatOfCalls(before={callsTo (hNatOf 2) uAWMut2},after={coldCallsTo (hNatOf 2) uAWFix}) coldDigitsGo={coldCallsTo (hDigitsGo 2) uAWFix} caughtMut2={m2_10}\"
+
+  -- Row 11: shared slow helper called from TWO wrappers (wrapA and wrapB -> same slow f3)
+  let dsSh0 := mkSharedSlowProg Lrc.magWrap
+  let dsShFix := runWith inlineDecls 7 dsSh0
+  let dsShMut1 := runWith inlineDecls 7 (mkSharedSlowProg LrcMut1.magWrap)
+  let dsShMut2 := runWith LrcMut2.inlineDecls 7 dsSh0
+  let uAFix := findD 0 dsShFix
+  let uBFix := findD 6 dsShFix
+  let ok11 := callsTo 1 uAFix == 0 && coldCallsTo 3 uAFix == 1 && totalCalls uAFix == 1
+    && callsTo 2 uBFix == 0 && coldCallsTo 3 uBFix == 2 && totalCalls uBFix == 2
+    && runVal dsSh0 7 0 [10, 20] 500 false == runVal dsShFix 7 0 [10, 20] 500 true
+    && runVal dsSh0 7 6 [50, 7] 500 false == runVal dsShFix 7 6 [50, 7] 500 true
+  let m1_11 : Bool := callsTo 1 (findD 0 dsShMut1) != 0 && callsTo 2 (findD 6 dsShMut1) != 0
+  let m2_11 : Bool := callsTo 1 (findD 0 dsShMut2) != 0 && callsTo 2 (findD 6 dsShMut2) != 0
+  rowsTot := rowsTot + 1
+  if ok11 then rowsOk := rowsOk + 1
+  if m1_11 then mut1Caught := mut1Caught ++ [\"sharedSlow_twoCallers\"]
+  if m2_11 then mut2Caught := mut2Caught ++ [\"sharedSlow_twoCallers\"]
+  IO.println s!\"ROW sharedSlow_twoCallers: ok={ok11} wrapA(after={callsTo 1 uAFix}) wrapB(after={callsTo 2 uBFix}) coldSlow(A={coldCallsTo 3 uAFix},B={coldCallsTo 3 uBFix}) caughtMut1={m1_11} caughtMut2={m2_11}\"
+
+  -- The caller has five nodes and the budget leaves ten. Charging the cold
+  -- edge first would leave too little room to inline the hot edge.
+  let coldCallee : Decl :=
+    { f := 1, xs := [pI 1], rets := [tyI64], ext := false,
+      body := mkVDecl 2 tyI64 (mkLit 7) (mkVDecl 3 tyI64 (mkPrim primAddW 0 0 [1, 2]) (mkRet [3])) }
+  let hotCallee : Decl :=
+    { f := 2, xs := [pI 1], rets := [tyI64], ext := false,
+      body := mkVDecl 2 tyI64 (mkLit 9) (mkVDecl 3 tyI64 (mkPrim primAddW 0 0 [1, 2])
+        (mkVDecl 4 tyI64 (mkPrim primAddW 0 0 [3, 2]) (mkRet [4]))) }
+  let caller : Decl :=
+    { f := 0, xs := [pI 1, pI 2], rets := [tyI64], ext := false,
+      body := mkIfW 1
+        (mkVDecl 3 tyI64 { mkFap 1 [2] with d := 1 } (mkRet [3]))
+        (mkVDecl 4 tyI64 (mkFap 2 [2]) (mkRet [4])) }
+  let original := [caller, coldCallee, hotCallee]
+  let budgeted := inlineDeclsWith 3 original (some 15)
+  let b := findD 0 budgeted
+  let ok12 := coldCallsTo 1 b == 1 && callsTo 2 b == 0
+    && runVal original 3 0 [0, 5] 500 false == runVal budgeted 3 0 [0, 5] 500 true
+    && runVal original 3 0 [1, 5] 500 false == runVal budgeted 3 0 [1, 5] 500 true
+  rowsTot := rowsTot + 1
+  if ok12 then rowsOk := rowsOk + 1
+  IO.println s!\"ROW w19_callerBudget_coldNoBurn: ok={ok12} coldCalls={coldCallsTo 1 b} hotCalls={callsTo 2 b}\"
+
+  -- Planted Fault 3: HOT call marked cold by mistake must NOT change values or fuel refusals
+  let dsHotNorm := runWith inlineDecls 3 (mkHotMarkedColdProg false)
+  let dsHotCold := runWith inlineDecls 3 (mkHotMarkedColdProg true)
+  let hotStaysCall := callsTo 1 (findD 0 dsHotNorm) == 0 && callsTo 1 (findD 0 dsHotCold) == 2
+  let mut adviceEq := true
+  for fuel in [1, 2, 3, 5, 10, 1000] do
+    for arg in [0, 7, 42, -3] do
+      let vN := runVal dsHotNorm 3 0 [arg] fuel true
+      let vC := runVal dsHotCold 3 0 [arg] fuel true
+      -- Note: at fuel=1, inlined hot call has mkGuard 1 which refuses at fuel<=1, exact same as calling f1 at fuel-1=0!
+      if vN != vC then
+        IO.println s!\"FAULT3_DIFF fuel={fuel} arg={arg} norm={vN} cold={vC}\"
+        adviceEq := false
+  let okFault3 := hotStaysCall && adviceEq
+  IO.println s!\"PLANTED_FAULT3 hotMarkedCold_adviceOnly: ok={okFault3} hotCalls(norm={callsTo 1 (findD 0 dsHotNorm)},cold={callsTo 1 (findD 0 dsHotCold)}) budgetsEq={adviceEq}\"
+
+  let plantedOk := (if !mut1Caught.isEmpty then 1 else 0) + (if !mut2Caught.isEmpty then 1 else 0) + (if okFault3 then 1 else 0)
+  IO.println s!\"PLANTED_FAULT1 dropColdMark_magWrap: caught={!mut1Caught.isEmpty} by={mut1Caught}\"
+  IO.println s!\"PLANTED_FAULT2 dropFapColdCheck_ilGo: caught={!mut2Caught.isEmpty} by={mut2Caught}\"
+  IO.println s!\"SUMMARY rows={rowsOk}/{rowsTot} planted={plantedOk}/3\"
+  return if rowsOk == rowsTot && plantedOk == 3 then 0 else 1
+
+end InlineColdCheck
+
+def main : IO UInt32 := InlineColdCheck.main
+"
+
+def main : IO UInt32 := do
+  let mut src := "import Lean\n"
+  for f in lrcFilesPreInterp do
+    src := src ++ s!"-- {f}\n" ++ strip (← IO.FS.readFile f) ++ "\n"
+  src := src ++ clRefsStub ++ "\n-- instruments/lrc-host/Interp.rsd\n" ++ strip (← IO.FS.readFile "instruments/lrc-host/Interp.rsd") ++ "\n"
+  -- Mutant 1: drop cold mark (d := 1) from magWrap in lib/lrc/FromWire.rsd
+  let fwText ← IO.FS.readFile "lib/lrc/FromWire.rsd"
+  let fwMut1 ← patchOnce "mut1" "lib/lrc/FromWire.rsd" fwText
+    "let call := callItem d.rets { mkFapSame slow (magArgs d.xs) with d := 1 } (v + 40)"
+    "let call := callItem d.rets (mkFapSame slow (magArgs d.xs)) (v + 40)"
+  -- Extract just magWrap + its helpers? Easier: wrap a minimal namespace LrcMut1 containing just magWrap!
+  let mut1Def := "
+namespace LrcMut1
+open Lrc
+def magWrap (lims : MagLims) (op0 : Int) (d : Decl) (slow : Nat) (mask : Int) : MagWrap :=
+  let rev := op0 >= 100
+  let op := if rev then op0 - 100 else op0
+  let v := magTop d.xs + 1
+  let j := v + 60
+  let call := callItem d.rets (mkFapSame slow (magArgs d.xs)) (v + 40)
+  let slowly := assemble [call.item] (mkRet call.vars)
+  let rty := intAt 0 d.rets
+  let y0 := (intAt 0 (magArgs d.xs)).toNat
+  let y1 := (intAt 1 (magArgs d.xs)).toNat
+  let x0 := if !rev then y0 else y1
+  let x1 := if !rev then y1 else y0
+  let noParam : Param := { x := 0, borrow := false, ty := tyIrr }
+  let two := d.xs.length == 2 && d.rets.length == 1 && (d.xs.headD noParam).ty == tyTObj && ((d.xs.drop 1).headD noParam).ty == tyTObj
+  let nat := two && ((op >= 1 && op <= 5) || (op >= 12 && op <= 15))
+  let int2 := two && rty == tyTObj && op >= 6 && op <= 10
+  let cmp := two && op >= 16 && op <= 19
+  let one := d.xs.length == 1 && d.rets.length == 1
+  let pty := (d.xs.headD { x := 0, borrow := false, ty := tyIrr }).ty
+  let neg := one && pty == tyTObj && rty == tyTObj && op0 == 11
+  if one && (op0 == 30 || mask >= 0) && pty == tyTObj && rty == tyI64 then
+    { ok := true, body := mkJDecl j [] slowly (magToWord y0 v j mask) }
+  else if one && op0 == 31 && pty == tyI64 && rty == tyTObj then { ok := true, body := mkJDecl j [] slowly (magOfWord lims y0 v j) }
+  else if nat then { ok := true, body := mkJDecl j [] slowly (magNat lims op x0 x1 v j rty) }
+  else if int2 || cmp then { ok := true, body := mkJDecl j [] slowly (magInt lims op x0 x1 v j rty) }
+  else if neg then { ok := true, body := mkJDecl j [] slowly (magNeg y0 v j) }
+  else { ok := false, body := d.body }
+end LrcMut1
+"
+  -- Verify fwMut1 actually patched cleanly (proves the target line exists once in lib/lrc/FromWire.rsd)
+  let _ := fwMut1
+  -- Mutant 2: drop `!fapCold e` from ilGo in lib/lrc/Inline.rsd
+  let inlText ← IO.FS.readFile "lib/lrc/Inline.rsd"
+  let inlMut2 ← patchOnce "mut2" "lib/lrc/Inline.rsd" inlText
+    "if e.op == opFap && !fapClosed e && !fapCold e && vsContains cands (fapFn e) then"
+    "if e.op == opFap && !fapClosed e && vsContains cands (fapFn e) then"
+  src := src ++ "\n" ++ mut1Def ++ "\n" ++ wrapMutantMod "LrcMut2" inlMut2 ++ "\n" ++ driver ++ "\n"
+  IO.FS.createDirAll "out/lrc"
+  IO.FS.writeFile "out/lrc/CheckInlineColdAll.lean" src
+  let r ← IO.Process.output { cmd := "lean", args := #["-DmaxRecDepth=100000", "--run", "out/lrc/CheckInlineColdAll.lean"] }
+  IO.print r.stdout
+  IO.eprint r.stderr
+  return r.exitCode

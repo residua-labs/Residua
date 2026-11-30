@@ -1,0 +1,241 @@
+import Lean
+-- provenance: ours (searched: instruments/lrc-host/CheckInlineColdDirect.rsd, whose assembly this follows; instruments/native-c/CheckDirectC.rsd: no check reads the direct lowering's `wordIndex`)
+-- closure_claim = 0.
+
+/- WORD-INDEX verifier: `rsdc/DirectLrc.rsd` `wordIndex` (an array access whose index is the natural number of a
+   word uses the word itself; the conversion goes when nothing else reads its result).
+     1. Rows on a body written as the lowering writes it (`emitWordConv`, `emitArrIdxK`, the guarded store of
+        `emitArrSetGuardedK`): after the pass the index test on the natural number is gone, the conversion is
+        gone (or kept, where its result is read again), and the values on the reference interpreter (pure and
+        counted, nothing leaked) are those before the pass and the expected ones: an index in range, the index
+        equal to the size, 2^56 - 1, 2^56 and 2^60.
+     2. Bodies the pass must leave alone: the same index word with no bound test behind it; the index word
+        read in the bound test's false arm (there the largest word and the word itself differ above 2^56).
+     3. Planted faults, each a change of the pass's own text in a copy, run as a program of its own: the
+        conversion dropped although its result is read again; the boxed natural number handed on as the index
+        word; the rewrite taken although the false arm reads the index word.
+   Usage: lean --run instruments/lrc-host/CheckWordIndex.rsd -/
+
+open System
+
+def lrcFiles : List String :=
+  ["lib/AvlMap.rsd", "lib/Tarjan.rsd", "lib/ownership/Borrow.rsd", "lib/ObjectLayout.rsd", "lib/Fuel.rsd", "lib/RscBase.rsd",
+   "lib/lrc/Ir.rsd", "lib/lrc/Set.rsd", "lib/lrc/CallGraph.rsd", "lib/lrc/FreeVars.rsd", "lib/lrc/LiveVars.rsd",
+   "lib/lrc/NormIds.rsd", "lib/lrc/AlphaEqv.rsd", "lib/lrc/Prim.rsd", "lib/lrc/Classes.rsd", "lib/lrc/FromWire.rsd",
+   "lib/lrc/Emit.rsd", "lib/lrc/ElimDead.rsd", "lib/lrc/SimpCase.rsd", "lib/lrc/Borrow.rsd", "lib/lrc/RC.rsd",
+   "lib/lrc/Inline.rsd"]
+
+def stripImports (text : String) : String :=
+  "\n".intercalate ((text.splitOn "\n").filter (fun l => !l.startsWith "import "))
+
+-- the direct lowering's text from its first line to the end of its number library (as CheckInlineColdDirect.rsd)
+def sliceLibrary (lines : List String) : List String :=
+  let rec takeUntil : List String → List String
+    | [] => []
+    | l :: ls =>
+      if l.startsWith "private def bignumDecls" then
+        let rec takeRest : List String → List String
+          | [] => []
+          | r :: rs => if r.startsWith "-- ===" then [] else r :: takeRest rs
+        l :: takeRest ls
+      else l :: takeUntil ls
+  takeUntil lines
+
+-- the pass's own text: from its heading to the line of `wordIndex`
+def slicePass (lines : List String) : List String :=
+  let rec skip : List String → List String
+    | [] => []
+    | l :: ls => if l.startsWith "-- An array index that is the natural number of a word" then l :: ls else skip ls
+  let rec take : List String → List String
+    | [] => []
+    | l :: ls => if l.startsWith "private def wordIndex" then [l] else l :: take ls
+  take (skip lines)
+
+def openUp (body : String) : String :=
+  (body.replace "private def " "def ")
+    |>.replace "private partial def " "partial def "
+    |>.replace "open Rsc (Dg Layers)" "open Lrc"
+    |>.replace "Rsc.Lrc." "Lrc."
+
+def driver : String := r#"
+end Rsdc.DirectLrc
+
+namespace CheckWordIndex
+open Lrc
+open Lrc.Host
+open Rsdc.DirectLrc (directHelperDecls bignumDecls bNatOfWord bNatToWord wordIndex)
+
+partial def countCalls (f : Nat) (n : N) : Nat :=
+  if n.op == opVDecl then
+    let e := vdeclExpr n
+    (if e.op == opFap && fapFn e == f then 1 else 0) + countCalls f (bodyOf n)
+  else if n.op == opJDecl then countCalls f (jdeclBody n) + countCalls f (bodyOf n)
+  else if n.op == opCase then (caseAlts n).foldl (fun acc a => acc + countCalls f (altBody a)) 0
+  else if isTerminal n then 0
+  else countCalls f (bodyOf n)
+
+partial def countPrim (p : Nat) (n : N) : Nat :=
+  if n.op == opVDecl then
+    let e := vdeclExpr n
+    (if e.op == opPrim && primOp e == p then 1 else 0) + countPrim p (bodyOf n)
+  else if n.op == opJDecl then countPrim p (jdeclBody n) + countPrim p (bodyOf n)
+  else if n.op == opCase then (caseAlts n).foldl (fun acc a => acc + countPrim p (altBody a)) 0
+  else if isTerminal n then 0
+  else countPrim p (bodyOf n)
+
+def pW (x : Nat) : Param := { x := x, borrow := false, ty := tyI64 }
+def pO (x : Nat) : Param := { x := x, borrow := false, ty := tyTObj }
+def vP (x : Nat) (ty : Int) (p : Nat) (i1 : Int) (ys : List Int) (b : N) : N := mkVDecl x ty (mkPrim p i1 0 ys) b
+def vL (x : Nat) (v : Int) (b : N) : N := mkVDecl x tyI64 (mkLit v) b
+
+-- f0 (w v : word) : word. An array of four bytes 7 is made; x := the natural number of w; the store of v at the
+-- word of x as the lowering writes it; the result is the sum of the four bytes (28 with no store, 21 + v with
+-- one). kind 1 (reader): x is read once more (its word again, added a thousand times the sum). kind 2 (bare):
+-- no bound test behind the index word (the index word itself is the result). kind 3 (the false arm reads): the
+-- bound test's false arm returns the index word. The pass leaves the bodies of kinds 2 and 3 as they are.
+def mkProg (nImg : Nat) (kind : Nat) (bDecls : List Decl) : List Decl :=
+  let reader := kind == 1
+  let bare := kind == 2
+  let base := nImg + 20
+  -- 1 w, 2 v, 3 n, 4 seven, 5 arr, 6 x, 7 isS, 8 j, 9 res, 10 u, 11 neg, 12 sz, 13 inB, 14 k, 15 a2, 16 a1
+  let sumTail : N :=
+    vL 20 0 (vL 21 1 (vL 22 2 (vL 23 3
+      (vP 24 tyI64 primArrGetW 1 [15, 20] (vP 25 tyI64 primArrGetW 1 [15, 21]
+        (vP 26 tyI64 primArrGetW 1 [15, 22] (vP 27 tyI64 primArrGetW 1 [15, 23]
+          (vP 28 tyI64 primAddW 0 [24, 25] (vP 29 tyI64 primAddW 0 [28, 26] (vP 30 tyI64 primAddW 0 [29, 27]
+            (if reader then
+              mkVDecl 31 tyI64 (mkFapSame (base + bNatToWord) [6])
+                (vL 32 1000 (vP 33 tyI64 primMulW 0 [30, 32] (vP 34 tyI64 primAddW 0 [33, 31] (mkRet [34]))))
+             else mkRet [30])))))))))))
+  let store : N :=
+    vP 12 tyI64 primArrUSize 0 [5]
+      (vP 13 tyI64 primWLt 0 [9, 12]
+        (mkJDecl 14 [pO 15] sumTail
+          (mkIfW 13 (vP 16 tyTObj primArrSetW 1 [5, 9, 2] (mkJmp 14 [16]))
+            (if kind == 3 then mkRet [9] else mkJmp 14 [5]))))
+  let cont : N := if bare then mkRet [9] else store
+  let idx : N :=
+    vP 7 tyI64 primIsScalar 0 [6]
+      (mkJDecl 8 [pW 9] cont
+        (mkIfW 7 (vP 10 tyI64 primUnbox 0 [6] (mkJmp 8 [10])) (vL 11 (-1) (mkJmp 8 [11]))))
+  let body : N :=
+    vL 3 4 (vL 4 7 (vP 5 tyTObj primArrMk 1 [3, 4]
+      (mkVDecl 6 tyTObj (mkFapSame (base + bNatOfWord) [1]) idx)))
+  let d0 : Decl := { f := 0, xs := [pW 1, pW 2], rets := [tyI64], ext := false, body := body }
+  [d0, { d0 with f := 1 }] ++ directHelperDecls nImg false ++ bDecls
+
+def withPass (nImg : Nat) (ds : List Decl) : List Decl :=
+  ds.map fun d => if d.f < 2 then { d with body := wordIndex (nImg + 20) d.body } else d
+
+def runPipe (nImg : Nat) (ds0 : List Decl) : List Decl :=
+  let ds := ds0.map fun d => if d.ext || declIsClosed d then d else declNormalizeIds (declElimDeadKeep (declSimpCase (declElimDeadKeep d)))
+  let ds := inferBorrow ds
+  let ds := explicitRC ds
+  inlineDecls nImg ds
+
+def main : IO UInt32 := do
+  let nImg := 2
+  let base := nImg + 20
+  let bDecls := bignumDecls nImg base false
+  let mut passed := 0
+  let mut total := 0
+  let p56 : Int := 72057594037927936
+  -- name, reader, w, v, the value, conversions left
+  let rows : List (String × Bool × Int × Int × String × Nat) :=
+    [ ("in_range", false, 2, 50, "71", 0)
+    , ("first", false, 0, 9, "30", 0)
+    , ("last", false, 3, 255, "276", 0)
+    , ("at_size", false, 4, 50, "28", 0)
+    , ("below_2_56", false, p56 - 1, 50, "28", 0)
+    , ("at_2_56", false, p56, 50, "28", 0)
+    , ("at_2_60", false, 1152921504606846976, 50, "28", 0)
+    , ("reader_in_range", true, 2, 50, "71002", 1)
+    , ("reader_at_size", true, 4, 50, "28004", 1) ]
+  for (name, reader, w, v, exp, convLeft) in rows do
+    total := total + 1
+    let prog := mkProg nImg (if reader then 1 else 0) bDecls
+    let after := withPass nImg prog
+    let b0 := (prog.headD default).body
+    let b1 := (after.headD default).body
+    let shape := countPrim primIsScalar b0 == 1 && countPrim primIsScalar b1 == 0
+      && countCalls (base + bNatOfWord) b0 == 1 && countCalls (base + bNatOfWord) b1 == convLeft
+    let o0 := runEntry (runPipe nImg prog) 0 [w, v] 1000000 true nImg
+    let o1 := runEntry (runPipe nImg after) 0 [w, v] 1000000 true nImg
+    let o2 := runEntry after 0 [w, v] 1000000 false nImg
+    let ok := shape && o0.status == "value" && o1.status == "value" && o2.status == "value"
+      && o0.text == exp && o1.text == exp && o2.text == exp && o0.leaked == 0 && o1.leaked == 0
+    if ok then passed := passed + 1
+    IO.println s!"ROW {name}: ok={ok} isScalar={countPrim primIsScalar b0}->{countPrim primIsScalar b1} conversions={countCalls (base + bNatOfWord) b0}->{countCalls (base + bNatOfWord) b1} before={o0.text} after={o1.text} pure={o2.text} leaked={o1.leaked}"
+  -- no bound test behind the index word, or the false arm reads it: the body stays as it is, and its values
+  -- are the old ones
+  for (name, kind, w, exp) in ([("bare_small", 2, 5, "5"), ("bare_2_60", 2, 1152921504606846976, "-1"),
+      ("false_arm_reads_in_range", 3, 2, "71"), ("false_arm_reads_at_size", 3, 4, "4"),
+      ("false_arm_reads_2_60", 3, 1152921504606846976, "-1")] : List (String × Nat × Int × String)) do
+    total := total + 1
+    let prog := mkProg nImg kind bDecls
+    let after := withPass nImg prog
+    let b1 := (after.headD default).body
+    let o0 := runEntry (runPipe nImg prog) 0 [w, 50] 1000000 true nImg
+    let o1 := runEntry (runPipe nImg after) 0 [w, 50] 1000000 true nImg
+    let ok := countPrim primIsScalar b1 == 1 && countCalls (base + bNatOfWord) b1 == 1
+      && o0.status == "value" && o1.status == "value" && o0.text == exp && o1.text == exp && o1.leaked == 0
+    if ok then passed := passed + 1
+    IO.println s!"ROW {name}: ok={ok} isScalar_after={countPrim primIsScalar b1} conversions_after={countCalls (base + bNatOfWord) b1} before={o0.text} after={o1.text}"
+  IO.println s!"SUMMARY_WORD_INDEX rows={passed}/{total}"
+  return if passed == total then 0 else 1
+
+end CheckWordIndex
+
+def main : IO UInt32 := CheckWordIndex.main
+"#
+
+-- the planted faults: (name, the pass's text, the text in its place)
+def plants : List (String × String × String) :=
+  [ ("drop_conversion_with_reader",
+     "      if isConv && !wiUses (x : Int) b1 then b1 else { n with kids := [e, b1] }",
+     "      if isConv then b1 else { n with kids := [e, b1] }")
+  , ("boxed_number_as_index",
+     "      | some i => some (Rsc.Lrc.replaceVar res i (wiGo natOfWord env cont))",
+     "      | some _ => some (Rsc.Lrc.replaceVar res x (wiGo natOfWord env cont))")
+  , ("index_read_in_the_false_arm",
+     "          && !wiUses (res : Int) (Rsc.Lrc.altBody (Rsc.Lrc.kidAt 0 t2.kids))",
+     "          && true") ]
+
+def countOcc (haystack needle : String) : Nat :=
+  if needle.isEmpty then 0 else (haystack.splitOn needle).length - 1
+
+def assemble (dlrc : String) : IO String := do
+  let mut src := "import Lean\n"
+  for f in lrcFiles do
+    src := src ++ s!"-- {f}\n" ++ stripImports (← IO.FS.readFile f) ++ "\n"
+  src := src ++ "\n-- instruments/lrc-host/Interp.rsd\n" ++ stripImports (← IO.FS.readFile "instruments/lrc-host/Interp.rsd") ++ "\n"
+  let lines := dlrc.splitOn "\n"
+  let lib := openUp ("\n".intercalate (sliceLibrary lines))
+  let pass := openUp ("\n".intercalate (slicePass lines))
+  pure (src ++ "\n-- rsdc/DirectLrc.rsd (the number library)\n" ++ lib ++ "\n\n-- rsdc/DirectLrc.rsd (the pass)\n" ++ pass ++ "\n" ++ driver ++ "\n")
+
+def runOne (tag : String) (dlrc : String) : IO IO.Process.Output := do
+  IO.FS.createDirAll "out/lrc"
+  let path := s!"out/lrc/CheckWordIndex-{tag}.lean"
+  IO.FS.writeFile path (← assemble dlrc)
+  IO.Process.output { cmd := "lean", args := #["-DmaxRecDepth=100000", "--run", path] }
+
+def main : IO UInt32 := do
+  let dlrc ← IO.FS.readFile "rsdc/DirectLrc.rsd"
+  let r ← runOne "clean" dlrc
+  IO.print r.stdout
+  IO.eprint r.stderr
+  let mut caught := 0
+  for (name, a, b) in plants do
+    if countOcc dlrc a != 1 then
+      IO.println s!"PLANTED_FAULT_WORD_INDEX {name}: NOT-UNIQUE occurrences={countOcc dlrc a}"
+      continue
+    let rp ← runOne name (dlrc.replace a b)
+    -- caught: the planted program ran its rows to the summary, and a row failed
+    let ok := rp.exitCode != 0 && (rp.stdout.splitOn "SUMMARY_WORD_INDEX rows=").length == 2
+    if ok then caught := caught + 1
+    let line := ((rp.stdout.trim.splitOn "\n").getLastD "").take 120
+    let err := ((rp.stderr.trim.splitOn "\n").headD "").take 160
+    IO.println s!"PLANTED_FAULT_WORD_INDEX {name}: caught={ok} exit={rp.exitCode} last=[{line}] err=[{err}]"
+  IO.println s!"PLANTS_WORD_INDEX caught={caught}/{plants.length}"
+  return if r.exitCode == 0 && caught == plants.length then 0 else 1

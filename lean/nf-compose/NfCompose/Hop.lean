@@ -1,7 +1,7 @@
 import NfCompose.Seq
 /-!
-A hop is an NF instance (NF-0, "A hop is an NF instance; its correctness
-is exactness"). For a translation `T` from layer `M_A` to layer `M_B` and
+A hop is an NF instance. Its correctness
+is exactness. For a translation `T` from layer `M_A` to layer `M_B` and
 an observation map `obs` (B outcomes to A outcomes), `hopModel` packages
 the hop as an `ExecModel`:
 

@@ -1,0 +1,305 @@
+import Lean
+-- provenance: ours (searched: instruments/lrc-host: no check verifies the 5 direct-lowering cold slow-path marks in rsdc/DirectLrc.rsd bNatAdd/bNatSub/bNatCmp/bIntAdd/bIntCmp)
+-- closure_claim = 0.
+
+/- INLINE-COLD DirectLrc verifier: tests all 5 fast/slow bignum wrappers in `rsdc/DirectLrc.rsd`
+   (`bNatAdd`, `bNatSub`, `bNatCmp`, `bIntAdd`, `bIntCmp`) through `inferBorrow -> explicitRC -> inlineDecls`:
+   and, since INLINE-COLD-2, the wrappers whose slow part became a declaration of its own (`bNatMul`, `bNatDiv`,
+   `bNatMod`, `bIntMul`, `bIntDiv`, `bIntMod`, `bIntNeg`, `bNatToWord`; `bIntSub`'s slow branch is two cold calls):
+     1. Each of the 5 fast wrappers is inlined into callers (`calls(fast) == 0`) while its slow helper
+        (`bNatAddSlow`, `bNatSubSlow`, `bNatCmpSlow`, `bIntAddSlow`, `bIntCmpSlow`) remains out-of-line
+        and marked cold (`fapCold`, `d == 1`).
+     2. Values on `Interp.rsd` (pure & counted, zero leaks) agree across both fast-path small values and
+        large BigNat/BigInt slow-path values (e.g. `2^56` overflow in `natAdd`/`intAdd`).
+     3. Planted faults: dropping `d := 1` from `bNatAdd`, from `bNatMul` and from `bIntDiv` in
+        `rsdc/DirectLrc.rsd` causes the slow declaration to be inlined or the wrapper to pass `ilLimit` (caught by
+        the call-count check of the caller).
+     4. Rows that reach the new slow declarations at run time: a product, a quotient and a remainder above the
+        small bound, and the chain Int mul, Int neg, Int toNat, Nat toWord on -2^30 * 2^30. -/
+
+open System
+
+def lrcFiles : List String :=
+  ["lib/AvlMap.rsd", "lib/Tarjan.rsd", "lib/ownership/Borrow.rsd", "lib/ObjectLayout.rsd", "lib/Fuel.rsd", "lib/RscBase.rsd",
+   "lib/lrc/Ir.rsd", "lib/lrc/Set.rsd", "lib/lrc/CallGraph.rsd", "lib/lrc/FreeVars.rsd", "lib/lrc/LiveVars.rsd",
+   "lib/lrc/NormIds.rsd", "lib/lrc/AlphaEqv.rsd", "lib/lrc/Prim.rsd", "lib/lrc/Classes.rsd", "lib/lrc/FromWire.rsd",
+   "lib/lrc/Emit.rsd", "lib/lrc/ElimDead.rsd", "lib/lrc/SimpCase.rsd", "lib/lrc/Borrow.rsd", "lib/lrc/RC.rsd",
+   "lib/lrc/Inline.rsd"]
+
+def stripImports (text : String) : String :=
+  "\n".intercalate ((text.splitOn "\n").filter (fun l => !l.startsWith "import "))
+
+def sliceDirectHelpers (text : String) : String :=
+  let lines := text.splitOn "\n"
+  let rec takeUntil : List String → List String
+    | [] => []
+    | l :: ls =>
+      if l.startsWith "private def bignumDecls" then
+        let rec takeRest : List String → List String
+          | [] => []
+          | r :: rs =>
+            if r.startsWith "-- ===" then [] else r :: takeRest rs
+        l :: takeRest ls
+      else l :: takeUntil ls
+  let body := "\n".intercalate (takeUntil lines)
+  (body.replace "private def " "def ")
+    |>.replace "private partial def " "partial def "
+    |>.replace "open Rsc (Dg Layers)" "open Lrc"
+    |>.replace "Rsc.Lrc." "Lrc."
+
+def driver : String := r#"
+end Rsdc.DirectLrc
+
+namespace CheckInlineColdDirect
+open Lrc
+open Lrc.Host
+open Rsdc.DirectLrc (directHelperDecls bignumDecls bNatAdd bNatSub bNatCmp bIntAdd bIntCmp bNatAddSlow bNatSubSlow bNatCmpSlow bIntAddSlow bIntCmpSlow bNatToWord
+  bNatMul bNatDiv bNatMod bIntMul bIntDiv bIntMod bIntNeg bIntToNat
+  bNatMulSlow bNatDivSlow bNatModSlow bIntMulSlow bIntDivSlow bIntModSlow bIntNegSlow bNatToWordSlow)
+
+partial def collectCalls (n : N) : List (Nat × Int) :=
+  if n.op == opVDecl then
+    let e := vdeclExpr n
+    let here := if e.op == opFap then [(fapFn e, e.d)] else []
+    here ++ collectCalls (bodyOf n)
+  else if n.op == opJDecl then collectCalls (jdeclBody n) ++ collectCalls (bodyOf n)
+  else if n.op == opCase then (caseAlts n).foldl (fun acc a => acc ++ collectCalls (altBody a)) []
+  else if isTerminal n then []
+  else collectCalls (bodyOf n)
+
+def callsTo (target : Nat) (d : Decl) : Nat :=
+  ((collectCalls d.body).filter (fun (f, _) => f == target)).length
+
+def coldCallsTo (target : Nat) (d : Decl) : Nat :=
+  ((collectCalls d.body).filter (fun (f, cold) => f == target && cold == 1)).length
+
+def findD (f : Nat) (ds : List Decl) : Decl :=
+  (ds.find? (·.f == f)).getD { f := f, xs := [], rets := [], body := mkUnreachable, ext := true }
+
+partial def dropCold (n : N) : N :=
+  if n.op == opVDecl then
+    let e := vdeclExpr n
+    let e2 := if e.op == opFap && e.d == 1 then { e with d := 0 } else e
+    { n with kids := [e2, dropCold (bodyOf n)] }
+  else if n.op == opJDecl then { n with kids := [dropCold (jdeclBody n), dropCold (bodyOf n)] }
+  else if n.op == opCase then { n with kids := (caseAlts n).map (fun a => altSetBody a (dropCold (altBody a))) }
+  else if isTerminal n then n
+  else setBody n (dropCold (bodyOf n))
+
+def runPipe (nImg : Nat) (ds0 : List Decl) : List Decl :=
+  let ds := ds0.map fun d => if d.ext || declIsClosed d then d else declNormalizeIds (declElimDeadKeep (declSimpCase (declElimDeadKeep d)))
+  let ds := inferBorrow ds
+  let ds := explicitRC ds
+  inlineDecls nImg ds
+
+-- Build a 2-caller direct-path program invoking `fastIdx` on boxed Nat/Int arguments (and returning Int word)
+def mkDirectProg (nImg : Nat) (isInt isCmp : Bool) (fastOff : Nat) (bDecls : List Decl) : List Decl :=
+  let base := nImg + 20
+  let fastFn := base + fastOff
+  let boxOp := if isInt then primBoxS else primBox
+  let unboxOp := if isInt then primUnboxS else primUnbox
+  let mkCaller (fid : Nat) : Decl :=
+    { f := fid, xs := [{ x := 1, borrow := false, ty := tyI64 }, { x := 2, borrow := false, ty := tyI64 }],
+      rets := [tyI64], ext := false,
+      body := mkVDecl 3 tyTObj (mkPrim boxOp 0 0 [1])
+        (mkVDecl 4 tyTObj (mkPrim boxOp 0 0 [2])
+          (if isCmp then
+            mkVDecl 5 tyI64 (mkFap fastFn [3, 4]) (mkRet [5])
+           else
+            mkVDecl 5 tyTObj (mkFap fastFn [3, 4])
+              (mkVDecl 6 tyI64 (mkPrim unboxOp 0 0 [5]) (mkRet [6])))) }
+  [mkCaller 0, mkCaller 1] ++ directHelperDecls nImg false ++ bDecls
+
+-- Overflow caller for NatAdd slow path: adds (2^55 + x) + (2^55 + y) and converts back via bNatToWord
+def mkBigNatAddProg (nImg : Nat) (bDecls : List Decl) : List Decl :=
+  let base := nImg + 20
+  let d0 : Decl :=
+    { f := 0, xs := [{ x := 1, borrow := false, ty := tyI64 }, { x := 2, borrow := false, ty := tyI64 }],
+      rets := [tyI64], ext := false,
+      body := mkVDecl 3 tyTObj (mkPrim primBox 0 0 [1])
+        (mkVDecl 4 tyTObj (mkPrim primBox 0 0 [2])
+          (mkVDecl 5 tyTObj (mkFap (base + bNatAdd) [3, 4])
+            (mkVDecl 6 tyI64 (mkFap (base + bNatToWord) [5]) (mkRet [6])))) }
+  let d1 : Decl := { d0 with f := 1 }
+  [d0, d1] ++ directHelperDecls nImg false ++ bDecls
+
+-- A caller of a wrapper of one argument: `isInt` boxes the argument as an integer; `retWord`: the wrapper returns
+-- a word (bNatToWord), else a number that the caller unboxes
+def mkDirectProg1 (nImg : Nat) (isInt retWord : Bool) (fastOff : Nat) (bDecls : List Decl) : List Decl :=
+  let base := nImg + 20
+  let boxOp := if isInt then primBoxS else primBox
+  let unboxOp := if isInt then primUnboxS else primUnbox
+  let mkCaller (fid : Nat) : Decl :=
+    { f := fid, xs := [{ x := 1, borrow := false, ty := tyI64 }], rets := [tyI64], ext := false,
+      body := mkVDecl 3 tyTObj (mkPrim boxOp 0 0 [1])
+        (if retWord then mkVDecl 5 tyI64 (mkFap (base + fastOff) [3]) (mkRet [5])
+         else mkVDecl 5 tyTObj (mkFap (base + fastOff) [3]) (mkVDecl 6 tyI64 (mkPrim unboxOp 0 0 [5]) (mkRet [6]))) }
+  [mkCaller 0, mkCaller 1] ++ directHelperDecls nImg false ++ bDecls
+
+-- Numbers above the small bound through the slow declarations. kind 0: (x * y) as a word; 1: (x * y) / x;
+-- 2: (x * y) % 1000; 3: toWord (toNat (neg ((0 - x) * y))) on integers
+def mkBigChainProg (nImg kind : Nat) (bDecls : List Decl) : List Decl :=
+  let base := nImg + 20
+  let word (v : Nat) (k : N) : N := mkVDecl (v + 1) tyI64 (mkFap (base + bNatToWord) [(v : Int)]) k
+  let natBody : N :=
+    mkVDecl 3 tyTObj (mkPrim primBox 0 0 [1])
+      (mkVDecl 4 tyTObj (mkPrim primBox 0 0 [2])
+        (mkVDecl 5 tyTObj (mkFap (base + bNatMul) [3, 4])
+          (if kind == 0 then word 5 (mkRet [6])
+           else if kind == 1 then mkVDecl 7 tyTObj (mkFap (base + bNatDiv) [5, 3]) (word 7 (mkRet [8]))
+           else mkVDecl 9 tyI64 (mkLit 1000) (mkVDecl 10 tyTObj (mkPrim primBox 0 0 [9])
+             (mkVDecl 11 tyTObj (mkFap (base + bNatMod) [5, 10]) (word 11 (mkRet [12])))))))
+  let intBody : N :=
+    mkVDecl 3 tyI64 (mkLit 0)
+      (mkVDecl 4 tyI64 (mkPrim primSubW 0 0 [3, 1])
+        (mkVDecl 5 tyTObj (mkPrim primBoxS 0 0 [4])
+          (mkVDecl 6 tyTObj (mkPrim primBoxS 0 0 [2])
+            (mkVDecl 7 tyTObj (mkFap (base + bIntMul) [5, 6])
+              (mkVDecl 8 tyTObj (mkFap (base + bIntNeg) [7])
+                (mkVDecl 9 tyTObj (mkFap (base + bIntToNat) [8]) (word 9 (mkRet [10]))))))))
+  let d0 : Decl :=
+    { f := 0, xs := [{ x := 1, borrow := false, ty := tyI64 }, { x := 2, borrow := false, ty := tyI64 }],
+      rets := [tyI64], ext := false, body := if kind == 3 then intBody else natBody }
+  [d0, { d0 with f := 1 }] ++ directHelperDecls nImg false ++ bDecls
+
+def main : IO UInt32 := do
+  let nImg := 2
+  let base := nImg + 20
+  let bDecls := bignumDecls nImg base false
+  let mut passed := 0
+  let mut total := 0
+
+  let rows : List (String × Bool × Bool × Nat × Nat × List Int × String) :=
+    [ ("direct_bNatAdd", false, false, bNatAdd, bNatAddSlow, [17, 25], "42")
+    , ("direct_bNatSub", false, false, bNatSub, bNatSubSlow, [40, 13], "27")
+    , ("direct_bNatCmp", false, true,  bNatCmp, bNatCmpSlow, [17, 25], "-1")
+    , ("direct_bIntAdd", true,  false, bIntAdd, bIntAddSlow, [17, -5], "12")
+    , ("direct_bIntCmp", true,  true,  bIntCmp, bIntCmpSlow, [-5, 17], "-1")
+    , ("direct_bNatMul", false, false, bNatMul, bNatMulSlow, [6, 7], "42")
+    , ("direct_bNatDiv", false, false, bNatDiv, bNatDivSlow, [85, 2], "42")
+    , ("direct_bNatMod", false, false, bNatMod, bNatModSlow, [142, 100], "42")
+    , ("direct_bIntMul", true,  false, bIntMul, bIntMulSlow, [-6, -7], "42")
+    , ("direct_bIntDiv", true,  false, bIntDiv, bIntDivSlow, [85, 2], "42")
+    , ("direct_bIntMod", true,  false, bIntMod, bIntModSlow, [142, 100], "42")
+    -- a negative dividend is not in the wrapper's fast part: these two run the slow declaration
+    , ("direct_bIntDiv_slow", true, false, bIntDiv, bIntDivSlow, [-85, 2], "-43")
+    , ("direct_bIntMod_slow", true, false, bIntMod, bIntModSlow, [-85, 2], "1")
+    ]
+
+  for (name, isInt, isCmp, fastOff, slowOff, args, exp) in rows do
+    total := total + 1
+    let prog := mkDirectProg nImg isInt isCmp fastOff bDecls
+    let piped := runPipe nImg prog
+    let u := findD 0 piped
+    let fastC := callsTo (base + fastOff) u
+    let slowC := callsTo (base + slowOff) u
+    let coldC := coldCallsTo (base + slowOff) u
+    let o0 := runEntry prog 0 args 1000000 false nImg
+    let o1 := runEntry piped 0 args 1000000 true nImg
+    let ok := fastC == 0 && slowC == 1 && coldC == 1
+      && o0.status == "value" && o1.status == "value"
+      && o0.text == exp && o1.text == exp && o1.leaked == 0
+    if ok then passed := passed + 1
+    IO.println s!"ROW {name}: ok={ok} fastCalls={fastC} slowCold={coldC}/{slowC} val={o1.text} leaked={o1.leaked}"
+
+  -- Row 6: BigNat overflow slow path (2^55 + 2^55 = 2^56 exercises bNatAddSlow at runtime!)
+  do
+    total := total + 1
+    let prog := mkBigNatAddProg nImg bDecls
+    let piped := runPipe nImg prog
+    let u := findD 0 piped
+    let fastC := callsTo (base + bNatAdd) u
+    let coldC := coldCallsTo (base + bNatAddSlow) u
+    let half : Int := 36028797018963968 -- 2^55
+    let o0 := runEntry prog 0 [half, half] 1000000 false nImg
+    let o1 := runEntry piped 0 [half, half] 1000000 true nImg
+    let ok := fastC == 0 && coldC == 1 && o0.status == "value" && o1.status == "value"
+      && o0.text == "72057594037927936" && o1.text == o0.text && o1.leaked == 0
+    if ok then passed := passed + 1
+    IO.println s!"ROW direct_bNatAdd_slowOverflow: ok={ok} fastCalls={fastC} slowCold={coldC} val={o1.text} leaked={o1.leaked}"
+
+  -- The wrappers of one argument
+  for (name, isInt, retWord, fastOff, slowOff, arg, exp) in
+      ([ ("direct_bIntNeg", true, false, bIntNeg, bIntNegSlow, (17 : Int), "-17")
+       , ("direct_bNatToWord", false, true, bNatToWord, bNatToWordSlow, (41 : Int), "41") ] :
+        List (String × Bool × Bool × Nat × Nat × Int × String)) do
+    total := total + 1
+    let prog := mkDirectProg1 nImg isInt retWord fastOff bDecls
+    let piped := runPipe nImg prog
+    let u := findD 0 piped
+    let fastC := callsTo (base + fastOff) u
+    let slowC := callsTo (base + slowOff) u
+    let coldC := coldCallsTo (base + slowOff) u
+    let o0 := runEntry prog 0 [arg] 1000000 false nImg
+    let o1 := runEntry piped 0 [arg] 1000000 true nImg
+    let ok := fastC == 0 && slowC == 1 && coldC == 1
+      && o0.status == "value" && o1.status == "value"
+      && o0.text == exp && o1.text == exp && o1.leaked == 0
+    if ok then passed := passed + 1
+    IO.println s!"ROW {name}: ok={ok} fastCalls={fastC} slowCold={coldC}/{slowC} val={o1.text} leaked={o1.leaked}"
+
+  -- Numbers above the small bound: the new slow declarations at run time. 2^30 * 2^30 = 2^60.
+  let p30 : Int := 1073741824
+  for (name, kind, exp) in
+      ([ ("direct_big_mul", 0, "1152921504606846976"), ("direct_big_div", 1, "1073741824")
+       , ("direct_big_mod", 2, "976"), ("direct_big_intchain", 3, "1152921504606846976") ] :
+        List (String × Nat × String)) do
+    total := total + 1
+    let prog := mkBigChainProg nImg kind bDecls
+    let piped := runPipe nImg prog
+    let u := findD 0 piped
+    let wrappers := [bNatMul, bNatDiv, bNatMod, bIntMul, bIntNeg, bNatToWord]
+    let fastC := wrappers.foldl (fun acc w => acc + callsTo (base + w) u) 0
+    let o0 := runEntry prog 0 [p30, p30] 1000000 false nImg
+    let o1 := runEntry piped 0 [p30, p30] 1000000 true nImg
+    let ok := fastC == 0 && o0.status == "value" && o1.status == "value"
+      && o0.text == exp && o1.text == exp && o1.leaked == 0
+    if ok then passed := passed + 1
+    IO.println s!"ROW {name}: ok={ok} fastCalls={fastC} val={o1.text} unpiped={o0.text} leaked={o1.leaked}"
+
+  -- Planted fault: remove `d := 1` from bNatAdd -> bNatAdd bloats or bNatAddSlow gets inlined!
+  let mut planted := 0
+  do
+    let dOrig := findD (base + bNatAdd) bDecls
+    let dBad : Decl := { dOrig with body := dropCold dOrig.body }
+    let bMut := bDecls.map (fun d => if d.f == base + bNatAdd then dBad else d)
+    let progMut := mkDirectProg nImg false false bNatAdd bMut
+    let pipedMut := runPipe nImg progMut
+    let uMut := findD 0 pipedMut
+    let caught := callsTo (base + bNatAdd) uMut != 0 || coldCallsTo (base + bNatAddSlow) uMut == 0
+    if caught then planted := planted + 1
+    IO.println s!"PLANTED_FAULT_DIRECT dropCold_bNatAdd: caught={caught} fastCalls={callsTo (base + bNatAdd) uMut} slowCold={coldCallsTo (base + bNatAddSlow) uMut}"
+
+  for (name, isInt, fastOff, slowOff) in
+      ([ ("dropCold_bNatMul", false, bNatMul, bNatMulSlow), ("dropCold_bIntDiv", true, bIntDiv, bIntDivSlow) ] :
+        List (String × Bool × Nat × Nat)) do
+    let dOrig := findD (base + fastOff) bDecls
+    let dBad : Decl := { dOrig with body := dropCold dOrig.body }
+    let bMut := bDecls.map (fun d => if d.f == base + fastOff then dBad else d)
+    let pipedMut := runPipe nImg (mkDirectProg nImg isInt false fastOff bMut)
+    let uMut := findD 0 pipedMut
+    let caught := callsTo (base + fastOff) uMut != 0 || coldCallsTo (base + slowOff) uMut == 0
+    if caught then planted := planted + 1
+    IO.println s!"PLANTED_FAULT_DIRECT {name}: caught={caught} fastCalls={callsTo (base + fastOff) uMut} slowCold={coldCallsTo (base + slowOff) uMut}"
+
+  IO.println s!"SUMMARY_DIRECT rows={passed}/{total} planted={planted}/3"
+  return if passed == total && planted == 3 then 0 else 1
+
+end CheckInlineColdDirect
+
+def main : IO UInt32 := CheckInlineColdDirect.main
+"#
+
+def main : IO UInt32 := do
+  let mut src := "import Lean\n"
+  for f in lrcFiles do
+    src := src ++ s!"-- {f}\n" ++ stripImports (← IO.FS.readFile f) ++ "\n"
+  src := src ++ "\n-- instruments/lrc-host/Interp.rsd\n" ++ stripImports (← IO.FS.readFile "instruments/lrc-host/Interp.rsd") ++ "\n"
+  let dlrc ← IO.FS.readFile "rsdc/DirectLrc.rsd"
+  src := src ++ "\n-- rsdc/DirectLrc.rsd (builtin helpers)\n" ++ sliceDirectHelpers dlrc ++ "\n" ++ driver ++ "\n"
+  IO.FS.createDirAll "out/lrc"
+  IO.FS.writeFile "out/lrc/CheckInlineColdDirectAll.lean" src
+  let r ← IO.Process.output { cmd := "lean", args := #["-DmaxRecDepth=100000", "--run", "out/lrc/CheckInlineColdDirectAll.lean"] }
+  IO.print r.stdout
+  IO.eprint r.stderr
+  return r.exitCode

@@ -238,6 +238,8 @@ structure ModRecord where
   ret : Int
   arity : Int
   procStep : Option Int := none
+  paramTys : List Int := []
+  wireArena : Bool := false
   files : List (String × String)
 
 def fileObservationLine (p q : String) : String :=
@@ -277,8 +279,9 @@ def fileObservationsMatch (files : List (String × String)) : IO Bool := do
 
 def modDerivationQ (modQ : String) (tq : String × String × String)
     (closureQ : String) (files : List (String × String))
-    (result : String × Int × Int × Int × Option Int) : String :=
-  qHexKind "text" (reprStr (modQ, tq, closureQ, files, result)).toUTF8
+    (result : String × Int × Int × Int × Option Int × List Int) (wireArena : Bool) : String :=
+  let projection := reprStr (modQ, tq, closureQ, files, result)
+  qHexKind "text" (projection ++ (if wireArena then "\nwire_arena 1" else "")).toUTF8
 
 def readMod (store modQ : String) : IO (Option ModRecord) := do
   let p := s!"{store}/mod/{modQ}"
@@ -295,6 +298,9 @@ def readMod (store modQ : String) : IO (Option ModRecord) := do
   let mut ret : Int := 0
   let mut arity : Int := 0
   let mut procStep : Option Int := none
+  let mut paramTys : List Int := []
+  let mut sawParams := false
+  let mut wireArena := false
   let mut files : Array (String × String) := #[]
   let mut fileCount : Option Nat := none
   for l in ls do
@@ -322,13 +328,27 @@ def readMod (store modQ : String) : IO (Option ModRecord) := do
       let some step := (l.drop 10).toNat? | return none
       if procStep.isSome then return none
       procStep := some (Int.ofNat step)
+    else if l == "wire_arena" || l.startsWith "wire_arena " then
+      if wireArena || l != "wire_arena 1" then return none
+      wireArena := true
+    else if l.startsWith "params " then
+      if sawParams then return none
+      sawParams := true
+      let raw := (l.drop 7).trim
+      if raw != "" then
+        let parts := raw.splitOn ","
+        let mut parsed : List Int := []
+        for s in parts do
+          let some v := s.toInt? | return none
+          parsed := parsed ++ [v]
+        paramTys := parsed
     else if l.startsWith "files " then
       fileCount := (l.drop 6).toNat?
     else if let some obs := parseFileObservation l then
       files := files.push obs
   if wasmQ.length != 64 || files.isEmpty || fileCount != some files.size then return none
   if derivationQ != modDerivationQ modQ (tqRsdc, tqRsc, tqHost) closureQ files.toList
-      (wasmQ, entry, ret, arity, procStep) then
+      (wasmQ, entry, ret, arity, procStep, paramTys) wireArena then
     return none
   return some {
     tqRsdc := tqRsdc,
@@ -340,6 +360,8 @@ def readMod (store modQ : String) : IO (Option ModRecord) := do
     ret := ret,
     arity := arity,
     procStep := procStep,
+    paramTys := paramTys,
+    wireArena := wireArena,
     files := files.toList }
 
 -- ============================================================================
@@ -353,8 +375,8 @@ def readMod (store modQ : String) : IO (Option ModRecord) := do
 
 def runHostJs : String :=
   "\n".intercalate [
-    "// rsd/runhost.cjs — rsc-ABI wasm runner for `rsd` (RSD-0).",
-    "// Interim host until EXEC-HOST-0's 9P host lands: pure `main` values only,",
+    "// rsd/runhost.cjs is the rsc-ABI Wasm runner for `rsd`.",
+    "// Interim host for pure `main` values,",
     "// no 9P devices, no T/R exchange. The rsc output ABI is loaded unchanged:",
     "//   argv: node runhost.cjs <wasm> <export> <fuel> <retCode> [i64 args...]",
     "//   rsc ABI on main (rsc.rsd offBump..offCap, resAt, as rsc/out/rowhost.cjs):",
@@ -526,7 +548,7 @@ def runHostJs : String :=
     "  const exp = process.argv[3];",
     "  const fuel = BigInt(process.argv[4]);",
     "  const ret = Number(process.argv[5] || 1);",
-    "  const args = process.argv.slice(6).map(BigInt);",
+    "  const rawArgs = process.argv.slice(6);",
     "  const inst = new WebAssembly.Instance(new WebAssembly.Module(patch(fs.readFileSync(wasmPath))));",
     "  const fn = inst.exports[exp];",
     "  if (typeof fn !== 'function') {",
@@ -535,9 +557,62 @@ def runHostJs : String :=
     "    process.exit(1);",
     "  }",
     "  const mem = inst.exports.memory;",
-    "  const view = new DataView(mem.buffer);",
+    "  let view = new DataView(mem.buffer);",
     "  const heapBase = inst.exports.__heap_base ? BigInt.asUintN(64, BigInt(inst.exports.__heap_base.value)) : BigInt(HEAP);",
-    "  put(view, BLOCK + 0, heapBase);",
+    "  let cursor = (heapBase + 7n) & ~7n;",
+    "  const NIL = 1n, HDR_DIG = 0x0101000000000000n;",
+    "  const ensureCap = (need) => {",
+    "    if (need > 4294967296n) throw new Error('arg_capacity');",
+    "    const cur = BigInt(mem.buffer.byteLength);",
+    "    if (need > cur) {",
+    "      mem.grow(Number((need - cur + 65535n) / 65536n));",
+    "      view = new DataView(mem.buffer);",
+    "    }",
+    "  };",
+    "  const allocMag = (m) => {",
+    "    if (m === 0n) return NIL;",
+    "    const ds = [];",
+    "    while (m > 0n) { ds.push(m & 255n); m >>= 8n; }",
+    "    ensureCap(cursor + BigInt(ds.length) * 32n);",
+    "    const first = cursor + 8n;",
+    "    for (let i = 0; i < ds.length; i++) {",
+    "      const cell = cursor + 8n;",
+    "      cursor += 32n;",
+    "      put(view, Number(cell - 8n), 0n);",
+    "      put(view, Number(cell), HDR_DIG);",
+    "      put(view, Number(cell + 8n), i + 1 === ds.length ? NIL : cursor + 8n);",
+    "      put(view, Number(cell + 16n), ds[i]);",
+    "    }",
+    "    return first;",
+    "  };",
+    "  // A typed argument has the C host's shape (rsd-host.c parse_dec_le256): int: takes one",
+    "  // optional sign and then decimal digits, nat: one optional plus and then decimal digits.",
+    "  // Anything else, the empty text included, is refused by name with the C host's lines and status.",
+    "  const refuse = (name) => {",
+    "    fs.writeSync(2, 'trap ' + name + '\\n');",
+    "    fs.writeSync(1, 'status trap\\ndetail ' + name + '\\nvalue_i64 0\\n');",
+    "    process.exit(1);",
+    "  };",
+    "  const decimal = /^[0-9]+$/;",
+    "  const args = [];",
+    "  for (const a of rawArgs) {",
+    "    if (a.startsWith('int:')) {",
+    "      let s = a.slice(4);",
+    "      const neg = s.startsWith('-');",
+    "      if (neg || s.startsWith('+')) s = s.slice(1);",
+    "      if (!decimal.test(s)) refuse('invalid_int_arg');",
+    "      const m = BigInt(s);",
+    "      args.push(neg && m !== 0n ? 1n : 0n, allocMag(m));",
+    "    } else if (a.startsWith('nat:')) {",
+    "      let s = a.slice(4);",
+    "      if (s.startsWith('+')) s = s.slice(1);",
+    "      if (!decimal.test(s)) refuse('invalid_nat_arg');",
+    "      args.push(allocMag(BigInt(s)));",
+    "    } else {",
+    "      args.push(BigInt(a));",
+    "    }",
+    "  }",
+    "  put(view, BLOCK + 0, cursor);",
     "  put(view, BLOCK + 8, mem.buffer.byteLength);",
     "  put(view, BLOCK + 16, 0n);",
     "  put(view, BLOCK + 24, 0n);",
@@ -725,6 +800,16 @@ def runtimeExit (status detail : String) : UInt32 × String :=
 
 def intArgOk (s : String) : Bool := s.toInt?.isSome
 
+def marshalArg (ty : Int) (arg : String) : String :=
+  if ty == 1 then s!"int:{arg}"
+  else if ty == 4 || ty == 5 then s!"nat:{arg}"
+  else arg
+
+def marshalArgs : List Int → List String → List String
+  | t :: ts, a :: rest => marshalArg t a :: marshalArgs ts rest
+  | [], rest => rest
+  | _, [] => []
+
 def hexByte (h1 h2 : Char) : UInt8 :=
   let v (c : Char) : Nat :=
     let n := c.toNat
@@ -785,14 +870,14 @@ partial def hostLinesGo (acc : List String) (h : IO.FS.Handle) : IO (List String
   hostLinesGo (l :: acc) h
 
 def runWasmWorker (clk : Clock) (w : HostWorker) (hostFlags : List String) (store : String)
-    (wasmQ : String) (entry ret arity : Int) (o : Opts) : IO UInt32 := do
+    (wasmQ : String) (entry ret : Int) (o : Opts) (margs : List String) : IO UInt32 := do
   let (cwi, cwo) := match hostFlags with
     | ["--cwasm-out", p] => ("-", p)
     | ["--cwasm-in", p] => (p, "-")
     | _ => ("-", "-")
   let req := String.intercalate "|"
     ([cwi, cwo, s!"{store}/q/{wasmQ}", s!"f{entry}", o.fuel, s!"{ret}",
-      toString o.scriptArgs.length] ++ o.scriptArgs)
+      toString margs.length] ++ margs)
   w.child.stdin.putStr (req ++ "\n")
   w.child.stdin.flush
   let lines ← hostLinesGo [] w.child.stdout
@@ -800,16 +885,16 @@ def runWasmWorker (clk : Clock) (w : HostWorker) (hostFlags : List String) (stor
   hostLines lines ret o
 
 def runWasm (clk : Clock) (host : HostSpec) (hostFlags : List String) (store : String)
-    (wasmQ : String) (entry ret arity : Int) (o : Opts) : IO UInt32 := do
+    (wasmQ : String) (entry ret : Int) (o : Opts) (margs : List String) : IO UInt32 := do
   match o.worker with
-  | some w => return ← runWasmWorker clk w hostFlags store wasmQ entry ret arity o
+  | some w => return ← runWasmWorker clk w hostFlags store wasmQ entry ret o margs
   | none => pure ()
   -- R015: every timed cell states which host ran the module.
   if clk.on then
     IO.eprintln s!"[rsd_time] host_kind {if host.precompile then "rsd-host-wasmtime" else "node-runhost"}"
   let args : Array String :=
     (host.preArgs ++ hostFlags ++ [s!"{store}/q/{wasmQ}", s!"f{entry}", o.fuel, s!"{ret}"]).toArray
-      ++ o.scriptArgs.toArray
+      ++ margs.toArray
   let r ← IO.Process.output { cmd := host.cmd, args := args }
   clk.mark "host_process"
   if clk.on then
@@ -826,10 +911,10 @@ def runWasm (clk : Clock) (host : HostSpec) (hostFlags : List String) (store : S
   refuseO o name s!"status={status} detail={detail}" code
 
 -- ============================================================================
--- Precompiled module cache (CHAIN-CLOSE-0 Methods by source, rsd warm
+-- Precompiled module cache (rsd warm builds
 -- start: wasmtime Module::serialize / Module::deserialize). A constructive
 -- trace (Mokhov, Mitchell, Peyton Jones, Build systems a la carte, ICFP 2018)
--- keyed by the q of everything the compile reads, in EMIT-FAST-0's key shape
+-- keyed by the q of everything the compile reads, with the cached compiler key
 -- (emitter/typed/algorithms/EmitCache.lean keyOf: local bytes, 0, dependency
 -- keys, compiler q): here the wasm module's q (its bytes' identity), no
 -- dependencies, and the host's identity (rsd-host.c, build.sh and the
@@ -871,11 +956,12 @@ def cwasmAdmit (store key tmp : String) : IO Unit := do
 -- (after `wasmOk`, the caller's check of the wasm object) compiled once and
 -- serialized for the next run. `none` = the wasm object failed its check.
 def runProc (clk : Clock) (home store wasmQ : String) (entry step : Int)
-    (o : Opts) : IO UInt32 := do
+    (o : Opts) (wireArena : Bool) : IO UInt32 := do
   let script := s!"{home}/host/exec9.cjs"
   if !(← System.FilePath.pathExists script) then
     return ← refuseO o "host_unavailable" "missing host/exec9.cjs" 70
-  let args := #[script, "--proc", s!"{store}/q/{wasmQ}", s!"f{entry}", s!"f{step}",
+  let mode := if wireArena then "--proc-wire-arena" else "--proc"
+  let args := #[script, mode, s!"{store}/q/{wasmQ}", s!"f{entry}", s!"f{step}",
     o.fuel, o.outPath, o.errPath, s!"{home}/host/devsrv/target/release/devsrv"] ++ o.scriptArgs.toArray
   try
     let child ← IO.Process.spawn { cmd := "node", args := args }
@@ -885,7 +971,8 @@ def runProc (clk : Clock) (home store wasmQ : String) (entry step : Int)
   catch _ => refuseO o "host_unavailable" "could not run Node execution host" 70
 
 def runModule (clk : Clock) (host : HostSpec) (home store hostQ wasmQ : String)
-    (entry ret arity : Int) (procStep : Option Int) (o : Opts) (wasmOk : IO Bool) : IO (Option UInt32) := do
+    (entry ret arity : Int) (procStep : Option Int) (o : Opts) (wasmOk : IO Bool)
+    (paramTys : List Int) (wireArena : Bool) : IO (Option UInt32) := do
   if let some step := procStep then
     -- Recheck even in a resident server: its startup tuple can be stale.
     if (← executionHostIdentity home store (some host)) != hostQ then
@@ -893,23 +980,26 @@ def runModule (clk : Clock) (host : HostSpec) (home store hostQ wasmQ : String)
     if arity != 0 then
       return some (← refuseO o "main_arity" "Proc main takes no parameters. Use /env/args" 63)
     if !(← wasmOk) then return none
-    return some (← runProc clk home store wasmQ entry step o)
+    return some (← runProc clk home store wasmQ entry step o wireArena)
   if o.scriptArgs.length != arity.toNat then
     return some (← refuseO o "main_arity" s!"main takes {arity} args, got {o.scriptArgs.length}" 63)
   if !(o.scriptArgs.all intArgOk) then
-    return some (← refuseO o "main_args" "non-i64 argument (heap args wait on EXEC-HOST-0 marshalling)" 64)
+    return some (← refuseO o "main_args" "non-i64 argument (heap arguments require host marshalling)" 64)
+  let userArgs := marshalArgs paramTys o.scriptArgs
+  -- The public wire entry adapts the raw empty arena word 0 to its layout.
+  let margs := if wireArena then userArgs ++ ["0"] else userArgs
   if !host.precompile || (← IO.getEnv "RSD_NO_CWASM").isSome then
     if !(← wasmOk) then return none
-    return some (← runWasm clk host [] store wasmQ entry ret arity o)
+    return some (← runWasm clk host [] store wasmQ entry ret o margs)
   let key ← cwasmKey wasmQ hostQ
   match ← cwasmLookup store key with
   | some p =>
     clk.mark "d_cwasm_hit"
-    return some (← runWasm clk host ["--cwasm-in", p] store wasmQ entry ret arity o)
+    return some (← runWasm clk host ["--cwasm-in", p] store wasmQ entry ret o margs)
   | none =>
     if !(← wasmOk) then return none
     let tmp := s!"{store}/tmp-cwasm-{← IO.monoNanosNow}"
-    let code ← runWasm clk host ["--cwasm-out", tmp] store wasmQ entry ret arity o
+    let code ← runWasm clk host ["--cwasm-out", tmp] store wasmQ entry ret o margs
     cwasmAdmit store key tmp
     clk.mark "d_cwasm_admit"
     return some code

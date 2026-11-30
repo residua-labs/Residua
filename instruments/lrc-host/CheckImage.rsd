@@ -28,6 +28,9 @@ inductive Residue where
   | pipelineValue
   -- at a small fuel budget the pipeline's IR ends otherwise than the translated IR
   | pipelineFuel
+  -- after the stage's pipeline a form that its entry form calls at its own fuel holds a tail call of that entry
+  -- form: the two call each other in tail position, a stack frame for every round (`formBackCalls` below)
+  | formCallsEntry
   -- Lean's pipeline took the program and its result does not come back as IR
   | leanResultLost
   -- after Lean's own pipeline: another value, or an object left live
@@ -54,6 +57,7 @@ def residueName : Residue -> String
   | Residue.oneClassValue => "lrc_image_one_class_value"
   | Residue.pipelineValue => "lrc_image_pipeline_value"
   | Residue.pipelineFuel => "lrc_image_pipeline_fuel"
+  | Residue.formCallsEntry => "lrc_image_form_calls_entry"
   | Residue.leanResultLost => "lrc_image_lean_result_lost"
   | Residue.leanValue => "lrc_image_lean_value"
   | Residue.refusalOther => "lrc_image_refusal_other"
@@ -86,6 +90,8 @@ structure Facts where
   oneGate : Option Lrc.Residue := none
   one : Option Ran := none
   piped : List Piped := []
+  -- the tail calls of an entry form found in the forms it enters, over the option words that were run
+  backCalls : Nat := 0
   -- Lean's pipeline took the program: its result did not come back, or it ran
   leanLost : Bool := false
   lean : Option Ran := none
@@ -113,6 +119,7 @@ structure Class where
   pipedRuns : Nat
   pipedWrong : Nat
   fuelWrong : Nat
+  backOk : Bool
   leanLost : Bool
   leanOk : Bool
   refusalNamed : Bool
@@ -121,7 +128,10 @@ structure Class where
   narrowOk : Bool
   peakOk : Bool
 
-def isValue (value : String) (r : Ran) : Bool := r.status == "value" && r.text == value
+-- A row's VALUE `~S` names a refusal of the program itself where another row has a value (an access past an array's
+-- size: `~stuck:typeMismatch`, `~stuck:checkedArithmetic`): every run must end with the status `refusal:S` (instruments/lrc-host/Interp.rsd `refuse`).
+def isValue (value : String) (r : Ran) : Bool :=
+  if value.startsWith "~" then r.status == "refusal:" ++ value.drop 1 else r.status == "value" && r.text == value
 def clean (value : String) (r : Ran) : Bool := isValue value r && r.leaked == 0
 
 -- Is `narrow` the text of the value whose text is `wide`, when `narrow` was read where an object field is four bytes?
@@ -149,7 +159,8 @@ partial def sameWords : List String → List String → Bool
 def sameValue (wide narrow : String) : Bool := sameWords (valueTokens wide) (valueTokens narrow)
 
 -- the run under the narrow bounds: the row's value as it is written there, nothing leaked
-def cleanNarrow (value : String) (r : Ran) : Bool := r.status == "value" && sameValue value r.text && r.leaked == 0
+def cleanNarrow (value : String) (r : Ran) : Bool :=
+  if value.startsWith "~" then r.status == "refusal:" ++ value.drop 1 else r.status == "value" && sameValue value r.text && r.leaked == 0
 def endsApart (p : Ran × Ran) : Bool := p.1.status != p.2.status || p.1.text != p.2.text
 
 def q (f : Facts) : Class :=
@@ -161,6 +172,7 @@ def q (f : Facts) : Class :=
     pipedRuns := f.piped.length,
     pipedWrong := (f.piped.filter fun p => !clean f.value p.run).length,
     fuelWrong := (f.piped.filter fun p => p.fuel.any endsApart).length,
+    backOk := f.backCalls == 0,
     leanLost := f.leanLost,
     leanOk := (match f.lean with | some r => clean f.value r | none => true),
     refusalNamed := f.refusal != "",
@@ -182,6 +194,7 @@ def admit (c : Class) : Except Residue Agreed :=
   else if c.oneGate == 0 && !c.oneOk then Except.error Residue.oneClassValue
   else if c.pipedWrong != 0 then Except.error Residue.pipelineValue
   else if c.fuelWrong != 0 then Except.error Residue.pipelineFuel
+  else if !c.backOk then Except.error Residue.formCallsEntry
   else if c.leanLost then Except.error Residue.leanResultLost
   else if !c.leanOk then Except.error Residue.leanValue
   else if !c.plainOk then Except.error Residue.plainIntsValue
@@ -220,7 +233,8 @@ def readImageRows (listPath : String) : IO (List ImageRow) := do
 -- 12, then some up to 48 (a refusing run costs the more the later it refuses)
 def fuelBudgets : List Nat := [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14, 16, 20, 24, 32, 48]
 
-def valueIs (o : Outcome) (v : String) : Bool := o.status == "value" && o.text == v
+def valueIs (o : Outcome) (v : String) : Bool :=
+  if v.startsWith "~" then o.status == "refusal:" ++ v.drop 1 else o.status == "value" && o.text == v
 
 def ranOf (o : Outcome) : ImageVerdict.Ran := { status := o.status, text := o.text, leaked := o.leaked }
 
@@ -243,6 +257,65 @@ def readPeaks (path : String) : IO (List (String × (Nat × Nat))) := do
 -- the rows that fail, and the programs that Lean's pipeline can take
 -- `quick`: the default pipeline alone and six fuel budgets, for the mutant replay, where every row
 -- is one such run
+/-! ## A form does not tail-call the entry form that enters it
+
+A loop clause (lib/lrc/Loops.rsd) leaves a function f as an entry form: it tests the clause's condition and calls
+the second form g at its own fuel (`mkFapSame`), marked cold, with more arguments than f has parameters (the
+sizes read once). A tail call of f inside g that is not in a cold copy is f and g calling each other in tail
+position: no route writes that as a jump, every round is a stack frame, and a loop that ran in constant stack
+no longer does (2026-11-28: the wasm engine's stack ended on the regexredux port). No run
+of a row shows it: values and fuel are right, and the row host of the sides check gives the engine a stack of
+60 MB. So it is counted here, on what the pipeline gives. Clause O (hoisted ownership of an array) enters its
+second form with the entry form's own parameters, of the same types: such a form is counted too. Not counted: a
+form entered with as many arguments as its entry has parameters but with other parameter types (the worker of a
+counting function, lib/lrc/JoinOnce.rsd, takes the counters as words: its calls of the original function stand
+behind a test for a number that is not small), and calls marked cold (the copy of the first form behind a
+clause's overflow exit). -/
+mutual
+-- the tail calls of f in a body that are charged and not marked cold
+partial def hotTailCallsOf (f : Nat) (n : Lrc.N) : Nat :=
+  if n.op == Lrc.opVDecl then
+    let e := Lrc.vdeclExpr n
+    (if e.op == Lrc.opFap && Lrc.fapFn e == f && !Lrc.fapSame e && !Lrc.fapCold e && (Lrc.bodyOf n).op == Lrc.opRet then 1 else 0)
+      + hotTailCallsOf f (Lrc.bodyOf n)
+  else if n.op == Lrc.opJDecl then hotTailCallsOf f (Lrc.jdeclBody n) + hotTailCallsOf f (Lrc.bodyOf n)
+  else if n.op == Lrc.opCase then hotTailCallsOfAlts f (Lrc.caseAlts n)
+  else if Lrc.isTerminal n then 0
+  else hotTailCallsOf f (Lrc.bodyOf n)
+partial def hotTailCallsOfAlts (f : Nat) : List Lrc.N → Nat
+  | [] => 0
+  | alt :: alts => hotTailCallsOf f (Lrc.altBody alt) + hotTailCallsOfAlts f alts
+end
+
+mutual
+-- the functions a body of f (np parameters) enters at its own fuel, cold, with np arguments or more
+partial def formsEntered (f np : Nat) (n : Lrc.N) (acc : List Nat) : List Nat :=
+  if n.op == Lrc.opVDecl then
+    let e := Lrc.vdeclExpr n
+    let g := Lrc.fapFn e
+    let acc2 := if e.op == Lrc.opFap && Lrc.fapSame e && Lrc.fapCold e && g != f && e.ys.length >= np && !acc.contains g then g :: acc else acc
+    formsEntered f np (Lrc.bodyOf n) acc2
+  else if n.op == Lrc.opJDecl then formsEntered f np (Lrc.bodyOf n) (formsEntered f np (Lrc.jdeclBody n) acc)
+  else if n.op == Lrc.opCase then formsEnteredAlts f np (Lrc.caseAlts n) acc
+  else if Lrc.isTerminal n then acc
+  else formsEntered f np (Lrc.bodyOf n) acc
+partial def formsEnteredAlts (f np : Nat) : List Lrc.N → List Nat → List Nat
+  | [], acc => acc
+  | alt :: alts, acc => formsEnteredAlts f np alts (formsEntered f np (Lrc.altBody alt) acc)
+end
+
+-- a second form of a loop clause for the entry form d: more parameters (the sizes), or d's own parameter types
+def isClauseForm (d gd : Lrc.Decl) : Bool :=
+  gd.xs.length > d.xs.length || gd.xs.map (·.ty) == d.xs.map (·.ty)
+
+-- over all declarations: the tail calls of an entry form found in the forms it enters
+def formBackCalls (decls : List Lrc.Decl) : Nat :=
+  decls.foldl (fun tot d =>
+    (formsEntered d.f d.xs.length d.body []).foldl (fun t g =>
+      match Lrc.declAt g decls with
+      | some gd => if isClauseForm d gd then t + hotTailCallsOf d.f gd.body else t
+      | none => t) tot) 0
+
 def checkImages (env : Lean.Environment) (rows : List ImageRow) (quick : Bool := false) : IO (Nat × List Prog) := do
   let mut bad := 0
   let mut progs := []
@@ -306,7 +379,7 @@ def checkImages (env : Lean.Environment) (rows : List ImageRow) (quick : Bool :=
       -- of every row does, and without the sinking the read in front of a reset is the one the code after it
       -- uses (Lean's own shape), not a second read made for the count.
       for inl in (if quick then [Lrc.pipelineDefault, Lrc.pipelineDefault + 32, Lrc.pipelineDefault + 32768, Lrc.pipelineDefault + 128 + 32768]
-                  else [0, 1, 2, 6, 10, 18, 34, 66, 130, 258, 514, 1026, 4098, 8194, 16386, 32770, 32898, 131074, 262146]) do
+                  else Lrc.pipelineVariants) do
         let piped := Lrc.pipelineWith inl im.n im.decls
         let own := runEntry piped ent r.args 1000000000 true im.n (next := r.entry2.map (Lrc.pubEntry im.pubs ·))
         if !valueIs own r.value || own.leaked != 0 then
@@ -321,7 +394,9 @@ def checkImages (env : Lean.Environment) (rows : List ImageRow) (quick : Bool :=
           if a.status != b.status || a.text != b.text then
             fuelBad := fuelBad + 1
             if fuelBad == 1 then seen := seen ++ [s!"at fuel {fu} (inlining {inl}): translated {a.status} {a.text}, pipeline {b.status} {b.text}"]
-        facts := { facts with piped := facts.piped ++ [{ options := inl, run := ranOf own, fuel := fuel }] }
+        let back := formBackCalls piped
+        if back != 0 then seen := seen ++ [s!"after the stage's pipeline (inlining {inl}): {back} tail call(s) of an entry form in a form it enters"]
+        facts := { facts with piped := facts.piped ++ [{ options := inl, run := ranOf own, fuel := fuel }], backCalls := facts.backCalls + back }
         IO.println s!"check image={r.name} own_pipeline inlining={inl}: status={own.status} allocations={own.allocs} frees={own.frees} incs={own.incs} decs={own.decs} leaked={own.leaked} peak_bytes={own.peakBytes} fuel_budgets={fuelBudgets.length} differ={fuelBad}"
       -- the integer operations as the image wrote them: the same value, so each short form agrees with its function here
       match imageAdmit bytes r.kinds false true with
@@ -355,7 +430,7 @@ def checkImages (env : Lean.Environment) (rows : List ImageRow) (quick : Bool :=
         -- The program as the ported passes meet it in the stage: after the byte fields, the common
         -- subexpressions and the guards (lib/lrc/Pipeline.rsd). It joins the corpus too, so each port
         -- is compared with Lean's pass on the shapes the stage gives it, not only on the translation's.
-        let front : Prog := { name := r.name ++ "+front", decls := Lrc.guardElim im.n (Lrc.cse true (Lrc.packScalars im.decls)) }
+        let front : Prog := { name := r.name ++ "+front", decls := Lrc.guardElim im.n (Lrc.cseBeforeRC true (Lrc.packScalars im.decls)) }
         match stage env front with
         | .ok _ => progs := progs ++ [front]
         | .error e => IO.println s!"check image={r.name} front: Lean's pipeline does not take it: {e.take 120}"

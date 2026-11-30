@@ -1,0 +1,90 @@
+-- provenance: ours (searched: instruments/lrc-host/LoopBSOracle.rsd, Diff.rsd, rsdc/gapclass/BinaryOracle.rsd and TwinBinaryOracle.rsd)
+import Lean
+
+namespace Lrc.Host.FeKeep
+
+def source : String := "instruments/lrc-host/ProgFeKeep.rsd"
+def image : String := "instruments/lrc-host/img/fekeep.rscm"
+
+def checked (cmd : String) (args : Array String) : IO String := do
+  let r ← IO.Process.output { cmd, args }
+  if r.exitCode != 0 then
+    throw (IO.userError s!"{cmd} exited {r.exitCode}: {r.stdout}{r.stderr}")
+  return r.stdout
+
+def twinBytes (twin : String) : IO ByteArray := do
+  let child ← IO.Process.spawn { cmd := twin, args := #["bytes", source], stdout := .piped }
+  let bytes ← child.stdout.readBinToEnd
+  let rc ← child.wait
+  if rc != 0 || bytes.size == 0 then
+    throw (IO.userError s!"no image from {twin} (exit {rc})")
+  return bytes
+
+def entries (twin : String) : IO (List (String × Nat)) := do
+  let stdout ← checked twin #["entries", source]
+  let mut rows := []
+  for line in stdout.splitOn "\n" do
+    match line.splitOn "\t" with
+    | "entry" :: idx :: name :: _ =>
+      if name.startsWith "feKeep" then
+        match idx.toNat? with
+        | some entry => rows := rows ++ [(name, entry)]
+        | none => throw (IO.userError s!"invalid entry index: {line}")
+    | _ => pure ()
+  if rows.isEmpty then throw (IO.userError "no FE-KEEP entries")
+  return rows
+
+partial def limbs (n : Nat) : List String :=
+  if n == 0 then [] else toString (n % 256) :: limbs (n / 256)
+
+def rows (es : List (String × Nat)) (scratch : String) : IO (List String) := do
+  let program ← IO.FS.readFile source
+  let statements := es.map fun (name, _) =>
+    "  IO.println (\"FE_KEEP_VALUE\\t" ++ name ++ "\\t\" ++ toString " ++ name ++ ")\n"
+  let stock := scratch ++ "/Stock.lean"
+  IO.FS.writeFile stock (program ++ "\ndef main : IO Unit := do\n" ++ String.join statements)
+  let stdout ← checked "lean" #["--run", stock]
+  let results := (stdout.splitOn "\n").filterMap fun line =>
+    match line.splitOn "\t" with
+    | ["FE_KEEP_VALUE", name, value] => value.toInt?.map fun n => (name, n)
+    | _ => none
+  es.mapM fun (name, entry) => do
+    let [( _, val)] := results.filter (fun r => r.1 == name)
+      | throw (IO.userError s!"missing or repeated stock value: {name}")
+    let sign := if val < 0 then "1" else "0"
+    let value := sign ++ " [" ++ " ".intercalate (limbs val.natAbs) ++ "]"
+    -- The present lowering refuses fBits (94) in this shared image.
+    return "\t".intercalate [name, "file:" ++ image, "-", toString entry, "", value, "94"]
+
+-- WIRE is the executable built from rsdc/gapclass/BinaryOracle.rsd against
+-- the current Compile.rsd. "produce" writes the image and rows into SCRATCH.
+def run (mode twin wire scratch : String) : IO UInt32 := do
+  IO.FS.createDirAll scratch
+  let wireImage := scratch ++ "/fekeep.rscm"
+  let _ ← checked wire #[source, wireImage]
+  let a ← IO.FS.readBinFile wireImage
+  let b ← twinBytes twin
+  let twinsSame := a.data == b.data
+  if !twinsSame then
+    IO.eprintln "FE-KEEP twin and self-hosted images differ"
+    return 1
+  let generated ← rows (← entries twin) scratch
+  if mode == "produce" then
+    IO.FS.writeFile (scratch ++ "/rows.tsv") (String.intercalate "\n" generated ++ "\n")
+    IO.println s!"fekeep twin_same={twinsSame} bytes={a.size} rows={generated.length}"
+    return 0
+  let saved ← IO.FS.readBinFile image
+  let table ← IO.FS.readFile "instruments/lrc-host/Images.tsv"
+  let kept := (table.splitOn "\n").filter (fun line =>
+    (line.splitOn "\t").getD 1 "" == "file:" ++ image)
+  let imageSame := saved.data == a.data
+  let rowsSame := kept == generated
+  IO.println s!"fekeep twin_same={twinsSame} image_same={imageSame} bytes={a.size} rows_same={rowsSame} rows={generated.length}"
+  return if imageSame && rowsSame then 0 else 1
+
+end Lrc.Host.FeKeep
+
+def main (args : List String) : IO UInt32 := do
+  let [mode, twin, wire, scratch] := args | return 64
+  unless mode == "check" || mode == "produce" do return 64
+  Lrc.Host.FeKeep.run mode twin wire scratch

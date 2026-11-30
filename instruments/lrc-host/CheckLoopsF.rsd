@@ -1,0 +1,420 @@
+import Lean
+-- provenance: ours (searched: instruments/lrc-host: no check verifies Clause F loopFuel primFuelGt + partial pfuel hoisting, 41-budget exactness, corner cases, and planted faults)
+-- closure_claim = 0.
+
+/- LOOPS-0 Clause F (`loopFuel`, option bit 134217728) verifier:
+   1. Kind 0 (`shiftLeftLoop` with `pfuel`): hoists both wire fuel (`primFuelGt`) and `0 <s pfuel`; 41-budget exact.
+   2. Kind 1 (`copy16`, `i < 16` with `pfuel`): hoists both wire fuel and `0 <s pfuel`; 41-budget exact.
+   3. Kind 2 (`revLoop`, `lo < hi`, `lo+1`, `hi-1` with `pfuel`): hoists both wire fuel and `0 <s pfuel`; corner cases
+      (`lo >= hi`, small `pfuel = 2`, `pfuel = 0`, `pfuel = -1`) all 41-budget exact.
+   4. Kind 3 (countdown `0 <u n`, `n - 1`, no `pfuel`): hoists wire fuel (`c == 2`), 41-budget exact.
+   5. Non-leaf guard: loop calling a non-own fuel-taking helper MUST NOT hoist fuel (`c == 2` count == 0).
+   6. `pipelineOffBits` / `pipelineVariants` includes `134217728`.
+   7. 3 planted faults:
+      (a) drop `primFuelGt` -> caught at small wire fuel budget (`fuel = 3`),
+      (b) drop `iters <s pfuel` -> caught at small `pfuel = 2`,
+      (c) mutate `lib/lrc/Pipeline.rsd` so `loopFuel` ignores off-bit `134217728` -> caught by variant check. -/
+
+def loadMods (files : List String) : IO String := do
+  let mut out := "import Std\n"
+  for f in files do
+    let txt ← IO.FS.readFile f
+    let lines := (txt.splitOn "\n").filter fun l => !(l.startsWith "import ")
+    out := out ++ s!"\n-- === {f} ===\n" ++ "\n".intercalate lines ++ "\n"
+  return out
+
+def main : IO Unit := do
+  let files := [
+    "lib/AvlMap.rsd", "lib/Tarjan.rsd", "lib/ownership/Borrow.rsd", "lib/ObjectLayout.rsd", "lib/Fuel.rsd", "lib/RscBase.rsd",
+    "lib/lrc/Ir.rsd", "lib/lrc/Set.rsd", "lib/lrc/CallGraph.rsd", "lib/lrc/FreeVars.rsd", "lib/lrc/LiveVars.rsd",
+    "lib/lrc/NormIds.rsd", "lib/lrc/AlphaEqv.rsd", "lib/lrc/Prim.rsd", "lib/lrc/Classes.rsd", "lib/lrc/FromWire.rsd", "lib/lrc/Emit.rsd",
+    "lib/lrc/Inline.rsd", "lib/lrc/Cse.rsd", "lib/lrc/GuardElim.rsd", "lib/lrc/ElimDeadBranches.rsd",
+    "lib/lrc/PushProj.rsd", "lib/lrc/ElimDead.rsd", "lib/lrc/SimpCase.rsd", "lib/lrc/Borrow.rsd", "lib/lrc/RC.rsd",
+    "lib/lrc/ResetReuse.rsd", "lib/lrc/ExpandResetReuse.rsd", "lib/lrc/DropSpec.rsd", "lib/lrc/Trmc.rsd",
+    "lib/lrc/Pack.rsd", "lib/lrc/SinkProj.rsd", "lib/lrc/SinkInc.rsd", "lib/lrc/Closed.rsd", "lib/lrc/Range.rsd",
+    "lib/lrc/JoinOnce.rsd", "lib/lrc/Closures.rsd", "lib/lrc/Loops.rsd", "lib/lrc/Sink.rsd", "lib/lrc/Pipeline.rsd",
+    "instruments/lrc-host/Interp.rsd"
+  ]
+  let src ← loadMods files
+  let drv := r#"
+namespace CheckLoopsF
+open Lrc
+open Lrc.Host
+
+mutual
+partial def countNoFuel (n : N) : Nat :=
+  if n.op == opVDecl then
+    let e := vdeclExpr n
+    (if e.op == opFap && e.c == 2 then 1 else 0) + countNoFuel (bodyOf n)
+  else if n.op == opJDecl then countNoFuel (jdeclBody n) + countNoFuel (bodyOf n)
+  else if n.op == opCase then countNoFuelAlts (caseAlts n)
+  else if isTerminal n then 0
+  else countNoFuel (bodyOf n)
+partial def countNoFuelAlts : List N → Nat
+  | [] => 0
+  | a :: as => countNoFuel (altBody a) + countNoFuelAlts as
+end
+
+def countNoFuelDecls (ds : List Decl) : Nat :=
+  ds.foldl (fun acc d => if d.ext then acc else acc + countNoFuel d.body) 0
+
+mutual
+partial def countPrim (p : Nat) (n : N) : Nat :=
+  if n.op == opVDecl then
+    let e := vdeclExpr n
+    (if e.op == opPrim && primOp e == p then 1 else 0) + countPrim p (bodyOf n)
+  else if n.op == opJDecl then countPrim p (jdeclBody n) + countPrim p (bodyOf n)
+  else if n.op == opCase then countPrimAlts p (caseAlts n)
+  else if isTerminal n then 0
+  else countPrim p (bodyOf n)
+partial def countPrimAlts (p : Nat) : List N → Nat
+  | [] => 0
+  | a :: as => countPrim p (altBody a) + countPrimAlts p as
+end
+
+def countPrimDecls (p : Nat) (ds : List Decl) : Nat :=
+  ds.foldl (fun acc d => if d.ext then acc else acc + countPrim p d.body) 0
+
+partial def replacePrimWithLit1 (p : Nat) (n : N) : N :=
+  if n.op == opVDecl then
+    let e := vdeclExpr n
+    let e2 := if e.op == opPrim && primOp e == p then mkLit 1 else e
+    { n with kids := [e2, replacePrimWithLit1 p (bodyOf n)] }
+  else if n.op == opJDecl then { n with kids := [replacePrimWithLit1 p (jdeclBody n), replacePrimWithLit1 p (bodyOf n)] }
+  else if n.op == opCase then { n with kids := (caseAlts n).map (fun a => altSetBody a (replacePrimWithLit1 p (altBody a))) }
+  else if isTerminal n then n
+  else setBody n (replacePrimWithLit1 p (bodyOf n))
+
+def pObj (x : Nat) : Param := { x := x, borrow := false, ty := tyTObj }
+def pI64 (x : Nat) : Param := { x := x, borrow := false, ty := tyI64 }
+
+def mkGuardRead (arr idx sz out failV next : Nat) (w : Int) (k : N) : N :=
+  mkVDecl sz tyI64 (mkPrim primArrUSize 0 0 [(arr : Int)])
+    (mkVDecl next tyI64 (mkPrim primWLt 0 0 [(idx : Int), (sz : Int)])
+      (mkIfW next
+        (mkVDecl out (if w == 0 then tyTObj else tyI64) (mkPrim primArrGetW w 0 [(arr : Int), (idx : Int)]) k)
+        (mkVDecl failV tyI64 (mkPrim primFail 0 0 [argIrr]) (mkRet [(failV : Int)]))))
+
+def mkGuardSet (arr idx val sz out failV next : Nat) (w : Int) (k : N) : N :=
+  mkVDecl sz tyI64 (mkPrim primArrUSize 0 0 [(arr : Int)])
+    (mkVDecl next tyI64 (mkPrim primWLt 0 0 [(idx : Int), (sz : Int)])
+      (mkIfW next
+        (mkVDecl out tyTObj (mkPrim primArrSetW w 0 [(arr : Int), (idx : Int), (val : Int)]) k)
+        (mkVDecl failV tyI64 (mkPrim primFail 0 0 [argIrr]) (mkRet [(failV : Int)]))))
+
+def mkFillDecl (f : Nat) : Decl :=
+  let step :=
+    mkVDecl 10 tyI64 (mkLit 1)
+      (mkVDecl 11 tyI64 (mkPrim primWAdd 0 0 [2, 10])
+        (mkGuardSet 1 2 11 12 13 14 15 1
+          (mkVDecl 16 tyTObj (mkFap f [13, 11, 3]) (mkRet [16]))))
+  { f := f, xs := [pObj 1, pI64 2, pI64 3], rets := [tyTObj], ext := false,
+    body := mkVDecl 4 tyI64 (mkPrim primWLt 0 0 [2, 3]) (mkIfW 4 step (mkRet [1])) }
+
+def mkSumDecl (f : Nat) : Decl :=
+  let step :=
+    mkGuardRead 1 2 10 11 12 13 1
+      (mkVDecl 15 tyI64 (mkLit 1)
+        (mkVDecl 16 tyI64 (mkPrim primWAdd 0 0 [2, 15])
+          (mkVDecl 17 tyI64 (mkPrim primWMul 0 0 [16, 11])
+            (mkVDecl 18 tyI64 (mkPrim primWAdd 0 0 [4, 17])
+              (mkVDecl 19 tyI64 (mkFap f [1, 16, 3, 18]) (mkRet [19]))))))
+  { f := f, xs := [pObj 1, pI64 2, pI64 3, pI64 4], rets := [tyI64], ext := false,
+    body := mkVDecl 5 tyI64 (mkPrim primWLt 0 0 [2, 3]) (mkIfW 5 step (mkRet [4])) }
+
+-- Partial revLoop(arr, lo, hi, pfuel): if 0 <s pfuel then (if lo < hi then swap; rec(pfuel-1) else arr) else fail
+def mkPartialRevDecl (f : Nat) : Decl :=
+  let step :=
+    mkGuardRead 1 2 10 11 12 13 1
+      (mkGuardRead 1 3 14 15 16 17 1
+        (mkGuardSet 1 2 15 18 19 20 21 1
+          (mkGuardSet 19 3 11 22 23 24 25 1
+            (mkVDecl 26 tyI64 (mkLit 1)
+              (mkVDecl 27 tyI64 (mkPrim primWAdd 0 0 [2, 26])
+                (mkVDecl 28 tyI64 (mkPrim primWSub 0 0 [3, 26])
+                  (mkVDecl 29 tyI64 (mkPrim primSub 0 0 [4, 26])
+                    (mkVDecl 30 tyTObj (mkFap f [23, 27, 28, 29]) (mkRet [30])))))))))
+  { f := f, xs := [pObj 1, pI64 2, pI64 3, pI64 4], rets := [tyTObj], ext := false,
+    body := mkVDecl 5 tyI64 (mkLit 0)
+      (mkVDecl 6 tyI64 (mkPrim primLt 0 0 [5, 4])
+        (mkIfW 6
+          (mkVDecl 7 tyI64 (mkPrim primWLt 0 0 [2, 3]) (mkIfW 7 step (mkRet [1])))
+          (mkVDecl 8 tyTObj (mkPrim primFail 0 0 [argIrr]) (mkRet [8])))) }
+
+-- Partial copy16(src, dst, i, pfuel)
+def mkPartialCopy16Decl (f : Nat) : Decl :=
+  let step :=
+    mkGuardRead 1 3 10 11 12 13 1
+      (mkGuardSet 2 3 11 14 15 16 17 1
+        (mkVDecl 18 tyI64 (mkLit 1)
+          (mkVDecl 19 tyI64 (mkPrim primWAdd 0 0 [3, 18])
+            (mkVDecl 20 tyI64 (mkPrim primSub 0 0 [4, 18])
+              (mkVDecl 21 tyTObj (mkFap f [1, 15, 19, 20]) (mkRet [21]))))))
+  { f := f, xs := [pObj 1, pObj 2, pI64 3, pI64 4], rets := [tyTObj], ext := false,
+    body := mkVDecl 5 tyI64 (mkLit 0)
+      (mkVDecl 6 tyI64 (mkPrim primLt 0 0 [5, 4])
+        (mkIfW 6
+          (mkVDecl 7 tyI64 (mkLit 16)
+            (mkVDecl 8 tyI64 (mkPrim primWLt 0 0 [3, 7]) (mkIfW 8 step (mkRet [2]))))
+          (mkVDecl 9 tyTObj (mkPrim primFail 0 0 [argIrr]) (mkRet [9])))) }
+
+-- Kind 3 countdown: f(n, acc): if 0 <u n then f(n - 1, acc + n) else acc
+def mkCountdownDecl (f : Nat) : Decl :=
+  let step :=
+    mkVDecl 10 tyI64 (mkLit 1)
+      (mkVDecl 11 tyI64 (mkPrim primWSub 0 0 [1, 10])
+        (mkVDecl 12 tyI64 (mkPrim primWAdd 0 0 [2, 1])
+          (mkVDecl 13 tyI64 (mkFap f [11, 12]) (mkRet [13]))))
+  { f := f, xs := [pI64 1, pI64 2], rets := [tyI64], ext := false,
+    body := mkVDecl 3 tyI64 (mkLit 0)
+      (mkVDecl 4 tyI64 (mkPrim primWLt 0 0 [3, 1]) (mkIfW 4 step (mkRet [2]))) }
+
+def padHelpers (prog : List Decl) : List Decl :=
+  prog ++ (List.range nHelpers).map (fun i => { f := prog.length + i, xs := [], rets := [], body := mkUnreachable, ext := true })
+
+def budgets41 : List Nat := (List.range 40).map (· + 1) ++ [1000000000]
+
+def eqAllBudgets (dsA dsB : List Decl) (entry : Nat) (args : List Int) (nImg : Nat) (rcA rcB : Bool) : Bool :=
+  budgets41.all fun fu =>
+    let a := runEntry dsA entry args fu rcA nImg
+    let b := runEntry dsB entry args fu rcB nImg
+    a.status == b.status && a.text == b.text && (!rcB || b.leaked == 0)
+
+def main : IO Unit := do
+  let mut passed := 0
+  let mut total := 0
+
+  -- Row 1: Partial revLoop (Kind 2 hiDec + pfuel) -> Clause B + O + F, 41-budget exact + corner cases (lo>=hi, pfuel=2,0,-1)
+  do
+    total := total + 1
+    let dFill := mkFillDecl 1
+    let dRev := mkPartialRevDecl 2
+    let dSum := mkSumDecl 3
+    let dEntry : Decl :=
+      { f := 0, xs := [pI64 1, pI64 2, pI64 3, pI64 4], rets := [tyI64], ext := false,
+        -- f0(n, lo, hi, pfuel)
+        body := mkVDecl 5 tyI64 (mkLit 0)
+          (mkVDecl 6 tyTObj (mkPrim primArrMk 1 0 [1, 5])
+            (mkVDecl 7 tyTObj (mkFap 1 [6, 5, 1])
+              (mkVDecl 8 tyTObj (mkFap 2 [7, 2, 3, 4])
+                (mkVDecl 9 tyI64 (mkFap 3 [8, 5, 1, 5]) (mkRet [9]))))) }
+    let prog := padHelpers [dEntry, dFill, dRev, dSum]
+    let pDef := pipelineWith pipelineDefault 4 prog
+    let pNoF := pipelineWith (pipelineDefault + 134217728) 4 prog
+    let nfDef := countNoFuelDecls pDef
+    let nfNoF := countNoFuelDecls pNoF
+    let fgDef := countPrimDecls primFuelGt pDef
+    let eqNormal := eqAllBudgets prog pDef 0 [10, 0, 9, 100] 4 false true
+      && eqAllBudgets prog pNoF 0 [10, 0, 9, 100] 4 false true
+    let eqCorners :=
+      eqAllBudgets prog pDef 0 [10, 5, 2, 100] 4 false true &&
+      eqAllBudgets prog pDef 0 [10, 5, 2, 0] 4 false true &&
+      eqAllBudgets prog pDef 0 [10, 0, 9, 2] 4 false true &&
+      eqAllBudgets prog pDef 0 [10, 0, 9, 0] 4 false true &&
+      eqAllBudgets prog pDef 0 [10, 0, 9, -1] 4 false true
+    let ok := nfDef > 0 && fgDef > 0 && nfNoF == 0 && eqNormal && eqCorners
+    if ok then passed := passed + 1
+    IO.println s!"ROW revLoop_clauseF_pfuel: ok={ok} noFuel(def={nfDef},noF={nfNoF}) fuelGt={fgDef} eqNormal={eqNormal} eqCorners={eqCorners}"
+
+  -- Row 2: Partial copy16 (Kind 1 literal bound + pfuel) -> Clause B + O + F, 41-budget exact
+  do
+    total := total + 1
+    let dFill := mkFillDecl 1
+    let dCopy := mkPartialCopy16Decl 2
+    let dSum := mkSumDecl 3
+    let dEntry : Decl :=
+      { f := 0, xs := [pI64 1], rets := [tyI64], ext := false,
+        -- f0(pfuel)
+        body := mkVDecl 2 tyI64 (mkLit 16)
+          (mkVDecl 3 tyI64 (mkLit 0)
+            (mkVDecl 4 tyTObj (mkPrim primArrMk 1 0 [2, 3])
+              (mkVDecl 5 tyTObj (mkFap 1 [4, 3, 2])
+                (mkVDecl 6 tyTObj (mkPrim primArrMk 1 0 [2, 3])
+                  (mkVDecl 7 tyTObj (mkFap 2 [5, 6, 3, 1])
+                    (mkVDecl 8 tyI64 (mkFap 3 [7, 3, 2, 3]) (mkRet [8]))))))) }
+    let prog := padHelpers [dEntry, dFill, dCopy, dSum]
+    let pDef := pipelineWith pipelineDefault 4 prog
+    let nfDef := countNoFuelDecls pDef
+    let eqOk := eqAllBudgets prog pDef 0 [100] 4 false true && eqAllBudgets prog pDef 0 [5] 4 false true
+    let ok := nfDef > 0 && eqOk
+    if ok then passed := passed + 1
+    IO.println s!"ROW copy16_clauseF_pfuel: ok={ok} noFuel={nfDef} budgets41={eqOk}"
+
+  -- Row 3: Kind 3 countdown (0 <u n, n - 1, no pfuel) -> wire fuel hoisted, 41-budget exact
+  do
+    total := total + 1
+    let dCnt := mkCountdownDecl 1
+    let dEntry : Decl :=
+      { f := 0, xs := [pI64 1], rets := [tyI64], ext := false,
+        body := mkVDecl 2 tyI64 (mkLit 0) (mkVDecl 3 tyI64 (mkFap 1 [1, 2]) (mkRet [3])) }
+    let prog := padHelpers [dEntry, dCnt]
+    let pDef := pipelineWith pipelineDefault 2 prog
+    let nfDef := countNoFuelDecls pDef
+    let eqOk := eqAllBudgets prog pDef 0 [15] 2 false true && eqAllBudgets prog pDef 0 [0] 2 false true
+    let oD := runEntry pDef 0 [15] 1000000000 true 2
+    let ok := nfDef > 0 && eqOk && oD.text == "120"
+    if ok then passed := passed + 1
+    IO.println s!"ROW countdown_clauseF: ok={ok} noFuel={nfDef} val={oD.text} budgets41={eqOk}"
+
+  -- Row 4: Non-leaf loop calling another fuel-taking function MUST NOT hoist fuel
+  do
+    total := total + 1
+    -- f2(x): x + 1 (non-own, takes fuel; larger than ilLimit? Make it recursive or call itself once to avoid inlining!)
+    let dHelp : Decl :=
+      { f := 2, xs := [pI64 1], rets := [tyI64], ext := false,
+        body := mkVDecl 2 tyI64 (mkLit 0)
+          (mkVDecl 3 tyI64 (mkPrim primWLt 0 0 [2, 1])
+            (mkIfW 3
+              (mkVDecl 4 tyI64 (mkLit 1)
+                (mkVDecl 5 tyI64 (mkPrim primWSub 0 0 [1, 4])
+                  (mkVDecl 6 tyI64 (mkFap 2 [5]) (mkVDecl 7 tyI64 (mkPrim primWAdd 0 0 [6, 4]) (mkRet [7])))))
+              (mkRet [2]))) }
+    -- f1(n, acc): if 0 <u n then let h := f2(1); f1(n-1, acc+h) else acc
+    let dNonLeaf : Decl :=
+      { f := 1, xs := [pI64 1, pI64 2], rets := [tyI64], ext := false,
+        body := mkVDecl 3 tyI64 (mkLit 0)
+          (mkVDecl 4 tyI64 (mkPrim primWLt 0 0 [3, 1])
+            (mkIfW 4
+              (mkVDecl 5 tyI64 (mkLit 1)
+                (mkVDecl 6 tyI64 (mkFap 2 [5])
+                  (mkVDecl 7 tyI64 (mkPrim primWSub 0 0 [1, 5])
+                    (mkVDecl 8 tyI64 (mkPrim primWAdd 0 0 [2, 6])
+                      (mkVDecl 9 tyI64 (mkFap 1 [7, 8]) (mkRet [9]))))))
+              (mkRet [2]))) }
+    let dEntry : Decl :=
+      { f := 0, xs := [pI64 1], rets := [tyI64], ext := false,
+        body := mkVDecl 2 tyI64 (mkLit 0) (mkVDecl 3 tyI64 (mkFap 1 [1, 2]) (mkRet [3])) }
+    let prog := padHelpers [dEntry, dNonLeaf, dHelp]
+    let pDef := pipelineWith pipelineDefault 3 prog
+    let nfDef := countNoFuelDecls pDef
+    let eqOk := eqAllBudgets prog pDef 0 [6] 3 false true
+    let ok := nfDef == 0 && eqOk
+    if ok then passed := passed + 1
+    IO.println s!"ROW nonLeaf_refused: ok={ok} noFuel={nfDef} budgets41={eqOk}"
+
+  -- Row 5: pipelineOffBits / pipelineVariants table includes 134217728
+  do
+    total := total + 1
+    let hasF := pipelineOffBits.contains 134217728 && pipelineVariants.contains (pipelineDefault + 134217728)
+    if hasF then passed := passed + 1
+    IO.println s!"ROW pipelineOffBits_134217728: ok={hasF} count={pipelineOffBits.length}"
+
+  -- Planted Fault 1: drop `primFuelGt` -> small fuel budget (fuel=5 on countdown 15) MUST differ!
+  let mut planted := 0
+  do
+    let dCnt := mkCountdownDecl 1
+    let dEntry : Decl :=
+      { f := 0, xs := [pI64 1], rets := [tyI64], ext := false,
+        body := mkVDecl 2 tyI64 (mkLit 0) (mkVDecl 3 tyI64 (mkFap 1 [1, 2]) (mkRet [3])) }
+    let prog := padHelpers [dEntry, dCnt]
+    let pDef := pipelineWith pipelineDefault 2 prog
+    let pFault := pDef.map fun d => if d.ext then d else { d with body := replacePrimWithLit1 primFuelGt d.body }
+    let o0 := runEntry prog 0 [15] 5 false 2
+    let oF := runEntry pFault 0 [15] 5 true 2
+    let caught := o0.status != oF.status || o0.text != oF.text
+    if caught then planted := planted + 1
+    IO.println s!"PLANTED_FAULT1 dropFuelGt: caught={caught} exp={o0.status} got={oF.status}({oF.text})"
+
+  -- Planted Fault 2: drop `iters <s pfuel` (`primLt`) in wrapper -> small pfuel=2 on revLoop(10,0,9,2) MUST differ!
+  do
+    let dFill := mkFillDecl 1
+    let dRev := mkPartialRevDecl 2
+    let dSum := mkSumDecl 3
+    let dEntry : Decl :=
+      { f := 0, xs := [pI64 1, pI64 2, pI64 3, pI64 4], rets := [tyI64], ext := false,
+        body := mkVDecl 5 tyI64 (mkLit 0)
+          (mkVDecl 6 tyTObj (mkPrim primArrMk 1 0 [1, 5])
+            (mkVDecl 7 tyTObj (mkFap 1 [6, 5, 1])
+              (mkVDecl 8 tyTObj (mkFap 2 [7, 2, 3, 4])
+                (mkVDecl 9 tyI64 (mkFap 3 [8, 5, 1, 5]) (mkRet [9]))))) }
+    let prog := padHelpers [dEntry, dFill, dRev, dSum]
+    let pDef := pipelineWith pipelineDefault 4 prog
+    -- Replace `primLt` ONLY in decls that use `primFuelGt` (the Clause F entry wrappers!)
+    let pFault := pDef.map fun d =>
+      if !d.ext && countPrim primFuelGt d.body > 0 then { d with body := replacePrimWithLit1 primLt d.body } else d
+    let o0 := runEntry prog 0 [10, 0, 9, 2] 1000000000 false 4
+    let oF := runEntry pFault 0 [10, 0, 9, 2] 1000000000 true 4
+    let caught := o0.status != oF.status || o0.text != oF.text
+    if caught then planted := planted + 1
+    IO.println s!"PLANTED_FAULT2 dropPfuelCheck: caught={caught} exp={o0.status} got={oF.status}({oF.text})"
+
+  IO.println s!"SUMMARY_CORE rows={passed}/{total} planted={planted}/2"
+  if passed != total || planted != 2 then IO.Process.exit 1
+
+end CheckLoopsF
+
+def main : IO Unit := CheckLoopsF.main
+"#
+  IO.FS.createDirAll "out/lrc"
+  IO.FS.writeFile "out/lrc/CheckLoopsFAll.lean" (src ++ drv)
+  let r ← IO.Process.output { cmd := "lean", args := #["--run", "out/lrc/CheckLoopsFAll.lean"] }
+  IO.print r.stdout
+  IO.eprint r.stderr
+  if r.exitCode != 0 then IO.Process.exit r.exitCode.toUInt8
+
+  -- Planted Fault 3: mutate lib/lrc/Pipeline.rsd so `loopFuel` ignores off-bit 134217728
+  let pat := "let ds := if inl == 2 && opts / 134217728 % 2 == 0 then loopFuel nImg ds else ds"
+  let repl := "let ds := if inl == 2 then loopFuel nImg ds else ds"
+  let parts := src.splitOn pat
+  if parts.length != 2 then
+    IO.eprintln s!"PLANTED_FAULT3 failed to plant in Pipeline.rsd (occurrences={parts.length - 1})"
+    IO.Process.exit 1
+  let mutSrc := repl.intercalate parts
+  let plantDrv := r#"
+namespace CheckLoopsFPlant3
+open Lrc
+
+mutual
+partial def countNoFuel (n : N) : Nat :=
+  if n.op == opVDecl then
+    let e := vdeclExpr n
+    (if e.op == opFap && e.c == 2 then 1 else 0) + countNoFuel (bodyOf n)
+  else if n.op == opJDecl then countNoFuel (jdeclBody n) + countNoFuel (bodyOf n)
+  else if n.op == opCase then countNoFuelAlts (caseAlts n)
+  else if isTerminal n then 0
+  else countNoFuel (bodyOf n)
+partial def countNoFuelAlts : List N → Nat
+  | [] => 0
+  | a :: as => countNoFuel (altBody a) + countNoFuelAlts as
+end
+
+def countNoFuelDecls (ds : List Decl) : Nat :=
+  ds.foldl (fun acc d => if d.ext then acc else acc + countNoFuel d.body) 0
+
+def pI64 (x : Nat) : Param := { x := x, borrow := false, ty := tyI64 }
+
+def mkCountdownDecl (f : Nat) : Decl :=
+  let step :=
+    mkVDecl 10 tyI64 (mkLit 1)
+      (mkVDecl 11 tyI64 (mkPrim primWSub 0 0 [1, 10])
+        (mkVDecl 12 tyI64 (mkPrim primWAdd 0 0 [2, 1])
+          (mkVDecl 13 tyI64 (mkFap f [11, 12]) (mkRet [13]))))
+  { f := f, xs := [pI64 1, pI64 2], rets := [tyI64], ext := false,
+    body := mkVDecl 3 tyI64 (mkLit 0)
+      (mkVDecl 4 tyI64 (mkPrim primWLt 0 0 [3, 1]) (mkIfW 4 step (mkRet [2]))) }
+
+def main : IO Unit := do
+  let prog := [mkCountdownDecl 0] ++ (List.range nHelpers).map (fun i => { f := 1 + i, xs := [], rets := [], body := mkUnreachable, ext := true })
+  let offOpt := pipelineDefault + 134217728
+  let inTable := pipelineVariants.contains offOpt
+  let pOff := pipelineWith offOpt 1 prog
+  let nfOff := countNoFuelDecls pOff
+  if inTable && nfOff == 0 then
+    IO.println s!"PLANTED_FAULT3_NOT_CAUGHT nfOff={nfOff}"
+  else
+    IO.println s!"PLANTED_FAULT3_CAUGHT inTable={inTable} offOpt={offOpt} nfOff={nfOff}"
+    IO.Process.exit 1
+
+end CheckLoopsFPlant3
+
+def main : IO Unit := CheckLoopsFPlant3.main
+"#
+  IO.FS.writeFile "out/lrc/CheckLoopsFPlant3.lean" (mutSrc ++ plantDrv)
+  let r3 ← IO.Process.output { cmd := "lean", args := #["--run", "out/lrc/CheckLoopsFPlant3.lean"] }
+  let caught3 := r3.exitCode != 0 && (r3.stdout.splitOn "PLANTED_FAULT3_CAUGHT").length > 1
+  IO.print r3.stdout
+  if !caught3 then
+    IO.eprint r3.stderr
+    IO.eprintln s!"PLANTED_FAULT3 FAILED to catch ignored off-bit (rc={r3.exitCode})"
+    IO.Process.exit 1
+  IO.println s!"SUMMARY rows=5/5 planted=3/3"

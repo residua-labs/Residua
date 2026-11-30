@@ -1,10 +1,261 @@
 -- LRC host oracle: the check of lib/lrc/RC.rsd against Lean's IR/RC.lean (stock Lean only). closure_claim = 0.
+--
+-- Unlike Lean IR globals (RC.lean:152 `isPersistent | Expr.fap _ xs => xs.isEmpty`), ordinary nullary
+-- LRC calls may return fresh heap objects with rc = 1; only lifted closed calls (`Lrc.fapClosed`, encoded
+-- as `fc<n>` in `Oracle.rsd`) have static persistent lifetime (`m_rc = 0`) that lets `lib/lrc/Emit.rsd:2074,2077`
+-- omit `inc`/`dec`. The Lean-side reference below is Lean 4.14.0's `Lean.IR.ExplicitRC` with `isPersistent`
+-- restricted to closed calls (`fc<n>`), matching `lib/lrc/RC.rsd:185` (`xrIsPersistent`).
+-- provenance: ours (searched: leanprover/lean4@v4.14.0 src/lean/Lean/Compiler/IR/RC.lean:152-298: follows Lean.IR.ExplicitRC with isPersistent restricted to lifted closed calls fc<n> because non-closed LRC nullary calls return fresh rc=1 heap objects)
+namespace LrcHostExplicitRCClosed
+
+open Lean.IR Lean.IR.LiveVars Lean.IR.ExplicitRC
+
+private def isPersistentClosed : IR.Expr → Bool
+  | IR.Expr.fap f xs => xs.isEmpty && f.toString.startsWith "fc"
+  | _                => false
+
+private def updateRefUsingCtorInfo (ctx : Context) (x : VarId) (c : CtorInfo) : Context :=
+  if c.isRef then ctx
+  else
+    let m := ctx.varMap
+    { ctx with
+      varMap := match m.find? x with
+      | some info => m.insert x { info with ref := false }
+      | none      => m }
+
+private def addDecForAlt (ctx : Context) (caseLiveVars altLiveVars : LiveVarSet) (b : FnBody) : FnBody :=
+  caseLiveVars.fold (init := b) fun b x =>
+    if !altLiveVars.contains x && mustConsume ctx x then addDec ctx x b else b
+
+private def isFirstOcc (xs : Array Arg) (i : Nat) : Bool :=
+  let x := xs[i]!
+  i.all fun j => xs[j]! != x
+
+private def isBorrowParamAux (x : VarId) (ys : Array Arg) (consumeParamPred : Nat → Bool) : Bool :=
+  ys.size.any fun i =>
+    match ys[i]! with
+    | Arg.irrelevant => false
+    | Arg.var y      => x == y && !consumeParamPred i
+
+private def isBorrowParam (x : VarId) (ys : Array Arg) (ps : Array Param) : Bool :=
+  isBorrowParamAux x ys fun i => !ps[i]!.borrow
+
+private def getNumConsumptions (x : VarId) (ys : Array Arg) (consumeParamPred : Nat → Bool) : Nat :=
+  ys.size.fold (init := 0) fun i n =>
+    match ys[i]! with
+    | Arg.irrelevant => n
+    | Arg.var y      => if x == y && consumeParamPred i then n + 1 else n
+
+private def addIncBeforeAux (ctx : Context) (xs : Array Arg) (consumeParamPred : Nat → Bool) (b : FnBody) (liveVarsAfter : LiveVarSet) : FnBody :=
+  xs.size.fold (init := b) fun i b =>
+    match xs[i]! with
+    | Arg.irrelevant => b
+    | Arg.var x =>
+      let info := getVarInfo ctx x
+      if !info.ref || !isFirstOcc xs i then b
+      else
+        let numConsumptions := getNumConsumptions x xs consumeParamPred
+        let numIncs :=
+          if !info.consume || liveVarsAfter.contains x || isBorrowParamAux x xs consumeParamPred
+          then numConsumptions
+          else numConsumptions - 1
+        addInc ctx x b numIncs
+
+private def addIncBefore (ctx : Context) (xs : Array Arg) (ps : Array Param) (b : FnBody) (liveVarsAfter : LiveVarSet) : FnBody :=
+  addIncBeforeAux ctx xs (fun i => !ps[i]!.borrow) b liveVarsAfter
+
+private def addDecAfterFullApp (ctx : Context) (xs : Array Arg) (ps : Array Param) (b : FnBody) (bLiveVars : LiveVarSet) : FnBody :=
+  xs.size.fold (init := b) fun i b =>
+    match xs[i]! with
+    | Arg.irrelevant => b
+    | Arg.var x      =>
+      if mustConsume ctx x && isFirstOcc xs i && isBorrowParam x xs ps && !bLiveVars.contains x then
+        addDec ctx x b
+      else b
+
+private def addIncBeforeConsumeAll (ctx : Context) (xs : Array Arg) (b : FnBody) (liveVarsAfter : LiveVarSet) : FnBody :=
+  addIncBeforeAux ctx xs (fun _ => true) b liveVarsAfter
+
+private def addDecForDeadParams (ctx : Context) (ps : Array Param) (b : FnBody) (bLiveVars : LiveVarSet) : FnBody :=
+  ps.foldl (init := b) fun b p =>
+    if !p.borrow && p.ty.isObj && !bLiveVars.contains p.x then addDec ctx p.x b else b
+
+private def consumeExpr (m : VarMap) : IR.Expr → Bool
+  | IR.Expr.proj _ x => match m.find? x with
+    | some info => info.consume
+    | none      => true
+  | _ => true
+
+private def isScalarBoxedInTaggedPtr (v : IR.Expr) : Bool :=
+  match v with
+  | IR.Expr.ctor c _           => c.size == 0 && c.ssize == 0 && c.usize == 0
+  | IR.Expr.lit (LitVal.num n) => n ≤ Lean.maxSmallNat
+  | _ => false
+
+private def updateVarInfo (ctx : Context) (x : VarId) (t : IRType) (v : IR.Expr) : Context :=
+  { ctx with
+    varMap := ctx.varMap.insert x {
+      ref        := t.isObj && !isScalarBoxedInTaggedPtr v,
+      persistent := isPersistentClosed v,
+      consume    := consumeExpr ctx.varMap v
+    }
+  }
+
+private def addDecIfNeeded (ctx : Context) (x : VarId) (b : FnBody) (bLiveVars : LiveVarSet) : FnBody :=
+  if mustConsume ctx x && !bLiveVars.contains x then addDec ctx x b else b
+
+private def processVDecl (ctx : Context) (z : VarId) (t : IRType) (v : IR.Expr) (b : FnBody) (bLiveVars : LiveVarSet) : FnBody × LiveVarSet :=
+  let b := match v with
+    | IR.Expr.ctor _ ys       => addIncBeforeConsumeAll ctx ys (FnBody.vdecl z t v b) bLiveVars
+    | IR.Expr.reuse _ _ _ ys  => addIncBeforeConsumeAll ctx ys (FnBody.vdecl z t v b) bLiveVars
+    | IR.Expr.proj _ x        =>
+      let b := addDecIfNeeded ctx x b bLiveVars
+      let b := if (getVarInfo ctx x).consume then addInc ctx z b else b
+      FnBody.vdecl z t v b
+    | IR.Expr.uproj _ x       => FnBody.vdecl z t v (addDecIfNeeded ctx x b bLiveVars)
+    | IR.Expr.sproj _ _ x     => FnBody.vdecl z t v (addDecIfNeeded ctx x b bLiveVars)
+    | IR.Expr.fap f ys        =>
+      let ps := (getDecl ctx f).params
+      let b  := addDecAfterFullApp ctx ys ps b bLiveVars
+      let b  := FnBody.vdecl z t v b
+      addIncBefore ctx ys ps b bLiveVars
+    | IR.Expr.pap _ ys        => addIncBeforeConsumeAll ctx ys (FnBody.vdecl z t v b) bLiveVars
+    | IR.Expr.ap x ys         =>
+      let ysx := ys.push (Arg.var x)
+      addIncBeforeConsumeAll ctx ysx (FnBody.vdecl z t v b) bLiveVars
+    | IR.Expr.unbox x         => FnBody.vdecl z t v (addDecIfNeeded ctx x b bLiveVars)
+    | _                       => FnBody.vdecl z t v b
+  let liveVars := updateLiveVars v bLiveVars
+  let liveVars := liveVars.erase z
+  (b, liveVars)
+
+partial def visitFnBody : FnBody → Context → (FnBody × LiveVarSet)
+  | FnBody.vdecl x t v b, ctx =>
+    let ctx := updateVarInfo ctx x t v
+    let (b, bLiveVars) := visitFnBody b ctx
+    processVDecl ctx x t v b bLiveVars
+  | FnBody.jdecl j xs v b, ctx =>
+    let ctxAtV := updateVarInfoWithParams ctx xs
+    let (v, vLiveVars) := visitFnBody v ctxAtV
+    let v   := addDecForDeadParams ctxAtV xs v vLiveVars
+    let ctx := { ctx with
+      localCtx     := ctx.localCtx.addJP j xs v
+      jpLiveVarMap := updateJPLiveVarMap j xs v ctx.jpLiveVarMap
+    }
+    let (b, bLiveVars) := visitFnBody b ctx
+    (FnBody.jdecl j xs v b, bLiveVars)
+  | FnBody.uset x i y b, ctx =>
+    let (b, s) := visitFnBody b ctx
+    (FnBody.uset x i y b, s.insert x)
+  | FnBody.sset x i o y t b, ctx =>
+    let (b, s) := visitFnBody b ctx
+    (FnBody.sset x i o y t b, s.insert x)
+  | FnBody.mdata m b, ctx =>
+    let (b, s) := visitFnBody b ctx
+    (FnBody.mdata m b, s)
+  | b@(FnBody.case tid x xType alts), ctx =>
+    let caseLiveVars := collectLiveVars b ctx.jpLiveVarMap
+    let alts         := alts.map fun alt => match alt with
+      | Alt.ctor c b  =>
+        let ctx              := updateRefUsingCtorInfo ctx x c
+        let (b, altLiveVars) := visitFnBody b ctx
+        let b                := addDecForAlt ctx caseLiveVars altLiveVars b
+        Alt.ctor c b
+      | Alt.default b =>
+        let (b, altLiveVars) := visitFnBody b ctx
+        let b                := addDecForAlt ctx caseLiveVars altLiveVars b
+        Alt.default b
+    (FnBody.case tid x xType alts, caseLiveVars)
+  | b@(FnBody.ret x), ctx =>
+    match x with
+    | Arg.var x =>
+      let info := getVarInfo ctx x
+      if info.ref && !info.consume then (addInc ctx x b, mkLiveVarSet x) else (b, mkLiveVarSet x)
+    | _ => (b, {})
+  | b@(FnBody.jmp j xs), ctx =>
+    let jLiveVars := getJPLiveVars ctx j
+    let ps        := getJPParams ctx j
+    let b         := addIncBefore ctx xs ps b jLiveVars
+    let bLiveVars := collectLiveVars b ctx.jpLiveVarMap
+    (b, bLiveVars)
+  | FnBody.unreachable, _ => (FnBody.unreachable, {})
+  | other, _ => (other, {})
+
+partial def visitDecl (env : Lean.Environment) (decls : Array Decl) (d : Decl) : Decl :=
+  match d with
+  | .fdecl (xs := xs) (body := b) .. =>
+    let ctx : Context := { env := env, decls := decls }
+    let ctx := updateVarInfoWithParams ctx xs
+    let (b, bLiveVars) := visitFnBody b ctx
+    let b := addDecForDeadParams ctx xs b bLiveVars
+    d.updateBody! b
+  | other => other
+
+end LrcHostExplicitRCClosed
+
 open Lean IR
 
 namespace Lrc.Host
 
--- IR.lean:52, after inferBorrow, on the whole program.
-def check_RC (staged : List Staged) (_lean : List Prog) : IO Nat :=
-  checkProgPass "explicitRC" (·.bw) (·.rc) Lrc.explicitRC staged
+-- Closed-call declaration (`mkFapClosed 34` used twice) checked inside `check_RC` so a mutant
+-- setting `xrIsPersistent := false` is caught without altering other passes' declaration counts.
+open Lrc in
+private def cClosedConstProg : Prog :=
+  { name := "closedConst",
+    decls := [
+      fn 0 [pO 1] tyTObj
+        (mkVDecl 2 tyTObj (mkFapClosed 34)
+        (mkVDecl 3 tyTObj (mkCtor consI [2, 2]) (mkRet [3]))),
+      ext 34 [] tyTObj
+    ] }
+
+-- IR.lean:52, after inferBorrow, on the whole program, using Lean's ExplicitRC with
+-- `isPersistent` restricted to closed calls (`fc<n>`).
+def check_RC (staged : List Staged) (_lean : List Prog) : IO Nat := do
+  let env0 ← Lean.mkEmptyEnvironment
+  let mut n := 0
+  let mut bad := 0
+  let runOne (name : String) (bw : Array IR.Decl) (exts : List Lrc.Decl) (countInN : Bool) : IO (Nat × Nat) := do
+    let extDecls := exts.filterMap (fun d => (toDecl d).toOption)
+    let env := (extDecls.toArray ++ primDecls bw ++ closedDecls bw).foldl Lean.IR.addDeclAux env0
+    let want := bw.map (LrcHostExplicitRCClosed.visitDecl env bw)
+    match (canonDecls bw).bind (fun ds => toDecls ((Lrc.explicitRC (ds ++ exts)).filter (!·.ext))) with
+    | .error e =>
+      IO.println s!"MISMATCH pass=explicitRC program={name} refused: {e}"
+      return (0, 1)
+    | .ok got =>
+      if got.size != want.size then
+        IO.println s!"MISMATCH pass=explicitRC program={name} declarations {want.size} against {got.size}"
+        return (0, 1)
+      else
+        let mut dn := 0
+        let mut db := 0
+        for i in [:want.size] do
+          if countInN then dn := dn + 1
+          if !sameDecl want[i]! got[i]! then
+            db := db + 1
+            if bad + db <= 3 then
+              IO.println s!"MISMATCH pass=explicitRC program={name} decl={i}
+-- input
+{showDecl bw[i]!}
+-- Lean
+{showDecl want[i]!}
+-- port
+{showDecl got[i]!}"
+        return (dn, db)
+  for s in staged do
+    let (dn, db) ← runOne s.name s.bw s.exts true
+    n := n + dn
+    bad := bad + db
+  -- Also verify closed-call persistence (`fapClosed` -> `fc34`, persistent = true)
+  match stage env0 cClosedConstProg with
+  | .error e =>
+    IO.println s!"MISMATCH pass=explicitRC program=closedConst not staged: {e}"
+    bad := bad + 1
+  | .ok st =>
+    let (_, db) ← runOne st.name st.bw st.exts false
+    bad := bad + db
+  IO.println s!"check pass=explicitRC decls={n} mismatch={bad}"
+  return bad
 
 end Lrc.Host

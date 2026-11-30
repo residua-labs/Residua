@@ -1,0 +1,3869 @@
+-- LRC: a loop over an array runs in a second form under conditions tested once (LOOPS-0).
+-- provenance: ours (searched: llvm/lib/Transforms/Scalar/LoopPredication.cpp, llvm/lib/Transforms/Scalar/InductiveRangeCheckElimination.cpp, lib/lrc/JoinOnce.rsd, lib/lrc/GuardElim.rsd: follows loop predication / inductive range check elimination, worker-wrapper specialization, and fuelKnown; cannot be used as-is because this pass runs on lambda-RC IR with wire-depth fuel and tagged small-Nat values)
+-- closure_claim = 0.
+--
+-- Clauses B (bound checks) and S (array size):
+-- For a function f that calls itself in tail position (its results, one or several, returned as they are:
+-- `loopIsSelfTail`) with a word index i incremented by a positive literal c,
+-- compared against a bound n (a parameter handed on unchanged, or the size of an array parameter) and reading or
+-- writing array parameters a_k (handed on unchanged or via a size-preserving operator, `primArrSetW`) at i + d
+-- (d a non-negative literal):
+--   * f reads size(a_k) once on entry and tests C: i <=u n, no wrap on n + c (when c > 1), and for each a_k,
+--     n + effD_k <=u size(a_k) with no wrap (tested via carry: n <=u n +_64 effD_k). Where C holds, f calls
+--     the second form g at its own fuel (`mkFapSame`, marked cold `d := 1`), passing the sizes as extra
+--     parameters; otherwise f runs its original body (marked cold `ubCold`).
+--   * g is f's body folded under C: every `primArrUSize` of a_k (or a size-preserving update of it) becomes its
+--     size parameter; along paths where f's own test establishes `i + gap <=u n` (gap >= 1), each bound test
+--     `primWLt [i + d, size(a_k)]` with `d + 1 <= gap + effD_k` folds to 1 and its failing arm is gone; a self
+--     tail call whose path proves `gap >= c` (so `i + c <=u n` without wrap), keeps n unchanged and keeps every
+--     a_k's size becomes a call of g, and so does one that hands i on as it is with n unchanged and every a_k's
+--     size kept (C held for these values on entry: the call in the fuel guard of a `partial` function); any
+--     other self call stays a call of f.
+--   * g is kept only when at least one bound test folded, g calls itself, and no self tail call stayed a call
+--     of f ("A second form does not tail-call its entry form"); any other function is unchanged.
+import Lib.Lrc.JoinOnce
+import Lib.Lrc.FreeVars
+import Lib.Lrc.ElimDead
+
+namespace Lrc
+
+/-! ## A call of several results in tail position
+
+A function of the direct lowering returns a structure as its words (rsdc/DirectLrc.rsd: a structure of five arrays
+is five results), so a loop that hands such a structure on is `let x1, x2, ... := fap f args; ret [x1, x2, ...]`.
+Every route writes that call of a function to itself as a jump, as it does for one result (lib/lrc/Emit.rsd
+`emBody`, lib/lrc/EmitC.rsd `isSelfTail`: the returned variables are the call's bindings). The clauses below take
+both forms: the variables a binding declares, the test of a self tail call, and the call of a second form with the
+results handed on. -/
+
+-- the variables of a binder list x, ty, x, ty, ...
+def lnBindVars : List Int → List Int
+  | x :: _ :: rest => x :: lnBindVars rest
+  | _ => []
+
+def lnMkRetPairs (next : Nat) : List Int → List Int × List Int
+  | [] => ([], [])
+  | ty :: rest =>
+    let (ps, vs) := lnMkRetPairs (next + 1) rest
+    ((next : Int) :: ty :: ps, (next : Int) :: vs)
+
+-- `let next, next + 1, ... := e; ret [next, next + 1, ...]` for a call e of a function with these result types
+def lnMkRetCall (rets : List Int) (next : Nat) (e : N) : N :=
+  match rets with
+  | [] => mkRet []
+  | [ty] => mkVDecl next ty e (mkRet [(next : Int)])
+  | ty0 :: rest =>
+    let (extra, vs) := lnMkRetPairs (next + 1) rest
+    mkVDecls next ty0 extra e (mkRet ((next : Int) :: vs))
+
+-- is n `let xs := fap f args; ret xs`: a charged call of f at depth 0 with np arguments whose results, one or
+-- several, are returned as they are
+def loopIsSelfTail (f np : Nat) (n : N) : Bool :=
+  n.op == opVDecl && (vdeclExpr n).op == opFap && fapFn (vdeclExpr n) == f && fapDepth (vdeclExpr n) == 0
+    && !fapSame (vdeclExpr n) && (vdeclExpr n).ys.length == np
+    && (bodyOf n).op == opRet && retArgs (bodyOf n) == lnBindVars (vdeclBinds n)
+
+-- no result of the function is irrelevant, and it has one at least
+def loopRetsOk : List Int → Bool
+  | [] => false
+  | [t] => !tyIsIrr t
+  | t :: ts => !tyIsIrr t && loopRetsOk ts
+
+-- one array parameter covered by clauses B and S; `direct` false: only clause A's index forms name it (its size
+-- is read once and handed on, and the entry does not compare the loop's bound with it)
+structure LbArr where
+  pos : Nat
+  x : Nat
+  dmax : Nat
+  effD : Nat
+  sz : Nat
+  direct : Bool := true
+  deriving Inhabited
+
+-- Clause A, one covered bound test on the array parameter at aPos: the index c * p + d with d <= dmax and p the
+-- scalar parameter at pPos, which a self tail call hands on as p + delta (delta 0: unchanged; -1: counted down)
+structure LbAff where
+  aPos : Nat
+  pPos : Nat
+  pVar : Nat
+  c : Nat
+  dmax : Nat
+  delta : Int
+  deriving Inhabited
+
+-- specialization plan for one function f and its second form g
+-- bndKind: 0 = invariant tyI64 param (bndPos/bndVar), 1 = size(a_bndPos),
+--          2 = positive constant literal (bndLit), 3 = decreasing tyI64 param hi stepped by hi - 1 (Shape 2 hiDec)
+structure LbSpec where
+  f : Nat
+  g : Nat
+  np : Nat
+  iPos : Nat
+  iVar : Nat
+  step : Nat
+  bndKind : Nat
+  bndPos : Nat
+  bndVar : Nat
+  bndLit : Int
+  arrs : List LbArr
+  affs : List LbAff := []
+  deriving Inhabited
+
+-- facts tracked along straight-line bindings:
+-- lits: x, v, ... (literal value v)
+-- adds: x, base, off, ... (x = primWAdd base (lit off), 0 <= off < 2^31)
+-- subs: x, base, off, ... (x = primWSub base (lit off), 0 < off < 2^31)
+-- arrOf: x, arrPos, ... (size(x) == size(param arrPos))
+-- szOf: x, arrPos, ... (x == size(param arrPos))
+-- cmps: x, kind, lhs, rhs, ... (1 = eq, 2 = wLt, 3 = wLe, 4 = not)
+-- affs: x, p, c, d, ... (x = c * p + d as words; c >= 1, c and d below 2^31): clause A
+structure LbEnv where
+  lits : List Int
+  adds : List Int
+  subs : List Int
+  arrOf : List Int
+  szOf : List Int
+  cmps : List Int
+  affs : List Int := []
+  deriving Inhabited
+
+def lbEnvEmpty : LbEnv := { lits := [], adds := [], subs := [], arrOf := [], szOf := [], cmps := [] }
+
+def lbLitLimit : Int := 2147483648
+
+def lbFindLit (x : Int) : List Int → Option Int
+  | y :: v :: rest => if x == y then some v else lbFindLit x rest
+  | _ => none
+
+def lbHasLit (x v : Int) (lits : List Int) : Bool :=
+  match lbFindLit x lits with
+  | some found => found == v
+  | none => false
+
+def lbFindArr (x : Int) : List Int → Int
+  | y :: p :: rest => if x == y then p else lbFindArr x rest
+  | _ => -1
+
+def lbFindSz (x : Int) : List Int → Int
+  | y :: p :: rest => if x == y then p else lbFindSz x rest
+  | _ => -1
+
+structure LbAdd where
+  ok : Bool
+  base : Int
+  off : Nat
+  deriving Inhabited
+
+def lbFindAdd (x : Int) : List Int → LbAdd
+  | y :: b :: d :: rest => if x == y then { ok := true, base := b, off := d.toNat } else lbFindAdd x rest
+  | _ => { ok := false, base := -1, off := 0 }
+
+-- is x equal to iVar + d (with d = 0 when x == iVar), returning some d
+def lbOffsetOf (iVar : Int) (x : Int) (adds : List Int) : Option Nat :=
+  if x == iVar then some 0
+  else
+    let a := lbFindAdd x adds
+    if a.ok && a.base == iVar then some a.off else none
+
+structure LbCmp where
+  ok : Bool
+  kind : Int
+  lhs : Int
+  rhs : Int
+  deriving Inhabited
+
+def lbFindCmp (x : Int) : List Int → LbCmp
+  | y :: k :: a :: b :: rest => if x == y then { ok := true, kind := k, lhs := a, rhs := b } else lbFindCmp x rest
+  | _ => { ok := false, kind := 0, lhs := -1, rhs := -1 }
+
+-- unwrap `primNot` chains around a comparison variable
+structure LbUnwrap where
+  ok : Bool
+  neg : Bool
+  kind : Int
+  lhs : Int
+  rhs : Int
+  deriving Inhabited
+
+def lbUnwrapGo : Nat → Bool → Int → List Int → LbUnwrap
+  | 0, _, _, _ => { ok := false, neg := false, kind := 0, lhs := -1, rhs := -1 }
+  | k + 1, neg, x, cmps =>
+    let c := lbFindCmp x cmps
+    if !c.ok then { ok := false, neg := false, kind := 0, lhs := -1, rhs := -1 }
+    else if c.kind == 4 then lbUnwrapGo k (!neg) c.lhs cmps
+    else { ok := true, neg := neg, kind := c.kind, lhs := c.lhs, rhs := c.rhs }
+
+def lbUnwrap (x : Int) (cmps : List Int) : LbUnwrap := lbUnwrapGo 4 false x cmps
+
+def lbParamAt : Nat → List Param → Option Param
+  | _, [] => none
+  | 0, p :: _ => some p
+  | i + 1, _ :: ps => lbParamAt i ps
+
+def lbParamPosOfVar (x : Int) : Nat → List Param → Int
+  | _, [] => -1
+  | i, p :: ps => if (p.x : Int) == x then (i : Int) else lbParamPosOfVar x (i + 1) ps
+
+-- an index as c * p + d (clause A): p a variable, c >= 1 and d literals below 2^31
+structure LbAffV where
+  p : Int
+  c : Nat
+  d : Nat
+  deriving Inhabited
+
+def lbFindAff (x : Int) : List Int → Option LbAffV
+  | y :: p :: c :: d :: rest => if x == y then some { p := p, c := c.toNat, d := d.toNat } else lbFindAff x rest
+  | _ => none
+
+def lbInitArrOf : Nat → List Param → List Int
+  | _, [] => []
+  | i, p :: ps => if tyIsObj p.ty then (p.x : Int) :: (i : Int) :: lbInitArrOf (i + 1) ps else lbInitArrOf (i + 1) ps
+
+def lbAddExpr (a b : Int) (env : LbEnv) : LbAdd :=
+  match lbFindLit b env.lits with
+  | some k =>
+    if a >= 0 && k >= 0 && k < lbLitLimit then
+      let prev := lbFindAdd a env.adds
+      if prev.ok && (prev.off : Int) + k < lbLitLimit then { ok := true, base := prev.base, off := prev.off + k.toNat }
+      else { ok := true, base := a, off := k.toNat }
+    else { ok := false, base := -1, off := 0 }
+  | none =>
+    match lbFindLit a env.lits with
+    | some k =>
+      if b >= 0 && k >= 0 && k < lbLitLimit then
+        let prev := lbFindAdd b env.adds
+        if prev.ok && (prev.off : Int) + k < lbLitLimit then { ok := true, base := prev.base, off := prev.off + k.toNat }
+        else { ok := true, base := b, off := k.toNat }
+      else { ok := false, base := -1, off := 0 }
+    | none => { ok := false, base := -1, off := 0 }
+
+-- x as c * p + d: a recorded product form, else a recorded sum (c = 1), else x itself
+def lbAffOf (x : Int) (env : LbEnv) : LbAffV :=
+  match lbFindAff x env.affs with
+  | some a => a
+  | none =>
+    let ad := lbFindAdd x env.adds
+    if ad.ok then { p := ad.base, c := 1, d := ad.off } else { p := x, c := 1, d := 0 }
+
+-- x := v + k with a literal k and v of a product form c * p + d: x = c * p + (d + k)
+def lbBindAffAddGo (x v k : Int) (env : LbEnv) : LbEnv :=
+  match lbFindAff v env.affs with
+  | some af =>
+    if k >= 0 && (af.d : Int) + k < lbLitLimit then
+      { env with affs := x :: af.p :: (af.c : Int) :: ((af.d : Int) + k) :: env.affs }
+    else env
+  | none => env
+
+def lbBindAffAdd (x a b : Int) (env : LbEnv) : LbEnv :=
+  match lbFindLit b env.lits with
+  | some k => lbBindAffAddGo x a k env
+  | none =>
+    match lbFindLit a env.lits with
+    | some k => lbBindAffAddGo x b k env
+    | none => env
+
+-- x := v * c with a literal c >= 1 and v = c1 * p + d1 (or a variable): x = (c * c1) * p + c * d1
+def lbBindAffMulGo (x v c : Int) (env : LbEnv) : LbEnv :=
+  if v < 0 || c < 1 || c >= lbLitLimit then env
+  else
+    let af := lbAffOf v env
+    let c2 := c * (af.c : Int)
+    let d2 := c * (af.d : Int)
+    if c2 < lbLitLimit && d2 < lbLitLimit then { env with affs := x :: af.p :: c2 :: d2 :: env.affs } else env
+
+def lbBindAffMul (x a b : Int) (env : LbEnv) : LbEnv :=
+  match lbFindLit b env.lits with
+  | some c => lbBindAffMulGo x a c env
+  | none =>
+    match lbFindLit a env.lits with
+    | some c => lbBindAffMulGo x b c env
+    | none => env
+
+-- update LbEnv with one single-result vdecl binding
+def lbBind (x : Int) (e : N) (env : LbEnv) : LbEnv :=
+  if e.op == opLit then { env with lits := x :: e.a :: env.lits }
+  else if e.op != opPrim then env
+  else
+    let p := primOp e
+    let a := intAt 0 e.ys
+    let b := intAt 1 e.ys
+    if p == primWAdd then
+      let ad := lbAddExpr a b env
+      lbBindAffAdd x a b (if ad.ok then { env with adds := x :: ad.base :: (ad.off : Int) :: env.adds } else env)
+    else if p == primWMul then lbBindAffMul x a b env
+    else if p == primWSub then
+      match lbFindLit b env.lits with
+      | some k =>
+        if a >= 0 && k > 0 && k < lbLitLimit then
+          { env with subs := x :: a :: k :: env.subs }
+        else env
+      | none => env
+    else if p == primArrSetW || p == primArrSetWUniq || p == primArrSwapUniq then
+      let ap := lbFindArr a env.arrOf
+      if ap >= 0 then { env with arrOf := x :: ap :: env.arrOf } else env
+    else if p == primArrUSize then
+      let ap := lbFindArr a env.arrOf
+      if ap >= 0 then { env with szOf := x :: ap :: env.szOf } else env
+    else if p == primEq then { env with cmps := x :: 1 :: a :: b :: env.cmps }
+    else if p == primWLt then { env with cmps := x :: 2 :: a :: b :: env.cmps }
+    else if p == primWLe then { env with cmps := x :: 3 :: a :: b :: env.cmps }
+    else if p == primNot then { env with cmps := x :: 4 :: a :: (-1) :: env.cmps }
+    else env
+
+-- combine array-parameter size provenance across jumps to a join point:
+-- -1 no jump yet, -2 mismatch/unknown, >= 0 every jump so far has same size as param k
+def lbJoinMerge (a b : Int) : Int :=
+  if a == -1 then b
+  else if b == -1 then a
+  else if a == b then a
+  else -2
+
+mutual
+partial def lbJmpArrGo (j idx : Nat) (env : LbEnv) (n : N) : Int :=
+  if n.op == opJmp then
+    if jmpId n != j then -1
+    else
+      let y := ubArgAt idx (jmpArgs n)
+      let ap := lbFindArr y env.arrOf
+      if ap >= 0 then ap else -2
+  else if n.op == opVDecl then
+    let e := vdeclExpr n
+    if e.op == opPrim && primOp e == primFail then -1
+    else
+      let env2 := if n.ys.isEmpty then lbBind n.a e env else env
+      lbJmpArrGo j idx env2 (bodyOf n)
+  else if n.op == opJDecl then
+    lbJoinMerge (lbJmpArrGo j idx env (jdeclBody n)) (lbJmpArrGo j idx env (bodyOf n))
+  else if n.op == opCase then lbJmpArrAlts j idx env (caseAlts n)
+  else if isTerminal n then -1
+  else lbJmpArrGo j idx env (bodyOf n)
+partial def lbJmpArrAlts (j idx : Nat) (env : LbEnv) : List N → Int
+  | [] => -1
+  | alt :: alts => lbJoinMerge (lbJmpArrGo j idx env (altBody alt)) (lbJmpArrAlts j idx env alts)
+end
+
+def lbJmpEnvGo (j : Nat) (env : LbEnv) (b : N) : Nat → List Param → List Int → List Int
+  | _, [], acc => acc
+  | i, p :: ps, acc =>
+    let acc2 :=
+      if tyIsObj p.ty then
+        let ap := lbJmpArrGo j i env b
+        if ap >= 0 then (p.x : Int) :: ap :: acc else acc
+      else acc
+    lbJmpEnvGo j env b (i + 1) ps acc2
+
+def lbJmpEnv (j : Nat) (ps : List Param) (env : LbEnv) (b : N) : LbEnv :=
+  { env with arrOf := lbJmpEnvGo j env b 0 ps env.arrOf }
+
+-- fast check: does the body mention primArrUSize, primArrGetW or primArrSetW
+mutual
+partial def lbUsesA (n : N) : Bool :=
+  if n.op == opVDecl then
+    let e := vdeclExpr n
+    (e.op == opPrim && (primOp e == primArrUSize || primOp e == primArrGetW || primOp e == primArrSetW || primOp e == primArrSetWUniq || primOp e == primArrSwapUniq)) || lbUsesA (bodyOf n)
+  else if n.op == opJDecl then lbUsesA (jdeclBody n) || lbUsesA (bodyOf n)
+  else if n.op == opCase then lbUsesAAlts (caseAlts n)
+  else if isTerminal n then false
+  else lbUsesA (bodyOf n)
+partial def lbUsesAAlts : List N → Bool
+  | [] => false
+  | alt :: alts => lbUsesA (altBody alt) || lbUsesAAlts alts
+end
+
+-- Analysis pass: collect self tail calls' increment steps, unchanged scalar params, size-preserving array params,
+-- candidate comparisons, and bound-checked array accesses.
+
+-- Flat list of candidate (iPos, step) pairs
+def lbHasPair (a b : Nat) : List Int → Bool
+  | x :: y :: rest => (x == (a : Int) && y == (b : Int)) || lbHasPair a b rest
+  | _ => false
+
+def lbAddPair (a b : Nat) (xs : List Int) : List Int :=
+  if lbHasPair a b xs then xs else (a : Int) :: (b : Int) :: xs
+
+-- Flat list of candidate (iPos, bndIsArr 0/1, bndPos) triples
+def lbHasTriple (a b c : Nat) : List Int → Bool
+  | x :: y :: z :: rest => (x == (a : Int) && y == (b : Int) && z == (c : Int)) || lbHasTriple a b c rest
+  | _ => false
+
+def lbAddTriple (a b c : Nat) (xs : List Int) : List Int :=
+  if lbHasTriple a b c xs then xs else (a : Int) :: (b : Int) :: (c : Int) :: xs
+
+-- Flat list of (arrPos, dmax) pairs
+def lbPutArrD (a d : Nat) : List Int → List Int
+  | [] => [(a : Int), (d : Int)]
+  | x :: m :: rest =>
+    if x == (a : Int) then x :: (if (d : Int) > m then (d : Int) else m) :: rest
+    else x :: m :: lbPutArrD a d rest
+  | xs => xs
+
+structure LbInfo where
+  -- (iPos, step) pairs from self tail calls
+  steps : List Int
+  -- scalar param positions stepped down by -1 in a self tail call (Shape 2 hiDec)
+  dec1 : VSet
+  -- scalar param positions handed on unchanged in at least one self tail call
+  sameScal : VSet
+  -- obj param positions handed on size-preserving in at least one self tail call
+  sameArr : VSet
+  -- (iPos, bndKind 0/1/2/3, bndVal) from case comparisons
+  bnds : List Int
+  -- count of self tail calls seen
+  tails : Nat
+  deriving Inhabited
+
+def lbInfoEmpty : LbInfo := { steps := [], dec1 := vsEmpty, sameScal := vsEmpty, sameArr := vsEmpty, bnds := [], tails := 0 }
+
+def lbScanTailArgs (env : LbEnv) : Nat → List Param → List Int → LbInfo → LbInfo
+  | _, [], _, info => info
+  | _, _, [], info => info
+  | i, p :: ps, y :: ys, info =>
+    let info2 :=
+      if p.ty == tyI64 then
+        if y == (p.x : Int) then { info with sameScal := vsInsert info.sameScal i }
+        else
+          let ad := lbFindAdd y env.adds
+          if ad.ok && ad.base == (p.x : Int) && ad.off >= 1 then
+            { info with steps := lbAddPair i ad.off info.steps }
+          else
+            let sb := lbFindAdd y env.subs
+            if sb.ok && sb.base == (p.x : Int) && sb.off == 1 then
+              { info with dec1 := vsInsert info.dec1 i }
+            else info
+      else if tyIsObj p.ty then
+        if lbFindArr y env.arrOf == (i : Int) then { info with sameArr := vsInsert info.sameArr i } else info
+      else info
+    lbScanTailArgs env (i + 1) ps ys info2
+
+-- record a candidate bound comparison between a variable (i or i + d) and:
+--   bndKind = 1: size(arr)
+--   bndKind = 2: positive constant literal (< lbLitLimit)
+--   bndKind = 0: invariant tyI64 param; bndKind = 3: decreasing tyI64 param (hi - 1, Shape 2 hiDec)
+def lbRecordCmpSide (xs : List Param) (env : LbEnv) (lhs rhs : Int) (bnds : List Int) : List Int :=
+  let iPos := lbParamPosOfVar lhs 0 xs
+  let iPos2 :=
+    if iPos >= 0 then iPos
+    else
+      let ad := lbFindAdd lhs env.adds
+      if ad.ok then lbParamPosOfVar ad.base 0 xs else -1
+  if iPos2 < 0 then bnds
+  else
+    let ip := iPos2.toNat
+    let szPos := lbFindSz rhs env.szOf
+    if szPos >= 0 then lbAddTriple ip 1 szPos.toNat bnds
+    else
+      match lbFindLit rhs env.lits with
+      | some v =>
+        if v > 0 && v < lbLitLimit then lbAddTriple ip 2 v.toNat bnds else bnds
+      | none =>
+        let nPos := lbParamPosOfVar rhs 0 xs
+        if nPos >= 0 && nPos != iPos2 then
+          match lbParamAt nPos.toNat xs with
+          | some np =>
+            if np.ty == tyI64 then lbAddTriple ip 3 nPos.toNat (lbAddTriple ip 0 nPos.toNat bnds)
+            else bnds
+          | none => bnds
+        else bnds
+
+def lbRecordCmp (xs : List Param) (env : LbEnv) (x : Int) (bnds : List Int) : List Int :=
+  let u := lbUnwrap x env.cmps
+  if !u.ok then bnds
+  else
+    let b1 := lbRecordCmpSide xs env u.lhs u.rhs bnds
+    lbRecordCmpSide xs env u.rhs u.lhs b1
+
+mutual
+partial def lbScanInfo (d : Decl) (env : LbEnv) (n : N) (info : LbInfo) : LbInfo :=
+  if n.op == opVDecl then
+    let e := vdeclExpr n
+    let k := bodyOf n
+    if e.op == opPrim && primOp e == primFail then info
+    else if loopIsSelfTail d.f d.xs.length n then
+      let info1 := { info with tails := info.tails + 1 }
+      lbScanTailArgs env 0 d.xs e.ys info1
+    else
+      let env2 := if n.ys.isEmpty then lbBind n.a e env else env
+      lbScanInfo d env2 k info
+  else if n.op == opJDecl then
+    let i1 := lbScanInfo d env (bodyOf n) info
+    let envV := lbJmpEnv (jdeclId n) (jdeclParams n) env (bodyOf n)
+    lbScanInfo d envV (jdeclBody n) i1
+  else if n.op == opCase then
+    let bnds2 := lbRecordCmp d.xs env (caseVar n : Int) info.bnds
+    lbScanInfoAlts d env (caseAlts n) { info with bnds := bnds2 }
+  else if isTerminal n then info
+  else lbScanInfo d env (bodyOf n) info
+partial def lbScanInfoAlts (d : Decl) (env : LbEnv) : List N → LbInfo → LbInfo
+  | [], info => info
+  | alt :: alts, info => lbScanInfoAlts d env alts (lbScanInfo d env (altBody alt) info)
+end
+
+-- For a fixed (iVar, hiVar, sameArr), scan all bound checks `primWLt [idx, size(aPos)]` to collect (aPos, dmax).
+-- When `hiVar >= 0` (Shape 2 hiDec), `idx = iVar + d` requires `hi + d <=u sz` (dmax >= d) and
+-- `idx = hiVar + d` requires `hi + d + 1 <=u sz` (dmax >= d + 1).
+mutual
+partial def lbScanArrD (iVar hiVar : Int) (sameArr : VSet) (env : LbEnv) (n : N) (acc : List Int) : List Int :=
+  if n.op == opVDecl then
+    let e := vdeclExpr n
+    if e.op == opPrim && primOp e == primFail then acc
+    else
+      let acc2 :=
+        if n.ys.isEmpty && e.op == opPrim && primOp e == primWLt then
+          let aPos := lbFindSz (intAt 1 e.ys) env.szOf
+          if aPos >= 0 && vsContains sameArr aPos.toNat then
+            let idx := intAt 0 e.ys
+            match lbOffsetOf iVar idx env.adds with
+            | some d => lbPutArrD aPos.toNat d acc
+            | none =>
+              if hiVar >= 0 then
+                match lbOffsetOf hiVar idx env.adds with
+                | some d => lbPutArrD aPos.toNat (d + 1) acc
+                | none => acc
+              else acc
+          else acc
+        else acc
+      let env2 := if n.ys.isEmpty then lbBind n.a e env else env
+      lbScanArrD iVar hiVar sameArr env2 (bodyOf n) acc2
+  else if n.op == opJDecl then
+    let a1 := lbScanArrD iVar hiVar sameArr env (bodyOf n) acc
+    let envV := lbJmpEnv (jdeclId n) (jdeclParams n) env (bodyOf n)
+    lbScanArrD iVar hiVar sameArr envV (jdeclBody n) a1
+  else if n.op == opCase then lbScanArrDAlts iVar hiVar sameArr env (caseAlts n) acc
+  else if isTerminal n then acc
+  else lbScanArrD iVar hiVar sameArr env (bodyOf n) acc
+partial def lbScanArrDAlts (iVar hiVar : Int) (sameArr : VSet) (env : LbEnv) : List N → List Int → List Int
+  | [], acc => acc
+  | alt :: alts, acc => lbScanArrDAlts iVar hiVar sameArr env alts (lbScanArrD iVar hiVar sameArr env (altBody alt) acc)
+end
+
+/-! ### Clause A: an index that is c * p + d
+
+The direct lowering's programs index a flat array as `i * 7 + 3` or `k * 3 + 1`, and run a second index beside the
+loop's own (the ports' `ix i f`, `dpos[k * 3]`, the right end of a reversal). A bound test `c * p + d <u size(a)`
+with p a scalar parameter is settled at the entry when p's values over the loop are known there:
+  * p handed on unchanged: the one value;
+  * p the loop's index (step 1): the last value is c * (n - 1) + d;
+  * p a second index stepped by a positive literal delta in every round (step 1 for the loop's index): with
+    t = n - i rounds left at the entry its last value is p + (t - 1) * delta;
+  * p a second index counted down by one: the first value is the largest, and it must not pass zero.
+The entry tests each covered form once for its largest d (`lbEntryAffChecks`); the second form folds the test
+where the loop goes on (`lbAffHoldsGo`); a self tail call goes to the second form only when it hands every
+covered parameter on by its step (`lbAffArgsOk`). Method: the range check of an affine function of the induction
+variable, settled by its first and last value before the loop (LLVM InductiveRangeCheckElimination.cpp,
+LoopPredication.cpp, on which the clauses above rest). -/
+
+def lbPutAff (a q c d : Nat) : List Int → List Int
+  | [] => [(a : Int), (q : Int), (c : Int), (d : Int)]
+  | x :: y :: z :: m :: rest =>
+    if x == (a : Int) && y == (q : Int) && z == (c : Int) then
+      x :: y :: z :: (if (d : Int) > m then (d : Int) else m) :: rest
+    else x :: y :: z :: m :: lbPutAff a q c d rest
+  | xs => xs
+
+-- every bound test `c * p + d <u size(a)` with a an array parameter handed on with its size and p a parameter,
+-- but for the loop's own index with c = 1 (clause B's): (aPos, pPos, c, the largest d)
+mutual
+partial def lbScanAff (xs : List Param) (iVar : Int) (sameArr : VSet) (env : LbEnv) (n : N) (acc : List Int) : List Int :=
+  if n.op == opVDecl then
+    let e := vdeclExpr n
+    if e.op == opPrim && primOp e == primFail then acc
+    else
+      let acc2 :=
+        if n.ys.isEmpty && e.op == opPrim && primOp e == primWLt then
+          let aPos := lbFindSz (intAt 1 e.ys) env.szOf
+          if aPos >= 0 && vsContains sameArr aPos.toNat then
+            let af := lbAffOf (intAt 0 e.ys) env
+            let q := lbParamPosOfVar af.p 0 xs
+            if q >= 0 && !(af.c == 1 && af.p == iVar) then lbPutAff aPos.toNat q.toNat af.c af.d acc else acc
+          else acc
+        else acc
+      let env2 := if n.ys.isEmpty then lbBind n.a e env else env
+      lbScanAff xs iVar sameArr env2 (bodyOf n) acc2
+  else if n.op == opJDecl then
+    let a1 := lbScanAff xs iVar sameArr env (bodyOf n) acc
+    let envV := lbJmpEnv (jdeclId n) (jdeclParams n) env (bodyOf n)
+    lbScanAff xs iVar sameArr envV (jdeclBody n) a1
+  else if n.op == opCase then lbScanAffAlts xs iVar sameArr env (caseAlts n) acc
+  else if isTerminal n then acc
+  else lbScanAff xs iVar sameArr env (bodyOf n) acc
+partial def lbScanAffAlts (xs : List Param) (iVar : Int) (sameArr : VSet) (env : LbEnv) : List N → List Int → List Int
+  | [], acc => acc
+  | alt :: alts, acc => lbScanAffAlts xs iVar sameArr env alts (lbScanAff xs iVar sameArr env (altBody alt) acc)
+end
+
+-- the smallest positive literal step the scan saw for the parameter at q
+def lbStepOf (q : Nat) : List Int → Option Int
+  | p :: st :: rest =>
+    match lbStepOf q rest with
+    | some m => if p == (q : Int) && st < m then some st else some m
+    | none => if p == (q : Int) then some st else none
+  | _ => none
+
+-- the step of the scalar parameter at q at a self tail call, as the scan saw it: its positive literal step (the
+-- smallest, when calls differ: the self call rule then keeps a call with another step out), else
+-- -1 for one counted down by one, else 0 for one handed on unchanged
+def lbDeltaOf (q : Nat) (steps : List Int) (dec1 sameScal : VSet) : Option Int :=
+  match lbStepOf q steps with
+  | some st => some st
+  | none => if vsContains dec1 q then some (-1) else if vsContains sameScal q then some 0 else none
+
+-- The covered forms. A bound that is itself counted down (kind 3) is not covered; a parameter that steps needs
+-- the loop's own step to be 1; c and c * delta stay below 2^16 and d below 2^31, so that the entry's arithmetic
+-- on operands below 2^31 stays below 2^63.
+def lbBuildAffs (xs : List Param) (iPos step bndKind : Nat) (steps : List Int) (dec1 sameScal : VSet) : List Int → List LbAff
+  | a :: q :: c :: dm :: rest =>
+    let tl := lbBuildAffs xs iPos step bndKind steps dec1 sameScal rest
+    match lbParamAt q.toNat xs, lbDeltaOf q.toNat steps dec1 sameScal with
+    | some p, some dl =>
+      let small := c < 65536 && dm < lbLitLimit && (dl <= 0 || dl * c < 65536)
+      let stepsOk := dl == 0 || (step == 1 && (dl > 0 || dl == -1))
+      let mainOk := q.toNat != iPos || dl == (step : Int)
+      if p.ty == tyI64 && bndKind != 3 && small && stepsOk && mainOk then
+        { aPos := a.toNat, pPos := q.toNat, pVar := p.x, c := c.toNat, dmax := dm.toNat, delta := dl } :: tl
+      else tl
+    | _, _ => tl
+  | _ => []
+
+def lbAffHasArr (a : Nat) : List LbAff → Bool
+  | [] => false
+  | f :: fs => f.aPos == a || lbAffHasArr a fs
+
+-- Build the ordered list of LbArr from (aPos, dmax) pairs and d.xs, assigning fresh sz variable indices; an
+-- array that only clause A's forms name is in the list with `direct := false`
+def lbLookupArrD (a : Nat) : List Int → Option Nat
+  | x :: m :: rest => if x == (a : Int) then some m.toNat else lbLookupArrD a rest
+  | _ => none
+
+def lbBuildArrs (step : Nat) (arrDs : List Int) (affs : List LbAff) : Nat → List Param → Nat → List LbArr
+  | _, [], _ => []
+  | i, p :: ps, next =>
+    match lbLookupArrD i arrDs with
+    | some dmax =>
+      let effD := if step == 1 then dmax else if dmax >= step then dmax + 1 - step else 0
+      { pos := i, x := p.x, dmax := dmax, effD := effD, sz := next } :: lbBuildArrs step arrDs affs (i + 1) ps (next + 1)
+    | none =>
+      if lbAffHasArr i affs then
+        { pos := i, x := p.x, dmax := 0, effD := 0, sz := next, direct := false } :: lbBuildArrs step arrDs affs (i + 1) ps (next + 1)
+      else lbBuildArrs step arrDs affs (i + 1) ps next
+
+def lbArrByPos (pos : Nat) : List LbArr → Option LbArr
+  | [] => none
+  | a :: as => if a.pos == pos then some a else lbArrByPos pos as
+
+def lbArrBySz (x : Int) : List LbArr → Option LbArr
+  | [] => none
+  | a :: as => if (a.sz : Int) == x then some a else lbArrBySz x as
+
+def lbSzParams : List LbArr → List Param
+  | [] => []
+  | a :: as => { x := a.sz, borrow := false, ty := tyI64 } :: lbSzParams as
+
+def lbSzArgs : List LbArr → List Int
+  | [] => []
+  | a :: as => (a.sz : Int) :: lbSzArgs as
+
+def lbSzEnv : List LbArr → List Int
+  | [] => []
+  | a :: as => (a.sz : Int) :: (a.pos : Int) :: lbSzEnv as
+
+def lbMaxNoWrapGo (m : Nat) : List LbArr → Nat
+  | [] => m
+  | a :: as => lbMaxNoWrapGo (if a.effD > m then a.effD else m) as
+
+def lbMaxNoWrap (spec : LbSpec) : Nat :=
+  lbMaxNoWrapGo (if spec.step > 1 then spec.step else 0) spec.arrs
+
+def lbIsBndVar (spec : LbSpec) (env : LbEnv) (x : Int) : Bool :=
+  if spec.bndKind == 2 then lbHasLit x spec.bndLit env.lits
+  else if x == (spec.bndVar : Int) then true
+  else spec.bndKind == 1 && lbFindSz x env.szOf == (spec.bndPos : Int)
+
+-- Check if every array parameter a_k receives an argument with size == size(a_k)
+def lbArgsKeepArrs (env : LbEnv) (ys : List Int) : List LbArr → Bool
+  | [] => true
+  | a :: as => lbFindArr (ubArgAt a.pos ys) env.arrOf == (a.pos : Int) && lbArgsKeepArrs env ys as
+
+-- Pentagon deduction on the two arms (0 = false, 1 = true) of a case on cond
+structure LbGaps where
+  g0 : Nat
+  g1 : Nat
+  deriving Inhabited
+
+def lbMaxNat (a b : Nat) : Nat := if a >= b then a else b
+
+def lbBranchGaps (spec : LbSpec) (maxNW gap : Nat) (env : LbEnv) (cond : Int) : LbGaps :=
+  let u := lbUnwrap cond env.cmps
+  if !u.ok then { g0 := gap, g1 := gap }
+  else
+    let iv : Int := (spec.iVar : Int)
+    let lhsIsI := u.lhs == iv
+    let rhsIsI := u.rhs == iv
+    let lhsIsN := lbIsBndVar spec env u.lhs
+    let rhsIsN := lbIsBndVar spec env u.rhs
+    -- raw (gFalse, gTrue) before negation flip
+    let raw : LbGaps :=
+      if u.kind == 1 then
+        -- primEq: i != n with i <=u n gives i + 1 <=u n on false arm
+        if (lhsIsI && rhsIsN) || (lhsIsN && rhsIsI) then { g0 := lbMaxNat gap 1, g1 := gap }
+        else { g0 := gap, g1 := gap }
+      else if u.kind == 2 then
+        -- primWLt:
+        -- i <u n -> true arm gives gap >= 1
+        -- i + d <u n (with d <= maxNW so no wrap) -> true arm gives gap >= d + 1
+        -- n <u i + d (with d <= maxNW so no wrap) -> false arm gives i + d <=u n -> gap >= d
+        if lhsIsI && rhsIsN then { g0 := gap, g1 := lbMaxNat gap 1 }
+        else if rhsIsN then
+          match lbOffsetOf iv u.lhs env.adds with
+          | some d => if d <= maxNW then { g0 := gap, g1 := lbMaxNat gap (d + 1) } else { g0 := gap, g1 := gap }
+          | none => { g0 := gap, g1 := gap }
+        else if lhsIsN then
+          match lbOffsetOf iv u.rhs env.adds with
+          | some d => if d >= 1 && d <= maxNW then { g0 := lbMaxNat gap d, g1 := gap } else { g0 := gap, g1 := gap }
+          | none => { g0 := gap, g1 := gap }
+        else { g0 := gap, g1 := gap }
+      else if u.kind == 3 then
+        -- primWLe:
+        -- n <=u i -> false arm gives i <u n -> gap >= 1
+        -- i + d <=u n (with d <= maxNW so no wrap) -> true arm gives gap >= d
+        if lhsIsN && rhsIsI then { g0 := lbMaxNat gap 1, g1 := gap }
+        else if rhsIsN then
+          match lbOffsetOf iv u.lhs env.adds with
+          | some d => if d >= 1 && d <= maxNW then { g0 := gap, g1 := lbMaxNat gap d } else { g0 := gap, g1 := gap }
+          | none => { g0 := gap, g1 := gap }
+        else { g0 := gap, g1 := gap }
+      else { g0 := gap, g1 := gap }
+    if u.neg then { g0 := raw.g1, g1 := raw.g0 } else raw
+
+-- select the matching alternative of a case on a known literal v (ctor tag or default)
+def lbAltDefault : List N → Option N
+  | [] => none
+  | alt :: alts => if altIsDefault alt then some (altBody alt) else lbAltDefault alts
+
+def lbAltCtor (v : Int) : List N → Option N
+  | [] => none
+  | alt :: alts => if alt.op == opAltCtor && ((infoOf alt).cidx : Int) == v && (infoOf alt).tid == 0 then some (altBody alt) else lbAltCtor v alts
+
+def lbPickAlt (v : Int) (alts : List N) : Option N :=
+  match lbAltCtor v alts with
+  | some b => some b
+  | none => lbAltDefault alts
+
+structure LbFoldR where
+  node : N
+  folded : Nat
+  deriving Inhabited
+
+structure LbAltsR where
+  alts : List N
+  folded : Nat
+  deriving Inhabited
+
+-- clause A: `c * p + d <u size(a)` is given by the entry's tests for a covered form with d <= dmax; for a
+-- parameter that steps, only where the loop goes on (gap >= 1)
+def lbAffHoldsGo (aPos : Nat) (af : LbAffV) (gap : Nat) : List LbAff → Bool
+  | [] => false
+  | a :: as =>
+    (a.aPos == aPos && (a.pVar : Int) == af.p && a.c == af.c && af.d <= a.dmax && (a.delta == 0 || gap >= 1))
+      || lbAffHoldsGo aPos af gap as
+
+-- at a self tail call every covered parameter is handed on by its step (`stepping`), or unchanged
+def lbAffArgsOk (env : LbEnv) (ys : List Int) (stepping : Bool) : List LbAff → Bool
+  | [] => true
+  | a :: as =>
+    let y := ubArgAt a.pPos ys
+    let sb := lbFindAdd y env.subs
+    let ok :=
+      if !stepping || a.delta == 0 then y == (a.pVar : Int)
+      else if a.delta > 0 then
+        match lbOffsetOf (a.pVar : Int) y env.adds with
+        | some off => off == a.delta.toNat
+        | none => false
+      else sb.ok && sb.base == (a.pVar : Int) && sb.off == 1
+    ok && lbAffArgsOk env ys stepping as
+
+-- is `lhs <u rhs` guaranteed true by the current pentagon facts:
+--   bndKind != 3: gap >= 1 and d + 1 <= gap + ak.effD (for lhs = iVar + d)
+--   bndKind == 3 (Shape 2 hiDec): gap >= 1 (lo <u hi) and
+--     either lhs = lo + d with d <= ak.effD (lo + d + 1 <= hi + d <= hi + effD <= sz),
+--     or lhs = hi + d with d + 1 <= ak.effD (hi + d + 1 <= hi + effD <= sz)
+def lbBoundHolds (spec : LbSpec) (gap : Nat) (env : LbEnv) (lhs rhs : Int) : Bool :=
+  let akOpt :=
+    match lbArrBySz rhs spec.arrs with
+    | some ak => some ak
+    | none =>
+      let ap := lbFindSz rhs env.szOf
+      if ap >= 0 then lbArrByPos ap.toNat spec.arrs else none
+  if spec.bndKind == 3 then
+    if gap < 1 then false
+    else
+      match akOpt with
+      | none => false
+      | some ak =>
+        match lbOffsetOf (spec.iVar : Int) lhs env.adds with
+        | some d => d <= ak.effD
+        | none =>
+          match lbOffsetOf (spec.bndVar : Int) lhs env.adds with
+          | some d => d + 1 <= ak.effD
+          | none => false
+  else
+    let own :=
+      match akOpt, lbOffsetOf (spec.iVar : Int) lhs env.adds with
+      | some ak, some d => ak.direct && gap >= 1 && d + 1 <= gap + ak.effD
+      | _, _ => false
+    own ||
+      (match akOpt with
+       | some ak => lbAffHoldsGo ak.pos (lbAffOf lhs env) gap spec.affs
+       | none => false)
+
+-- Fold g's body under spec's entry invariants:
+--   1. primArrUSize [a] for any a with sameSizeAs(a_k) -> replaced by a_k.sz (Clause S)
+--   2. primWLt [i + d, sz_k] with gap >= 1 && d + 1 <= gap + a_k.effD -> folded to lit 1 (Clause B),
+--      both at the vdecl and at a case whose hoisted primWLt now satisfies the bound
+--   3. case on known literal -> selected arm; case on loop test -> refines gap on the two arms
+--   4. self tail call fap f args with gap >= step, i' = i + step, n unchanged, arrs size-preserving -> fap g (args ++ szs);
+--      the same for i' = i (whatever the gap)
+mutual
+partial def lbFoldGo (spec : LbSpec) (maxNW gap : Nat) (env : LbEnv) (n : N) : LbFoldR :=
+  if n.op == opVDecl && (n.ys.isEmpty || loopIsSelfTail spec.f spec.np n) then
+    let e := vdeclExpr n
+    let x := vdeclVar n
+    let rest := bodyOf n
+    if loopIsSelfTail spec.f spec.np n then
+      let stepOk :=
+        match lbOffsetOf (spec.iVar : Int) (ubArgAt spec.iPos e.ys) env.adds with
+        | some s => s == spec.step
+        | none => false
+      let bndOk :=
+        if spec.bndKind == 1 || spec.bndKind == 2 then true
+        else if spec.bndKind == 3 then
+          let sb := lbFindAdd (ubArgAt spec.bndPos e.ys) env.subs
+          sb.ok && sb.base == (spec.bndVar : Int) && sb.off == 1
+        else ubArgAt spec.bndPos e.ys == (spec.bndVar : Int)
+      -- the index handed on as it is: C held for it on entry and holds again, whatever the gap (the call of a
+      -- `partial` function in its own fuel guard hands every parameter on unchanged); the bound must then be
+      -- the bound itself: for a bound that the loop steps down (kind 3) its step would not keep C here
+      let sameOk := ubArgAt spec.iPos e.ys == (spec.iVar : Int)
+      let sameBndOk := spec.bndKind == 1 || spec.bndKind == 2 || ubArgAt spec.bndPos e.ys == (spec.bndVar : Int)
+      if gap >= spec.step && stepOk && bndOk && lbAffArgsOk env e.ys true spec.affs
+          && lbArgsKeepArrs env e.ys spec.arrs then
+        { node := { n with kids := [{ e with a := (spec.g : Int), ys := e.ys ++ lbSzArgs spec.arrs }, rest] }, folded := 0 }
+      else if sameOk && sameBndOk && lbAffArgsOk env e.ys false spec.affs && lbArgsKeepArrs env e.ys spec.arrs then
+        { node := { n with kids := [{ e with a := (spec.g : Int), ys := e.ys ++ lbSzArgs spec.arrs }, rest] }, folded := 0 }
+      else { node := n, folded := 0 }
+    else if e.op == opPrim && primOp e == primArrUSize then
+      let ap := lbFindArr (intAt 0 e.ys) env.arrOf
+      match if ap >= 0 then lbArrByPos ap.toNat spec.arrs else none with
+      | some ak => lbFoldGo spec maxNW gap env (replaceVar x ak.sz rest)
+      | none =>
+        let r := lbFoldGo spec maxNW gap (lbBind (x : Int) e env) rest
+        { node := { n with kids := [e, r.node] }, folded := r.folded }
+    else if e.op == opPrim && primOp e == primWLt then
+      if lbBoundHolds spec gap env (intAt 0 e.ys) (intAt 1 e.ys) then
+        let r := lbFoldGo spec maxNW gap { env with lits := (x : Int) :: 1 :: env.lits } rest
+        let node2 := if hasFreeVar r.node x then { n with kids := [mkLit 1, r.node] } else r.node
+        { node := node2, folded := r.folded + 1 }
+      else
+        let r := lbFoldGo spec maxNW gap (lbBind (x : Int) e env) rest
+        { node := { n with kids := [e, r.node] }, folded := r.folded }
+    else
+      let r := lbFoldGo spec maxNW gap (lbBind (x : Int) e env) rest
+      { node := { n with kids := [e, r.node] }, folded := r.folded }
+  else if n.op == opVDecl then
+    let r := lbFoldGo spec maxNW gap env (bodyOf n)
+    { node := { n with kids := [vdeclExpr n, r.node] }, folded := r.folded }
+  else if n.op == opJDecl then
+    let b := lbFoldGo spec maxNW gap env (bodyOf n)
+    let envV := lbJmpEnv (jdeclId n) (jdeclParams n) env b.node
+    let v := lbFoldGo spec maxNW gap envV (jdeclBody n)
+    { node := { n with kids := [v.node, b.node] }, folded := b.folded + v.folded }
+  else if n.op == opCase then
+    match lbFindLit (caseVar n : Int) env.lits with
+    | some v =>
+      match lbPickAlt v (caseAlts n) with
+      | some body => lbFoldGo spec maxNW gap env body
+      | none =>
+        let r := lbFoldAltsPlain spec maxNW gap env (caseAlts n)
+        { node := { n with kids := r.alts }, folded := r.folded }
+    | none =>
+      let cu := lbUnwrap (caseVar n : Int) env.cmps
+      if cu.ok && cu.kind == 2 && lbBoundHolds spec gap env cu.lhs cu.rhs then
+        match lbPickAlt (if cu.neg then 0 else 1) (caseAlts n) with
+        | some body =>
+          let r := lbFoldGo spec maxNW gap env body
+          { node := r.node, folded := r.folded + 1 }
+        | none =>
+          let r := lbFoldAltsPlain spec maxNW gap env (caseAlts n)
+          { node := { n with kids := r.alts }, folded := r.folded }
+      else
+        let gs := lbBranchGaps spec maxNW gap env (caseVar n : Int)
+        if gs.g0 == gap && gs.g1 == gap then
+          let r := lbFoldAltsPlain spec maxNW gap env (caseAlts n)
+          { node := { n with kids := r.alts }, folded := r.folded }
+        else
+          let r := lbFoldAltsBool spec maxNW gap gs.g0 gs.g1 env (caseAlts n) (caseAlts n)
+          { node := { n with kids := r.alts }, folded := r.folded }
+  else if isTerminal n then { node := n, folded := 0 }
+  else
+    let r := lbFoldGo spec maxNW gap env (bodyOf n)
+    { node := setBody n r.node, folded := r.folded }
+partial def lbFoldAltsPlain (spec : LbSpec) (maxNW gap : Nat) (env : LbEnv) : List N → LbAltsR
+  | [] => { alts := [], folded := 0 }
+  | alt :: alts =>
+    let a := lbFoldGo spec maxNW gap env (altBody alt)
+    let r := lbFoldAltsPlain spec maxNW gap env alts
+    { alts := altSetBody alt a.node :: r.alts, folded := a.folded + r.folded }
+partial def lbFoldAltsBool (spec : LbSpec) (maxNW gap g0 g1 : Nat) (env : LbEnv) (allAlts : List N) : List N → LbAltsR
+  | [] => { alts := [], folded := 0 }
+  | alt :: alts =>
+    let g :=
+      if alt.op == opAltCtor && alt.a == 0 then g0
+      else if alt.op == opAltCtor && alt.a == 1 then g1
+      else if altIsDefault alt && allAlts.length == 2 then
+        -- default in a 2-way bool case gets the complement arm's gap
+        let other := if altIsDefault (kidAt 0 allAlts) then kidAt 1 allAlts else kidAt 0 allAlts
+        if other.op == opAltCtor && other.a == 0 then g1
+        else if other.op == opAltCtor && other.a == 1 then g0
+        else gap
+      else gap
+    let a := lbFoldGo spec maxNW g env (altBody alt)
+    let r := lbFoldAltsBool spec maxNW gap g0 g1 env allAlts alts
+    { alts := altSetBody alt a.node :: r.alts, folded := a.folded + r.folded }
+end
+
+/-! ## A second form does not tail-call its entry form
+
+Rule 4 of `lbFoldGo` (and rule 1 of clause N's fold) turns a self tail call that keeps the loop's condition into a
+call of the second form g: a self tail call of g, which every route writes as a jump (lib/lrc/Emit.rsd `emBody`).
+A self tail call they cannot prove stays a call of f, the entry form, and f tests and calls g again. That is two
+functions calling each other in tail position: no route turns it into a jump, every round is a stack frame, and a
+loop that ran in constant stack as one function no longer does as two (2026-11-28: the scanners of the regexredux
+port, which continue behind a match, ended the wasm engine's stack at a few thousand matches). So a function
+whose second form would keep such a call keeps its first form. -/
+
+-- is n `let xs := fap f args; ret ...` for a call that is charged (not `mkFapSame`)
+def loopIsBail (f : Nat) (n : N) : Bool :=
+  n.op == opVDecl && (vdeclExpr n).op == opFap && fapFn (vdeclExpr n) == f && !fapSame (vdeclExpr n) &&
+    (bodyOf n).op == opRet
+
+-- how many tail calls of f a body holds
+mutual
+partial def loopBails (f : Nat) (n : N) : Nat :=
+  if n.op == opVDecl then (if loopIsBail f n then 1 else 0) + loopBails f (bodyOf n)
+  else if n.op == opJDecl then loopBails f (jdeclBody n) + loopBails f (bodyOf n)
+  else if n.op == opCase then loopBailsAlts f (caseAlts n)
+  else if isTerminal n then 0
+  else loopBails f (bodyOf n)
+partial def loopBailsAlts (f : Nat) : List N → Nat
+  | [] => 0
+  | alt :: alts => loopBails f (altBody alt) + loopBailsAlts f alts
+end
+
+structure LbSec where
+  folded : Nat
+  gDecl : Decl
+  deriving Inhabited
+
+def lbSecond (d : Decl) (spec : LbSpec) : LbSec :=
+  let env0 : LbEnv := { lits := [], adds := [], subs := [], arrOf := lbInitArrOf 0 d.xs, szOf := lbSzEnv spec.arrs, cmps := [] }
+  let maxNW := lbMaxNoWrap spec
+  let r1 := lbFoldGo spec maxNW 0 env0 d.body
+  let g1 : Decl := declJoinOnce { f := spec.g, xs := d.xs ++ lbSzParams spec.arrs, rets := d.rets, body := r1.node, ext := false }
+  let r2 := lbFoldGo spec maxNW 0 env0 g1.body
+  let g2 : Decl := declJoinOnce { g1 with body := r2.node }
+  { folded := r1.folded + r2.folded, gDecl := g2 }
+
+-- Build f's entry wrapper: read size(a_k) once, test C, call g via mkFapSame (cold d := 1), else jmp j (cold body).
+
+def lbParamVars : List Param → List Int
+  | [] => []
+  | p :: ps => (p.x : Int) :: lbParamVars ps
+
+def lbEntrySzVar (pos : Nat) : List LbArr → List Int → Int
+  | a :: as, s :: ss => if a.pos == pos then s else lbEntrySzVar pos as ss
+  | _, _ => -1
+
+-- Emit `n + effD <=u sz_k` with carry check for each a_k (or single `n <u sz_k` when `effD == 1`), then `kOk`
+def lbEntryArrChecks (spec : LbSpec) (bndVar : Int) (j : Nat) (kOk : N) : List LbArr → List Int → Nat → N
+  | [], _, _ => kOk
+  | _, [], _ => kOk
+  | a :: as, sz :: ss, next =>
+    let rest := lbEntryArrChecks spec bndVar j kOk as ss (next + 4)
+    if !a.direct then rest
+    else if a.effD == 0 then
+      if spec.bndKind == 1 && a.pos == spec.bndPos then rest
+      else mkVDecl next tyI64 (mkPrim primWLe 0 0 [bndVar, sz]) (mkIfW next rest (mkJmp j []))
+    else if a.effD == 1 then
+      mkVDecl next tyI64 (mkPrim primWLt 0 0 [bndVar, sz]) (mkIfW next rest (mkJmp j []))
+    else
+      mkVDecl next tyI64 (mkLit (a.effD : Int))
+        (mkVDecl (next + 1) tyI64 (mkPrim primWAdd 0 0 [bndVar, (next : Int)])
+          (mkVDecl (next + 2) tyI64 (mkPrim primWLe 0 0 [bndVar, ((next + 1 : Nat) : Int)])
+            (mkIfW (next + 2)
+              (mkVDecl (next + 3) tyI64 (mkPrim primWLe 0 0 [((next + 1 : Nat) : Int), sz])
+                (mkIfW (next + 3) rest (mkJmp j [])))
+              (mkJmp j []))))
+
+-- Clause A's entry tests, one group for each covered form, kOk behind them; t is the group's first fresh index
+-- (16 for a group). n is the loop's bound (bndVar), which the main index does not pass here (`i <=u n` is tested
+-- before). Every operand is tested below 2^31, c and c * delta are below 2^16: no sum or product reaches 2^63.
+def lbEntryAffChecks (spec : LbSpec) (bndVar : Int) (j : Nat) (kOk : N) (szs : List Int) : List LbAff → Nat → N
+  | [], _ => kOk
+  | a :: as, t =>
+    let rest := lbEntryAffChecks spec bndVar j kOk szs as (t + 16)
+    let sz := lbEntrySzVar a.aPos spec.arrs szs
+    let fail := mkJmp j []
+    let v (k : Nat) : Int := ((t + k : Nat) : Int)
+    let lit (k : Nat) (val : Int) (b : N) : N := mkVDecl (t + k) tyI64 (mkLit val) b
+    let pr (k : Nat) (op : Nat) (ys : List Int) (b : N) : N := mkVDecl (t + k) tyI64 (mkPrim op 0 0 ys) b
+    let guard (k : Nat) (b : N) : N := mkIfW (t + k) b fail
+    let pv : Int := (a.pVar : Int)
+    if sz < 0 then fail
+    else if a.delta == 0 then
+      -- p handed on unchanged: p <u 2^31 and c * p + dmax <u size
+      lit 0 lbLitLimit (pr 1 primWLt [pv, v 0] (guard 1
+        (lit 2 (a.c : Int) (pr 3 primWMul [pv, v 2] (lit 4 (a.dmax : Int) (pr 5 primWAdd [v 3, v 4]
+          (pr 6 primWLt [v 5, sz] (guard 6 rest))))))))
+    else if a.pPos == spec.iPos then
+      -- the loop's own index (step 1), last value c * (n - 1) + dmax: n <u 2^31 and c * n + dmax + 1 <=u size + c
+      lit 0 lbLitLimit (pr 1 primWLt [bndVar, v 0] (guard 1
+        (lit 2 (a.c : Int) (pr 3 primWMul [bndVar, v 2] (lit 4 ((a.dmax : Int) + 1) (pr 5 primWAdd [v 3, v 4]
+          (pr 6 primWAdd [sz, v 2] (pr 7 primWLe [v 5, v 6] (guard 7 rest)))))))))
+    else if a.delta > 0 then
+      -- a second index stepped by delta with the loop's own: t = n - i rounds are left at most, its last value
+      -- is p + (t - 1) * delta: t <u 2^31, p <u 2^31 and c * p + (c * delta) * t + dmax + 1 <=u size + c * delta
+      lit 0 lbLitLimit (pr 1 primWSub [bndVar, (spec.iVar : Int)] (pr 2 primWLt [v 1, v 0] (guard 2
+        (pr 3 primWLt [pv, v 0] (guard 3
+          (lit 4 ((a.c : Int) * a.delta) (pr 5 primWMul [v 1, v 4] (lit 6 (a.c : Int) (pr 7 primWMul [pv, v 6]
+            (pr 8 primWAdd [v 7, v 5] (lit 9 ((a.dmax : Int) + 1) (pr 10 primWAdd [v 8, v 9]
+              (pr 11 primWAdd [sz, v 4] (pr 12 primWLe [v 10, v 11] (guard 12 rest)))))))))))))))
+    else
+      -- a second index counted down by one: its first value is its largest (p <u 2^31, c * p + dmax <u size),
+      -- and it does not pass zero in the rounds left (n - i <=u p + 1)
+      lit 0 lbLitLimit (pr 1 primWLt [pv, v 0] (guard 1
+        (lit 2 (a.c : Int) (pr 3 primWMul [pv, v 2] (lit 4 (a.dmax : Int) (pr 5 primWAdd [v 3, v 4]
+          (pr 6 primWLt [v 5, sz] (guard 6
+            (pr 7 primWSub [bndVar, (spec.iVar : Int)] (lit 8 1 (pr 9 primWAdd [pv, v 8]
+              (pr 10 primWLe [v 7, v 9] (guard 10 rest)))))))))))))
+
+-- Emit `primArrUSize [a_k.x]` for each a_k, collecting their locals in `szAcc` (reversed), then tests + call to g
+def lbEntryReadSizes (d : Decl) (spec : LbSpec) (j : Nat) : List LbArr → List Int → Nat → N
+  | [], szRev, next0 =>
+    let szs := szRev.reverse
+    let bndVar : Int :=
+      if spec.bndKind == 1 then lbEntrySzVar spec.bndPos spec.arrs szs
+      else if spec.bndKind == 2 then (next0 : Int)
+      else (spec.bndVar : Int)
+    let next := if spec.bndKind == 2 then next0 + 1 else next0
+    let callG := lnMkRetCall d.rets next { mkFapSame spec.g (lbParamVars d.xs ++ szs) with d := 1 }
+    -- the results of the call take d.rets.length indices from next on; nx is the last of them
+    let nx := next + d.rets.length - 1
+    -- clause A's tests stand innermost, behind every other (`i <=u n` holds there); their indices lie past
+    -- the other tests' (4 for an array, the step test's 3, the index test's 1)
+    let affChks := lbEntryAffChecks spec bndVar j callG szs spec.affs (nx + 8 + 4 * spec.arrs.length)
+    let arrChks := lbEntryArrChecks spec bndVar j affChks spec.arrs szs (nx + 1)
+    let body :=
+      if spec.bndKind == 3 then
+        -- Shape 2 hiDec: entry only requires `hi + effD_k <=u sz_k` (no `lo <=u hi` precondition needed)
+        arrChks
+      else
+        let stepChk :=
+          if spec.step > 1 then
+            let s0 := nx + 1 + 4 * spec.arrs.length
+            mkVDecl s0 tyI64 (mkLit (spec.step : Int))
+              (mkVDecl (s0 + 1) tyI64 (mkPrim primWAdd 0 0 [bndVar, (s0 : Int)])
+                (mkVDecl (s0 + 2) tyI64 (mkPrim primWLe 0 0 [bndVar, ((s0 + 1 : Nat) : Int)])
+                  (mkIfW (s0 + 2) arrChks (mkJmp j []))))
+          else arrChks
+        let iChkVar := nx + 4 + 4 * spec.arrs.length
+        mkVDecl iChkVar tyI64 (mkPrim primWLe 0 0 [(spec.iVar : Int), bndVar]) (mkIfW iChkVar stepChk (mkJmp j []))
+    if spec.bndKind == 2 then mkVDecl next0 tyI64 (mkLit spec.bndLit) body else body
+  | a :: as, szRev, next =>
+    mkVDecl next tyI64 (mkPrim primArrUSize 0 0 [(a.x : Int)])
+      (lbEntryReadSizes d spec j as ((next : Int) :: szRev) (next + 1))
+
+-- Try candidate (iPos, step, bndKind, bndVal) tuples until one folds >= 1 bound check and produces a self-calling g
+structure LbPick where
+  ok : Bool
+  spec : LbSpec
+  gDecl : Decl
+  deriving Inhabited
+
+def lbSpecEmpty : LbSpec :=
+  { f := 0, g := 0, np := 0, iPos := 0, iVar := 0, step := 0, bndKind := 0, bndPos := 0, bndVar := 0, bndLit := 0, arrs := [] }
+
+def lbDeclEmpty : Decl := { f := 0, xs := [], rets := [], body := mkUnreachable, ext := true }
+
+def lbPickNone : LbPick := { ok := false, spec := lbSpecEmpty, gDecl := lbDeclEmpty }
+
+def lbTryOne (d : Decl) (gId iPos step bndKind bndVal : Nat) (aff : Bool) (steps : List Int) (dec1 sameScal sameArr : VSet) : LbPick :=
+  if bndKind == 1 && !vsContains sameArr bndVal then lbPickNone
+  else if bndKind == 0 && !vsContains sameScal bndVal then lbPickNone
+  else if bndKind == 3 && (step != 1 || !vsContains dec1 bndVal) then lbPickNone
+  else
+    match lbParamAt iPos d.xs with
+    | none => lbPickNone
+    | some ip =>
+      if ip.ty != tyI64 then lbPickNone
+      else
+        let hiVar : Int :=
+          if bndKind == 3 then
+            match lbParamAt bndVal d.xs with
+            | some hp => if hp.ty == tyI64 then (hp.x : Int) else -1
+            | none => -1
+          else -1
+        if bndKind == 3 && hiVar < 0 then lbPickNone
+        else
+          let env0 : LbEnv := { lits := [], adds := [], subs := [], arrOf := lbInitArrOf 0 d.xs, szOf := [], cmps := [] }
+          let arrDs0 := lbScanArrD (ip.x : Int) hiVar sameArr env0 d.body []
+          let arrDs := if bndKind == 1 then lbPutArrD bndVal 0 arrDs0 else arrDs0
+          let affs0 := if aff then
+              lbBuildAffs d.xs iPos step bndKind steps dec1 sameScal (lbScanAff d.xs (ip.x : Int) sameArr env0 d.body [])
+            else []
+          -- one attempt with a list of clause A's forms: the plan, the second form, and whether it is kept
+          let attempt (affs : List LbAff) : LbPick :=
+            let arrs := lbBuildArrs step arrDs affs 0 d.xs (declMaxIndex d + 1)
+            if arrs.isEmpty then lbPickNone
+            else
+              let bndVarOpt : Option Nat :=
+                if bndKind == 1 then
+                  match lbArrByPos bndVal arrs with
+                  | some ak => some ak.sz
+                  | none => none
+                else if bndKind == 2 then some 0
+                else
+                  match lbParamAt bndVal d.xs with
+                  | some bp => if bp.ty == tyI64 then some bp.x else none
+                  | none => none
+              match bndVarOpt with
+              | none => lbPickNone
+              | some bv =>
+                let spec : LbSpec :=
+                  { f := d.f, g := gId, np := d.xs.length, iPos := iPos, iVar := ip.x,
+                    step := step, bndKind := bndKind,
+                    bndPos := if bndKind == 2 then 0 else bndVal,
+                    bndVar := bv,
+                    bndLit := if bndKind == 2 then (bndVal : Int) else 0,
+                    arrs := arrs, affs := affs }
+                let res := lbSecond d spec
+                if res.folded > 0 && ubCalls gId res.gDecl.body && loopBails d.f res.gDecl.body == 0 then
+                  { ok := true, spec := spec, gDecl := res.gDecl }
+                else lbPickNone
+          -- with clause A's forms first; a second form that is not kept with them (a self call that does not hand
+          -- a covered parameter on by its step stays a call of the entry form) is tried without them
+          let r := attempt affs0
+          if r.ok || affs0.isEmpty then r else attempt []
+
+def lbTryBnds (d : Decl) (gId iPos step : Nat) (aff : Bool) (steps : List Int) (dec1 sameScal sameArr : VSet) : List Int → LbPick
+  | ip :: bk :: bv :: rest =>
+    if ip == (iPos : Int) then
+      let r := lbTryOne d gId iPos step bk.toNat bv.toNat aff steps dec1 sameScal sameArr
+      if r.ok then r else lbTryBnds d gId iPos step aff steps dec1 sameScal sameArr rest
+    else lbTryBnds d gId iPos step aff steps dec1 sameScal sameArr rest
+  | _ => lbPickNone
+
+def lbRevTriples : List Int → List Int → List Int
+  | a :: b :: c :: rest, acc => lbRevTriples rest (a :: b :: c :: acc)
+  | _, acc => acc
+
+def lbTrySteps (d : Decl) (gId : Nat) (aff : Bool) (info : LbInfo) : List Int → LbPick
+  | ip :: st :: rest =>
+    let r := lbTryBnds d gId ip.toNat st.toNat aff info.steps info.dec1 info.sameScal info.sameArr (lbRevTriples info.bnds [])
+    if r.ok then r else lbTrySteps d gId aff info rest
+  | _ => lbPickNone
+
+def lbApplies (nImg : Nat) (d : Decl) : Bool :=
+  !d.ext && !declIsClosed d && !isOwnFn nImg d.f && loopRetsOk d.rets && lbUsesA d.body
+
+def lbFind (nImg gId : Nat) (aff : Bool) (d : Decl) : LbPick :=
+  if !lbApplies nImg d then lbPickNone
+  else
+    let env0 : LbEnv := { lits := [], adds := [], subs := [], arrOf := lbInitArrOf 0 d.xs, szOf := [], cmps := [] }
+    let info := lbScanInfo d env0 d.body lbInfoEmpty
+    if info.tails == 0 || info.steps.isEmpty || info.bnds.isEmpty then lbPickNone
+    else lbTrySteps d gId aff info info.steps
+
+structure LbR where
+  decls : List Decl
+  added : List Decl
+  deriving Inhabited
+
+def lbDecls (nImg : Nat) (aff : Bool) : Nat → List Decl → LbR
+  | _, [] => { decls := [], added := [] }
+  | next, d :: ds =>
+    let pk := lbFind nImg next aff d
+    if pk.ok then
+      let r := lbDecls nImg aff (next + 1) ds
+      let m := declMaxIndex d
+      let entry := lbEntryReadSizes d pk.spec (m + 1) pk.spec.arrs [] (m + 2)
+      { decls := declNormalizeIds { d with body := mkJDecl (m + 1) [] (ubCold d.body) entry } :: r.decls,
+        added := declNormalizeIds pk.gDecl :: r.added }
+    else
+      let r := lbDecls nImg aff next ds
+      { decls := d :: r.decls, added := r.added }
+
+-- The declarations are numbered 0, 1, ... in their order; the second forms follow them. `aff` false: without
+-- clause A's index forms.
+def loopBounds (nImg : Nat) (decls : List Decl) (aff : Bool := true) : List Decl :=
+  let r := lbDecls nImg aff decls.length decls
+  r.decls ++ r.added
+
+/-! ## Clause N: Nat-indexed loops (LOOPS-0, Addition 2)
+
+For a single-result tail-recursive function f (either an `unboxCounters` worker or an original function)
+whose loop test compares a Nat up-counter `lo` (stepped by +1 via `primAddW` + `< lim` overflow check)
+against a Nat bound `hi` (either an invariant Nat parameter, `size(a_b)`, or a second Nat parameter stepped
+down by -1 via `primSubW` + `< 1` check), accessing array parameters `a_k` via checked Nat wrappers (`get!`/
+`set!`, recognized structurally from `decls`) or inline `primArrGetW`/`primArrSetW`:
+  * On entry f tests: any boxed `lo`/`hi` is small (`primIsScalar`, then `primUnbox`), `sz_k <u lim` for each
+    `a_k` (`sz_k := primArrUSize a_k`), `lo <u lim`, and `hi + req_k <=u sz_k` with carry check when `req_k > 0`
+    (`req_k = max(dLo_max, dHi_max + 1)`). Where all hold, f calls second form g at its own fuel
+    (`mkFapSame`, cold `d := 1`) with unboxed `lo`/`hi` and hoisted `sz_k` parameters; else cold original body.
+  * Inside g, under `C` and on the true arm `lo < hi`: `NatCmpFn` calls become `mkGuard d1 (primGt/Lt/Eq ...)`,
+    `lo + 1 < lim` folds to 1, `hi < 1` folds to 0, both bound-check layers of `NatArrFn` (`get!`/`set!`) and
+    inline `primWLt` fold to `mkGuard d2 (primArrGetW/SetW ...)` preserving exact fuel depth, and self tail
+    calls preserving `C` (including unchanged calls in `partial` fuel guards) call g.
+  * A function with a self tail call that does not preserve `C` (the index set to another value than itself or
+    itself plus one, an indexed array replaced) is left as it is: in g that call would be a call of f, and f
+    and g would call each other in tail position (`loopBails`, "A second form does not tail-call its entry
+    form"). -/
+
+-- recognized small-Nat comparison helper (e.g., Nat.< `f16` or Nat.>= `f28`)
+structure LnCmpFn where
+  f : Nat
+  op : Nat
+  neg : Bool
+  swap : Bool
+  retTy : Int
+  deriving Inhabited
+
+-- recognized checked Nat array access wrapper (e.g., Array.get! `f13` or Array.set! `f29`)
+structure LnArrFn where
+  f : Nat
+  isSet : Bool
+  shape : Nat
+  lim : Int
+  cmpDepth : Nat
+  retTy : Int
+  dfltLit : Option Int
+  deriving Inhabited
+
+def lnFindCmpFn (f : Nat) : List LnCmpFn → Option LnCmpFn
+  | [] => none
+  | c :: cs => if c.f == f then some c else lnFindCmpFn f cs
+
+def lnFindArrFn (f : Nat) : List LnArrFn → Option LnArrFn
+  | [] => none
+  | a :: as => if a.f == f then some a else lnFindArrFn f as
+
+-- Does calling `c` on `[a0, a1]` mean `xLo < xHi` on `ctor 1` (returns 1) or `ctor 0` (returns 0), else -1?
+def lnCmpDir (c : LnCmpFn) (a0 a1 xLo xHi : Int) : Int :=
+  let l := if c.swap then a1 else a0
+  let r := if c.swap then a0 else a1
+  if c.op == primGt && l == xHi && r == xLo then (if c.neg then 0 else 1)
+  else if c.op == primLt && l == xLo && r == xHi then (if c.neg then 0 else 1)
+  else -1
+
+def lnFindPair (x : Int) : List Int → Int
+  | y :: v :: rest => if x == y then v else lnFindPair x rest
+  | _ => -1
+
+def lnFindTriple (x : Int) : List Int → LbCmp
+  | y :: k :: a :: b :: rest => if x == y then { ok := true, kind := k, lhs := a, rhs := b } else lnFindTriple x rest
+  | _ => { ok := false, kind := 0, lhs := -1, rhs := -1 }
+
+-- Match fast path of a small-Nat comparison helper (straight-line unbox + primGt/Lt/Eq + optional primNot + ret)
+partial def lnMatchCmpFast (p0 p1 : Int) (ubs cmps nots : List Int) (n : N) : Option (Nat × Bool × Bool) :=
+  if n.op == opVDecl && n.ys.isEmpty then
+    let e := vdeclExpr n
+    let x : Int := (vdeclVar n : Int)
+    let k := bodyOf n
+    if e.op != opPrim then none
+    else
+      let op := primOp e
+      if op == primUnbox && e.ys.length == 1 then
+        lnMatchCmpFast p0 p1 (x :: intAt 0 e.ys :: ubs) cmps nots k
+      else if (op == primGt || op == primLt || op == primEq) && e.ys.length == 2 then
+        lnMatchCmpFast p0 p1 ubs (x :: (op : Int) :: intAt 0 e.ys :: intAt 1 e.ys :: cmps) nots k
+      else if op == primNot && e.ys.length == 1 then
+        lnMatchCmpFast p0 p1 ubs cmps (x :: intAt 0 e.ys :: nots) k
+      else none
+  else if n.op == opRet && n.ys.length == 1 then
+    let r0 := intAt 0 n.ys
+    let un := lnFindPair r0 nots
+    let (neg, r1) := if un >= 0 then (true, un) else (false, r0)
+    let c := lnFindTriple r1 cmps
+    if !c.ok then none
+    else
+      let u0 := lnFindPair c.lhs ubs
+      let u1 := lnFindPair c.rhs ubs
+      if u0 == p0 && u1 == p1 then some (c.kind.toNat, neg, false)
+      else if u0 == p1 && u1 == p0 then some (c.kind.toNat, neg, true)
+      else none
+  else none
+
+def lnAltCtor (cidx : Int) : List N → Option N
+  | [] => none
+  | alt :: alts => if alt.op == opAltCtor && (infoOf alt).cidx == cidx.toNat && (infoOf alt).tid == 0 then some (altBody alt) else lnAltCtor cidx alts
+
+partial def lnMatchCmpEntry (p0 p1 : Int) (scs ands : List Int) (n : N) : Option (Nat × Bool × Bool) :=
+  if n.op == opVDecl && n.ys.isEmpty then
+    let e := vdeclExpr n
+    let x : Int := (vdeclVar n : Int)
+    let k := bodyOf n
+    if e.op != opPrim then none
+    else
+      let op := primOp e
+      if op == primIsScalar && e.ys.length == 1 then
+        lnMatchCmpEntry p0 p1 (x :: intAt 0 e.ys :: scs) ands k
+      else if op == primAnd && e.ys.length == 2 then
+        lnMatchCmpEntry p0 p1 scs (x :: 1 :: intAt 0 e.ys :: intAt 1 e.ys :: ands) k
+      else none
+  else if n.op == opCase then
+    let c := lnFindTriple (caseVar n : Int) ands
+    if !c.ok then none
+    else
+      let s0 := lnFindPair c.lhs scs
+      let s1 := lnFindPair c.rhs scs
+      if (s0 == p0 && s1 == p1) || (s0 == p1 && s1 == p0) then
+        match lnAltCtor 1 (caseAlts n) with
+        | some fast => lnMatchCmpFast p0 p1 [] [] [] fast
+        | none => none
+      else none
+  else none
+
+def lnRecognizeCmp (d : Decl) : Option LnCmpFn :=
+  if d.ext || declIsClosed d || d.xs.length != 2 || d.rets.length != 1 || !tyIsScalar (intAt 0 d.rets) then none
+  else
+    match d.xs with
+    | [p0, p1] =>
+      if !tyIsObj p0.ty || !tyIsObj p1.ty || !p0.borrow || !p1.borrow then none
+      else
+        match lnMatchCmpEntry (p0.x : Int) (p1.x : Int) [] [] d.body with
+        | some (op, neg, swap) => some { f := d.f, op := op, neg := neg, swap := swap, retTy := intAt 0 d.rets }
+        | none => none
+    | _ => none
+
+def lnFindCmpFns : List Decl → List LnCmpFn
+  | [] => []
+  | d :: ds =>
+    match lnRecognizeCmp d with
+    | some c => c :: lnFindCmpFns ds
+    | none => lnFindCmpFns ds
+
+-- Recognize checked Nat Array.get! / Array.set! wrapper structurally (`f13`, `f29`)
+def lnMatchArrFinal (isSet : Bool) (pA iw pVal : Int) (n : N) : Option Nat :=
+  if n.op == opVDecl && n.ys.isEmpty then
+    let e := vdeclExpr n
+    let k := bodyOf n
+    if e.op == opPrim && k.op == opRet && retArgs k == [(vdeclVar n : Int)] then
+      if !isSet && primOp e == primArrGetW && e.ys == [pA, iw] then some e.b.toNat
+      else if isSet && primOp e == primArrSetW && e.ys == [pA, iw, pVal] then some e.b.toNat
+      else none
+    else none
+  else none
+
+def lnMatchArrBound (isSet : Bool) (pA iw szVar pVal : Int) (n : N) : Option Nat :=
+  if n.op == opVDecl && n.ys.isEmpty then
+    let e := vdeclExpr n
+    let x : Int := (vdeclVar n : Int)
+    let k := bodyOf n
+    if e.op == opPrim && primOp e == primWLt && e.ys == [iw, szVar] && k.op == opCase && (caseVar k : Int) == x then
+      match lnAltCtor 1 (caseAlts k) with
+      | some arm => lnMatchArrFinal isSet pA iw pVal arm
+      | none => none
+    else none
+  else none
+
+def lnMatchUnboxJmp (j : Nat) (pIdx : Int) (n : N) : Bool :=
+  if n.op == opVDecl && n.ys.isEmpty then
+    let e := vdeclExpr n
+    let k := bodyOf n
+    e.op == opPrim && primOp e == primUnbox && e.ys == [pIdx] &&
+      k.op == opJmp && jmpId k == j && jmpArgs k == [(vdeclVar n : Int)]
+  else false
+
+def lnMatchBoxJmp (j : Nat) (szVar : Int) (n : N) : Bool :=
+  if n.op == opVDecl && n.ys.isEmpty then
+    let e := vdeclExpr n
+    let k := bodyOf n
+    e.op == opPrim && primOp e == primBox && e.ys == [szVar] &&
+      k.op == opJmp && jmpId k == j && jmpArgs k == [(vdeclVar n : Int)]
+  else false
+
+def lnMatchArrIdx (isSet : Bool) (pA pIdx szVar pVal : Int) (n : N) : Option Nat :=
+  if n.op == opVDecl && n.ys.isEmpty then
+    let e := vdeclExpr n
+    let scVar : Int := (vdeclVar n : Int)
+    let k := bodyOf n
+    if e.op == opPrim && primOp e == primIsScalar && e.ys == [pIdx] && k.op == opJDecl && (jdeclParams k).length == 1 then
+      let jIdx := jdeclId k
+      let iw : Int := (((jdeclParams k).headD { x := 0, borrow := false, ty := tyIrr }).x : Int)
+      let c := bodyOf k
+      if c.op == opCase && (caseVar c : Int) == scVar then
+        match lnAltCtor 1 (caseAlts c) with
+        | some uArm => if lnMatchUnboxJmp jIdx pIdx uArm then lnMatchArrBound isSet pA iw szVar pVal (jdeclBody k) else none
+        | none => none
+      else none
+    else none
+  else none
+
+def lnMatchLitRet (n : N) : Option Int :=
+  if n.op == opVDecl && n.ys.isEmpty then
+    let e := vdeclExpr n
+    let k := bodyOf n
+    if e.op == opLit && k.op == opRet && retArgs k == [(vdeclVar n : Int)] then some e.a else none
+  else none
+
+partial def lnMatchArrAfterCmp (isSet : Bool) (pA pIdx szVar boxSz pVal cmpRes : Int) (n : N) : Option (Nat × Option Int) :=
+  if n.op == opDec && (rcVar n : Int) == boxSz then
+    lnMatchArrAfterCmp isSet pA pIdx szVar boxSz pVal cmpRes (bodyOf n)
+  else if n.op == opCase && (caseVar n : Int) == cmpRes then
+    match lnAltCtor 1 (caseAlts n) with
+    | some arm =>
+      match lnMatchArrIdx isSet pA pIdx szVar pVal arm with
+      | some sh =>
+        let dflt :=
+          if !isSet && sh != 0 then
+            match lnAltCtor 0 (caseAlts n) with
+            | some fArm => lnMatchLitRet fArm
+            | none => none
+          else none
+        some (sh, dflt)
+      | none => none
+    | none => none
+  else none
+
+def lnMatchArrJBody (nImg : Nat) (cmps : List LnCmpFn) (isSet : Bool) (pA pIdx szVar boxSz pVal : Int) (n : N) : Option (Nat × Nat × Option Int) :=
+  if n.op == opVDecl && n.ys.isEmpty then
+    let e := vdeclExpr n
+    let x : Int := (vdeclVar n : Int)
+    if e.op == opFap && e.ys.length == 2 then
+      match lnFindCmpFn (fapFn e) cmps with
+      | some c =>
+        if lnCmpDir c (intAt 0 e.ys) (intAt 1 e.ys) pIdx boxSz == 1 then
+          let cd := if isOwnFn nImg (fapFn e) || fapSame e then 0 else fapDepth e + 1
+          match lnMatchArrAfterCmp isSet pA pIdx szVar boxSz pVal x (bodyOf n) with
+          | some (sh, dflt) => some (sh, cd, dflt)
+          | none => none
+        else none
+      | none => none
+    else none
+  else none
+
+partial def lnMatchArrEntry (nImg : Nat) (cmps : List LnCmpFn) (isSet : Bool) (pA pIdx pVal : Int)
+    (lits : List Int) (szVar ltVar : Int) (limVal : Int) (n : N) : Option (Nat × Int × Nat × Option Int) :=
+  if n.op == opVDecl && n.ys.isEmpty then
+    let e := vdeclExpr n
+    let x : Int := (vdeclVar n : Int)
+    let k := bodyOf n
+    if e.op == opLit then
+      lnMatchArrEntry nImg cmps isSet pA pIdx pVal (x :: e.a :: lits) szVar ltVar limVal k
+    else if e.op == opPrim && primOp e == primArrUSize && e.ys == [pA] then
+      lnMatchArrEntry nImg cmps isSet pA pIdx pVal lits x ltVar limVal k
+    else if e.op == opPrim && primOp e == primWLt && e.ys.length == 2 && intAt 0 e.ys == szVar && szVar >= 0 then
+      match lbFindLit (intAt 1 e.ys) lits with
+      | some lv =>
+        if lv > 0 && lv <= 72057594037927936 then
+          lnMatchArrEntry nImg cmps isSet pA pIdx pVal lits szVar x lv k
+        else none
+      | none => none
+    else none
+  else if n.op == opJDecl && (jdeclParams n).length == 1 && szVar >= 0 && ltVar >= 0 && limVal > 0 then
+    let jSz := jdeclId n
+    let boxSz : Int := (((jdeclParams n).headD { x := 0, borrow := false, ty := tyIrr }).x : Int)
+    let c := bodyOf n
+    if c.op == opCase && (caseVar c : Int) == ltVar then
+      match lnAltCtor 1 (caseAlts c) with
+      | some bArm =>
+        if lnMatchBoxJmp jSz szVar bArm then
+          match lnMatchArrJBody nImg cmps isSet pA pIdx szVar boxSz pVal (jdeclBody n) with
+          | some (sh, cd, dflt) => some (sh, limVal, cd, dflt)
+          | none => none
+        else none
+      | none => none
+    else none
+  else none
+
+def lnRecognizeArr (nImg : Nat) (cmps : List LnCmpFn) (d : Decl) : Option LnArrFn :=
+  if d.ext || declIsClosed d || d.rets.length != 1 then none
+  else
+    match d.xs with
+    | [p0, p1] =>
+      if !tyIsObj p0.ty || !p0.borrow || !tyIsObj p1.ty || !p1.borrow then none
+      else
+        match lnMatchArrEntry nImg cmps false (p0.x : Int) (p1.x : Int) (-1) [] (-1) (-1) 0 d.body with
+        | some (sh, lim, cd, dflt) => some { f := d.f, isSet := false, shape := sh, lim := lim, cmpDepth := cd, retTy := intAt 0 d.rets, dfltLit := dflt }
+        | none => none
+    | [p0, p1, p2] =>
+      if !tyIsObj p0.ty || p0.borrow || !tyIsObj p1.ty || !p1.borrow || (tyIsObj p2.ty && p2.borrow) then none
+      else
+        match lnMatchArrEntry nImg cmps true (p0.x : Int) (p1.x : Int) (p2.x : Int) [] (-1) (-1) 0 d.body with
+        | some (sh, lim, cd, _) => some { f := d.f, isSet := true, shape := sh, lim := lim, cmpDepth := cd, retTy := intAt 0 d.rets, dfltLit := none }
+        | none => none
+    | _ => none
+
+def lnFindArrFns (nImg : Nat) (cmps : List LnCmpFn) : List Decl → List LnArrFn
+  | [] => []
+  | d :: ds =>
+    match lnRecognizeArr nImg cmps d with
+    | some a => a :: lnFindArrFns nImg cmps ds
+    | none => lnFindArrFns nImg cmps ds
+
+-- Clause N specialization plan
+structure LnArr where
+  pos : Nat
+  x : Nat
+  hasBound : Bool
+  req : Nat
+  needMin : Nat
+  sz : Nat
+  deriving Inhabited
+
+-- Extra small-Nat parameter unboxed in Clause N's second form (invariant bound or loop-carried state)
+structure LnExtra where
+  pos : Nat
+  origVar : Nat
+  rawVar : Nat
+  ty : Int
+  deriving Inhabited
+
+def lnExtraByPos (pos : Nat) : List LnExtra → Option LnExtra
+  | [] => none
+  | e :: es => if e.pos == pos then some e else lnExtraByPos pos es
+
+structure LnSpec where
+  f : Nat
+  g : Nat
+  np : Nat
+  lim : Int
+  loPos : Nat
+  loVar : Nat
+  loBoxed : Bool
+  loRaw : Nat
+  hiIsArr : Bool
+  hiPos : Nat
+  hiVar : Nat
+  hiBoxed : Bool
+  hiRaw : Nat
+  hiDec : Bool
+  arrs : List LnArr
+  extras : List LnExtra
+  deriving Inhabited
+
+def lnArrByPos (pos : Nat) : List LnArr → Option LnArr
+  | [] => none
+  | a :: as => if a.pos == pos then some a else lnArrByPos pos as
+
+def lnSzParams : List LnArr → List Param
+  | [] => []
+  | a :: as => { x := a.sz, borrow := false, ty := tyI64 } :: lnSzParams as
+
+def lnSzVars : List LnArr → List Int
+  | [] => []
+  | a :: as => (a.sz : Int) :: lnSzVars as
+
+def lnSzEnv : List LnArr → List Int
+  | [] => []
+  | a :: as => (a.sz : Int) :: (a.pos : Int) :: lnSzEnv as
+
+-- Does body contain at least one non-cold (d == 0) self call and an array access (wrapper or direct)?
+mutual
+partial def lnHasLiveSelf (f : Nat) (n : N) : Bool :=
+  if n.op == opVDecl then
+    let e := vdeclExpr n
+    (e.op == opFap && fapFn e == f && e.d == 0) || lnHasLiveSelf f (bodyOf n)
+  else if n.op == opJDecl then lnHasLiveSelf f (jdeclBody n) || lnHasLiveSelf f (bodyOf n)
+  else if n.op == opCase then lnHasLiveSelfAlts f (caseAlts n)
+  else if isTerminal n then false
+  else lnHasLiveSelf f (bodyOf n)
+partial def lnHasLiveSelfAlts (f : Nat) : List N → Bool
+  | [] => false
+  | alt :: alts => lnHasLiveSelf f (altBody alt) || lnHasLiveSelfAlts f alts
+end
+
+mutual
+partial def lnUsesNatArr (arrFns : List LnArrFn) (n : N) : Bool :=
+  if n.op == opVDecl then
+    let e := vdeclExpr n
+    let hit :=
+      if e.op == opFap then (lnFindArrFn (fapFn e) arrFns).isSome
+      else e.op == opPrim && (primOp e == primArrGetW || primOp e == primArrSetW)
+    hit || lnUsesNatArr arrFns (bodyOf n)
+  else if n.op == opJDecl then lnUsesNatArr arrFns (jdeclBody n) || lnUsesNatArr arrFns (bodyOf n)
+  else if n.op == opCase then lnUsesNatArrAlts arrFns (caseAlts n)
+  else if isTerminal n then false
+  else lnUsesNatArr arrFns (bodyOf n)
+partial def lnUsesNatArrAlts (arrFns : List LnArrFn) : List N → Bool
+  | [] => false
+  | alt :: alts => lnUsesNatArr arrFns (altBody alt) || lnUsesNatArrAlts arrFns alts
+end
+
+-- Scanner environment for Clause N candidate discovery
+structure LnScanEnv where
+  lits : List Int
+  same : List Int   -- x -> root (through primBox / primUnbox)
+  adds : List Int   -- x -> (base, off)
+  sub1 : List Int   -- x -> base
+  arrOf : List Int  -- x -> arrPos
+  szOf : List Int   -- x -> arrPos
+  u8s : VSet        -- vars known in 0..255 (from primArrGetW shape=1 or LnArrFn shape=1)
+  deriving Inhabited
+
+def lnRoot (x : Int) (same : List Int) : Int :=
+  let r := lnFindPair x same
+  if r >= 0 then r else x
+
+def lnScanAddExpr (e : N) (env : LnScanEnv) : LbAdd :=
+  if e.op == opPrim && (primOp e == primAddW || primOp e == primWAdd) && e.ys.length == 2 then
+    let a := lnRoot (intAt 0 e.ys) env.same
+    let b := lnRoot (intAt 1 e.ys) env.same
+    match lbFindLit b env.lits with
+    | some v =>
+      if v >= 0 && v < lbLitLimit then
+        let prev := lbFindAdd a env.adds
+        if prev.ok && (prev.off : Int) + v < lbLitLimit then { ok := true, base := prev.base, off := prev.off + v.toNat }
+        else { ok := true, base := a, off := v.toNat }
+      else { ok := false, base := -1, off := 0 }
+    | none =>
+      match lbFindLit a env.lits with
+      | some v =>
+        if v >= 0 && v < lbLitLimit then
+          let prev := lbFindAdd b env.adds
+          if prev.ok && (prev.off : Int) + v < lbLitLimit then { ok := true, base := prev.base, off := prev.off + v.toNat }
+          else { ok := true, base := b, off := v.toNat }
+        else { ok := false, base := -1, off := 0 }
+      | none => { ok := false, base := -1, off := 0 }
+  else { ok := false, base := -1, off := 0 }
+
+def lnScanSub1Expr (e : N) (env : LnScanEnv) : Int :=
+  if e.op == opPrim && (primOp e == primSubW || primOp e == primWSub) && e.ys.length == 2 then
+    let a := lnRoot (intAt 0 e.ys) env.same
+    let b := intAt 1 e.ys
+    match lbFindLit b env.lits with
+    | some 1 => a
+    | _ => -1
+  else -1
+
+def lnScanBind (arrFns : List LnArrFn) (n : N) (env : LnScanEnv) : LnScanEnv :=
+  if n.op != opVDecl || !n.ys.isEmpty then env
+  else
+    let e := vdeclExpr n
+    let x : Int := (vdeclVar n : Int)
+    if e.op == opLit then { env with lits := x :: e.a :: env.lits }
+    else if e.op == opPrim then
+      let op := primOp e
+      if (op == primBox || op == primUnbox) && e.ys.length == 1 then
+        let r := lnRoot (intAt 0 e.ys) env.same
+        let a := lbFindAdd r env.adds
+        let s1 := lnFindPair r env.sub1
+        let sz := lbFindSz r env.szOf
+        { env with
+            same := x :: r :: env.same,
+            adds := if a.ok then x :: a.base :: (a.off : Int) :: env.adds else env.adds,
+            sub1 := if s1 >= 0 then x :: s1 :: env.sub1 else env.sub1,
+            szOf := if sz >= 0 then x :: sz :: env.szOf else env.szOf }
+      else if op == primArrUSize && e.ys.length == 1 then
+        let ap := lbFindArr (intAt 0 e.ys) env.arrOf
+        if ap >= 0 then { env with szOf := x :: ap :: env.szOf } else env
+      else if op == primArrSetW && e.ys.length >= 1 then
+        let ap := lbFindArr (intAt 0 e.ys) env.arrOf
+        if ap >= 0 then { env with arrOf := x :: ap :: env.arrOf } else env
+      else if op == primArrGetW && e.b == 1 then
+        { env with u8s := vsInsert env.u8s x.toNat }
+      else
+        let a := lnScanAddExpr e env
+        if a.ok then { env with adds := x :: a.base :: (a.off : Int) :: env.adds }
+        else
+          let s1 := lnScanSub1Expr e env
+          if s1 >= 0 then { env with sub1 := x :: s1 :: env.sub1 } else env
+    else if e.op == opFap then
+      match lnFindArrFn (fapFn e) arrFns with
+      | some af =>
+        let env1 := if !af.isSet && af.shape == 1 then { env with u8s := vsInsert env.u8s x.toNat } else env
+        if af.isSet && e.ys.length >= 1 then
+          let ap := lbFindArr (intAt 0 e.ys) env1.arrOf
+          if ap >= 0 then { env1 with arrOf := x :: ap :: env1.arrOf } else env1
+        else env1
+      | none => env
+    else env
+
+-- Inspect the body of `jp j ([jpP]) := jBody in body` to infer Nat +1, -1, or aWToN size jump into j
+structure LnJmpFact where
+  kind : Nat   -- 0 none, 1 add (base, off), 2 sub1 (base), 3 sz (arrPos), 4 same (root)
+  base : Int
+  off : Nat
+  lim : Int
+  deriving Inhabited
+
+def lnJmpNone : LnJmpFact := { kind := 0, base := -1, off := 0, lim := 0 }
+
+mutual
+partial def lnFindJmpFact (j : Nat) (arrFns : List LnArrFn) (env : LnScanEnv) (n : N) : LnJmpFact :=
+  if n.op == opJmp then
+    if jmpId n == j && (jmpArgs n).length == 1 then
+      let arg := intAt 0 (jmpArgs n)
+      let r := lnRoot arg env.same
+      let a := lbFindAdd r env.adds
+      if a.ok && a.off > 0 then { kind := 1, base := a.base, off := a.off, lim := 0 }
+      else
+        let s1 := lnFindPair r env.sub1
+        if s1 >= 0 then { kind := 2, base := s1, off := 1, lim := 0 }
+        else
+          let sz := lbFindSz r env.szOf
+          if sz >= 0 then { kind := 3, base := sz, off := 0, lim := 0 }
+          else if r != arg then { kind := 4, base := r, off := 0, lim := 0 }
+          else lnJmpNone
+    else lnJmpNone
+  else if n.op == opVDecl then
+    let e := vdeclExpr n
+    let lim0 :=
+      if e.op == opPrim && (primOp e == primLt || primOp e == primWLt) && e.ys.length == 2 then
+        match lbFindLit (intAt 1 e.ys) env.lits with
+        | some lv => if lv == 72057594037927936 || lv == 2147483648 then lv else 0
+        | none => 0
+      else 0
+    let f := lnFindJmpFact j arrFns (lnScanBind arrFns n env) (bodyOf n)
+    if f.kind != 0 && f.lim == 0 && lim0 > 0 then { f with lim := lim0 } else f
+  else if n.op == opJDecl then
+    let f1 := lnFindJmpFact j arrFns env (bodyOf n)
+    if f1.kind != 0 then f1 else lnFindJmpFact j arrFns env (jdeclBody n)
+  else if n.op == opCase then lnFindJmpFactAlts j arrFns env (caseAlts n)
+  else if isTerminal n then lnJmpNone
+  else lnFindJmpFact j arrFns env (bodyOf n)
+partial def lnFindJmpFactAlts (j : Nat) (arrFns : List LnArrFn) (env : LnScanEnv) : List N → LnJmpFact
+  | [] => lnJmpNone
+  | alt :: alts =>
+    let f1 := lnFindJmpFact j arrFns env (altBody alt)
+    if f1.kind != 0 then f1 else lnFindJmpFactAlts j arrFns env alts
+end
+
+def lnApplyJmpFact (jpP : Int) (f : LnJmpFact) (env : LnScanEnv) : LnScanEnv :=
+  if f.kind == 1 then { env with adds := jpP :: f.base :: (f.off : Int) :: env.adds }
+  else if f.kind == 2 then { env with sub1 := jpP :: f.base :: env.sub1 }
+  else if f.kind == 3 then { env with szOf := jpP :: f.base :: env.szOf }
+  else if f.kind == 4 then { env with same := jpP :: f.base :: env.same }
+  else env
+
+-- Info collected by scanning a candidate function
+structure LnInfo where
+  advTails : Nat
+  upPos : VSet       -- param positions incremented by +1 on an advancing self-call
+  decPos : VSet      -- param positions decremented by -1 on an advancing self-call
+  samePos : VSet     -- param positions kept unchanged on an advancing self-call
+  sameArr : VSet     -- array param positions keeping size on an advancing self-call
+  cmpPos : VSet      -- param positions passed to a recognized LnCmpFn
+  cmps : List Int    -- triples: loPos, hiIsArr (0/1), hiPos
+  lim : Int          -- smallest small-Nat limit seen (0 if none)
+  deriving Inhabited
+
+def lnInfoEmpty : LnInfo :=
+  { advTails := 0, upPos := vsEmpty, decPos := vsEmpty, samePos := vsEmpty, sameArr := vsEmpty, cmpPos := vsEmpty, cmps := [], lim := 0 }
+
+def lnMinLim (a b : Int) : Int :=
+  if a == 0 then b else if b == 0 then a else if a < b then a else b
+
+def lnAddCmpTriple (loP : Nat) (hiIsA : Bool) (hiP : Nat) (cs : List Int) : List Int :=
+  lbAddTriple loP (if hiIsA then 1 else 0) hiP cs
+
+-- the arguments of a tail call against the parameters, place by place (`lnRecordTail`'s loop; a function of its
+-- own: a local `let rec` is a form the hosts' front ends do not take)
+def lnRecordTailGo (env : LnScanEnv) (info : LnInfo) : Nat → List Param → List Int → VSet → VSet → VSet → VSet → Bool → LnInfo
+  | _, [], _, ups, decs, sams, sarr, hasUp =>
+    if !hasUp then info
+    else
+      { info with
+          advTails := info.advTails + 1,
+          upPos := vsUnion info.upPos ups,
+          decPos := vsUnion info.decPos decs,
+          samePos := vsUnion info.samePos sams,
+          sameArr := vsUnion info.sameArr sarr }
+  | i, p :: ps, y :: ys, ups, decs, sams, sarr, hasUp =>
+    let r := lnRoot y env.same
+    let a := lbFindAdd r env.adds
+    let s1 := lnFindPair r env.sub1
+    let isUp := a.ok && a.base == (p.x : Int) && a.off == 1
+    let isDec := s1 == (p.x : Int)
+    let isSame := r == (p.x : Int)
+    let isSameA := lbFindArr y env.arrOf == (i : Int)
+    lnRecordTailGo env info (i + 1) ps ys
+      (if isUp then vsInsert ups i else ups)
+      (if isDec then vsInsert decs i else decs)
+      (if isSame then vsInsert sams i else sams)
+      (if isSameA then vsInsert sarr i else sarr)
+      (hasUp || isUp)
+  | _, _, _, _, _, _, _, _ => info
+
+def lnRecordTail (d : Decl) (env : LnScanEnv) (args : List Int) (info : LnInfo) : LnInfo :=
+  lnRecordTailGo env info 0 d.xs args vsEmpty vsEmpty vsEmpty vsEmpty false
+
+def lnRecordCmpCall (d : Decl) (env : LnScanEnv) (c : LnCmpFn) (a0 a1 : Int) (info : LnInfo) : LnInfo :=
+  let r0 := lnRoot a0 env.same
+  let r1 := lnRoot a1 env.same
+  let p0 := lbParamPosOfVar r0 0 d.xs
+  let p1 := lbParamPosOfVar r1 0 d.xs
+  let cp1 := if p0 >= 0 then vsInsert info.cmpPos p0.toNat else info.cmpPos
+  let cp2 := if p1 >= 0 then vsInsert cp1 p1.toNat else cp1
+  let info0 := { info with cmpPos := cp2 }
+  let l := if c.swap then r1 else r0
+  let r := if c.swap then r0 else r1
+  -- We look for (lo < hi): primGt hi lo or primLt lo hi
+  let (xLo, xHi) :=
+    if c.op == primGt then (r, l)
+    else if c.op == primLt then (l, r)
+    else (-1, -1)
+  if xLo < 0 || xHi < 0 then info0
+  else
+    let loP := lbParamPosOfVar xLo 0 d.xs
+    if loP < 0 then info0
+    else
+      let hiSz := lbFindSz xHi env.szOf
+      if hiSz >= 0 then { info0 with cmps := lnAddCmpTriple loP.toNat true hiSz.toNat info0.cmps }
+      else
+        let hiP := lbParamPosOfVar xHi 0 d.xs
+        if hiP >= 0 && hiP != loP then { info0 with cmps := lnAddCmpTriple loP.toNat false hiP.toNat info0.cmps }
+        else info0
+
+def lnIsTailCall (f : Nat) (np : Nat) (n : N) : Bool :=
+  let e := vdeclExpr n
+  let k := bodyOf n
+  e.op == opFap && fapFn e == f && e.ys.length == np && k.op == opRet && retArgs k == lnBindVars (vdeclBinds n)
+
+mutual
+partial def lnScanInfo (d : Decl) (cmps : List LnCmpFn) (arrFns : List LnArrFn) (env : LnScanEnv) (n : N) (info : LnInfo) : LnInfo :=
+  if n.op == opVDecl then
+    let e := vdeclExpr n
+    let k := bodyOf n
+    let info1 :=
+      if lnIsTailCall d.f d.xs.length n && e.d == 0 then
+        lnRecordTail d env e.ys info
+      else if e.op == opFap && e.ys.length == 2 then
+        match lnFindCmpFn (fapFn e) cmps with
+        | some c => lnRecordCmpCall d env c (intAt 0 e.ys) (intAt 1 e.ys) info
+        | none =>
+          match lnFindArrFn (fapFn e) arrFns with
+          | some af => { info with lim := lnMinLim info.lim af.lim }
+          | none => info
+      else if e.op == opFap then
+        match lnFindArrFn (fapFn e) arrFns with
+        | some af => { info with lim := lnMinLim info.lim af.lim }
+        | none => info
+      else if e.op == opPrim && (primOp e == primGt || primOp e == primLt) && e.ys.length == 2 then
+        let fakeC : LnCmpFn := { f := 0, op := primOp e, neg := false, swap := false, retTy := tyI64 }
+        lnRecordCmpCall d env fakeC (intAt 0 e.ys) (intAt 1 e.ys) info
+      else info
+    lnScanInfo d cmps arrFns (lnScanBind arrFns n env) k info1
+  else if n.op == opJDecl then
+    let (envJ, limJ) :=
+      match jdeclParams n with
+      | [jpP] =>
+        let jf := lnFindJmpFact (jdeclId n) arrFns env (bodyOf n)
+        (lnApplyJmpFact (jpP.x : Int) jf env, jf.lim)
+      | _ => (env, 0)
+    let info1 := lnScanInfo d cmps arrFns envJ (jdeclBody n) { info with lim := lnMinLim info.lim limJ }
+    lnScanInfo d cmps arrFns env (bodyOf n) info1
+  else if n.op == opCase then lnScanInfoAlts d cmps arrFns env (caseAlts n) info
+  else if isTerminal n then info
+  else lnScanInfo d cmps arrFns env (bodyOf n) info
+partial def lnScanInfoAlts (d : Decl) (cmps : List LnCmpFn) (arrFns : List LnArrFn) (env : LnScanEnv) : List N → LnInfo → LnInfo
+  | [], info => info
+  | alt :: alts, info => lnScanInfoAlts d cmps arrFns env alts (lnScanInfo d cmps arrFns env (altBody alt) info)
+end
+
+-- Scan array accesses for a candidate (loVar, hiIsArr, hiVar) to collect (arrPos, req), byte-table (arrPos, min), and hoisted scalar arrays
+structure LnArrScan where
+  reqs : List Int   -- (arrPos, req)
+  mins : List Int   -- (arrPos, minSize)
+  hoist : VSet      -- preserved array params read by a scalar LnArrFn with dfltLit
+  deriving Inhabited
+
+-- what one read or store of array `aArg` at index `idxArg` asks of the loop's entry (`lnScanArrReq`'s step; a
+-- function of its own: a local function value is a form the hosts' front ends do not take)
+def lnCheckIdx (loVar : Int) (hiIsArr : Bool) (hiVar : Int) (sameArr : VSet) (env : LnScanEnv)
+    (aArg idxArg : Int) (canHoist : Bool) (cur : LnArrScan) : LnArrScan :=
+  let ap := lbFindArr aArg env.arrOf
+  if ap < 0 || !vsContains sameArr ap.toNat then cur
+  else
+    let cur0 := if canHoist then { cur with hoist := vsInsert cur.hoist ap.toNat } else cur
+    let r := lnRoot idxArg env.same
+    match lbOffsetOf loVar r env.adds with
+    | some d => { cur0 with reqs := lbPutArrD ap.toNat d cur0.reqs }
+    | none =>
+      if !hiIsArr then
+        match lbOffsetOf hiVar r env.adds with
+        | some d => { cur0 with reqs := lbPutArrD ap.toNat (d + 1) cur0.reqs }
+        | none =>
+          if r >= 0 && vsContains env.u8s r.toNat then
+            { cur0 with mins := lbPutArrD ap.toNat 256 cur0.mins }
+          else cur0
+      else if r >= 0 && vsContains env.u8s r.toNat then
+        { cur0 with mins := lbPutArrD ap.toNat 256 cur0.mins }
+      else cur0
+
+mutual
+partial def lnScanArrReq (loVar : Int) (hiIsArr : Bool) (hiVar : Int) (sameArr : VSet)
+    (arrFns : List LnArrFn) (env : LnScanEnv) (n : N) (acc : LnArrScan) : LnArrScan :=
+  if n.op == opVDecl then
+    let e := vdeclExpr n
+    let acc1 :=
+      if e.op == opFap && e.ys.length >= 2 then
+        match lnFindArrFn (fapFn e) arrFns with
+        | some af => lnCheckIdx loVar hiIsArr hiVar sameArr env (intAt 0 e.ys) (intAt 1 e.ys) af.dfltLit.isSome acc
+        | none => acc
+      else if e.op == opPrim && (primOp e == primArrGetW || primOp e == primArrSetW) && e.ys.length >= 2 then
+        lnCheckIdx loVar hiIsArr hiVar sameArr env (intAt 0 e.ys) (intAt 1 e.ys) false acc
+      else acc
+    lnScanArrReq loVar hiIsArr hiVar sameArr arrFns (lnScanBind arrFns n env) (bodyOf n) acc1
+  else if n.op == opJDecl then
+    let envJ :=
+      match jdeclParams n with
+      | [jpP] =>
+        let jf := lnFindJmpFact (jdeclId n) arrFns env (bodyOf n)
+        lnApplyJmpFact (jpP.x : Int) jf env
+      | _ => env
+    let acc1 := lnScanArrReq loVar hiIsArr hiVar sameArr arrFns envJ (jdeclBody n) acc
+    lnScanArrReq loVar hiIsArr hiVar sameArr arrFns env (bodyOf n) acc1
+  else if n.op == opCase then lnScanArrReqAlts loVar hiIsArr hiVar sameArr arrFns env (caseAlts n) acc
+  else if isTerminal n then acc
+  else lnScanArrReq loVar hiIsArr hiVar sameArr arrFns env (bodyOf n) acc
+partial def lnScanArrReqAlts (loVar : Int) (hiIsArr : Bool) (hiVar : Int) (sameArr : VSet)
+    (arrFns : List LnArrFn) (env : LnScanEnv) : List N → LnArrScan → LnArrScan
+  | [], acc => acc
+  | alt :: alts, acc => lnScanArrReqAlts loVar hiIsArr hiVar sameArr arrFns env alts (lnScanArrReq loVar hiIsArr hiVar sameArr arrFns env (altBody alt) acc)
+end
+
+def lnGetArrReq (i : Nat) : List Int → Option Nat
+  | a :: d :: rest => if a == (i : Int) then some d.toNat else lnGetArrReq i rest
+  | _ => none
+
+def lnBuildArrs (arrReqs arrMins : List Int) (hoist : VSet) : Nat → List Param → Nat → List LnArr
+  | _, [], _ => []
+  | i, p :: ps, next =>
+    let rq := lnGetArrReq i arrReqs
+    let mn := (lnGetArrReq i arrMins).getD 0
+    match rq with
+    | some req => { pos := i, x := p.x, hasBound := true, req := req, needMin := mn, sz := next } :: lnBuildArrs arrReqs arrMins hoist (i + 1) ps (next + 1)
+    | none =>
+      if mn > 0 || vsContains hoist i then
+        { pos := i, x := p.x, hasBound := false, req := 0, needMin := mn, sz := next } :: lnBuildArrs arrReqs arrMins hoist (i + 1) ps (next + 1)
+      else lnBuildArrs arrReqs arrMins hoist (i + 1) ps next
+
+-- Folding inside Clause N's second form g
+structure LnFoldEnv where
+  lits : List Int
+  boxes : List Int    -- x -> raw word
+  adds : List Int     -- x -> (base, off)
+  sub1 : List Int     -- x -> base
+  arrOf : List Int    -- x -> arrPos
+  szOf : List Int     -- x -> arrPos
+  ltFlags : List Int  -- x -> dir (1: x==1 => lo<hi, 0: x==0 => lo<hi)
+  limFlags : List Int -- x -> w (when x==1 proves 0 <= w < lim)
+  smalls : VSet       -- raw word vars proven 0 <= w < lim
+  nonNegs : VSet      -- raw word vars proven 0 <= w (e.g. sum of two smalls, u8, u32)
+  u8s : VSet          -- vars known in 0..255
+  u32s : VSet         -- vars known in 0..2^32-1
+  deriving Inhabited
+
+def lnFoldRaw (x : Int) (env : LnFoldEnv) : Int :=
+  let r := lnFindPair x env.boxes
+  if r >= 0 then r else x
+
+def lnIsSmallNatWord (spec : LnSpec) (inLt : Bool) (env : LnFoldEnv) (r : Int) : Bool :=
+  if r == (spec.loRaw : Int) || r == (spec.hiRaw : Int) then true
+  else if r >= 0 && (vsContains env.smalls r.toNat || vsContains env.u8s r.toNat || (vsContains env.u32s r.toNat && spec.lim >= 4294967296)) then true
+  else if lbFindSz r env.szOf >= 0 then true
+  else
+    match lbFindLit r env.lits with
+    | some v => v >= 0 && v < spec.lim
+    | none =>
+      if inLt then
+        let a := lbFindAdd r env.adds
+        (a.ok && a.base == (spec.loRaw : Int) && a.off == 1) ||
+          (lnFindPair r env.sub1 == (spec.hiRaw : Int))
+      else false
+
+def lnIsNonNegWord (spec : LnSpec) (inLt : Bool) (env : LnFoldEnv) (r : Int) : Bool :=
+  lnIsSmallNatWord spec inLt env r ||
+    (r >= 0 && (vsContains env.nonNegs r.toNat || vsContains env.u32s r.toNat))
+
+def lnIdxInBounds (spec : LnSpec) (inLt : Bool) (env : LnFoldEnv) (ak : LnArr) (iw : Int) : Bool :=
+  if ak.needMin >= 256 && iw >= 0 && vsContains env.u8s iw.toNat then true
+  else if !inLt || !ak.hasBound then false
+  else
+    match lbOffsetOf (spec.loRaw : Int) iw env.adds with
+    | some d => d <= ak.req
+    | none =>
+      if !spec.hiIsArr then
+        match lbOffsetOf (spec.hiRaw : Int) iw env.adds with
+        | some d => d + 1 <= ak.req
+        | none => false
+      else false
+
+def lnFoldBindAdd (e : N) (env : LnFoldEnv) : LbAdd :=
+  if e.op == opPrim && (primOp e == primAddW || primOp e == primWAdd) && e.ys.length == 2 then
+    let a := intAt 0 e.ys
+    let b := intAt 1 e.ys
+    match lbFindLit b env.lits with
+    | some v =>
+      if v >= 0 && v < lbLitLimit then
+        let prev := lbFindAdd a env.adds
+        if prev.ok && (prev.off : Int) + v < lbLitLimit then { ok := true, base := prev.base, off := prev.off + v.toNat }
+        else { ok := true, base := a, off := v.toNat }
+      else { ok := false, base := -1, off := 0 }
+    | none =>
+      match lbFindLit a env.lits with
+      | some v =>
+        if v >= 0 && v < lbLitLimit then
+          let prev := lbFindAdd b env.adds
+          if prev.ok && (prev.off : Int) + v < lbLitLimit then { ok := true, base := prev.base, off := prev.off + v.toNat }
+          else { ok := true, base := b, off := v.toNat }
+        else { ok := false, base := -1, off := 0 }
+      | none => { ok := false, base := -1, off := 0 }
+  else { ok := false, base := -1, off := 0 }
+
+def lnFoldBindSub1 (e : N) (env : LnFoldEnv) : Int :=
+  if e.op == opPrim && (primOp e == primSubW || primOp e == primWSub) && e.ys.length == 2 then
+    match lbFindLit (intAt 1 e.ys) env.lits with
+    | some 1 => intAt 0 e.ys
+    | _ => -1
+  else -1
+
+def lnFoldBind (spec : LnSpec) (inLt : Bool) (x : Int) (e : N) (env : LnFoldEnv) : LnFoldEnv :=
+  if e.op == opLit then
+    let nn := if e.a >= 0 then vsInsert env.nonNegs x.toNat else env.nonNegs
+    let sm := if e.a >= 0 && e.a < spec.lim then vsInsert env.smalls x.toNat else env.smalls
+    { env with lits := x :: e.a :: env.lits, nonNegs := nn, smalls := sm }
+  else if e.op == opPrim then
+    let op := primOp e
+    if op == primBox && e.ys.length == 1 && intAt 0 e.ys >= 0 then
+      { env with boxes := x :: intAt 0 e.ys :: env.boxes }
+    else if op == primArrUSize && e.ys.length == 1 then
+      let ap := lbFindArr (intAt 0 e.ys) env.arrOf
+      if ap >= 0 then { env with szOf := x :: ap :: env.szOf } else env
+    else if op == primArrSetW && e.ys.length >= 1 then
+      let ap := lbFindArr (intAt 0 e.ys) env.arrOf
+      if ap >= 0 then { env with arrOf := x :: ap :: env.arrOf } else env
+    else if op == primArrGetW then
+      if e.b == 1 then { env with u8s := vsInsert env.u8s x.toNat, nonNegs := vsInsert env.nonNegs x.toNat, smalls := vsInsert env.smalls x.toNat }
+      else if e.b == 4 then { env with u32s := vsInsert env.u32s x.toNat, nonNegs := vsInsert env.nonNegs x.toNat }
+      else env
+    else
+      let env0 :=
+        if (op == primAddW || op == primWAdd) && e.ys.length == 2 &&
+            lnIsSmallNatWord spec inLt env (intAt 0 e.ys) && lnIsSmallNatWord spec inLt env (intAt 1 e.ys) then
+          { env with nonNegs := vsInsert env.nonNegs x.toNat }
+        else env
+      let a := lnFoldBindAdd e env0
+      if a.ok then { env0 with adds := x :: a.base :: (a.off : Int) :: env0.adds }
+      else
+        let s1 := lnFoldBindSub1 e env0
+        if s1 >= 0 then { env0 with sub1 := x :: s1 :: env0.sub1 } else env0
+  else env
+
+def lnFoldBindCmp (spec : LnSpec) (inLt : Bool) (x : Int) (e : N) (env : LnFoldEnv) : LnFoldEnv :=
+  let env1 := lnFoldBind spec inLt x e env
+  if e.op == opPrim && e.ys.length == 2 then
+    let op := primOp e
+    let a := intAt 0 e.ys
+    let b := intAt 1 e.ys
+    if op == primGt && a == (spec.hiRaw : Int) && b == (spec.loRaw : Int) then
+      { env1 with ltFlags := x :: 1 :: env1.ltFlags }
+    else if op == primLt && a == (spec.loRaw : Int) && b == (spec.hiRaw : Int) then
+      { env1 with ltFlags := x :: 1 :: env1.ltFlags }
+    else if op == primLt && lnIsNonNegWord spec inLt env1 a then
+      match lbFindLit b env1.lits with
+      | some lv => if lv > 0 && lv <= spec.lim then { env1 with limFlags := x :: a :: env1.limFlags } else env1
+      | none => env1
+    else env1
+  else if e.op == opPrim && primOp e == primNot && e.ys.length == 1 then
+    let d := lnFindPair (intAt 0 e.ys) env.ltFlags
+    if d == 1 then { env1 with ltFlags := x :: 0 :: env1.ltFlags }
+    else if d == 0 then { env1 with ltFlags := x :: 1 :: env1.ltFlags }
+    else env1
+  else env1
+
+def lnWrapGuard (d : Nat) (n : N) : N :=
+  if d == 0 then n else mkGuard d n
+
+def lnExtrasSelfOk (spec : LnSpec) (inLt : Bool) (env : LnFoldEnv) (ys : List Int) : List LnExtra → Bool
+  | [] => true
+  | ex :: exs =>
+    let y := intAt ex.pos ys
+    let r := lnFoldRaw y env
+    (lnFindPair y env.boxes >= 0 || r == (ex.rawVar : Int)) && lnIsSmallNatWord spec inLt env r && lnExtrasSelfOk spec inLt env ys exs
+
+def lnRewriteSelfArgs (spec : LnSpec) (env : LnFoldEnv) (loArg hiArg : Int) : Nat → List Int → List Int
+  | _, [] => []
+  | i, y :: ys =>
+    let y' :=
+      if i == spec.loPos then loArg
+      else if !spec.hiIsArr && i == spec.hiPos then hiArg
+      else
+        match lnExtraByPos i spec.extras with
+        | some _ => lnFoldRaw y env
+        | none => y
+    y' :: lnRewriteSelfArgs spec env loArg hiArg (i + 1) ys
+
+structure LnFoldR where
+  node : N
+  folded : Nat
+  next : Nat
+  deriving Inhabited
+
+structure LnAltsR where
+  alts : List N
+  folded : Nat
+  next : Nat
+  deriving Inhabited
+
+def lnMaxReq : List LnArr → Nat
+  | [] => 1
+  | a :: as =>
+    let r := lnMaxReq as
+    if a.hasBound && a.req > r then a.req else r
+def lnArgsKeepArrs (env : LnFoldEnv) (ys : List Int) : List LnArr → Bool
+  | [] => true
+  | a :: as => lbFindArr (intAt a.pos ys) env.arrOf == (a.pos : Int) && lnArgsKeepArrs env ys as
+
+def lnWrapExtrasBox : List LnExtra → N → N
+  | [], b => b
+  | ex :: exs, b => mkVDecl ex.origVar ex.ty (mkPrim primBox 0 0 [(ex.rawVar : Int)]) (lnWrapExtrasBox exs b)
+
+def lnWrapOrigBoxes (d : Decl) (spec : LnSpec) (b : N) : N :=
+  let b0 := lnWrapExtrasBox spec.extras b
+  let b1 :=
+    if !spec.hiIsArr && spec.hiBoxed then
+      match lbParamAt spec.hiPos d.xs with
+      | some hp => mkVDecl hp.x hp.ty (mkPrim primBox 0 0 [(spec.hiRaw : Int)]) b0
+      | none => b0
+    else b0
+  if spec.loBoxed then
+    match lbParamAt spec.loPos d.xs with
+    | some lp => mkVDecl lp.x lp.ty (mkPrim primBox 0 0 [(spec.loRaw : Int)]) b1
+    | none => b1
+  else b1
+
+def lnIsPureExpr (e : N) : Bool :=
+  if e.op == opLit then true
+  else if e.op == opCtor then (infoOf e).isScalar
+  else if e.op == opPrim then
+    let op := primOp e
+    op == primAddW || op == primSubW || op == primWAdd || op == primWSub || op == primWMul ||
+      op == primLt || op == primGt || op == primEq || op == primNot || op == primAnd ||
+      op == primWLt || op == primWLe || op == primBox || op == primUnbox || op == primIsScalar ||
+      op == primArrUSize || (op == primArrGetW && e.b != 0)
+  else false
+
+mutual
+-- Inspect all jumps to `j` in `n`: returns (allPure, allU32, hasJmp)
+partial def lnJmpScan (j : Nat) (spec : LnSpec) (inLt : Bool) (env : LnFoldEnv) (n : N) : Bool × Bool × Bool :=
+  if n.op == opJmp then
+    if jmpId n == j && (jmpArgs n).length == 1 then
+      let a := intAt 0 (jmpArgs n)
+      let isU32 :=
+        (a >= 0 && (vsContains env.u32s a.toNat || vsContains env.u8s a.toNat)) ||
+          (match lbFindLit a env.lits with | some v => v >= 0 && v < 4294967296 | none => false)
+      (true, isU32, true)
+    else (true, true, false)
+  else if n.op == opVDecl then
+    let e := vdeclExpr n
+    if !n.ys.isEmpty || !lnIsPureExpr e then (false, false, false)
+    else lnJmpScan j spec inLt (lnFoldBindCmp spec inLt (vdeclVar n : Int) e env) (bodyOf n)
+  else if n.op == opMData then lnJmpScan j spec inLt env (bodyOf n)
+  else if (n.op == opInc || n.op == opDec) && lnFindPair (rcVar n : Int) env.boxes >= 0 then
+    lnJmpScan j spec inLt env (bodyOf n)
+  else if n.op == opCase then lnJmpScanAlts j spec inLt env (caseAlts n)
+  else if isTerminal n then (true, true, false)
+  else (false, false, false)
+partial def lnJmpScanAlts (j : Nat) (spec : LnSpec) (inLt : Bool) (env : LnFoldEnv) : List N → Bool × Bool × Bool
+  | [] => (true, true, false)
+  | alt :: alts =>
+    let (p1, u1, h1) := lnJmpScan j spec inLt env (altBody alt)
+    let (p2, u2, h2) := lnJmpScanAlts j spec inLt env alts
+    (p1 && p2, u1 && u2, h1 || h2)
+end
+
+-- Replace the `ctor 0` overflow arm of `case (w < lim)` with a pure-prefix bailout to `f`
+def lnReplaceCtor0 (bail : N) : List N → Option (List N)
+  | [] => none
+  | alt :: alts =>
+    if alt.op == opAltCtor && (infoOf alt).cidx == 0 && (infoOf alt).tid == 0 then
+      some (altSetBody alt bail :: alts)
+    else
+      match lnReplaceCtor0 bail alts with
+      | some rs => some (alt :: rs)
+      | none => none
+
+partial def lnTryBailGo (j : Nat) (spec : LnSpec) (inLt : Bool) (env : LnFoldEnv) (bail : N) (n : N) : Option N :=
+  if n.op == opMData then
+    match lnTryBailGo j spec inLt env bail (bodyOf n) with
+    | some b' => some (setBody n b')
+    | none => none
+  else if (n.op == opInc || n.op == opDec) && lnFindPair (rcVar n : Int) env.boxes >= 0 then
+    match lnTryBailGo j spec inLt env bail (bodyOf n) with
+    | some b' => some (setBody n b')
+    | none => none
+  else if n.op == opJDecl then
+    match lnTryBailGo j spec inLt env bail (bodyOf n) with
+    | some b' => some { n with kids := [jdeclBody n, b'] }
+    | none => none
+  else if n.op == opVDecl then
+    let e := vdeclExpr n
+    if !n.ys.isEmpty || !lnIsPureExpr e then none
+    else
+      match lnTryBailGo j spec inLt (lnFoldBindCmp spec inLt (vdeclVar n : Int) e env) bail (bodyOf n) with
+      | some b' => some { n with kids := [e, b'] }
+      | none => none
+  else if n.op == opCase then
+    let w := lnFindPair (caseVar n : Int) env.limFlags
+    if w >= 0 then
+      match lnAltCtor 1 (caseAlts n) with
+      | some arm1 =>
+        if lnMatchBoxJmp j w arm1 then
+          match lnReplaceCtor0 bail (caseAlts n) with
+          | some alts' => some { n with kids := alts' }
+          | none => none
+        else none
+      | none => none
+    else none
+  else none
+
+mutual
+partial def lnFoldGo (nImg : Nat) (cmps : List LnCmpFn) (arrFns : List LnArrFn) (bailJ : Nat) (spec : LnSpec)
+    (inLt pureP : Bool) (env : LnFoldEnv) (n : N) (next : Nat) : LnFoldR :=
+  if n.op == opVDecl then
+    let e := vdeclExpr n
+    let k := bodyOf n
+    let x : Int := (vdeclVar n : Int)
+    -- 1. Self tail call rewriting (single or multi-result; never rewrite fapSame bailouts)
+    if lnIsTailCall spec.f spec.np n && !fapSame e then
+      let rLo := lnFoldRaw (intAt spec.loPos e.ys) env
+      let loAdv := inLt && (let a := lbFindAdd rLo env.adds; a.ok && a.base == (spec.loRaw : Int) && a.off == 1)
+      let loSame := rLo == (spec.loRaw : Int)
+      let loOk := loAdv || loSame
+      let rHi := if spec.hiIsArr then (spec.hiRaw : Int) else lnFoldRaw (intAt spec.hiPos e.ys) env
+      let hiOk :=
+        if spec.hiIsArr then true
+        else if spec.hiDec then
+          (rHi == (spec.hiRaw : Int)) || (inLt && lnFindPair rHi env.sub1 == (spec.hiRaw : Int))
+        else rHi == (spec.hiRaw : Int)
+      if loOk && hiOk && lnArgsKeepArrs env e.ys spec.arrs && lnExtrasSelfOk spec inLt env e.ys spec.extras then
+        let newYs := lnRewriteSelfArgs spec env rLo rHi 0 e.ys ++ lnSzVars spec.arrs
+        { node := { n with kids := [{ e with a := (spec.g : Int), ys := newYs }, k] },
+          folded := if loAdv then 1 else 0, next := next }
+      else { node := n, folded := 0, next := next }
+    -- 2. primArrUSize on covered array -> hoisted size param
+    else if e.op == opPrim && primOp e == primArrUSize && n.ys.isEmpty && e.ys.length == 1 then
+      let ap := lbFindArr (intAt 0 e.ys) env.arrOf
+      match if ap >= 0 then lnArrByPos ap.toNat spec.arrs else none with
+      | some ak =>
+        let r := lnFoldGo nImg cmps arrFns bailJ spec inLt pureP env (replaceVar (vdeclVar n) ak.sz k) next
+        { node := r.node, folded := r.folded + 1, next := r.next }
+      | none =>
+        let r := lnFoldGo nImg cmps arrFns bailJ spec inLt pureP (lnFoldBindCmp spec inLt x e env) k next
+        { node := { n with kids := [e, r.node] }, folded := r.folded, next := r.next }
+    -- 3. primWLt: size < lim (aWToN) or inline bound check idx <u size
+    else if e.op == opPrim && primOp e == primWLt && n.ys.isEmpty && e.ys.length == 2 then
+      let a0 := intAt 0 e.ys
+      let a1 := intAt 1 e.ys
+      let isSzLim :=
+        let ap := lbFindSz a0 env.szOf
+        if ap >= 0 && (lnArrByPos ap.toNat spec.arrs).isSome then
+          match lbFindLit a1 env.lits with
+          | some lv => lv >= spec.lim
+          | none => false
+        else false
+      let isInlineBound :=
+        let ap := lbFindSz a1 env.szOf
+        match if ap >= 0 then lnArrByPos ap.toNat spec.arrs else none with
+        | some ak => lnIdxInBounds spec inLt env ak a0
+        | none => false
+      if isSzLim || isInlineBound then
+        let env1 := { env with lits := x :: 1 :: env.lits }
+        let r := lnFoldGo nImg cmps arrFns bailJ spec inLt pureP env1 k next
+        { node := { n with kids := [mkLit 1, r.node] }, folded := r.folded + 1, next := r.next }
+      else
+        let r := lnFoldGo nImg cmps arrFns bailJ spec inLt pureP (lnFoldBindCmp spec inLt x e env) k next
+        { node := { n with kids := [e, r.node] }, folded := r.folded, next := r.next }
+    -- 4. primLt: overflow check `lo + d < lim` -> 1, underflow `hi < 1` -> 0, UInt8/UInt32 range checks
+    else if e.op == opPrim && primOp e == primLt && n.ys.isEmpty && e.ys.length == 2 then
+      let a0 := intAt 0 e.ys
+      let a1 := intAt 1 e.ys
+      let isNoOv :=
+        inLt && (let ad := lbFindAdd a0 env.adds; ad.ok && ad.base == (spec.loRaw : Int) && ad.off >= 1 && ad.off <= lnMaxReq spec.arrs) &&
+          (match lbFindLit a1 env.lits with | some lv => lv >= spec.lim | none => false)
+      let isU8Hi := a0 >= 0 && vsContains env.u8s a0.toNat &&
+        (match lbFindLit a1 env.lits with | some lv => lv >= 256 | none => false)
+      let isU32Hi := a0 >= 0 && vsContains env.u32s a0.toNat &&
+        (match lbFindLit a1 env.lits with | some lv => lv >= 4294967296 | none => false)
+      let isNoUnder :=
+        inLt && a0 == (spec.hiRaw : Int) &&
+          (match lbFindLit a1 env.lits with | some 1 => true | _ => false)
+      let isUnsignedLo := lnIsNonNegWord spec inLt env a0 &&
+        (match lbFindLit a1 env.lits with | some 0 => true | _ => false)
+      if isNoOv || isU8Hi || isU32Hi then
+        let env1 := { env with lits := x :: 1 :: env.lits }
+        let r := lnFoldGo nImg cmps arrFns bailJ spec inLt pureP env1 k next
+        { node := { n with kids := [mkLit 1, r.node] }, folded := r.folded + 1, next := r.next }
+      else if isNoUnder || isUnsignedLo then
+        let env1 := { env with lits := x :: 0 :: env.lits }
+        let r := lnFoldGo nImg cmps arrFns bailJ spec inLt pureP env1 k next
+        { node := { n with kids := [mkLit 0, r.node] }, folded := r.folded + 1, next := r.next }
+      else
+        let r := lnFoldGo nImg cmps arrFns bailJ spec inLt pureP (lnFoldBindCmp spec inLt x e env) k next
+        { node := { n with kids := [e, r.node] }, folded := r.folded, next := r.next }
+    -- 4b. primNot / primAnd on known literals
+    else if e.op == opPrim && primOp e == primNot && n.ys.isEmpty && e.ys.length == 1 && (lbFindLit (intAt 0 e.ys) env.lits).isSome then
+      let fv : Int := if (lbFindLit (intAt 0 e.ys) env.lits).getD 0 == 0 then 1 else 0
+      let env1 := { env with lits := x :: fv :: env.lits }
+      let r := lnFoldGo nImg cmps arrFns bailJ spec inLt pureP env1 k next
+      { node := { n with kids := [mkLit fv, r.node] }, folded := r.folded + 1, next := r.next }
+    else if e.op == opPrim && primOp e == primAnd && n.ys.isEmpty && e.ys.length == 2 &&
+        ((lbFindLit (intAt 0 e.ys) env.lits).isSome || (lbFindLit (intAt 1 e.ys) env.lits).isSome) then
+      match lbFindLit (intAt 0 e.ys) env.lits, lbFindLit (intAt 1 e.ys) env.lits with
+      | some v0, some v1 =>
+        let fv : Int := if v0 != 0 && v1 != 0 then 1 else 0
+        let env1 := { env with lits := x :: fv :: env.lits }
+        let r := lnFoldGo nImg cmps arrFns bailJ spec inLt pureP env1 k next
+        { node := { n with kids := [mkLit fv, r.node] }, folded := r.folded + 1, next := r.next }
+      | some 1, none =>
+        let a1 := intAt 1 e.ys
+        let r := lnFoldGo nImg cmps arrFns bailJ spec inLt pureP env (replaceVar (vdeclVar n) a1.toNat k) next
+        { node := r.node, folded := r.folded + 1, next := r.next }
+      | none, some 1 =>
+        let a0 := intAt 0 e.ys
+        let r := lnFoldGo nImg cmps arrFns bailJ spec inLt pureP env (replaceVar (vdeclVar n) a0.toNat k) next
+        { node := r.node, folded := r.folded + 1, next := r.next }
+      | some 0, _ | _, some 0 =>
+        let env1 := { env with lits := x :: 0 :: env.lits }
+        let r := lnFoldGo nImg cmps arrFns bailJ spec inLt pureP env1 k next
+        { node := { n with kids := [mkLit 0, r.node] }, folded := r.folded + 1, next := r.next }
+      | _, _ =>
+        let r := lnFoldGo nImg cmps arrFns bailJ spec inLt pureP (lnFoldBindCmp spec inLt x e env) k next
+        { node := { n with kids := [e, r.node] }, folded := r.folded, next := r.next }
+    -- 5. Recognized small-Nat comparison call `fap cmpFn [a0, a1]`
+    else if e.op == opFap && n.ys.isEmpty && e.ys.length == 2 && (lnFindCmpFn (fapFn e) cmps).isSome then
+      match lnFindCmpFn (fapFn e) cmps with
+      | some c =>
+        let r0 := lnFoldRaw (intAt 0 e.ys) env
+        let r1 := lnFoldRaw (intAt 1 e.ys) env
+        let l := if c.swap then r1 else r0
+        let rArg := if c.swap then r0 else r1
+        let d1 := if isOwnFn nImg (fapFn e) || fapSame e then 0 else fapDepth e + 1
+        let dir := lnCmpDir c r0 r1 (spec.loRaw : Int) (spec.hiRaw : Int)
+        let idxVsSz :=
+          let (idxW, szW) :=
+            if c.op == primGt then (rArg, l)
+            else if c.op == primLt then (l, rArg)
+            else (-1, -1)
+          let ap := lbFindSz szW env.szOf
+          match if ap >= 0 then lnArrByPos ap.toNat spec.arrs else none with
+          | some ak => lnIdxInBounds spec inLt env ak idxW
+          | none => false
+        if idxVsSz then
+          let fv : Int := if c.neg then 0 else 1
+          let env1 := { env with lits := x :: fv :: env.lits }
+          let rr := lnFoldGo nImg cmps arrFns bailJ spec inLt pureP env1 k next
+          { node := lnWrapGuard d1 { n with kids := [mkLit fv, rr.node] }, folded := rr.folded + 1, next := rr.next }
+        else if lnIsSmallNatWord spec inLt env r0 && lnIsSmallNatWord spec inLt env r1 &&
+            (lnFindPair (intAt 0 e.ys) env.boxes >= 0) && (lnFindPair (intAt 1 e.ys) env.boxes >= 0) then
+          let env1 := if dir >= 0 then { env with ltFlags := x :: dir :: env.ltFlags } else env
+          if !c.neg then
+            let rr := lnFoldGo nImg cmps arrFns bailJ spec inLt pureP env1 k next
+            { node := lnWrapGuard d1 { n with kids := [mkPrim c.op 0 0 [l, rArg], rr.node] },
+              folded := rr.folded + 1, next := rr.next }
+          else
+            let rr := lnFoldGo nImg cmps arrFns bailJ spec inLt pureP env1 k (next + 1)
+            let tmp := next
+            let inner := mkVDecl tmp tyI64 (mkPrim c.op 0 0 [l, rArg]) { n with kids := [mkPrim primNot 0 0 [(tmp : Int)], rr.node] }
+            { node := lnWrapGuard d1 inner, folded := rr.folded + 1, next := rr.next }
+        else
+          let rr := lnFoldGo nImg cmps arrFns bailJ spec inLt false env k next
+          { node := { n with kids := [e, rr.node] }, folded := rr.folded, next := rr.next }
+      | none =>
+        let rr := lnFoldGo nImg cmps arrFns bailJ spec inLt false env k next
+        { node := { n with kids := [e, rr.node] }, folded := rr.folded, next := rr.next }
+    -- 6. Recognized checked Nat array access wrapper `fap arrFn [a, idx (, v)]`
+    else if e.op == opFap && n.ys.isEmpty && (lnFindArrFn (fapFn e) arrFns).isSome then
+      match lnFindArrFn (fapFn e) arrFns with
+      | some af =>
+        let aArg := intAt 0 e.ys
+        let idxArg := intAt 1 e.ys
+        let ap := lbFindArr aArg env.arrOf
+        let iw := lnFoldRaw idxArg env
+        let akOpt := if ap >= 0 && af.lim >= spec.lim then lnArrByPos ap.toNat spec.arrs else none
+        let canFold :=
+          if (if af.isSet then e.ys.length == 3 else e.ys.length == 2) then
+            match akOpt with
+            | some ak => lnIdxInBounds spec inLt env ak iw
+            | none => false
+          else false
+        let canInlineCheck :=
+          if !canFold && !af.isSet && e.ys.length == 2 && af.dfltLit.isSome && lnFindPair idxArg env.boxes >= 0 && lnIsSmallNatWord spec inLt env iw then
+            akOpt.isSome
+          else false
+        if canFold then
+          let dEnter := if isOwnFn nImg (fapFn e) || fapSame e then 0 else fapDepth e + 1
+          let dTotal := dEnter + af.cmpDepth
+          let primE :=
+            if af.isSet then mkPrim primArrSetW af.shape 0 [aArg, iw, intAt 2 e.ys]
+            else mkPrim primArrGetW af.shape 0 [aArg, iw]
+          let env1 :=
+            let e0 := if af.isSet then { env with arrOf := x :: ap :: env.arrOf } else env
+            if !af.isSet && af.shape == 1 then { e0 with u8s := vsInsert e0.u8s x.toNat, nonNegs := vsInsert e0.nonNegs x.toNat, smalls := vsInsert e0.smalls x.toNat }
+            else if !af.isSet && af.shape == 4 then { e0 with u32s := vsInsert e0.u32s x.toNat, nonNegs := vsInsert e0.nonNegs x.toNat }
+            else e0
+          let pure1 := pureP && !af.isSet && af.shape != 0
+          let rr := lnFoldGo nImg cmps arrFns bailJ spec inLt pure1 env1 k next
+          { node := lnWrapGuard dTotal { n with kids := [primE, rr.node] },
+            folded := rr.folded + 1, next := rr.next }
+        else if canInlineCheck then
+          match akOpt, af.dfltLit with
+          | some ak, some dv =>
+            let dEnter := if isOwnFn nImg (fapFn e) || fapSame e then 0 else fapDepth e + 1
+            let dTotalChk := dEnter + af.cmpDepth
+            let jRes := next
+            let cmpV := next + 1
+            let valV := next + 2
+            let dfltV := next + 3
+            let env1 :=
+              if af.shape == 1 && dv >= 0 && dv < 256 then
+                { env with u8s := vsInsert env.u8s x.toNat, nonNegs := vsInsert env.nonNegs x.toNat, smalls := vsInsert env.smalls x.toNat }
+              else if af.shape == 4 && dv >= 0 && dv < 4294967296 then
+                { env with u32s := vsInsert env.u32s x.toNat, nonNegs := vsInsert env.nonNegs x.toNat }
+              else env
+            let pure1 := pureP && af.shape != 0
+            let rr := lnFoldGo nImg cmps arrFns bailJ spec inLt pure1 env1 k (next + 4)
+            let body :=
+              mkJDecl jRes [{ x := vdeclVar n, borrow := false, ty := vdeclTy n }] rr.node
+                (mkVDecl cmpV tyI64 (mkPrim primWLt 0 0 [iw, (ak.sz : Int)])
+                  (mkIfW cmpV
+                    (mkVDecl valV (vdeclTy n) (mkPrim primArrGetW af.shape 0 [aArg, iw]) (mkJmp jRes [(valV : Int)]))
+                    (mkVDecl dfltV (vdeclTy n) (mkLit dv) (mkJmp jRes [(dfltV : Int)]))))
+            { node := lnWrapGuard dTotalChk body, folded := rr.folded + 1, next := rr.next }
+          | _, _ =>
+            let rr := lnFoldGo nImg cmps arrFns bailJ spec inLt false env k next
+            { node := { n with kids := [e, rr.node] }, folded := rr.folded, next := rr.next }
+        else
+          let env1 :=
+            let e0 := if af.isSet && ap >= 0 then { env with arrOf := x :: ap :: env.arrOf } else env
+            if !af.isSet && af.shape == 1 then { e0 with u8s := vsInsert e0.u8s x.toNat, nonNegs := vsInsert e0.nonNegs x.toNat, smalls := vsInsert e0.smalls x.toNat }
+            else if !af.isSet && af.shape == 4 then { e0 with u32s := vsInsert e0.u32s x.toNat, nonNegs := vsInsert e0.nonNegs x.toNat }
+            else e0
+          let rr := lnFoldGo nImg cmps arrFns bailJ spec inLt false env1 k next
+          { node := { n with kids := [e, rr.node] }, folded := rr.folded, next := rr.next }
+      | none =>
+        let rr := lnFoldGo nImg cmps arrFns bailJ spec inLt false env k next
+        { node := { n with kids := [e, rr.node] }, folded := rr.folded, next := rr.next }
+    else
+      let pure1 := pureP && n.ys.isEmpty && lnIsPureExpr e
+      let env1 := if n.ys.isEmpty then lnFoldBindCmp spec inLt x e env else env
+      let rr := lnFoldGo nImg cmps arrFns bailJ spec inLt pure1 env1 k next
+      { node := { n with kids := [e, rr.node] }, folded := rr.folded, next := rr.next }
+  else if n.op == opJDecl then
+    let jId := jdeclId n
+    let jps := jdeclParams n
+    let firstParam := jps.headD { x := 0, borrow := false, ty := tyIrr }
+    -- Pure-prefix bailout on `w < lim` overflow join point -> jump to cold original body `bailJ`
+    let bailAttempt : Option N :=
+      if pureP && jps.length == 1 && tyIsObj firstParam.ty then
+        match lnTryBailGo jId spec inLt env (mkJmp bailJ []) (bodyOf n) with
+        | some b' => if joCount jId b' == 1 then some b' else none
+        | none => none
+      else none
+    match bailAttempt with
+    | some b' =>
+      let v := lnFoldGo nImg cmps arrFns bailJ spec inLt false env (jdeclBody n) next
+      let b := lnFoldGo nImg cmps arrFns bailJ spec inLt pureP env b' v.next
+      { node := { n with kids := [v.node, b.node] }, folded := v.folded + b.folded + 1, next := b.next }
+    | none =>
+      let (jPure, jU32, jHas) := if pureP && jps.length == 1 then lnJmpScan jId spec inLt env (bodyOf n) else (false, false, false)
+      let envV :=
+        if jHas && jU32 && jps.length == 1 then
+          let p := firstParam.x
+          { env with u32s := vsInsert env.u32s p, nonNegs := vsInsert env.nonNegs p }
+        else env
+      let v := lnFoldGo nImg cmps arrFns bailJ spec inLt (pureP && jPure && jHas) envV (jdeclBody n) next
+      let b := lnFoldGo nImg cmps arrFns bailJ spec inLt pureP env (bodyOf n) v.next
+      { node := { n with kids := [v.node, b.node] }, folded := v.folded + b.folded, next := b.next }
+  else if n.op == opCase then
+    let cv : Int := (caseVar n : Int)
+    match lbFindLit cv env.lits with
+    | some lv =>
+      match knAlt lv (caseAlts n) with
+      | some body =>
+        let r := lnFoldGo nImg cmps arrFns bailJ spec inLt pureP env body next
+        { node := r.node, folded := r.folded + 1, next := r.next }
+      | none =>
+        let r := lnFoldAltsPlain nImg cmps arrFns bailJ spec inLt pureP env (caseAlts n) next
+        { node := { n with kids := r.alts }, folded := r.folded, next := r.next }
+    | none =>
+      let dir := lnFindPair cv env.ltFlags
+      let limW := lnFindPair cv env.limFlags
+      if dir == 0 || dir == 1 then
+        let r := lnFoldAltsLt nImg cmps arrFns bailJ spec inLt pureP dir env (caseAlts n) (caseAlts n) next
+        { node := { n with kids := r.alts }, folded := r.folded, next := r.next }
+      else if limW >= 0 then
+        let r := lnFoldAltsLim nImg cmps arrFns bailJ spec inLt pureP limW env (caseAlts n) next
+        { node := { n with kids := r.alts }, folded := r.folded, next := r.next }
+      else
+        let r := lnFoldAltsPlain nImg cmps arrFns bailJ spec inLt pureP env (caseAlts n) next
+        { node := { n with kids := r.alts }, folded := r.folded, next := r.next }
+  else if (n.op == opInc || n.op == opDec) && lnFindPair (rcVar n : Int) env.boxes >= 0 then
+    let r := lnFoldGo nImg cmps arrFns bailJ spec inLt pureP env (bodyOf n) next
+    { node := r.node, folded := r.folded + 1, next := r.next }
+  else if isTerminal n then { node := n, folded := 0, next := next }
+  else
+    let pure1 := pureP && n.op == opMData
+    let r := lnFoldGo nImg cmps arrFns bailJ spec inLt pure1 env (bodyOf n) next
+    { node := setBody n r.node, folded := r.folded, next := r.next }
+partial def lnFoldAltsPlain (nImg : Nat) (cmps : List LnCmpFn) (arrFns : List LnArrFn) (bailJ : Nat) (spec : LnSpec)
+    (inLt pureP : Bool) (env : LnFoldEnv) : List N → Nat → LnAltsR
+  | [], next => { alts := [], folded := 0, next := next }
+  | alt :: alts, next =>
+    let a := lnFoldGo nImg cmps arrFns bailJ spec inLt pureP env (altBody alt) next
+    let r := lnFoldAltsPlain nImg cmps arrFns bailJ spec inLt pureP env alts a.next
+    { alts := altSetBody alt a.node :: r.alts, folded := a.folded + r.folded, next := r.next }
+partial def lnFoldAltsLt (nImg : Nat) (cmps : List LnCmpFn) (arrFns : List LnArrFn) (bailJ : Nat) (spec : LnSpec)
+    (inLt pureP : Bool) (ltDir : Int) (env : LnFoldEnv) (allAlts : List N) : List N → Nat → LnAltsR
+  | [], next => { alts := [], folded := 0, next := next }
+  | alt :: alts, next =>
+    let armLt :=
+      if alt.op == opAltCtor && alt.a == ltDir then true
+      else if altIsDefault alt && allAlts.length == 2 then
+        let other := if altIsDefault (kidAt 0 allAlts) then kidAt 1 allAlts else kidAt 0 allAlts
+        if other.op == opAltCtor && other.a != ltDir then true else inLt
+      else inLt
+    let a := lnFoldGo nImg cmps arrFns bailJ spec armLt pureP env (altBody alt) next
+    let r := lnFoldAltsLt nImg cmps arrFns bailJ spec inLt pureP ltDir env allAlts alts a.next
+    { alts := altSetBody alt a.node :: r.alts, folded := a.folded + r.folded, next := r.next }
+partial def lnFoldAltsLim (nImg : Nat) (cmps : List LnCmpFn) (arrFns : List LnArrFn) (bailJ : Nat) (spec : LnSpec)
+    (inLt pureP : Bool) (limW : Int) (env : LnFoldEnv) : List N → Nat → LnAltsR
+  | [], next => { alts := [], folded := 0, next := next }
+  | alt :: alts, next =>
+    let envA :=
+      if alt.op == opAltCtor && alt.a == 1 then { env with smalls := vsInsert env.smalls limW.toNat }
+      else env
+    let a := lnFoldGo nImg cmps arrFns bailJ spec inLt pureP envA (altBody alt) next
+    let r := lnFoldAltsLim nImg cmps arrFns bailJ spec inLt pureP limW env alts a.next
+    { alts := altSetBody alt a.node :: r.alts, folded := a.folded + r.folded, next := r.next }
+end
+
+def lnFormParams (spec : LnSpec) : Nat → List Param → List Param
+  | _, [] => []
+  | i, p :: ps =>
+    let p' :=
+      if i == spec.loPos && spec.loBoxed then { x := spec.loRaw, borrow := false, ty := tyI64 }
+      else if !spec.hiIsArr && i == spec.hiPos && spec.hiBoxed then { x := spec.hiRaw, borrow := false, ty := tyI64 }
+      else
+        match lnExtraByPos i spec.extras with
+        | some ex => { x := ex.rawVar, borrow := false, ty := tyI64 }
+        | none => p
+    p' :: lnFormParams spec (i + 1) ps
+
+def lnExtrasSmalls : List LnExtra → VSet → VSet
+  | [], s => s
+  | ex :: exs, s => lnExtrasSmalls exs (vsInsert s ex.rawVar)
+
+-- `bails`: the tail calls of the entry form f left in the second form's own body ("A second form does not
+-- tail-call its entry form"); the cold copy of the first form that `lnSecond` may attach is not counted: it is
+-- reached only through the overflow arm of a `w < lim` test
+structure LnSec where
+  folded : Nat
+  advCalls : Nat
+  bails : Nat
+  gDecl : Decl
+  deriving Inhabited
+
+mutual
+partial def lnCountAdvSelf (gId : Nat) (loRaw : Int) (loPos : Nat) (n : N) : Nat :=
+  if n.op == opVDecl then
+    let e := vdeclExpr n
+    let hit := if e.op == opFap && fapFn e == gId && intAt loPos e.ys != loRaw then 1 else 0
+    hit + lnCountAdvSelf gId loRaw loPos (bodyOf n)
+  else if n.op == opJDecl then lnCountAdvSelf gId loRaw loPos (jdeclBody n) + lnCountAdvSelf gId loRaw loPos (bodyOf n)
+  else if n.op == opCase then lnCountAdvSelfAlts gId loRaw loPos (caseAlts n)
+  else if isTerminal n then 0
+  else lnCountAdvSelf gId loRaw loPos (bodyOf n)
+partial def lnCountAdvSelfAlts (gId : Nat) (loRaw : Int) (loPos : Nat) : List N → Nat
+  | [] => 0
+  | alt :: alts => lnCountAdvSelf gId loRaw loPos (altBody alt) + lnCountAdvSelfAlts gId loRaw loPos alts
+end
+
+def lnFoldRounds (nImg : Nat) (cmps : List LnCmpFn) (arrFns : List LnArrFn) (bailJ : Nat) (spec : LnSpec)
+    (env0 : LnFoldEnv) : Nat → Decl → Nat → Decl × Nat
+  | 0, g, tot => (g, tot)
+  | k + 1, g, tot =>
+    let r := lnFoldGo nImg cmps arrFns bailJ spec false true env0 g.body (max (declMaxIndex g) bailJ + 1)
+    if r.folded == 0 then (g, tot)
+    else
+      let g' : Decl := declFoldKnown (declJoinOnce (declFoldKnown { g with body := r.node }))
+      lnFoldRounds nImg cmps arrFns bailJ spec env0 k g' (tot + r.folded)
+
+def lnSecond (nImg : Nat) (cmps : List LnCmpFn) (arrFns : List LnArrFn) (d : Decl) (spec : LnSpec) : LnSec :=
+  let b2 := lnWrapOrigBoxes d spec d.body
+  let xsG := lnFormParams spec 0 d.xs ++ lnSzParams spec.arrs
+  let g0 : Decl := declFoldKnown (declJoinOnce (declFoldKnown { f := spec.g, xs := xsG, rets := d.rets, body := b2, ext := false }))
+  let bailJ := declMaxIndex g0 + 1
+  let sm0 := lnExtrasSmalls spec.extras (vsInsert (vsInsert vsEmpty spec.loRaw) spec.hiRaw)
+  let env0 : LnFoldEnv :=
+    { lits := [], boxes := [], adds := [], sub1 := [], arrOf := lbInitArrOf 0 d.xs, szOf := lnSzEnv spec.arrs,
+      ltFlags := [], limFlags := [], smalls := sm0, nonNegs := sm0, u8s := vsEmpty, u32s := vsEmpty }
+  let (g1, tot) := lnFoldRounds nImg cmps arrFns bailJ spec env0 6 g0 0
+  let g2 : Decl := declElimDeadKeep g1
+  let g3 : Decl :=
+    if joCount bailJ g2.body > 0 then
+      let freshOrig := (normGo (lnWrapOrigBoxes d spec (ubCold d.body)) imEmpty (max (declMaxIndex g2) bailJ + 1)).node
+      { g2 with body := mkJDecl bailJ [] freshOrig g2.body }
+    else g2
+  { folded := tot, advCalls := lnCountAdvSelf spec.g (spec.loRaw : Int) spec.loPos g3.body,
+    bails := loopBails spec.f g2.body, gDecl := g3 }
+
+-- Entry wrapper for Clause N
+def lnEntryArgs (spec : LnSpec) (loW hiW : Int) (exMap : List Int) : Nat → List Param → List Int
+  | _, [] => []
+  | i, p :: ps =>
+    let y :=
+      if i == spec.loPos && spec.loBoxed then loW
+      else if !spec.hiIsArr && i == spec.hiPos && spec.hiBoxed then hiW
+      else
+        let ew := lnFindPair (i : Int) exMap
+        if ew >= 0 then ew else (p.x : Int)
+    y :: lnEntryArgs spec loW hiW exMap (i + 1) ps
+
+def lnEntryArrBounds (spec : LnSpec) (hiW : Int) (j : Nat) (kOk : N) : List LnArr → List Int → Nat → N
+  | [], _, _ => kOk
+  | _, [], _ => kOk
+  | a :: as, sz :: ss, next =>
+    let rest0 := lnEntryArrBounds spec hiW j kOk as ss (next + 6)
+    let rest :=
+      if a.needMin > 0 then
+        mkVDecl (next + 4) tyI64 (mkLit (a.needMin : Int))
+          (mkVDecl (next + 5) tyI64 (mkPrim primWLe 0 0 [((next + 4 : Nat) : Int), sz])
+            (mkIfW (next + 5) rest0 (mkJmp j [])))
+      else rest0
+    if !a.hasBound then rest
+    else if a.req == 0 then
+      if spec.hiIsArr && a.pos == spec.hiPos then rest
+      else mkVDecl next tyI64 (mkPrim primWLe 0 0 [hiW, sz]) (mkIfW next rest (mkJmp j []))
+    else
+      let b1 := next + 1
+      let b2 := next + 2
+      let b3 := next + 3
+      mkVDecl next tyI64 (mkLit (a.req : Int))
+        (mkVDecl b1 tyI64 (mkPrim primWAdd 0 0 [hiW, (next : Int)])
+          (mkVDecl b2 tyI64 (mkPrim primWLe 0 0 [hiW, (b1 : Int)])
+            (mkIfW b2
+              (mkVDecl b3 tyI64 (mkPrim primWLe 0 0 [(b1 : Int), sz])
+                (mkIfW b3 rest (mkJmp j [])))
+              (mkJmp j []))))
+
+def lnEntrySzPos (pos : Nat) : List LnArr → List Int → Int
+  | a :: as, s :: ss => if a.pos == pos then s else lnEntrySzPos pos as ss
+  | _, _ => -1
+
+def lnEntryReadSizes (d : Decl) (spec : LnSpec) (j : Nat) (loW hiW : Int) (exMap : List Int) (limVar : Int) : List LnArr → List Int → Nat → N
+  | [], szRev, next =>
+    let szs := szRev.reverse
+    let hiActual : Int := if spec.hiIsArr then lnEntrySzPos spec.hiPos spec.arrs szs else hiW
+    let callG := lnMkRetCall d.rets next { mkFapSame spec.g (lnEntryArgs spec loW hiW exMap 0 d.xs ++ szs) with d := 1 }
+    let next1 := next + d.rets.length
+    let arrChks := lnEntryArrBounds spec hiActual j callG spec.arrs szs next1
+    let loChkVar := next1 + 6 * spec.arrs.length
+    mkVDecl loChkVar tyI64 (mkPrim primWLt 0 0 [loW, limVar]) (mkIfW loChkVar arrChks (mkJmp j []))
+  | a :: as, szRev, next =>
+    let rest := lnEntryReadSizes d spec j loW hiW exMap limVar as ((next : Int) :: szRev) (next + 2)
+    mkVDecl next tyI64 (mkPrim primArrUSize 0 0 [(a.x : Int)])
+      (mkVDecl (next + 1) tyI64 (mkPrim primWLt 0 0 [(next : Int), limVar])
+        (mkIfW (next + 1) rest (mkJmp j [])))
+
+def lnEntryExtras (d : Decl) (spec : LnSpec) (j : Nat) (loW hiW limVar : Int) : List LnExtra → List Int → Nat → N
+  | [], exMap, nx => lnEntryReadSizes d spec j loW hiW exMap limVar spec.arrs [] nx
+  | ex :: exs, exMap, nx =>
+    let scV := nx
+    let ubV := nx + 1
+    let ltV := nx + 2
+    let rest := lnEntryExtras d spec j loW hiW limVar exs ((ex.pos : Int) :: (ubV : Int) :: exMap) (nx + 3)
+    mkVDecl scV tyI64 (mkPrim primIsScalar 0 0 [(ex.origVar : Int)])
+      (mkIfW scV
+        (mkVDecl ubV tyI64 (mkPrim primUnbox 0 0 [(ex.origVar : Int)])
+          (mkVDecl ltV tyI64 (mkPrim primWLt 0 0 [(ubV : Int), limVar])
+            (mkIfW ltV rest (mkJmp j []))))
+        (mkJmp j []))
+
+-- the entry once both bounds are words: the limit, then the further tested parameters
+def lnEntryAfterUnbox (d : Decl) (spec : LnSpec) (j : Nat) (limVar loW hiW : Int) (nx : Nat) : N :=
+  mkVDecl limVar.toNat tyI64 (mkLit spec.lim)
+    (lnEntryExtras d spec j loW hiW limVar spec.extras [] nx)
+
+-- the entry once the lower bound is a word: the upper bound, read out of its box where it is one
+def lnEntryWithHi (d : Decl) (spec : LnSpec) (j : Nat) (limVar loW : Int) (nx : Nat) : N :=
+  if !spec.hiIsArr && spec.hiBoxed then
+    mkVDecl nx tyI64 (mkPrim primIsScalar 0 0 [(spec.hiVar : Int)])
+      (mkIfW nx
+        (mkVDecl (nx + 1) tyI64 (mkPrim primUnbox 0 0 [(spec.hiVar : Int)])
+          (lnEntryAfterUnbox d spec j limVar loW ((nx + 1 : Nat) : Int) (nx + 2)))
+        (mkJmp j []))
+  else lnEntryAfterUnbox d spec j limVar loW (spec.hiVar : Int) nx
+
+def lnEntry (d : Decl) (spec : LnSpec) (j : Nat) (next : Nat) : N :=
+  let limVar : Int := (next : Int)
+  if spec.loBoxed then
+    mkVDecl (next + 1) tyI64 (mkPrim primIsScalar 0 0 [(spec.loVar : Int)])
+      (mkIfW (next + 1)
+        (mkVDecl (next + 2) tyI64 (mkPrim primUnbox 0 0 [(spec.loVar : Int)])
+          (lnEntryWithHi d spec j limVar ((next + 2 : Nat) : Int) (next + 3)))
+        (mkJmp j []))
+  else lnEntryWithHi d spec j limVar (spec.loVar : Int) (next + 1)
+
+structure LnPick where
+  ok : Bool
+  spec : LnSpec
+  gDecl : Decl
+  deriving Inhabited
+
+def lnSpecEmpty : LnSpec :=
+  { f := 0, g := 0, np := 0, lim := 0, loPos := 0, loVar := 0, loBoxed := false, loRaw := 0,
+    hiIsArr := false, hiPos := 0, hiVar := 0, hiBoxed := false, hiRaw := 0, hiDec := false, arrs := [], extras := [] }
+
+def lnPickNone : LnPick := { ok := false, spec := lnSpecEmpty, gDecl := lbDeclEmpty }
+
+def lnBuildExtras (d : Decl) (info : LnInfo) (loPos : Nat) (hiIsArr : Bool) (hiPos : Nat)
+    (arrs : List LnArr) : Nat → List Param → Nat → List LnExtra
+  | _, [], _ => []
+  | i, p :: ps, next =>
+    let isArr := (lnArrByPos i arrs).isSome
+    let isLoHi := i == loPos || (!hiIsArr && i == hiPos)
+    let isCand := tyIsObj p.ty && !isArr && !isLoHi &&
+      ((vsContains info.samePos i && vsContains info.cmpPos i) ||
+       (!vsContains info.samePos i && ubTests (p.x : Int) d.body))
+    if isCand then
+      { pos := i, origVar := p.x, rawVar := next, ty := p.ty } :: lnBuildExtras d info loPos hiIsArr hiPos arrs (i + 1) ps (next + 1)
+    else
+      lnBuildExtras d info loPos hiIsArr hiPos arrs (i + 1) ps next
+
+def lnTryOne (nImg : Nat) (cmps : List LnCmpFn) (arrFns : List LnArrFn) (d : Decl) (gId : Nat)
+    (info : LnInfo) (loPos : Nat) (hiIsArr : Bool) (hiPos : Nat) : LnPick :=
+  if info.lim <= 0 || !vsContains info.upPos loPos then lnPickNone
+  else if hiIsArr && !vsContains info.sameArr hiPos then lnPickNone
+  else if !hiIsArr && !vsContains info.samePos hiPos && !vsContains info.decPos hiPos then lnPickNone
+  else
+    match lbParamAt loPos d.xs with
+    | none => lnPickNone
+    | some lp =>
+      if lp.ty != tyI64 && !tyIsObj lp.ty then lnPickNone
+      else
+        let hiOk : Option (Nat × Bool) :=
+          if hiIsArr then
+            match lbParamAt hiPos d.xs with
+            | some ap => if tyIsObj ap.ty then some (ap.x, false) else none
+            | none => none
+          else
+            match lbParamAt hiPos d.xs with
+            | some hp => if hp.ty == tyI64 || tyIsObj hp.ty then some (hp.x, tyIsObj hp.ty) else none
+            | none => none
+        match hiOk with
+        | none => lnPickNone
+        | some (hiVar, hiBoxed) =>
+          let env0 : LnScanEnv := { lits := [], same := [], adds := [], sub1 := [], arrOf := lbInitArrOf 0 d.xs, szOf := [], u8s := vsEmpty }
+          let scan0 := lnScanArrReq (lp.x : Int) hiIsArr (hiVar : Int) info.sameArr arrFns env0 d.body { reqs := [], mins := [], hoist := vsEmpty }
+          let arrReqs := if hiIsArr then lbPutArrD hiPos 0 scan0.reqs else scan0.reqs
+          let m0 := declMaxIndex d + 1
+          let loBoxed := tyIsObj lp.ty
+          let loRaw := if loBoxed then m0 else lp.x
+          let m1 := if loBoxed then m0 + 1 else m0
+          let hiRaw0 := if hiIsArr then 0 else if hiBoxed then m1 else hiVar
+          let m2 := if !hiIsArr && hiBoxed then m1 + 1 else m1
+          let arrs := lnBuildArrs arrReqs scan0.mins scan0.hoist 0 d.xs m2
+          if arrs.isEmpty || !(arrs.any (fun a => a.hasBound)) then lnPickNone
+          else
+            let hiRawOpt : Option Nat :=
+              if hiIsArr then
+                match lnArrByPos hiPos arrs with
+                | some ak => some ak.sz
+                | none => none
+              else some hiRaw0
+            match hiRawOpt with
+            | none => lnPickNone
+            | some hiRaw =>
+              let hiDec := !hiIsArr && vsContains info.decPos hiPos
+              let m3 := m2 + arrs.length
+              let extras := lnBuildExtras d info loPos hiIsArr hiPos arrs 0 d.xs m3
+              let sp0 : LnSpec :=
+                { f := d.f, g := gId, np := d.xs.length, lim := info.lim,
+                  loPos := loPos, loVar := lp.x, loBoxed := loBoxed, loRaw := loRaw,
+                  hiIsArr := hiIsArr, hiPos := hiPos, hiVar := hiVar, hiBoxed := hiBoxed, hiRaw := hiRaw,
+                  hiDec := hiDec, arrs := arrs, extras := [] }
+              let tryEx :=
+                if !extras.isEmpty then
+                  let sp : LnSpec := { sp0 with extras := extras }
+                  let r := lnSecond nImg cmps arrFns d sp
+                  if r.folded > 0 && r.advCalls > 0 && r.bails == 0 then some (sp, r.gDecl) else none
+                else none
+              match tryEx with
+              | some (sp, gd) => { ok := true, spec := sp, gDecl := gd }
+              | none =>
+                let sp := sp0
+                let res := lnSecond nImg cmps arrFns d sp
+                if res.folded > 0 && res.advCalls > 0 && res.bails == 0 then
+                  { ok := true, spec := sp, gDecl := res.gDecl }
+                else lnPickNone
+
+def lnTryCmps (nImg : Nat) (cmps : List LnCmpFn) (arrFns : List LnArrFn) (d : Decl) (gId : Nat) (info : LnInfo) : List Int → LnPick
+  | lp :: isA :: hp :: rest =>
+    let r := lnTryOne nImg cmps arrFns d gId info lp.toNat (isA == 1) hp.toNat
+    if r.ok then r else lnTryCmps nImg cmps arrFns d gId info rest
+  | _ => lnPickNone
+
+def lnApplies (nImg : Nat) (arrFns : List LnArrFn) (d : Decl) : Bool :=
+  !d.ext && !declIsClosed d && !isOwnFn nImg d.f && !d.rets.isEmpty && !(d.rets.all tyIsIrr) &&
+    lnHasLiveSelf d.f d.body && lnUsesNatArr arrFns d.body
+
+def lnFind (nImg : Nat) (cmps : List LnCmpFn) (arrFns : List LnArrFn) (gId : Nat) (d : Decl) : LnPick :=
+  if !lnApplies nImg arrFns d then lnPickNone
+  else
+    let env0 : LnScanEnv := { lits := [], same := [], adds := [], sub1 := [], arrOf := lbInitArrOf 0 d.xs, szOf := [], u8s := vsEmpty }
+    let info := lnScanInfo d cmps arrFns env0 d.body lnInfoEmpty
+    if info.advTails == 0 || info.cmps.isEmpty || info.lim <= 0 then lnPickNone
+    else lnTryCmps nImg cmps arrFns d gId info (lbRevTriples info.cmps [])
+
+def lnDecls (nImg : Nat) (cmps : List LnCmpFn) (arrFns : List LnArrFn) : Nat → List Decl → LbR
+  | _, [] => { decls := [], added := [] }
+  | next, d :: ds =>
+    let pk := lnFind nImg cmps arrFns next d
+    if pk.ok then
+      let r := lnDecls nImg cmps arrFns (next + 1) ds
+      let m := declMaxIndex d
+      let entry := lnEntry d pk.spec (m + 1) (m + 2)
+      { decls := declNormalizeIds { d with body := mkJDecl (m + 1) [] (ubCold d.body) entry } :: r.decls,
+        added := declNormalizeIds pk.gDecl :: r.added }
+    else
+      let r := lnDecls nImg cmps arrFns next ds
+      { decls := d :: r.decls, added := r.added }
+
+-- Clause N: Nat-indexed array loops. Declarations stay numbered 0, 1, ... in order; second forms follow them.
+def loopNat (nImg : Nat) (decls : List Decl) : List Decl :=
+  let cmps := lnFindCmpFns decls
+  let arrFns := lnFindArrFns nImg cmps decls
+  if cmps.isEmpty && arrFns.isEmpty then decls
+  else
+    let r := lnDecls nImg cmps arrFns decls.length decls
+    if r.added.isEmpty then decls else r.decls ++ r.added
+
+/-! ## Clause O: hoisted unique-array ownership (`primArrSetWUniq` 221, `primArrSwapUniq` 222)
+
+For a tail-recursive function `f` (one result or several: `loopIsSelfTail`) that updates one or more owned (`!borrow`) object array
+parameters `a_k` linearly via `primArrSetW` (never `opInc`'d, never stored or passed to a non-self call,
+each `primArrSetW` consuming the previous handle with no later free use, and every self tail call passing
+the linear handle only in slot `a_k.pos`):
+  * On entry `f` tests once per `a_k` that it is a heap object with reference count one.
+    When all tests pass, `f` holds the sole reference in
+    the heap and calls the second form `g` at its own fuel (`mkFapSame`, cold `d := 1`); otherwise `f` runs
+    its original body (`ubCold`).
+  * The handle may go on through a join point as one of its parameters: the direct lowering writes a store
+    that leaves the array as it is outside its bounds as two arms that jump with the stored array and with
+    the array itself. Every jump then gives the handle at the same parameter position and at no other, and
+    the join point's body holds it as that parameter (`luCheckJoinPos`, `luJoinHandles`).
+  * Inside `g`, every linear `primArrSetW` on `a_k` becomes `primArrSetWUniq` (221), adjacent swap quadruples
+    (`get(u,i); get(u,j); setUniq(u,i,vj); setUniq(u1,j,vi)` with dead intermediates) fuse into
+    `primArrSwapUniq` (222), and self tail calls become calls to `g`.
+  * A multi-result helper followed by a straight path to a self tail can replace the array. Its suffix
+    keeps the original stores. The tail checks ownership of the next array and jumps back to the fast loop
+    or transfers to a generic self-loop. An ordinary entry on a shared array also uses the generic loop. -/
+
+def luArgsHas (x : Int) : List Int → Bool
+  | [] => false
+  | y :: ys => y == x || luArgsHas x ys
+
+def luArgsHasOther (x : Int) (skip : Nat) : Nat → List Int → Bool
+  | _, [] => false
+  | i, y :: ys => (i != skip && y == x) || luArgsHasOther x skip (i + 1) ys
+
+def luExprUses (e : N) (x : Int) : Bool :=
+  if e.op == opProj || e.op == opSProj || e.op == opReset || e.op == opIsShared then e.a == x
+  else if e.op == opReuse then e.a == x || luArgsHas x e.ys
+  else if e.op == opCtor || e.op == opFap || e.op == opPrim || e.op == opPap || e.op == opAp then luArgsHas x e.ys
+  else false
+
+def luStmtUses (n : N) (x : Int) : Bool :=
+  if n.op == opSet || n.op == opSSet then n.a == x || n.c == x
+  else if n.op == opSetTag || n.op == opDel || n.op == opInc || n.op == opDec then n.a == x
+  else false
+
+mutual
+partial def luHasSetW (n : N) : Bool :=
+  if n.op == opVDecl then
+    let e := vdeclExpr n
+    (e.op == opPrim && primOp e == primArrSetW) || luHasSetW (bodyOf n)
+  else if n.op == opJDecl then luHasSetW (jdeclBody n) || luHasSetW (bodyOf n)
+  else if n.op == opCase then luHasSetWAlts (caseAlts n)
+  else if isTerminal n then false
+  else luHasSetW (bodyOf n)
+partial def luHasSetWAlts : List N → Bool
+  | [] => false
+  | alt :: alts => luHasSetW (altBody alt) || luHasSetWAlts alts
+end
+
+structure LuChk where
+  ok : Bool
+  sets : Nat
+  tails : Nat
+  deriving Inhabited
+
+def luChkFail : LuChk := { ok := false, sets := 0, tails := 0 }
+
+-- Check whether a jump target j ever receives var `u` in its jmpArgs or sees a modified handle in `b`.
+mutual
+partial def luJmpUsesVar (j : Nat) (u : Int) (n : N) : Bool :=
+  if n.op == opJmp then jmpId n == j && luArgsHas u (jmpArgs n)
+  else if n.op == opVDecl then luJmpUsesVar j u (bodyOf n)
+  else if n.op == opJDecl then luJmpUsesVar j u (jdeclBody n) || luJmpUsesVar j u (bodyOf n)
+  else if n.op == opCase then luJmpUsesVarAlts j u (caseAlts n)
+  else if isTerminal n then false
+  else luJmpUsesVar j u (bodyOf n)
+partial def luJmpUsesVarAlts (j : Nat) (u : Int) : List N → Bool
+  | [] => false
+  | alt :: alts => luJmpUsesVar j u (altBody alt) || luJmpUsesVarAlts j u alts
+end
+
+-- Check strict linear ownership of handle `u` (when `alive == true`) for param slot `pos` of `f`.
+-- `jps`: flat list of `j, kind` pairs (kind 0 = j body does not hold handle; kind 1 = j expects unmodified handle `u`;
+-- kind q + 2 = j takes the handle as its parameter q).
+def luJpKind (j : Nat) : List Int → Int
+  | k :: v :: rest => if k == (j : Int) then v else luJpKind j rest
+  | _ => -1
+
+mutual
+partial def luCheckGo (f np pos : Nat) (alive : Bool) (u : Nat) (origU : Nat) (jps : List Int) (n : N) : LuChk :=
+  if n.op == opVDecl && (n.ys.isEmpty || loopIsSelfTail f np n) then
+    let e := vdeclExpr n
+    let x := vdeclVar n
+    let rest := bodyOf n
+    if loopIsSelfTail f np n then
+      if alive && ubArgAt pos e.ys == (u : Int) && !luArgsHasOther (u : Int) pos 0 e.ys then
+        { ok := true, sets := 0, tails := 1 }
+      else luChkFail
+    else if e.op == opFap && fapFn e != f && !fapSame e && rest.op == opRet then
+      -- Non-self tail call exits the loop and transfers ownership cleanly (e.g. cold fallback on `pfuel <= 0`);
+      -- exclude `fapSame` so we do not double-wrap a `loopBounds` entry wrapper that delegates to its fast form.
+      { ok := true, sets := 0, tails := 0 }
+    else if !alive then
+      luCheckGo f np pos false u origU jps rest
+    else if e.op == opPrim && primOp e == primArrSetW && intAt 0 e.ys == (u : Int) then
+      if intAt 1 e.ys == (u : Int) || intAt 2 e.ys == (u : Int) || hasFreeVar rest u then
+        luChkFail
+      else
+        let r := luCheckGo f np pos true x origU jps rest
+        { ok := r.ok, sets := r.sets + 1, tails := r.tails }
+    else if e.op == opPrim && (primOp e == primArrGetW || primOp e == primArrUSize || primOp e == primIsScalar || primOp e == primIsArr)
+        && intAt 0 e.ys == (u : Int) && !luArgsHasOther (u : Int) 0 0 e.ys then
+      luCheckGo f np pos true u origU jps rest
+    else if !luExprUses e (u : Int) then
+      luCheckGo f np pos true u origU jps rest
+    else luChkFail
+  else if n.op == opVDecl then
+    if alive && luExprUses (vdeclExpr n) (u : Int) then luChkFail
+    else luCheckGo f np pos alive u origU jps (bodyOf n)
+  else if n.op == opJDecl then
+    let j := jdeclId n
+    let v := jdeclBody n
+    let b := bodyOf n
+    if !alive then
+      let rv := luCheckGo f np pos false u origU ((j : Int) :: 0 :: jps) v
+      if !rv.ok then luChkFail
+      else
+        let rb := luCheckGo f np pos false u origU ((j : Int) :: 0 :: jps) b
+        { ok := rb.ok, sets := rv.sets + rb.sets, tails := rv.tails + rb.tails }
+    else
+      let r0 : LuChk :=
+        if !hasFreeVar v u && !luJmpUsesVar j (u : Int) b then
+          -- join point does not touch handle (e.g., error/cold block)
+          let rv := luCheckGo f np pos false u origU ((j : Int) :: 0 :: jps) v
+          if !rv.ok then luChkFail
+          else
+            let rb := luCheckGo f np pos true u origU ((j : Int) :: 0 :: jps) b
+            { ok := rb.ok, sets := rv.sets + rb.sets, tails := rv.tails + rb.tails }
+        else if !luJmpUsesVar j (u : Int) b then
+          -- join point uses unmodified handle `u` directly; enforce `u` unchanged at every `jmp j`
+          let rv := luCheckGo f np pos true u u ((j : Int) :: 1 :: jps) v
+          if !rv.ok then luChkFail
+          else
+            let rb := luCheckGo f np pos true u u ((j : Int) :: 1 :: jps) b
+            { ok := rb.ok, sets := rv.sets + rb.sets, tails := rv.tails + rb.tails }
+        else luChkFail
+      -- the join point takes the handle as one of its parameters (the direct lowering's store that leaves the
+      -- array as it is outside its bounds: one arm hands the stored array on, the other the array itself)
+      if r0.ok || hasFreeVar v u then r0
+      else luCheckJoinPos f np pos u origU jps j (jdeclParams n) v b 0
+  else if n.op == opCase then
+    if alive && caseVar n == u then luChkFail
+    else luCheckAlts f np pos alive u origU jps (caseAlts n)
+  else if n.op == opRet then
+    { ok := true, sets := 0, tails := 0 }
+  else if n.op == opUnreachable then
+    { ok := true, sets := 0, tails := 0 }
+  else if n.op == opJmp then
+    let k := luJpKind (jmpId n) jps
+    if k < 0 then luChkFail
+    else if k == 0 then
+      if alive && luArgsHas (u : Int) (jmpArgs n) then luChkFail
+      else { ok := true, sets := 0, tails := 0 }
+    else if k >= 2 then
+      -- kind q + 2: the handle goes to the join point's parameter q and to no other
+      if alive && ubArgAt (k - 2).toNat (jmpArgs n) == (u : Int)
+          && !luArgsHasOther (u : Int) (k - 2).toNat 0 (jmpArgs n) then
+        { ok := true, sets := 0, tails := 0 }
+      else luChkFail
+    else
+      if alive && u == origU && !luArgsHas (u : Int) (jmpArgs n) then { ok := true, sets := 0, tails := 0 }
+      else luChkFail
+  else if n.op == opInc then
+    if alive && rcVar n == u then luChkFail
+    else luCheckGo f np pos alive u origU jps (bodyOf n)
+  else if n.op == opDec then
+    if alive && rcVar n == u then
+      if hasFreeVar (bodyOf n) u then luChkFail
+      else luCheckGo f np pos false u origU jps (bodyOf n)
+    else luCheckGo f np pos alive u origU jps (bodyOf n)
+  else if luStmtUses n (u : Int) && alive then luChkFail
+  else luCheckGo f np pos alive u origU jps (bodyOf n)
+partial def luCheckAlts (f np pos : Nat) (alive : Bool) (u origU : Nat) (jps : List Int) : List N → LuChk
+  | [] => { ok := true, sets := 0, tails := 0 }
+  | alt :: alts =>
+    let r1 := luCheckGo f np pos alive u origU jps (altBody alt)
+    if !r1.ok then luChkFail
+    else
+      let r2 := luCheckAlts f np pos alive u origU jps alts
+      { ok := r2.ok, sets := r1.sets + r2.sets, tails := r1.tails + r2.tails }
+-- The handle goes on through join point j: every jump that b reaches gives the handle, as it is or after its
+-- stores, at parameter position q and at no other (kind q + 2), and the join point's body holds it as that
+-- parameter (it does not name the handle of before: the caller has tested that). The first position that passes.
+partial def luCheckJoinPos (f np pos : Nat) (u origU : Nat) (jps : List Int) (j : Nat) (ps : List Param) (v b : N)
+    (q : Nat) : LuChk :=
+  match lbParamAt q ps with
+  | none => luChkFail
+  | some p =>
+    let jps1 := (j : Int) :: ((q + 2 : Nat) : Int) :: jps
+    let rb := if tyIsObj p.ty then luCheckGo f np pos true u origU jps1 b else luChkFail
+    let rv := if rb.ok then luCheckGo f np pos true p.x origU jps1 v else luChkFail
+    if rb.ok && rv.ok then { ok := true, sets := rv.sets + rb.sets, tails := rv.tails + rb.tails }
+    else luCheckJoinPos f np pos u origU jps j ps v b (q + 1)
+end
+
+structure LuArr where
+  pos : Nat
+  x : Nat
+  deriving Inhabited
+
+def luEligibleArrs (d : Decl) : Nat → List Param → List LuArr
+  | _, [] => []
+  | i, p :: ps =>
+    let rest := luEligibleArrs d (i + 1) ps
+    if tyIsObj p.ty && !p.borrow then
+      let c := luCheckGo d.f d.xs.length i true p.x p.x [] d.body
+      if c.ok && c.sets > 0 && c.tails > 0 then { pos := i, x := p.x } :: rest else rest
+    else rest
+
+-- The parameters of join point j that EVERY jump of b gives a variable of the set, added to the set: such a
+-- parameter is a handle in the join point's body. The set grows along b as it does in `luRewriteGo` (the result
+-- of a store on a member is a member). A position no jump reaches is not taken.
+mutual
+partial def luJmpScan (j q : Nat) (uSet : VSet) (n : N) : Bool × Nat :=
+  if n.op == opVDecl then
+    let e := vdeclExpr n
+    let grows := n.ys.isEmpty && e.op == opPrim && (primOp e == primArrSetW || primOp e == primArrSetWUniq)
+      && intAt 0 e.ys >= 0 && vsContains uSet (intAt 0 e.ys).toNat
+    luJmpScan j q (if grows then vsInsert uSet (vdeclVar n) else uSet) (bodyOf n)
+  else if n.op == opJDecl then
+    let uSetV := luJoinHandles (jdeclId n) uSet (jdeclParams n) (bodyOf n) 0 uSet
+    let r1 := luJmpScan j q uSetV (jdeclBody n)
+    let r2 := luJmpScan j q uSet (bodyOf n)
+    (r1.1 && r2.1, r1.2 + r2.2)
+  else if n.op == opCase then luJmpScanAlts j q uSet (caseAlts n)
+  else if n.op == opJmp then
+    if jmpId n == j then
+      let a := ubArgAt q (jmpArgs n)
+      (a >= 0 && vsContains uSet a.toNat, 1)
+    else (true, 0)
+  else if isTerminal n then (true, 0)
+  else luJmpScan j q uSet (bodyOf n)
+partial def luJmpScanAlts (j q : Nat) (uSet : VSet) : List N → Bool × Nat
+  | [] => (true, 0)
+  | alt :: alts =>
+    let r1 := luJmpScan j q uSet (altBody alt)
+    let r2 := luJmpScanAlts j q uSet alts
+    (r1.1 && r2.1, r1.2 + r2.2)
+partial def luJoinHandles (j : Nat) (uSet : VSet) (ps : List Param) (b : N) (q : Nat) (acc : VSet) : VSet :=
+  match lbParamAt q ps with
+  | none => acc
+  | some p =>
+    let r := if tyIsObj p.ty then luJmpScan j q uSet b else (false, 0)
+    luJoinHandles j uSet ps b (q + 1) (if r.1 && r.2 > 0 then vsInsert acc p.x else acc)
+end
+
+-- Rewrite linear `primArrSetW` on variables in `uSet` to `primArrSetWUniq`, and self tail calls to `g`.
+mutual
+partial def luRewriteGo (f g np : Nat) (uSet : VSet) (n : N) : N :=
+  if n.op == opVDecl && (n.ys.isEmpty || loopIsSelfTail f np n) then
+    let e := vdeclExpr n
+    let x := vdeclVar n
+    let rest := bodyOf n
+    if loopIsSelfTail f np n then
+      { n with kids := [{ e with a := (g : Int) }, rest] }
+    else if e.op == opPrim && primOp e == primArrSetW && intAt 0 e.ys >= 0 && vsContains uSet (intAt 0 e.ys).toNat then
+      let e2 := { e with a := (primArrSetWUniq : Int) }
+      { n with kids := [e2, luRewriteGo f g np (vsInsert uSet x) rest] }
+    else
+      { n with kids := [e, luRewriteGo f g np uSet rest] }
+  else if n.op == opVDecl then
+    { n with kids := [vdeclExpr n, luRewriteGo f g np uSet (bodyOf n)] }
+  else if n.op == opJDecl then
+    let uSetV := luJoinHandles (jdeclId n) uSet (jdeclParams n) (bodyOf n) 0 uSet
+    { n with kids := [luRewriteGo f g np uSetV (jdeclBody n), luRewriteGo f g np uSet (bodyOf n)] }
+  else if n.op == opCase then
+    { n with kids := luRewriteAlts f g np uSet (caseAlts n) }
+  else if isTerminal n then n
+  else setBody n (luRewriteGo f g np uSet (bodyOf n))
+partial def luRewriteAlts (f g np : Nat) (uSet : VSet) : List N → List N
+  | [] => []
+  | alt :: alts => altSetBody alt (luRewriteGo f g np uSet (altBody alt)) :: luRewriteAlts f g np uSet alts
+end
+
+-- Fuse adjacent unique swap quadruples into `primArrSwapUniq` (222):
+--   let vi := primArrGetW w [u, i]
+--   let vj := primArrGetW w [u, j]
+--   let u1 := primArrSetWUniq w [u, i, vj]   (or [u, j, vi])
+--   let u2 := primArrSetWUniq w [u1, j, vi]  (or [u1, i, vj])
+--   rest   (where vi, vj, u, u1 are not free in rest)
+mutual
+partial def luFuseSwaps (n : N) : N :=
+  if n.op == opVDecl && n.ys.isEmpty then
+    let e1 := vdeclExpr n
+    let v1 := vdeclVar n
+    let k1 := bodyOf n
+    if e1.op == opPrim && primOp e1 == primArrGetW && k1.op == opVDecl && k1.ys.isEmpty then
+      let e2 := vdeclExpr k1
+      let v2 := vdeclVar k1
+      let k2 := bodyOf k1
+      let u := intAt 0 e1.ys
+      let i := intAt 1 e1.ys
+      let w := e1.b
+      if e2.op == opPrim && primOp e2 == primArrGetW && e2.b == w && intAt 0 e2.ys == u
+          && k2.op == opVDecl && k2.ys.isEmpty then
+        let j := intAt 1 e2.ys
+        let e3 := vdeclExpr k2
+        let u1 := vdeclVar k2
+        let k3 := bodyOf k2
+        if e3.op == opPrim && primOp e3 == primArrSetWUniq && e3.b == w && intAt 0 e3.ys == u
+            && k3.op == opVDecl && k3.ys.isEmpty then
+          let e4 := vdeclExpr k3
+          let k4 := bodyOf k3
+          let order1 := intAt 1 e3.ys == i && intAt 2 e3.ys == (v2 : Int)
+            && e4.op == opPrim && primOp e4 == primArrSetWUniq && e4.b == w
+            && intAt 0 e4.ys == (u1 : Int) && intAt 1 e4.ys == j && intAt 2 e4.ys == (v1 : Int)
+          let order2 := intAt 1 e3.ys == j && intAt 2 e3.ys == (v1 : Int)
+            && e4.op == opPrim && primOp e4 == primArrSetWUniq && e4.b == w
+            && intAt 0 e4.ys == (u1 : Int) && intAt 1 e4.ys == i && intAt 2 e4.ys == (v2 : Int)
+          if (order1 || order2) && i != (v1 : Int) && j != (v1 : Int) && i != (v2 : Int) && j != (v2 : Int)
+              && !hasFreeVar k4 v1 && !hasFreeVar k4 v2 && !hasFreeVar k4 u1
+              && (u < 0 || !hasFreeVar k4 u.toNat) then
+            { k3 with kids := [mkPrim primArrSwapUniq w 0 [u, i, j], luFuseSwaps k4] }
+          else { n with kids := [e1, luFuseSwaps k1] }
+        else { n with kids := [e1, luFuseSwaps k1] }
+      else { n with kids := [e1, luFuseSwaps k1] }
+    else { n with kids := [e1, luFuseSwaps k1] }
+  else if n.op == opVDecl then { n with kids := [vdeclExpr n, luFuseSwaps (bodyOf n)] }
+  else if n.op == opJDecl then { n with kids := [luFuseSwaps (jdeclBody n), luFuseSwaps (bodyOf n)] }
+  else if n.op == opCase then { n with kids := luFuseSwapsAlts (caseAlts n) }
+  else if isTerminal n then n
+  else setBody n (luFuseSwaps (bodyOf n))
+partial def luFuseSwapsAlts : List N → List N
+  | [] => []
+  | alt :: alts => altSetBody alt (luFuseSwaps (altBody alt)) :: luFuseSwapsAlts alts
+end
+
+def luArrSet : List LuArr → VSet → VSet
+  | [], s => s
+  | a :: as, s => luArrSet as (vsInsert s a.x)
+
+-- Under RC IR (lib/lrc/RC.rsd `xrAddIncBeforeGo`), an owned parameter with `rc == 1` cannot alias
+-- any other parameter or live heap reference, so `!isScalar && !isShared` alone proves uniqueness.
+def luGuardOwned (x j next : Nat) (rest : N) : N :=
+  mkVDecl next tyI64 (mkPrim primIsScalar 0 0 [(x : Int)])
+    (mkIfW next (mkJmp j [])
+      (mkVDecl (next + 1) tyI64 (mkIsShared x) (mkIfW (next + 1) (mkJmp j []) rest)))
+
+def luEntryChecks (d : Decl) (j : Nat) (kOk : N) : List LuArr → Nat → N
+  | [], _ => kOk
+  | a :: as, next =>
+    let rest := luEntryChecks d j kOk as (next + 2)
+    luGuardOwned a.x j next rest
+
+-- Once a helper returns a replacement, none of its output handles inherit
+-- the input ownership proof. A straight suffix ends at a charged self tail,
+-- so it cannot jump back to a join that assumes the old handle is unique.
+partial def luStraightTail (f np : Nat) (n : N) : Bool :=
+  if loopIsSelfTail f np n then true
+  else if n.op == opVDecl then
+    let e := vdeclExpr n
+    (e.op == opPrim || e.op == opLit || (e.op == opFap && fapFn e != f)) && luStraightTail f np (bodyOf n)
+  else if n.op == opInc || n.op == opDec || n.op == opMData then luStraightTail f np (bodyOf n)
+  else false
+
+def luReplaces (f np : Nat) (n : N) : Bool :=
+  n.op == opVDecl && !n.ys.isEmpty && (vdeclExpr n).op == opFap
+    && fapFn (vdeclExpr n) != f && luStraightTail f np (bodyOf n)
+
+-- During the check an opaque replacement suffix is an exit. Store its original
+-- tree in the ignored child of a temporary return, whose arguments keep every
+-- free input visible to the last-use and join checks. Restore the suffix before any
+-- normalizing pass or code generator sees the result.
+mutual
+partial def luReplacementView (f np : Nat) (n : N) : LbFoldR :=
+  if luReplaces f np n then
+    let operands := argIrr :: spArgs (vsToList (freeIndices n))
+    { node := { mkRet operands with kids := [n] }, folded := 1 }
+  else if n.op == opJDecl then
+    let v := luReplacementView f np (jdeclBody n)
+    let b := luReplacementView f np (bodyOf n)
+    { node := { n with kids := [v.node, b.node] }, folded := v.folded + b.folded }
+  else if n.op == opCase then
+    let r := luReplacementAlts f np (caseAlts n)
+    { node := { n with kids := r.alts }, folded := r.folded }
+  else if isTerminal n then { node := n, folded := 0 }
+  else
+    let r := luReplacementView f np (bodyOf n)
+    { node := setBody n r.node, folded := r.folded }
+partial def luReplacementAlts (f np : Nat) : List N → LbAltsR
+  | [] => { alts := [], folded := 0 }
+  | a :: as =>
+    let v := luReplacementView f np (altBody a)
+    let r := luReplacementAlts f np as
+    { alts := altSetBody a v.node :: r.alts, folded := v.folded + r.folded }
+end
+
+-- At a replacement, test the actual arguments. Scalars, persistent objects
+-- and shared handles go to a generic loop that can only recur to itself.
+def luCheckActuals (j : Nat) (args : List Int) (kOk : N) : List LuArr → Nat → N
+  | [], _ => kOk
+  | a :: as, next =>
+    let u := ubArgAt a.pos args
+    if u < 0 then mkJmp j []
+    else
+      let rest := luCheckActuals j args kOk as (next + 2)
+      luGuardOwned u.toNat j next rest
+
+structure LuReplacement where
+  f : Nat
+  np : Nat
+  fast : Nat
+  slow : Nat
+  base : Nat
+  rets : List Int
+  arrs : List LuArr
+  deriving Inhabited
+
+partial def luGuardReplacement (r : LuReplacement) (n : N) : N :=
+  if loopIsSelfTail r.f r.np n then
+    let e := vdeclExpr n
+    let j := r.base + (vdeclVar n) * (1 + 2 * r.arrs.length + r.rets.length)
+    let slow := lnMkRetCall r.rets (j + 1 + 2 * r.arrs.length) { e with a := (r.slow : Int) }
+    let fast := { n with kids := [{ e with a := (r.fast : Int) }, bodyOf n] }
+    mkJDecl j [] slow (luCheckActuals j e.ys fast r.arrs (j + 1))
+  else setBody n (luGuardReplacement r (bodyOf n))
+
+mutual
+partial def luRestoreReplacements (r : LuReplacement) (n : N) : N :=
+  if n.op == opRet then
+    match n.kids with
+    | [b] => luGuardReplacement r b
+    | _ => n
+  else if n.op == opJDecl then
+    { n with kids := [luRestoreReplacements r (jdeclBody n), luRestoreReplacements r (bodyOf n)] }
+  else if n.op == opCase then
+    { n with kids := luRestoreReplacementAlts r (caseAlts n) }
+  else if isTerminal n then n
+  else setBody n (luRestoreReplacements r (bodyOf n))
+partial def luRestoreReplacementAlts (r : LuReplacement) : List N → List N
+  | [] => []
+  | a :: as => altSetBody a (luRestoreReplacements r (altBody a)) :: luRestoreReplacementAlts r as
+end
+
+structure LuReplacementProof where
+  view : LbFoldR
+  arrs : List LuArr
+  fresh : Nat
+  deriving Inhabited
+
+def luTryReplacements (d : Decl) : LuReplacementProof :=
+  let v := luReplacementView d.f d.xs.length d.body
+  let arrs := if v.folded == 0 then [] else luEligibleArrs { d with body := v.node } 0 d.xs
+  { view := v, arrs := arrs, fresh := if arrs.isEmpty then 0 else declMaxIndex d + 1 }
+
+-- An inner jump can reach the counts handle through an enclosing join. Reuse
+-- the IR join simplifiers on the prospective fast form to expose that use to
+-- the linear checker; the entry and generic body retain their original IR.
+def luProveReplacements (d : Decl) : LuReplacementProof :=
+  let p := luTryReplacements d
+  if p.view.folded > 0 && p.arrs.isEmpty then
+    luTryReplacements (declJoinOnce (declFoldKnown (declJoinSmall d)))
+  else p
+
+def luDecls (nImg : Nat) : Nat → List Decl → LbR
+  | _, [] => { decls := [], added := [] }
+  | next, d :: ds =>
+    if !d.ext && !declIsClosed d && !isOwnFn nImg d.f && loopRetsOk d.rets && luHasSetW d.body then
+      let arrs := luEligibleArrs d 0 d.xs
+      if arrs.isEmpty then
+        let p := luProveReplacements d
+        let proved := p.arrs
+        if proved.isEmpty then
+          let r := luDecls nImg next ds
+          { decls := d :: r.decls, added := r.added }
+        else
+          let r := luDecls nImg (next + 2) ds
+          let m := max p.fresh (declMaxIndex d + 1)
+          let spec : LuReplacement :=
+            { f := d.f, np := d.xs.length, fast := next, slow := next + 1,
+              base := m, rets := d.rets, arrs := proved }
+          let fast := luRewriteGo d.f next d.xs.length (luArrSet proved vsEmpty) p.view.node
+          let g := declNormalizeIds { d with f := next, body := luFuseSwaps (luRestoreReplacements spec fast) }
+          let s := declNormalizeIds { d with f := next + 1, body := luRewriteGo d.f (next + 1) d.xs.length vsEmpty d.body }
+          let args := lbParamVars d.xs
+          let callG := lnMkRetCall d.rets (m + 1) { mkFapSame next args with d := 1 }
+          let callS := lnMkRetCall d.rets (m + 1 + d.rets.length) { mkFapSame (next + 1) args with d := 1 }
+          let entry := luEntryChecks d m callG proved (m + 1 + 2 * d.rets.length)
+          let f := declNormalizeIds { d with body := mkJDecl m [] callS entry }
+          { decls := f :: r.decls, added := g :: s :: r.added }
+      else
+        let r := luDecls nImg (next + 1) ds
+        let gBody := luFuseSwaps (luRewriteGo d.f next d.xs.length (luArrSet arrs vsEmpty) d.body)
+        let gDecl : Decl := declNormalizeIds { f := next, xs := d.xs, rets := d.rets, body := gBody, ext := false }
+        let m := declMaxIndex d
+        let callG := lnMkRetCall d.rets (m + 2) { mkFapSame next (lbParamVars d.xs) with d := 1 }
+        let entry := luEntryChecks d (m + 1) callG arrs (m + 2 + d.rets.length)
+        let fDecl : Decl := declNormalizeIds { d with body := mkJDecl (m + 1) [] (ubCold d.body) entry }
+        { decls := fDecl :: r.decls, added := gDecl :: r.added }
+    else
+      let r := luDecls nImg next ds
+      { decls := d :: r.decls, added := r.added }
+
+-- Clause O: hoist array uniqueness checks out of tail-recursive update loops.
+def loopUniq (nImg : Nat) (decls : List Decl) : List Decl :=
+  let r := luDecls nImg decls.length decls
+  if r.added.isEmpty then decls else r.decls ++ r.added
+
+/-! ## Clause F: bounded-leaf fuel hoisting (`primFuelGt` 223 + `partial` hidden `Int` fuel `0 <s pfuel`)
+
+For a tail-recursive leaf loop `f` (one result or several: `loopIsSelfTail`; no non-self fuel-taking calls, no `opAp`)
+whose iteration count is bounded above by `iters` (Kinds:
+  0: `i <u n`, `i' = i + 1`, `n` invariant -> `iters = n - i`;
+  1: `i <u L` (`0 < L < 2^62`), `i' = i + 1` -> `iters = L - i`;
+  (kinds 0 and 1 also with the test written `n <=u i` or `L <=u i` and the end as its true arm, the form of
+  `if i >= n then <the end> else <a round>`)
+  2: `lo <u hi`, `lo' = lo + 1`, `hi' = hi - 1` -> `iters = hi - lo`;
+  3: `0 <u n` or `n != 0`, `n' = n - 1` -> `iters = n`),
+optionally guarded at entry by a `partial` hidden signed fuel test `0 <s pfuel` with `pfuel' = pfuel - 1`
+(unused anywhere else):
+  * On entry `f` checks once: loop enters (`i <u bnd` / `0 <u n`), `primFuelGt [iters]` (wire `fuel >u iters`),
+    and if `pfuel` is present: `iters <u 2^62` and `iters <s pfuel` (signed `primLt`).
+  * Fuel guards in the loop (`mkGuard d`, what an inlined call leaves: it refuses at a fuel of d or less): with D
+    the largest depth of the function's guards the entry tests `iters <u 2^62` and `primFuelGt [iters + D]`.
+    Round r of the first form runs at the fuel less r and the end at the fuel less iters, so above iters + D no
+    guard refuses anywhere (LOOPS-0, F1: the conjunct counts the guard's depth); the second form has no guard.
+    Between iters and iters + D the first form runs, with every refusal where it was.
+    When all hold, `f` calls `g` at its own fuel (`mkFapSame`, cold `d := 1`); else `f` runs its original
+    body (`ubCold`) via join point `j`, preserving exact refusal behavior for every wire and `partial` fuel budget.
+  * Inside `g`, `0 <s pfuel` and `pfuel - 1` are removed, and self tail calls carry `c := 2` so `Emit`/`EmitC`
+    and `Interp` omit both the per-iteration wire fuel check and decrement. -/
+
+def lfMaxSignedIters : Int := 4611686018427387904
+
+def lfPickBoolAlt (tag : Int) (allAlts : List N) : List N → Option N
+  | [] => none
+  | alt :: alts =>
+    if alt.op == opAltCtor && alt.a == tag then some (altBody alt)
+    else if altIsDefault alt && allAlts.length == 2 then
+      let other := if altIsDefault (kidAt 0 allAlts) then kidAt 1 allAlts else kidAt 0 allAlts
+      if other.op == opAltCtor && other.a == (1 - tag) then some (altBody alt)
+      else lfPickBoolAlt tag allAlts alts
+    else lfPickBoolAlt tag allAlts alts
+
+def lfWrapFreeLits : List Int → N → N
+  | x :: v :: rest, body =>
+    let body2 := if x >= 0 && hasFreeVar body x.toNat then mkVDecl x.toNat tyI64 (mkLit v) body else body
+    lfWrapFreeLits rest body2
+  | _, body => body
+
+structure LfPfuel where
+  has : Bool
+  pos : Nat
+  pvar : Nat
+  preLits : List Int
+  inner : N
+  deriving Inhabited
+
+-- Peel optional leading `0 <s pfuel` (`primLt`) guard from `d.body`.
+partial def lfPeelPfuelGo (xs : List Param) (lits : List Int) (n : N) : LfPfuel :=
+  if n.op == opVDecl && n.ys.isEmpty then
+    let e := vdeclExpr n
+    let x := vdeclVar n
+    let rest := bodyOf n
+    if e.op == opLit then
+      lfPeelPfuelGo xs ((x : Int) :: e.a :: lits) rest
+    else if e.op == opPrim && primOp e == primLt && rest.op == opCase && caseVar rest == x then
+      let a := intAt 0 e.ys
+      let b := intAt 1 e.ys
+      match lbFindLit a lits with
+      | some 0 =>
+        let pPos := lbParamPosOfVar b 0 xs
+        if pPos >= 0 then
+          match lbParamAt pPos.toNat xs with
+          | some pp =>
+            if pp.ty == tyI64 then
+              let alts := caseAlts rest
+              match lfPickBoolAlt 0 alts alts, lfPickBoolAlt 1 alts alts with
+              | some _, some b1 => { has := true, pos := pPos.toNat, pvar := pp.x, preLits := lits, inner := b1 }
+              | _, _ => { has := false, pos := 0, pvar := 0, preLits := [], inner := n }
+            else { has := false, pos := 0, pvar := 0, preLits := [], inner := n }
+          | none => { has := false, pos := 0, pvar := 0, preLits := [], inner := n }
+        else { has := false, pos := 0, pvar := 0, preLits := [], inner := n }
+      | _ => { has := false, pos := 0, pvar := 0, preLits := [], inner := n }
+    else { has := false, pos := 0, pvar := 0, preLits := [], inner := n }
+  else { has := false, pos := 0, pvar := 0, preLits := [], inner := n }
+
+def lfPeelPfuel (d : Decl) : LfPfuel :=
+  let r := lfPeelPfuelGo d.xs [] d.body
+  if r.has then r else { has := false, pos := 0, pvar := 0, preLits := [], inner := d.body }
+
+structure LfGuard where
+  ok : Bool
+  -- 0: i <u n (n param); 1: i <u L (literal); 2: lo <u hi (lo+1, hi-1); 3: 0 <u n or n != 0 (n-1)
+  kind : Nat
+  iPos : Nat
+  iVar : Nat
+  bndPos : Nat
+  bndVar : Nat
+  bndLit : Int
+  exitArm : N
+  loopArm : N
+  lits : List Int
+  deriving Inhabited
+
+def lfGuardNone : LfGuard :=
+  { ok := false, kind := 0, iPos := 0, iVar := 0, bndPos := 0, bndVar := 0, bndLit := 0,
+    exitArm := mkUnreachable, loopArm := mkUnreachable, lits := [] }
+
+-- Recognize top-level loop bound guard inside `inner`.
+partial def lfFindGuardGo (xs : List Param) (pfHas : Bool) (pfPos : Nat) (lits : List Int) (n : N) : LfGuard :=
+  if n.op == opVDecl && n.ys.isEmpty then
+    let e := vdeclExpr n
+    let x := vdeclVar n
+    let rest := bodyOf n
+    if e.op == opLit then
+      lfFindGuardGo xs pfHas pfPos ((x : Int) :: e.a :: lits) rest
+    else if e.op == opPrim && primOp e == primWLt && rest.op == opCase && caseVar rest == x then
+      let a := intAt 0 e.ys
+      let b := intAt 1 e.ys
+      let alts := caseAlts rest
+      match lfPickBoolAlt 0 alts alts, lfPickBoolAlt 1 alts alts with
+      | some exA, some lpA =>
+        let iPos := lbParamPosOfVar a 0 xs
+        if iPos >= 0 && (!pfHas || iPos.toNat != pfPos) then
+          match lbParamAt iPos.toNat xs with
+          | some ip =>
+            if ip.ty != tyI64 then lfGuardNone
+            else
+              let bPos := lbParamPosOfVar b 0 xs
+              if bPos >= 0 && bPos != iPos && (!pfHas || bPos.toNat != pfPos) then
+                match lbParamAt bPos.toNat xs with
+                | some bp =>
+                  if bp.ty == tyI64 then
+                    { ok := true, kind := 0, iPos := iPos.toNat, iVar := ip.x, bndPos := bPos.toNat, bndVar := bp.x, bndLit := 0,
+                      exitArm := exA, loopArm := lpA, lits := lits }
+                  else lfGuardNone
+                | none => lfGuardNone
+              else
+                match lbFindLit b lits with
+                | some v =>
+                  if v > 0 && v < lfMaxSignedIters then
+                    { ok := true, kind := 1, iPos := iPos.toNat, iVar := ip.x, bndPos := 0, bndVar := 0, bndLit := v,
+                      exitArm := exA, loopArm := lpA, lits := lits }
+                  else lfGuardNone
+                | none => lfGuardNone
+          | none => lfGuardNone
+        else
+          match lbFindLit a lits with
+          | some 0 =>
+            let nPos := lbParamPosOfVar b 0 xs
+            if nPos >= 0 && (!pfHas || nPos.toNat != pfPos) then
+              match lbParamAt nPos.toNat xs with
+              | some np =>
+                if np.ty == tyI64 then
+                  { ok := true, kind := 3, iPos := nPos.toNat, iVar := np.x, bndPos := 0, bndVar := 0, bndLit := 0,
+                    exitArm := exA, loopArm := lpA, lits := lits }
+                else lfGuardNone
+              | none => lfGuardNone
+            else lfGuardNone
+          | _ => lfGuardNone
+      | _, _ => lfGuardNone
+    else if e.op == opPrim && primOp e == primWLe && rest.op == opCase && caseVar rest == x then
+      -- `n <=u i` or `L <=u i`, the test of `if i >= n then <the end> else <a round>`: kinds 0 and 1 with the
+      -- arms the other way round (the end is the true arm)
+      let b := intAt 0 e.ys
+      let a := intAt 1 e.ys
+      let alts := caseAlts rest
+      match lfPickBoolAlt 0 alts alts, lfPickBoolAlt 1 alts alts with
+      | some roundA, some endA =>
+        let iPos := lbParamPosOfVar a 0 xs
+        if iPos >= 0 && (!pfHas || iPos.toNat != pfPos) then
+          match lbParamAt iPos.toNat xs with
+          | some ip =>
+            if ip.ty != tyI64 then lfGuardNone
+            else
+              let bPos := lbParamPosOfVar b 0 xs
+              if bPos >= 0 && bPos != iPos && (!pfHas || bPos.toNat != pfPos) then
+                match lbParamAt bPos.toNat xs with
+                | some bp =>
+                  if bp.ty == tyI64 then
+                    { ok := true, kind := 0, iPos := iPos.toNat, iVar := ip.x, bndPos := bPos.toNat, bndVar := bp.x, bndLit := 0,
+                      exitArm := endA, loopArm := roundA, lits := lits }
+                  else lfGuardNone
+                | none => lfGuardNone
+              else
+                match lbFindLit b lits with
+                | some v =>
+                  if v > 0 && v < lfMaxSignedIters then
+                    { ok := true, kind := 1, iPos := iPos.toNat, iVar := ip.x, bndPos := 0, bndVar := 0, bndLit := v,
+                      exitArm := endA, loopArm := roundA, lits := lits }
+                  else lfGuardNone
+                | none => lfGuardNone
+          | none => lfGuardNone
+        else lfGuardNone
+      | _, _ => lfGuardNone
+    else if e.op == opPrim && primOp e == primEq && rest.op == opCase && caseVar rest == x then
+      let a := intAt 0 e.ys
+      let b := intAt 1 e.ys
+      let alts := caseAlts rest
+      match lfPickBoolAlt 0 alts alts, lfPickBoolAlt 1 alts alts with
+      | some lpA, some exA =>
+        let zL := lbHasLit a 0 lits
+        let zR := lbHasLit b 0 lits
+        let cand := if zR then a else if zL then b else -1
+        let nPos := lbParamPosOfVar cand 0 xs
+        if nPos >= 0 && (!pfHas || nPos.toNat != pfPos) then
+          match lbParamAt nPos.toNat xs with
+          | some np =>
+            if np.ty == tyI64 then
+              { ok := true, kind := 3, iPos := nPos.toNat, iVar := np.x, bndPos := 0, bndVar := 0, bndLit := 0,
+                exitArm := exA, loopArm := lpA, lits := lits }
+            else lfGuardNone
+          | none => lfGuardNone
+        else lfGuardNone
+      | _, _ => lfGuardNone
+    else lfGuardNone
+  else lfGuardNone
+
+-- the largest depth of a fuel guard in a body (0: none)
+mutual
+partial def lfMaxGuard (n : N) : Nat :=
+  if n.op == opMData then
+    let r := lfMaxGuard (bodyOf n)
+    if n.a == 1 && guardDepth n > r then guardDepth n else r
+  else if n.op == opJDecl then
+    let a := lfMaxGuard (jdeclBody n)
+    let b := lfMaxGuard (bodyOf n)
+    if a > b then a else b
+  else if n.op == opCase then lfMaxGuardAlts (caseAlts n)
+  else if isTerminal n then 0
+  else lfMaxGuard (bodyOf n)
+partial def lfMaxGuardAlts : List N → Nat
+  | [] => 0
+  | alt :: alts =>
+    let a := lfMaxGuard (altBody alt)
+    let b := lfMaxGuardAlts alts
+    if a > b then a else b
+end
+
+-- Verify `exitArm` is a pure leaf (no calls to `f`, no fuel-taking non-self calls, no `opAp`,
+-- and no uses of `pfVar` if `pfHas`). A fuel guard may stand in it: the entry's test counts its depth.
+mutual
+partial def lfCheckExit (nImg f : Nat) (pfHas : Bool) (pfVar : Nat) (n : N) : Bool :=
+  if n.op == opVDecl then
+    let e := vdeclExpr n
+    if e.op == opAp then false
+    else if e.op == opFap && (fapFn e == f || !isOwnFn nImg (fapFn e)) then false
+    else if pfHas && luExprUses e (pfVar : Int) then false
+    else lfCheckExit nImg f pfHas pfVar (bodyOf n)
+  else if n.op == opJDecl then
+    lfCheckExit nImg f pfHas pfVar (jdeclBody n) && lfCheckExit nImg f pfHas pfVar (bodyOf n)
+  else if n.op == opCase then
+    (!pfHas || caseVar n != pfVar) && lfCheckExitAlts nImg f pfHas pfVar (caseAlts n)
+  else if n.op == opMData then
+    lfCheckExit nImg f pfHas pfVar (bodyOf n)
+  else if n.op == opRet then
+    !pfHas || !luArgsHas (pfVar : Int) (retArgs n)
+  else if n.op == opJmp then
+    !pfHas || !luArgsHas (pfVar : Int) (jmpArgs n)
+  else if n.op == opUnreachable then true
+  else
+    (!pfHas || !luStmtUses n (pfVar : Int)) && lfCheckExit nImg f pfHas pfVar (bodyOf n)
+partial def lfCheckExitAlts (nImg f : Nat) (pfHas : Bool) (pfVar : Nat) : List N → Bool
+  | [] => true
+  | alt :: alts => lfCheckExit nImg f pfHas pfVar (altBody alt) && lfCheckExitAlts nImg f pfHas pfVar alts
+end
+
+structure LfLoopEnv where
+  lits : List Int
+  inc1 : VSet -- vars equal to iVar + 1
+  dec1 : VSet -- vars equal to bndVar - 1 (kind 2) or iVar - 1 (kind 3)
+  pfSub1 : VSet -- vars equal to pfVar - 1
+  deriving Inhabited
+
+structure LfChk where
+  ok : Bool
+  tails : Nat
+  deriving Inhabited
+
+def lfChkFail : LfChk := { ok := false, tails := 0 }
+
+def lfArgsUseAnyV (s : VSet) : List Int → Bool
+  | [] => false
+  | y :: ys => (y >= 0 && vsContains s y.toNat) || lfArgsUseAnyV s ys
+
+def lfExprUsesAny (e : N) (s : VSet) : Bool :=
+  if e.op == opProj || e.op == opSProj || e.op == opReset || e.op == opIsShared then
+    e.a >= 0 && vsContains s e.a.toNat
+  else if e.op == opReuse then
+    (e.a >= 0 && vsContains s e.a.toNat) || lfArgsUseAnyV s e.ys
+  else if e.op == opCtor || e.op == opFap || e.op == opPrim || e.op == opPap || e.op == opAp then
+    lfArgsUseAnyV s e.ys
+  else false
+
+def lfArgsUseAnyOther (s : VSet) (skip : Nat) : Nat → List Int → Bool
+  | _, [] => false
+  | i, y :: ys => (i != skip && y >= 0 && vsContains s y.toNat) || lfArgsUseAnyOther s skip (i + 1) ys
+
+def lfIsAdd1 (v : Int) (e : N) (lits : List Int) : Bool :=
+  e.op == opPrim && primOp e == primWAdd &&
+    ((intAt 0 e.ys == v && lbHasLit (intAt 1 e.ys) 1 lits) ||
+     (intAt 1 e.ys == v && lbHasLit (intAt 0 e.ys) 1 lits))
+
+def lfIsSub1W (v : Int) (e : N) (lits : List Int) : Bool :=
+  e.op == opPrim && primOp e == primWSub &&
+    intAt 0 e.ys == v && lbHasLit (intAt 1 e.ys) 1 lits
+
+def lfIsSub1Pf (v : Int) (e : N) (lits : List Int) : Bool :=
+  e.op == opPrim && (primOp e == primSub || primOp e == primWSub || primOp e == primSubW) &&
+    intAt 0 e.ys == v && lbHasLit (intAt 1 e.ys) 1 lits
+
+-- Check `loopArm` under candidate `kind`: pure leaf, strict counter progress on every self tail call,
+-- and strict `pfuel` isolation when `pfHas`.
+mutual
+partial def lfCheckLoop (nImg f np kind iPos iVar bndPos bndVar : Nat) (pfHas : Bool) (pfPos pfVar : Nat)
+    (env : LfLoopEnv) (n : N) : LfChk :=
+  if n.op == opVDecl && (n.ys.isEmpty || loopIsSelfTail f np n) then
+    let e := vdeclExpr n
+    let x := vdeclVar n
+    let rest := bodyOf n
+    if e.op == opAp then lfChkFail
+    else if e.op == opFap && fapFn e == f then
+      if !loopIsSelfTail f np n then
+        lfChkFail
+      else
+        let iy := ubArgAt iPos e.ys
+        let stepOk :=
+          if kind == 0 then iy >= 0 && vsContains env.inc1 iy.toNat && ubArgAt bndPos e.ys == (bndVar : Int)
+          else if kind == 1 then iy >= 0 && vsContains env.inc1 iy.toNat
+          else if kind == 2 then
+            let by_ := ubArgAt bndPos e.ys
+            iy >= 0 && vsContains env.inc1 iy.toNat && by_ >= 0 && vsContains env.dec1 by_.toNat
+          else iy >= 0 && vsContains env.dec1 iy.toNat
+        let pfOk :=
+          if !pfHas then true
+          else
+            let py := ubArgAt pfPos e.ys
+            py >= 0 && vsContains env.pfSub1 py.toNat &&
+              !luArgsHas (pfVar : Int) e.ys &&
+              !lfArgsUseAnyOther env.pfSub1 pfPos 0 e.ys
+        if stepOk && pfOk then { ok := true, tails := 1 } else lfChkFail
+    else if e.op == opFap && !isOwnFn nImg (fapFn e) then lfChkFail
+    else if pfHas && lfIsSub1Pf (pfVar : Int) e env.lits then
+      lfCheckLoop nImg f np kind iPos iVar bndPos bndVar pfHas pfPos pfVar
+        { env with pfSub1 := vsInsert env.pfSub1 x } rest
+    else if pfHas && (luExprUses e (pfVar : Int) || lfExprUsesAny e env.pfSub1) then lfChkFail
+    else
+      let env1 := if e.op == opLit then { env with lits := (x : Int) :: e.a :: env.lits } else env
+      let env2 := if (kind == 0 || kind == 1 || kind == 2) && lfIsAdd1 (iVar : Int) e env1.lits then
+        { env1 with inc1 := vsInsert env1.inc1 x } else env1
+      let decTarget : Int := if kind == 2 then (bndVar : Int) else (iVar : Int)
+      let env3 := if (kind == 2 || kind == 3) && lfIsSub1W decTarget e env2.lits then
+        { env2 with dec1 := vsInsert env2.dec1 x } else env2
+      lfCheckLoop nImg f np kind iPos iVar bndPos bndVar pfHas pfPos pfVar env3 rest
+  else if n.op == opVDecl then
+    let e := vdeclExpr n
+    if e.op == opAp then lfChkFail
+    else if e.op == opFap && (fapFn e == f || !isOwnFn nImg (fapFn e)) then lfChkFail
+    else if pfHas && (luExprUses e (pfVar : Int) || lfExprUsesAny e env.pfSub1) then lfChkFail
+    else lfCheckLoop nImg f np kind iPos iVar bndPos bndVar pfHas pfPos pfVar env (bodyOf n)
+  else if n.op == opJDecl then
+    let r1 := lfCheckLoop nImg f np kind iPos iVar bndPos bndVar pfHas pfPos pfVar env (jdeclBody n)
+    if !r1.ok then lfChkFail
+    else
+      let r2 := lfCheckLoop nImg f np kind iPos iVar bndPos bndVar pfHas pfPos pfVar env (bodyOf n)
+      { ok := r2.ok, tails := r1.tails + r2.tails }
+  else if n.op == opCase then
+    if pfHas && (caseVar n == pfVar || vsContains env.pfSub1 (caseVar n)) then lfChkFail
+    else lfCheckLoopAlts nImg f np kind iPos iVar bndPos bndVar pfHas pfPos pfVar env (caseAlts n)
+  else if n.op == opMData then
+    lfCheckLoop nImg f np kind iPos iVar bndPos bndVar pfHas pfPos pfVar env (bodyOf n)
+  else if n.op == opRet then
+    if pfHas && (luArgsHas (pfVar : Int) (retArgs n) || lfArgsUseAnyV env.pfSub1 (retArgs n)) then lfChkFail
+    else { ok := true, tails := 0 }
+  else if n.op == opJmp then
+    if pfHas && (luArgsHas (pfVar : Int) (jmpArgs n) || lfArgsUseAnyV env.pfSub1 (jmpArgs n)) then lfChkFail
+    else { ok := true, tails := 0 }
+  else if n.op == opUnreachable then { ok := true, tails := 0 }
+  else
+    if pfHas && luStmtUses n (pfVar : Int) then lfChkFail
+    else lfCheckLoop nImg f np kind iPos iVar bndPos bndVar pfHas pfPos pfVar env (bodyOf n)
+partial def lfCheckLoopAlts (nImg f np kind iPos iVar bndPos bndVar : Nat) (pfHas : Bool) (pfPos pfVar : Nat)
+    (env : LfLoopEnv) : List N → LfChk
+  | [] => { ok := true, tails := 0 }
+  | alt :: alts =>
+    let r1 := lfCheckLoop nImg f np kind iPos iVar bndPos bndVar pfHas pfPos pfVar env (altBody alt)
+    if !r1.ok then lfChkFail
+    else
+      let r2 := lfCheckLoopAlts nImg f np kind iPos iVar bndPos bndVar pfHas pfPos pfVar env alts
+      { ok := r2.ok, tails := r1.tails + r2.tails }
+end
+
+def lfReplaceAt (idx : Nat) (v : Int) : Nat → List Int → List Int
+  | _, [] => []
+  | i, y :: ys => (if i == idx then v else y) :: lfReplaceAt idx v (i + 1) ys
+
+-- Rewrite `g`'s body: self tail calls point to `g` with `c := 2` (skip wire fuel check & dec),
+-- and when `pfHas`, pass `pfVar` unchanged and drop now-dead `pfVar - 1` bindings.
+mutual
+partial def lfRewriteGo (f g np : Nat) (pfHas : Bool) (pfPos pfVar : Nat) (n : N) : N :=
+  if n.op == opVDecl && (n.ys.isEmpty || loopIsSelfTail f np n) then
+    let e := vdeclExpr n
+    let x := vdeclVar n
+    let rest := bodyOf n
+    if loopIsSelfTail f np n then
+      let ys2 := if pfHas then lfReplaceAt pfPos (pfVar : Int) 0 e.ys else e.ys
+      { n with kids := [{ e with a := (g : Int), c := 2, ys := ys2 }, rest] }
+    else
+      let rest2 := lfRewriteGo f g np pfHas pfPos pfVar rest
+      if pfHas && e.op == opPrim && (primOp e == primSub || primOp e == primWSub || primOp e == primSubW)
+          && intAt 0 e.ys == (pfVar : Int) && !hasFreeVar rest2 x then
+        rest2
+      else { n with kids := [e, rest2] }
+  else if n.op == opVDecl then
+    { n with kids := [vdeclExpr n, lfRewriteGo f g np pfHas pfPos pfVar (bodyOf n)] }
+  else if n.op == opJDecl then
+    { n with kids := [lfRewriteGo f g np pfHas pfPos pfVar (jdeclBody n), lfRewriteGo f g np pfHas pfPos pfVar (bodyOf n)] }
+  else if n.op == opCase then
+    { n with kids := lfRewriteAlts f g np pfHas pfPos pfVar (caseAlts n) }
+  else if isTerminal n then n
+  else if n.op == opMData && n.a == 1 then
+    -- a fuel guard: the entry's test has shown that it does not refuse
+    lfRewriteGo f g np pfHas pfPos pfVar (bodyOf n)
+  else setBody n (lfRewriteGo f g np pfHas pfPos pfVar (bodyOf n))
+partial def lfRewriteAlts (f g np : Nat) (pfHas : Bool) (pfPos pfVar : Nat) : List N → List N
+  | [] => []
+  | alt :: alts => altSetBody alt (lfRewriteGo f g np pfHas pfPos pfVar (altBody alt)) :: lfRewriteAlts f g np pfHas pfPos pfVar alts
+end
+
+-- Build `f`'s entry wrapper for Clause F:
+--   enter? -> iters -> primFuelGt [iters] -> (if pfHas: iters <u 2^62 && iters <s pfuel) -> callG
+--   else jmp j (cold original body).
+-- dmax: the largest depth of a fuel guard in the function (0: none; the entry is then what it was).
+def lfEntryChecks (gd : LfGuard) (pf : LfPfuel) (j : Nat) (kOk : N) (next : Nat) (dmax : Nat := 0) : N :=
+  let fuelPart (itersV : Int) (n0 : Nat) : N :=
+    let afterFuel (b : Nat) : N :=
+      if pf.has then
+        mkVDecl (b + 1) tyI64 (mkLit lfMaxSignedIters)
+          (mkVDecl (b + 2) tyI64 (mkPrim primWLt 0 0 [itersV, ((b + 1 : Nat) : Int)])
+            (mkIfW (b + 2)
+              (mkVDecl (b + 3) tyI64 (mkPrim primLt 0 0 [itersV, (pf.pvar : Int)])
+                (mkIfW (b + 3) kOk (mkJmp j [])))
+              (mkJmp j [])))
+      else kOk
+    if dmax == 0 then
+      mkVDecl n0 tyI64 (mkPrim primFuelGt 0 0 [itersV]) (mkIfW n0 (afterFuel n0) (mkJmp j []))
+    else
+      -- iters below 2^62 (the sum does not wrap), then the fuel above iters + dmax
+      mkVDecl n0 tyI64 (mkLit lfMaxSignedIters)
+        (mkVDecl (n0 + 1) tyI64 (mkPrim primWLt 0 0 [itersV, (n0 : Int)])
+          (mkIfW (n0 + 1)
+            (mkVDecl (n0 + 2) tyI64 (mkLit (dmax : Int))
+              (mkVDecl (n0 + 3) tyI64 (mkPrim primWAdd 0 0 [itersV, ((n0 + 2 : Nat) : Int)])
+                (mkVDecl (n0 + 4) tyI64 (mkPrim primFuelGt 0 0 [((n0 + 3 : Nat) : Int)])
+                  (mkIfW (n0 + 4) (afterFuel (n0 + 4)) (mkJmp j [])))))
+            (mkJmp j [])))
+  if gd.kind == 1 then
+    -- i <u L; iters = L - i
+    mkVDecl next tyI64 (mkLit gd.bndLit)
+      (mkVDecl (next + 1) tyI64 (mkPrim primWLt 0 0 [(gd.iVar : Int), (next : Int)])
+        (mkIfW (next + 1)
+          (mkVDecl (next + 2) tyI64 (mkPrim primWSub 0 0 [(next : Int), (gd.iVar : Int)])
+            (fuelPart ((next + 2 : Nat) : Int) (next + 3)))
+          (mkJmp j [])))
+  else if gd.kind == 3 then
+    -- 0 <u n; iters = n
+    mkVDecl next tyI64 (mkLit 0)
+      (mkVDecl (next + 1) tyI64 (mkPrim primWLt 0 0 [(next : Int), (gd.iVar : Int)])
+        (mkIfW (next + 1) (fuelPart (gd.iVar : Int) (next + 2)) (mkJmp j [])))
+  else
+    -- kind 0 or 2: i <u bnd; iters = bnd - i
+    mkVDecl next tyI64 (mkPrim primWLt 0 0 [(gd.iVar : Int), (gd.bndVar : Int)])
+      (mkIfW next
+        (mkVDecl (next + 1) tyI64 (mkPrim primWSub 0 0 [(gd.bndVar : Int), (gd.iVar : Int)])
+          (fuelPart ((next + 1 : Nat) : Int) (next + 2)))
+        (mkJmp j []))
+
+def lfMatchDecl (nImg : Nat) (d : Decl) : Option (LfPfuel × LfGuard) :=
+  let pf := lfPeelPfuel d
+  let gd := lfFindGuardGo d.xs pf.has pf.pos pf.preLits pf.inner
+  if !gd.ok then none
+  else if !lfCheckExit nImg d.f pf.has pf.pvar gd.exitArm then none
+  else
+    let env0 : LfLoopEnv := { lits := gd.lits, inc1 := vsEmpty, dec1 := vsEmpty, pfSub1 := vsEmpty }
+    let tryKind (k : Nat) : Bool :=
+      let c := lfCheckLoop nImg d.f d.xs.length k gd.iPos gd.iVar gd.bndPos gd.bndVar pf.has pf.pos pf.pvar env0 gd.loopArm
+      c.ok && c.tails > 0
+    if gd.kind == 0 then
+      if tryKind 0 then some (pf, gd)
+      else if tryKind 2 then some (pf, { gd with kind := 2 })
+      else none
+    else if tryKind gd.kind then some (pf, gd)
+    else none
+
+def lfDecls (nImg : Nat) : Nat → List Decl → LbR
+  | _, [] => { decls := [], added := [] }
+  | next, d :: ds =>
+    if !d.ext && !declIsClosed d && !isOwnFn nImg d.f && loopRetsOk d.rets then
+      match lfMatchDecl nImg d with
+      | none =>
+        let r := lfDecls nImg next ds
+        { decls := d :: r.decls, added := r.added }
+      | some (pf, gd) =>
+        let r := lfDecls nImg (next + 1) ds
+        let gCore := lfRewriteGo d.f next d.xs.length pf.has pf.pos pf.pvar pf.inner
+        let gBody := if pf.has then lfWrapFreeLits pf.preLits gCore else gCore
+        let gDecl : Decl := declNormalizeIds { f := next, xs := d.xs, rets := d.rets, body := gBody, ext := false }
+        let m := declMaxIndex d
+        let callG := lnMkRetCall d.rets (m + 2) { mkFapSame next (lbParamVars d.xs) with d := 1 }
+        let entry := lfEntryChecks gd pf (m + 1) callG (m + 2 + d.rets.length) (lfMaxGuard pf.inner)
+        let fDecl : Decl := declNormalizeIds { d with body := mkJDecl (m + 1) [] (ubCold d.body) entry }
+        { decls := fDecl :: r.decls, added := gDecl :: r.added }
+    else
+      let r := lfDecls nImg next ds
+      { decls := d :: r.decls, added := r.added }
+
+-- Clause F: hoist wire fuel (`primFuelGt`) and `partial` hidden `Int` fuel (`0 <s pfuel`) out of bounded leaf loops.
+def loopFuel (nImg : Nat) (decls : List Decl) : List Decl :=
+  let r := lfDecls nImg decls.length decls
+  if r.added.isEmpty then decls else r.decls ++ r.added
+
+end Lrc

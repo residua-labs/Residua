@@ -8,7 +8,7 @@
 -- representation (the repo's founding claim, q = content hash is the unique
 -- quotient, made mechanical): any non-canonical input — overlong LEB, junk
 -- suffix, wrong length — fails re-encode equality and is refused by the same
--- clause. The mutant side is grok's own anti-model decoders (BundleRed), as
+-- clause. The mutant side is the independent anti-model decoders (BundleRed), as
 -- the RED intends: the adversary supplies the weakened arms, 1b supplies the
 -- codec that diverges from them on every fixture.
 --
@@ -91,7 +91,7 @@ def bManifestOk (declared : Bytes) (encodedDef : Bytes) : Bool :=
   declared == sha256Raw encodedDef
 
 /-! ## Discharge — the codec routes every RED fixture; the mutant arms are
-    grok's anti-models, exactly as the RED supplies them. -/
+    the audit's anti-models, exactly as the RED supplies them. -/
 
 instance dischargeV1 : BundleCodecDischarge where
   decode := bDecode

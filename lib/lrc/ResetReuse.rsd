@@ -43,14 +43,21 @@ partial def rrSAlts (w : Nat) (c : CtorInfo) (relaxed : Bool) : List N → List 
   | alt :: alts => altSetBody alt (rrS w c relaxed (altBody alt)) :: rrSAlts w c relaxed alts
 end
 
+-- The number of reads bounds the parent walk even when variable IDs repeat.
+structure RrProjs where
+  parents : IMap
+  count : Nat
+  deriving Inhabited
+
+def rrNoProjs : RrProjs := { parents := imEmpty, count := 0 }
+
 -- ResetReuse:69 Context. The join points in scope (for hasLiveVar), the variables already in a
 -- `reset` on this path, and the reuse mode.
 structure RrCtx where
   lctx : List JP
   alreadyFound : VSet
   relaxed : Bool
-  -- z, y, z, y, ...: z was read from a field of y ("A field of an object that the constructor stores")
-  projs : List Int
+  projs : RrProjs
   deriving Inhabited
 
 -- a function's result: the body and the fresh-variable counter (ResetReuse.lean:100 mkFresh)
@@ -101,37 +108,36 @@ the function's own cell, unique and of the right size, was released and a new on
 
 Perceus pairs a constructor with a cell that is dropped before it (Reinking, Xie, de Moura and Leijen, PLDI
 2021, section 2.4): a field read from a live object is borrowed, not dropped. Lean's pass runs before the
-counting and has no drops to read; the reads say as much. `projs` holds, for each read `z := proj[i] y`, the
-pair z, y; it is empty in the port. -/
-
--- the object z was read from, -1 when z is no read
-def rrParent (z : Int) : List Int → Int
-  | a :: b :: rest => if a == z then b else rrParent z rest
-  | _ => -1
+counting and has no drops to read; the reads say as much. `projs` indexes each read `z := proj[i] y` by z;
+it is empty in the port. -/
 
 -- is one of the objects x was read from, directly or through further reads, among ys. `fuel` bounds the walk
 -- by the number of reads.
-def rrFieldOf (projs : List Int) (ys : List Int) : Nat → Int → Bool
+def rrFieldOf (projs : RrProjs) (ys : List Int) : Nat → Int → Bool
   | 0, _ => false
   | fuel + 1, x =>
-    let y := rrParent x projs
+    let y := if x < 0 then -1 else imFind projs.parents x.toNat
     y >= 0 && (hasIdxArgs y.toNat ys || rrFieldOf projs ys fuel y)
 
-def rrIsCtorHolding (projs : List Int) (b : N) (x : Nat) : Bool :=
-  !projs.isEmpty && b.op == opVDecl && (vdeclExpr b).op == opCtor
-    && rrFieldOf projs (ctorArgs (vdeclExpr b)) (projs.length / 2) (x : Int)
+def rrIsCtorHolding (projs : RrProjs) (b : N) (x : Nat) : Bool :=
+  projs.count != 0 && b.op == opVDecl && (vdeclExpr b).op == opCtor
+    && rrFieldOf projs (ctorArgs (vdeclExpr b)) projs.count (x : Int)
 
 mutual
--- every read of an object field in the body, as pairs z, y
-partial def rrProjs (b : N) (acc : List Int) : List Int :=
+-- Visit projections in the old order. The last visit for an ID overwrites its parent, just
+-- as prepending it made it the first list match. For p reads the index takes O(p log(p+1))
+-- to build, and each ancestry step uses O(log(p+1)) for its parent lookup.
+partial def rrProjs (b : N) (acc : RrProjs) : RrProjs :=
   if b.op == opVDecl then
     let v := vdeclExpr b
-    rrProjs (bodyOf b) (if v.op == opProj then (vdeclVar b : Int) :: (projVar v : Int) :: acc else acc)
+    rrProjs (bodyOf b) (if v.op == opProj then
+      { parents := imInsert acc.parents (vdeclVar b) (projVar v), count := acc.count + 1 }
+      else acc)
   else if b.op == opJDecl then rrProjs (bodyOf b) (rrProjs (jdeclBody b) acc)
   else if b.op == opCase then rrProjsAlts (caseAlts b) acc
   else if isTerminal b then acc
   else rrProjs (bodyOf b) acc
-partial def rrProjsAlts : List N → List Int → List Int
+partial def rrProjsAlts : List N → RrProjs → RrProjs
   | [], acc => acc
   | alt :: alts, acc => rrProjsAlts alts (rrProjs (altBody alt) acc)
 end
@@ -201,8 +207,10 @@ partial def rrRAlts (ctx : RrCtx) (x : Nat) (alreadyFound : Bool) : List N → N
     let r := rrR ctx (altBody alt) next
     if alt.op == opAltCtor then
       let ci := infoOf alt
-      -- ResetReuse.lean:193: a scalar constructor or an already-reset variable is left alone
-      if !ci.isScalar && !alreadyFound then
+      -- ResetReuse.lean:193: a scalar constructor or an already-reset variable is left alone; and so is an object
+      -- whose alternative does not say how many fields its cell has (lib/lrc/Ir.rsd `CtorInfo.sizeOpen`): a reset
+      -- of n fields on a larger cell would hand that cell on under a header of n
+      if !ci.isScalar && !ci.sizeOpen && !alreadyFound then
         let rd := rrD x ci ctx r.body r.next
         let rest := rrRAlts ctx x alreadyFound alts rd.next
         { next := rest.next, alts := altSetBody alt rd.body :: rest.alts }
@@ -234,7 +242,7 @@ def declInsertResetReuseCore (d : Decl) (relaxed : Bool) (fields : Bool) : Decl 
   if d.ext then d
   else
     let alreadyFound := if relaxed then rrCollectResets d.body vsEmpty else vsEmpty
-    let r := rrR { lctx := [], alreadyFound := alreadyFound, relaxed := relaxed, projs := if fields then rrProjs d.body [] else [] }
+    let r := rrR { lctx := [], alreadyFound := alreadyFound, relaxed := relaxed, projs := if fields then rrProjs d.body rrNoProjs else rrNoProjs }
                d.body (declMaxIndex d + 1)
     { d with body := r.body }
 

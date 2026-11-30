@@ -18,6 +18,9 @@ An optional seventh column gives the wire tag the present lowering must refuse. 
 only the stage, narrow and addr64 modules. Each value at each budget must be the row's VALUE.
 A row whose VALUE is `!NAME class=N function=F` names the stage's refusal: under the stage's layers the compile must
 fail and print `[lrc_refused class=N function=F]` (rsc/RscHost.lean `reason`), and nothing is run.
+A row whose VALUE is `~S:D` names the status its run ends with where another row has a value (an access past an
+array's size: `~stuck:typeMismatch`): the stage's module must end with status S at the largest budget and give a
+value at no budget, and the two other modules must end as it does at every budget.
 
 Every row is compiled a third time, under the stage's layers and `narrow` (object fields of four bytes,
 docs/OBJECT-ABI.md "Narrow fields"). That module must end with the stage's status and detail at every budget, and
@@ -67,6 +70,11 @@ inductive Residue where
   | addr64Value
   | presentRefusalOther
   | moduleTimeout
+  -- the row names the status its run ends with (`~stuck:...`), and a module ends otherwise or gives a value
+  | endOther
+  -- after a run a cell is freed but in the result, a live cell's count is not its references, or a cell is
+  -- neither free nor reachable (the heap accounting of the row's three modules)
+  | heapCounts
 
 def residueName : Residue -> String
   | Residue.noRow => "lrc_sides_no_row"
@@ -83,6 +91,8 @@ def residueName : Residue -> String
   | Residue.addr64Value => "lrc_sides_addr64_value"
   | Residue.presentRefusalOther => "lrc_sides_present_refusal_other"
   | Residue.moduleTimeout => "lrc_sides_module_timeout"
+  | Residue.endOther => "lrc_sides_end_other"
+  | Residue.heapCounts => "lrc_sides_heap_counts"
 
 -- one row as the host saw it
 structure Seen where
@@ -108,6 +118,12 @@ structure Seen where
   addr64Right : Bool := false
   presentWrong : Bool := false
   wallBudgets : Nat := 0
+  -- the row names the status its run ends with in place of a value, and the modules ended with it
+  endNamed : Bool := false
+  endRight : Bool := false
+  -- the budgets after which a module's heap counts do not hold (freed but referenced, a count that is not the
+  -- cell's references, a cell neither free nor reached)
+  heapWrong : Nat := 0
 
 structure Request where
   rows : List Seen
@@ -127,12 +143,14 @@ structure Class where
   addr64Wrong : Nat
   presentWrong : Nat
   wallBudgets : Nat
+  endWrong : Nat
+  heapWrong : Nat
 
 def q (r : Request) : Class :=
   { rows := r.rows.length,
     notCompiled := (r.rows.filter fun s => !s.refusalNamed && !s.compiled).length,
     differ := (r.rows.filter fun s => s.compiled && s.differ != 0).length,
-    noValue := (r.rows.filter fun s => s.compiled && !s.gaveValue).length,
+    noValue := (r.rows.filter fun s => s.compiled && !s.gaveValue && !s.endNamed).length,
     valueWrong := (r.rows.filter fun s => s.compiled && s.valueRead && !s.valueRight).length,
     refusalWrong := (r.rows.filter fun s => s.refusalNamed && !s.refusalRight).length,
     narrowNotCompiled := (r.rows.filter fun s => !s.refusalNamed && !s.narrowCompiled).length,
@@ -142,7 +160,9 @@ def q (r : Request) : Class :=
     addr64Differ := (r.rows.filter fun s => s.compiled && s.addr64Differ != 0).length,
     addr64Wrong := (r.rows.filter fun s => s.compiled && s.valueRead && !s.addr64Right).length,
     presentWrong := (r.rows.filter (·.presentWrong)).length,
-    wallBudgets := r.rows.foldl (fun n s => n + s.wallBudgets) 0 }
+    wallBudgets := r.rows.foldl (fun n s => n + s.wallBudgets) 0,
+    endWrong := (r.rows.filter fun s => s.endNamed && !s.endRight).length,
+    heapWrong := (r.rows.filter fun s => s.heapWrong != 0).length }
 
 structure Agreed where
   rows : Nat
@@ -158,10 +178,12 @@ def admit (c : Class) : Except Residue Agreed :=
   else if c.noValue != 0 then Except.error Residue.noValue
   else if c.valueWrong != 0 then Except.error Residue.valueWrong
   else if c.refusalWrong != 0 then Except.error Residue.refusalOther
+  else if c.endWrong != 0 then Except.error Residue.endOther
   else if c.narrowDiffer != 0 then Except.error Residue.narrowDiffers
   else if c.narrowWrong != 0 then Except.error Residue.narrowValue
   else if c.addr64Differ != 0 then Except.error Residue.addr64Differs
   else if c.addr64Wrong != 0 then Except.error Residue.addr64Value
+  else if c.heapWrong != 0 then Except.error Residue.heapCounts
   else Except.ok { rows := c.rows }
 
 end Lrc.SidesVerdict
@@ -271,6 +293,18 @@ def valueReader (host : String) : IO String := do
     "          for (let o = 8 + FW * other; o + 8 <= size; o += 8) parts.push(flags ? String(view2.getUint8(p + o)) : S(p + o).toString());",
     "          return '{' + parts.join(' ') + '}';",
     "        }",
+    "        if (tagv === 246 || tagv === 248) {",
+    "          const n = Number(G(p + 8)), parts = [];",
+    "          const ew = tagv === 246 ? 8 : (other === 0 ? 8 : other);",
+    "          for (let i = 0; i < n && i < 100000; i++) {",
+    "            if (tagv === 246) parts.push(show(G(p + 24 + 8 * i)));",
+    "            else if (ew === 1) parts.push(String(view2.getUint8(p + 24 + i)));",
+    "            else if (ew === 2) parts.push(String(view2.getUint16(p + 24 + 2 * i, true)));",
+    "            else if (ew === 4) parts.push(String(view2.getUint32(p + 24 + 4 * i, true)));",
+    "            else parts.push(G(p + 24 + 8 * i).toString());",
+    "          }",
+    "          return n === 0 ? '[]' : '#[' + parts.join(' ') + ']';",
+    "        }",
     "        if (tagv !== 1) return '<tag ' + tagv + '>';",
     "        const out = [];",
     "        let c = w;",
@@ -285,6 +319,88 @@ def valueReader (host : String) : IO String := do
     "      for (let i = 0; i < process.env.LRC_WORDS.length; i++)",
     "        ws.push(process.env.LRC_WORDS[i] === 'o' ? show(G(BLOCK + RES + 8 * i)) : S(BLOCK + RES + 8 * i).toString());",
     "      process.stdout.write(`value_words ${ws.join(' ')}\\n`);",
+    "      let heap = 'heap_counts ok';",
+    "      try {",
+    "        const memLen = view2.buffer.byteLength;",
+    "        const tab = Number(G(BLOCK + 344)), bump = Number(G(BLOCK));",
+    "        if (!tab) { heap = 'heap_counts ok free=0 live=0 notab'; } else {",
+    "        const kinds = process.env.LRC_WORDS, resw = [];",
+    "        for (let i = 0; i < kinds.length; i++) resw.push(G(BLOCK + RES + 8 * i));",
+    "        const inHeap = (c) => !(c & 7) && c > 0 && c + 8 <= memLen && !(c >= tab && c < tab + 4104);",
+    "        const free = new Set(), chains = [], bad = [];",
+    "        for (let e = 0; e < 4104; e += 8) {",
+    "          let c = Number(G(tab + e)); if (!c) continue;",
+    "          const cs = []; let n = 0;",
+    "          while (c && n < 4000000) {",
+    "            if (!inHeap(c) || free.has(c)) { bad.push('chain@' + e); break; }",
+    "            free.add(c); cs.push(c); n++; c = Number(G(c));",
+    "          }",
+    "          if (n) chains.push([e, cs]);",
+    "        }",
+    "        const live = new Map(), stack = [];",
+    "        for (let i = 0; i < resw.length; i++)",
+    "          if (kinds[i] === 'o' && !(resw[i] & 1n) && resw[i] > 1n) stack.push(Number(resw[i]));",
+    "        while (stack.length) {",
+    "          const p = stack.pop();",
+    "          let c = live.get(p);",
+    "          if (c && c.tag >= 0) continue;",
+    "          if (!c) { c = { tag: -1, rc: 0, refs: 0 }; live.set(p, c); }",
+    "          if (p + 8 > memLen) { bad.push('oob@' + p); continue; }",
+    "          const h = G(p); c.tag = Number(h >> 56n); c.rc = Number(h & 0xffffffffn);",
+    "          const kids = [];",
+    "          if (c.tag === 246) { const n = Number(G(p + 8)); for (let i = 0; i < n && p + 32 + 8 * i <= memLen; i++) kids.push(G(p + 24 + 8 * i)); }",
+    "          else if (c.tag < 246) { const oth = Number((h >> 48n) & 0xffn); for (let i = 0; i < oth; i++) kids.push(F(p + 8 + FW * i)); }",
+    "          for (const k of kids) {",
+    "            if (k & 1n || k <= 1n) continue;",
+    "            const kp = Number(k), ck = live.get(kp);",
+    "            if (ck) ck.refs++; else { live.set(kp, { tag: -1, rc: 0, refs: 1 }); stack.push(kp); }",
+    "          }",
+    "        }",
+    "        for (let i = 0; i < resw.length; i++) {",
+    "          if (kinds[i] !== 'o' || (resw[i] & 1n) || resw[i] <= 1n) continue;",
+    "          const c = live.get(Number(resw[i])); if (c) c.refs++;",
+    "        }",
+    "        if (!free.has(tab + 4104) && !live.has(tab + 4104) && tab + 4616 <= memLen) {",
+    "          for (let e = 4104; e < 4616; e += 8) {",
+    "            let c = Number(G(tab + e)); if (!c) continue;",
+    "            let n = 0;",
+    "            while (c && n < 4000000) {",
+    "              if (!inHeap(c) || c < tab + 4616 || free.has(c)) { bad.push('chain@' + e); break; }",
+    "              free.add(c); n++; c = Number(G(c));",
+    "            }",
+    "          }",
+    "        }",
+    "        for (const [p, c] of live) {",
+    "          if (free.has(p)) { bad.push('freed@' + p); continue; }",
+    "          if (c.tag < 0 || c.rc === 0) continue;",
+    "          if (c.rc !== c.refs) bad.push('rc@' + p + '=' + c.rc + 'vs' + c.refs);",
+    "        }",
+    "        const checkLost = (p, e) => {",
+    "          if (free.has(p) || live.has(p) || p + 8 > memLen) return;",
+    "          const h = G(p), rc = Number(h & 0xffffffffn), sz = Number((h >> 32n) & 0xffffn), tg = Number(h >> 56n);",
+    "          if (sz === e && rc > 0 && tg <= 251 && tg !== 247) bad.push('lost@' + p + ':rc' + rc);",
+    "        };",
+    "        for (const [e, cs] of chains) {",
+    "          if (e === 0 || cs.length < 1) continue;",
+    "          cs.sort((a, b) => a - b);",
+    "          let st = 0;",
+    "          while (st < cs.length) {",
+    "            let en = st;",
+    "            while (en + 1 < cs.length && cs[en + 1] - cs[en] < 65752 && (cs[en + 1] - cs[en]) % e === 0) en++;",
+    "            for (let i = st + 1; i <= en; i++) {",
+    "              const g = cs[i] - cs[i - 1];",
+    "              for (let k = 1; k < g / e; k++) checkLost(cs[i - 1] + k * e, e);",
+    "            }",
+    "            for (let p = cs[st] - e; p >= tab + 4104 && cs[en] - p < 65752; p -= e) checkLost(p, e);",
+    "            for (let p = cs[en] + e; p + e <= bump && p - cs[st] < 65752; p += e) checkLost(p, e);",
+    "            st = en + 1;",
+    "          }",
+    "        }",
+    "        if (bad.length) heap = 'heap_counts WRONG ' + bad.slice(0, 8).join(' ');",
+    "        else heap = 'heap_counts ok free=' + free.size + ' live=' + live.size;",
+    "        }",
+    "      } catch (e) { heap = 'heap_counts error ' + e; }",
+    "      process.stdout.write(heap + '\\n');",
     "    }"]
   let reader := outDir ++ "/valhost.cjs"
   IO.FS.writeFile reader (text.replace anchor (anchor ++ "\n" ++ dump))
@@ -364,7 +480,7 @@ def moduleWallMs : Nat := 10000
 -- One translation per module and one fresh instance per budget. A host
 -- error, malformed transcript, or timeout invalidates the whole batch.
 def statusesOf (host wasm entry : String) (fuels : Array Nat) (args : List String) (ret : Nat) (width : Nat)
-    (shape : String := "") : IO (Array (String × String × String)) := do
+    (shape : String := "") : IO (Array (String × String × String × String)) := do
   let budgets := ",".intercalate (fuels.toList.map toString)
   let child ← IO.Process.spawn {
     cmd := "node",
@@ -387,8 +503,8 @@ def statusesOf (host wasm entry : String) (fuels : Array Nat) (args : List Strin
       code ← child.tryWait
   let stdout ← IO.ofExcept out.get
   let stderr ← IO.ofExcept err.get
-  if timedOut then return Array.mkArray fuels.size ("host_timeout", "", "")
-  if code != some 0 then return Array.mkArray fuels.size ("host_error " ++ stderr.trim, "", "")
+  if timedOut then return Array.mkArray fuels.size ("host_timeout", "", "", "")
+  if code != some 0 then return Array.mkArray fuels.size ("host_error " ++ stderr.trim, "", "", "")
   let frames := stdout.splitOn "end_budget\n"
   let keep := fun (l : String) => l.startsWith "status " || l.startsWith "detail "
   let read := fun (frame : String) =>
@@ -398,11 +514,12 @@ def statusesOf (host wasm entry : String) (fuels : Array Nat) (args : List Strin
       if status.startsWith "status " && detail.startsWith "detail " then
         let text := ((lines.filter (·.startsWith "value_text ")).headD "").drop 11
         let words := ((lines.filter (·.startsWith "value_words ")).headD "").drop 12
-        (status ++ " " ++ detail, text, words)
-      else ("host_error invalid verdict", "", "")
-    | _ => ("host_error invalid verdict", "", "")
+        let counts := ((lines.filter (·.startsWith "heap_counts ")).headD "").drop 12
+        (status ++ " " ++ detail, text, words, counts)
+      else ("host_error invalid verdict", "", "", "")
+    | _ => ("host_error invalid verdict", "", "", "")
   if frames.length != fuels.size + 1 || frames.getLast? != some "" then
-    return Array.mkArray fuels.size ("host_error invalid budget frames", "", "")
+    return Array.mkArray fuels.size ("host_error invalid budget frames", "", "", "")
   return ((frames.take fuels.size).map read).toArray
 
 def main (argv : List String) : IO UInt32 := do
@@ -470,6 +587,8 @@ def main (argv : List String) : IO UInt32 := do
     let mut wrongW := ""
     let mut wrongAt := ""
     let mut wrongNAt := ""
+    let mut countsBad := 0
+    let mut countsAt := ""
     let mut wallBudgets := 0
     let mut valueOld := 0
     let mut valueLrc := 0
@@ -487,8 +606,8 @@ def main (argv : List String) : IO UInt32 := do
     let wideResults ← statusesOf reader wide r.entry fuels args 1 64 r.value
     for i in [:fuels.size] do
       let fuel := fuels[i]!
-      let (a, ta, _) := oldResults[i]!
-      let (b, tb, stageWords) := stageResults[i]!
+      let (a, ta, _, _) := oldResults[i]!
+      let (b, tb, stageWords, stageHeap) := stageResults[i]!
       if hasPresent && a.startsWith "status value" && valueOld == 0 then valueOld := fuel
       if b.startsWith "status value" then
         if valueLrc == 0 then valueLrc := fuel
@@ -497,14 +616,14 @@ def main (argv : List String) : IO UInt32 := do
       if a != b || !a.startsWith "status " then
         differ := differ + 1
         if first.isEmpty then first := s!" first: fuel={fuel} present[{a}] stage[{b}]"
-      let (c, _, narrowWords) := narrowResults[i]!
+      let (c, _, narrowWords, narrowHeap) := narrowResults[i]!
       let narrowWrong := if ret == 1 then narrowWords != r.value else !sameValue r.value narrowWords
       if !hasPresent && c.startsWith "status value" && wrongNAt.isEmpty && narrowWrong then
         wrongNAt := s!" fuel={fuel} narrow[{narrowWords.take 300}]"
       if b != c then
         differN := differN + 1
         if firstN.isEmpty then firstN := s!" narrow first: fuel={fuel} stage[{b}] narrow[{c}]"
-      let (w, _, wideWords) := wideResults[i]!
+      let (w, _, wideWords, wideHeap) := wideResults[i]!
       if hasPresent && a == "host_timeout" then wallBudgets := wallBudgets + 1
       for status in [b, c, w] do
         if status == "host_timeout" then wallBudgets := wallBudgets + 1
@@ -513,6 +632,10 @@ def main (argv : List String) : IO UInt32 := do
         if firstW.isEmpty then firstW := s!" addr64 first: fuel={fuel} stage[{b}] addr64[{w}]"
       else if w.startsWith "status value" && wrongW.isEmpty && (wideWords.isEmpty || wideWords != stageWords) then
         wrongW := s!"fuel={fuel} addr64[{wideWords.take 300}] stage[{stageWords.take 300}]"
+      for (mod, heap) in [("stage", stageHeap), ("narrow", narrowHeap), ("addr64", wideHeap)] do
+        if !heap.isEmpty && !heap.startsWith "ok" then
+          countsBad := countsBad + 1
+          if countsAt.isEmpty then countsAt := s!" fuel={fuel} {mod}[{heap.take 240}]"
       last := a
       texts := (ta, tb)
       stageWordsLast := stageWords
@@ -528,14 +651,19 @@ def main (argv : List String) : IO UInt32 := do
     else if ret == 0 then texts := ("not read", words)
     -- the value of the module of narrow fields, by this file's reader, against the stage's module's by the same reader
     let wrongN := !wrongNAt.isEmpty || (!dead && (wordsN.isEmpty || !sameValue stageWordsLast wordsN))
-    if presentWrong || wallBudgets != 0 || differ != 0 || dead || wrong || differN != 0 || wrongN ||
-        differW != 0 || !wrongW.isEmpty then bad := bad + 1
+    -- A row whose VALUE is `~S:...` names the status its run ends with (a refusal of the program itself: an access past
+    -- an array's size is `~stuck:typeMismatch`): the stage's module ends so at the largest budget and gives a value at
+    -- none; the two other modules end as it does at every budget, which `differN` and `differW` count.
+    let endNamed := r.value.startsWith "~"
+    let endRight := endNamed && valueLrc == 0 && last.startsWith ("status " ++ (((r.value.drop 1).splitOn ":").headD "") ++ " ")
+    if presentWrong || wallBudgets != 0 || differ != 0 || (if endNamed then !endRight else dead) || wrong || differN != 0 || wrongN ||
+        differW != 0 || !wrongW.isEmpty || countsBad != 0 then bad := bad + 1
     if wallBudgets != 0 then IO.println s!"side {r.name} lrc_sides_module_timeout wall_budgets={wallBudgets}"
     saw := saw ++ [{ name := r.name, compiled := true, differ := differ, gaveValue := !dead, valueRead := !dead, valueRight := !wrong,
                      narrowDiffer := differN, narrowRight := !wrongN,
                      addr64Compiled := true, addr64Differ := differW, addr64Right := wrongW.isEmpty,
-                     presentWrong, wallBudgets }]
-    IO.println s!"side {r.name} entry=f{r.entry} budgets={fm + 1} differ={differ} first_value_at present={valueOld} stage={valueLrc} value={if dead then "none" else if wrong then s!"WRONG present[{texts.1}] stage[{texts.2}] expected[{r.value}]" else if ret == 0 then s!"as expected from the stage's module ({texts.2.length} characters read here)" else "as expected"}{if dead then s!" no value at the largest budget [{last}]" else ""}{first} narrow: differ={differN} value={if dead then "none" else if wrongN then s!"WRONG narrow[{wordsN.take 300}] stage[{stageWordsLast.take 300}]" else "the stage's"}{firstN}{wrongNAt} addr64: differ={differW} value={if !wrongW.isEmpty then "WRONG " ++ wrongW else if dead then "none" else "the stage's"}{firstW}"
+                     presentWrong, wallBudgets, endNamed, endRight, heapWrong := countsBad }]
+    IO.println s!"side {r.name} entry=f{r.entry} budgets={fm + 1} differ={differ} first_value_at present={valueOld} stage={valueLrc} value={if dead then "none" else if wrong then s!"WRONG present[{texts.1}] stage[{texts.2}] expected[{r.value}]" else if ret == 0 then s!"as expected from the stage's module ({texts.2.length} characters read here)" else "as expected"}{if endNamed then (if endRight then " the row's end [" ++ last ++ "]" else " WRONG end [" ++ last ++ "] for " ++ r.value) else if dead then s!" no value at the largest budget [{last}]" else ""}{first} narrow: differ={differN} value={if dead then "none" else if wrongN then s!"WRONG narrow[{wordsN.take 300}] stage[{stageWordsLast.take 300}]" else "the stage's"}{firstN}{wrongNAt} addr64: differ={differW} value={if !wrongW.isEmpty then "WRONG " ++ wrongW else if dead then "none" else "the stage's"}{firstW}{if countsBad != 0 then s!" counts: WRONG budgets={countsBad}{countsAt}" else ""}"
   IO.println s!"sides rows={seen} mismatch={bad}"
   match Lrc.SidesVerdict.admit (Lrc.SidesVerdict.q { rows := saw }) with
   | .ok a =>

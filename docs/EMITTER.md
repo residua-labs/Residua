@@ -128,7 +128,7 @@ threading, representation and closure rules are shared by both forms.
 Which type goes to the arena: exactly what `bootTy` used to refuse as
 `recursive_or_indexed` — a Lean inductive that is recursive (`isRec`) or
 indexed. It lowers to the interned-arena representation this tree already
-adopted from the Fu1Bridge line (§ withdrawn paragraph below): an `i64`
+adopted from the earlier bridge design (§ withdrawn paragraph below): an `i64`
 handle into `Arena = List Node`, canonical find-or-add interning, sequential
 handles, structural `=` collapsed to handle `=`. Indexed inductives ride the
 same lowering with flat (i64-class) indices as leading scalar slots; a
@@ -136,21 +136,21 @@ non-flat index is the named refusal `[typed_arena_index_nonflat]`. Every
 other type is unchanged: first-order programs keep records and sums, and
 their RSCM bytes do not move (EMITTER-1 hashes are an acceptance row).
 
-Representation differences from Fu1Bridge, each with its reason (its
+Representation differences from the earlier design, each with its reason (its
 choices are otherwise adopted: `{r, a}` record threading, trailing arena
 parameter on every signature that mentions a recursive type, alloc'ing
 functions return `{r, a}`):
 
 * The universal node is `Node := { tag : Int, kids : List Int, i0..i2 : Int,
   b0 b1 : Bool, t0 : Str }` — an explicit `kids` list of child handles plus
-  class slots — instead of Fu1Bridge's dense per-class union schema built by
+  class slots — instead of the earlier design's dense per-class union schema built by
   fam inference. Reason: the library's walks must address child slots
   uniformly for any type with no inference in the emitter; the type map
   Lean→slot is computed from Lean's own constructor types. Cost: one list
   per node. `tag` is the constructor's index; a field is a kid when its type
   lowers to the arena, else it fills the next slot of its class (i64-class:
   Int/Nat/Char/UIntN/Fin; Bool; Str).
-* The library arena is the flat v1 list, not Fu1Bridge's v3 digit trie.
+* The library arena is the flat v1 list, not the earlier design's v3 digit trie.
   Semantics are the same (find-or-add, sequential handles); the trie is a
   certified replacement for later (OPT line), measured in the report.
 
@@ -165,7 +165,7 @@ type is arena-typed — neither benchmark does, so packets stay small (the
 
 Sharing and interning (the intern form, later revision): every construction path
 goes through `intern` (find-or-add), so structurally equal nodes share a handle and `=` on
-handles is exact structural equality — Fu1Bridge's canonicality invariant,
+handles is exact structural equality — the earlier design's canonicality invariant,
 now by construction (no construction path exists outside the library). For
 programs whose source relies on node identity (no sharing), interning is
 still observationally equal for check-style folds: the observable counts do
@@ -419,11 +419,27 @@ Binary: 78 to 84. Unary: 85 to 94. `>` and `>=` are `fLt` and `fLe` with the ope
 differ in the sign of the default NaN). No operator's result depends on them except `fBits`, which shows every NaN as the
 one quiet NaN; `fLt`, `fLe`, `fEq` and `fToW` treat every NaN alike. A front end never applies a bit operator (tags 14, 65
 to 77) to a Float, and it applies `fBits`
-(a) to a Float it stores into an object: a constructor's field, an array's element, a captured value;
-(b) to a Float that a public entry returns;
-(c) wherever a program takes a Float's bits: a hash, bytes, text.
-So a NaN in memory and at the module's boundary is always the one quiet NaN, and no result and no digest depends on the
-machine; between two operators a Float is one word with no instruction added.
+(a) to a Float that leaves the module in a public entry's result: the Float itself, and every Float inside a returned
+    value (an array's element, a list's, an option's, a pair's, a structure's or a constructor's field): the boundary
+    conversion of the result walks the value;
+(b) wherever a program takes a Float's bits (`Float.toBits`, and through it a hash, bytes, text).
+So a NaN at the module's boundary, and in every word a program computes from a Float's bits, is always the one quiet NaN,
+and no result and no digest depends on the machine. Inside the module a Float is one word with no instruction added:
+between two operators, and also when it is stored into an object (a constructor's field, an array's element, a captured
+value) and read back. A NaN in memory keeps the sign and payload the machine or a caller gave it; no program can tell,
+because every way of looking at it is (a), (b) or an operator that treats every NaN alike. A Float parameter of a public
+entry is taken as it is, by the same argument. A front end may still apply `fBits` at a store; it changes no result.
+
+**Revision of 2026-11-27 (stores).** Until this revision the rule had a third place, `fBits` at every store into an
+object, "so a NaN in memory is always the one quiet NaN". Nothing reads memory that could tell: a public result is
+converted at the boundary and a program reads bits only through `fBits`. The instruction is a compare and a select on
+every Float store, in the inner loop of every numeric program. The direct lowering emits `primFBits`
+at `Float.toBits` and in the boundary conversion of a public result (`convVal`, out direction, type 13) and nowhere else;
+the wire front end (rsdc/Compile.rsd `floatStoredW`, and its twin) still emits tag 94 at stores, which stays correct.
+Two consequences: (1) a host that reads a module's memory other than through a public entry's result sees unspecified
+NaN bits and must not let a result or a digest depend on them; (2) a function bound from outside the module receives a
+Float as it is, so a binding whose result depends on a NaN's sign or payload is not a function of its arguments and is
+not admitted (tasks EXTERN-0, step X1b).
 
 **Emission** (lib/lrc/Emit.rsd "Floats"; a `w64` local is an i64): `f64.reinterpret_i64` of each operand, the WebAssembly
 1.0 instruction, `i64.reinterpret_f64` of a w64 result or the extension of a comparison's i32. `fRound` is `f64.trunc` and a
@@ -444,3 +460,57 @@ the stage wants an f64 local in place of an i64 one, it can read that from the o
 
 **Readers.** An image with no expression tag 78 to 94 compiles to the same bytes as before under each layer set. The
 present lowering refuses an image at the first of these tags by name (RscBase `skipEWith`: `rdFail (cUnsup + tag)`).
+
+## Array types in RSCM (the A row)
+
+**Type.** `seq(kind, width, T)` (type tag 10) with kind 10 (ByteArray) or 12 (Array) is an array-typed value in
+the stage's lrc pipeline. Every other reader of identity, digests and sizes keeps reading it as `list(T)`. The
+canonical form at an A operator: kind 10 wants width 8 and `T = w8`; kind 12 wants `width` equal to the element's
+final width (8 for `w8`, 0 for an object type). A `seq` that fails the check at an A operator is refused
+`[rscm_bad_type]`; a `54` node reference can never name an array kind (type nodes store the erased `list(T)`
+form, RscBase `tyNode`), so an A operator's type operand is always inline.
+
+**Operators.** Expression tags 55 to 63 and 95 to 98. Each reads an inline `seq` type, then its operand
+expressions. Elements take the OBJECT-ABI layout by width from item 2: an object element is Array (tag 246,
+word elements); a fixed-width element is ScalarArray (tag 248) with `other` its byte width (1, 2, 4 or 8), so a
+ByteArray is `other = 1`.
+
+| tag | name | operands after the seq type | result | Lean 4.14 |
+|-----|------|------------------------------|--------|-----------|
+| 55 | aUSize | a | word | `Array.usize` |
+| 56 | wToN | w | Nat | `USize.toNat` (pin: USize saturates) |
+| 57 | aEmpty | — | array | `Array.empty` / `ByteArray.empty` |
+| 58 | aMk | n, v | array | `Array.mkArray n v` |
+| 59 | aOfList | xs | array | `List.toArray` |
+| 60 | aToList | a | list | `Array.toList` |
+| 61 | size→Nat | a | Nat | `Array.size` |
+| 62 | aGet | a, i | elem | `Array.get!` — bound test kept (one unsigned compare), past-the-end gets stuck |
+| 63 | aSet | a, i, v | array | `Array.set!` — bound test kept, stuck past the end |
+| 95 | aPush | a, v | array | `Array.push` — doubles capacity; writes in place when the array has one owner, copies otherwise |
+| 96 | aPop | a | array | `Array.pop` — owned array, exclusive shrink or copy |
+| 97 | aSlice | a, i, j | array | `Array.extract` — ends clamp to the size |
+| 98 | aAppend | a, b | array | `Array.append` — copies both |
+
+Ownership as lean.h declares it: the arrays of `aSet`/`aPush`/`aPop` are owned, `aGet`/`aUSize`/`aSlice`'s
+borrowed; `aMk`/`aAppend` own their arguments into the result.
+
+**Form.** In an image with one A operator the list/array form choice is off: a `seq` of kind 2 or 4 is cells,
+only a value of kind 10 or 12 is an array object. An image with no A operator compiles to the same bytes as
+before under each layer set (the A-row heap functions are emitted only when an image has the operators).
+The present lowering (lrcOn off) refuses an image at the first of these tags by name.
+
+**Boundary.** From item 2 a parameter or a result of an array kind crosses a public entry as its array object
+(size at 8, capacity at 16, elements from 24, `other` the byte width of a ScalarArray), selected by the type,
+never by whether an A operator stands in the image. A list kind (2 or 4) crosses as cells as before. The
+boundary check reads the signature's raw bytes (`readSigRaws`, beside `readSigWs`): the type stream the stage
+flattens already has `10` read as `list(T)`, so the array bit stands only in the bytes themselves. A `seq` of an
+array kind at a signature position that is not canonical is refused as the A operators' are.
+
+**Append-only sinks (`OUT-0`).** When `lib/lrc/Sink.rsd` (gated by option bit `8388608`) proves that a root
+public entry's returned scalar array is append-only, it rewrites that allocation from `primArrEmpty` to
+`primArrSink` (`220`). The wasm route emits `primArrSink` identically to `primArrEmpty` (holding the full
+array in memory). On the C route, when a host installs a flush hook, the entry streams
+`64 KiB` chunks as they fill and drains the remaining bytes at return: on a normal return the bytes written
+equal the entry's result bytes in order; on a refused run midway, a prefix has been written and the exit
+status names the refusal. With no flush hook installed (`NULL`), the C route grows the array in memory and
+returns the same in-memory result as the wasm route.

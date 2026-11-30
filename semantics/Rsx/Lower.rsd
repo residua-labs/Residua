@@ -527,6 +527,7 @@ structure R2Env where
   casesRules : List (Nat × CasesRule) := []
   inlineRefs : List Nat := []
   extern : Option ExternRefs := none
+  nativeRefs : List Nat := []
 
 def emptyR2 : R2Env := {}
 
@@ -571,6 +572,9 @@ def R2Env.evalExtern (r2 : R2Env) (r : Nat) (allArgs : List DVal) : Option DVal 
 
 def R2Env.isLitPrim (r2 : R2Env) (r : Nat) : Bool :=
   (r2.findNatOp r).isSome || (r2.findNatPred r).isSome || r2.isExternPrim r
+
+def R2Env.isRigidPrim (r2 : R2Env) (r : Nat) : Bool :=
+  r2.isLitPrim r || r2.nativeRefs.contains r
 
 def R2Env.isInlineRef (r2 : R2Env) (r : Nat) : Bool :=
   r2.inlineRefs.contains r
@@ -660,6 +664,44 @@ def extractCasesRules (E : Rsx.ResolvedEnv) (recRefs : List Nat) : List (Nat × 
         else none
     | none => none
 
+/-- Carry the binder depth until the substituted variable is actually read.
+Eagerly lifting the replacement at each binder walks large arguments even
+when the binder body does not use them. -/
+private def instantiateForErasure (replacement : Rsx.Expr Nat) :
+    Rsx.Expr Nat → Nat → Rsx.Expr Nat
+  | .bvar i, depth =>
+      if i = depth then
+        match depth with
+        | 0 => replacement
+        | d + 1 => Rsx.lift 0 (d + 1) replacement
+      else if depth < i then .bvar (i - 1)
+      else .bvar i
+  | .app f a, depth =>
+      .app (instantiateForErasure replacement f depth) (instantiateForErasure replacement a depth)
+  | .lam ty b, depth =>
+      .lam (instantiateForErasure replacement ty depth) (instantiateForErasure replacement b (depth + 1))
+  | .pi ty b, depth =>
+      .pi (instantiateForErasure replacement ty depth) (instantiateForErasure replacement b (depth + 1))
+  | .letE ty v b, depth =>
+      .letE (instantiateForErasure replacement ty depth) (instantiateForErasure replacement v depth)
+        (instantiateForErasure replacement b (depth + 1))
+  | e, _ => e
+
+private theorem instantiateForErasure_eq (replacement e : Rsx.Expr Nat) (depth : Nat) :
+    instantiateForErasure replacement e depth =
+      Rsx.instantiate depth (Rsx.idxCopy depth replacement) e := by
+  induction e generalizing depth with
+  | bvar i =>
+      cases depth with
+      | zero => simp only [instantiateForErasure, Rsx.instantiate, Rsx.idxCopy_zero]
+      | succ d => simp only [instantiateForErasure, Rsx.instantiate, Rsx.idxCopy]
+  | sort | const | lit => rfl
+  | app f a ihf iha => simp only [instantiateForErasure, Rsx.instantiate, ihf, iha]
+  | lam ty b iht ihb | pi ty b iht ihb =>
+      simp only [instantiateForErasure, Rsx.instantiate, iht, ihb, Rsx.idxCopy_succ]
+  | letE ty v b iht ihv ihb =>
+      simp only [instantiateForErasure, Rsx.instantiate, iht, ihv, ihb, Rsx.idxCopy_succ]
+
 def whnfCtx (E : Rsx.ResolvedEnv) (Γ : Rsx.LCtx) : Nat → Rsx.Expr Nat → Rsx.Expr Nat
   | 0, e => e
   | f + 1, e =>
@@ -667,9 +709,9 @@ def whnfCtx (E : Rsx.ResolvedEnv) (Γ : Rsx.LCtx) : Nat → Rsx.Expr Nat → Rsx
       match head with
       | .lam _ b =>
           match args with
-          | a :: rest => whnfCtx E Γ f (Rsx.foldApps (Rsx.instantiate0 a b) rest)
+          | a :: rest => whnfCtx E Γ f (Rsx.foldApps (instantiateForErasure a b 0) rest)
           | [] => e
-      | .letE _ v b => whnfCtx E Γ f (Rsx.foldApps (Rsx.instantiate0 v b) args)
+      | .letE _ v b => whnfCtx E Γ f (Rsx.foldApps (instantiateForErasure v b 0) args)
       | .bvar i =>
           match Rsx.lookupValue Γ i with
           | some v => whnfCtx E Γ f (Rsx.foldApps v args)
@@ -710,7 +752,7 @@ def inferTR2 (E : Rsx.ResolvedEnv) (natRef : Option Nat) (whnfBudget : Nat) :
       match inferTR2 E natRef whnfBudget fuel n Γ g with
       | some Tg =>
           match whnfCtx E Γ whnfBudget Tg with
-          | .pi _ B => some (Rsx.instantiate0 a B)
+          | .pi _ B => some (instantiateForErasure a B 0)
           | _ => none
       | none => none
   | fuel + 1, n, Γ, .lam A b =>
@@ -727,7 +769,7 @@ def inferTR2 (E : Rsx.ResolvedEnv) (natRef : Option Nat) (whnfBudget : Nat) :
       | _, _ => none
   | fuel + 1, n, Γ, .letE A v b =>
       inferTR2 E natRef whnfBudget fuel n (.letBinding A v :: Γ) b
-        |>.map (Rsx.instantiate0 v)
+        |>.map (fun T => instantiateForErasure v T 0)
 
 def irrelevantR2 (E : Rsx.ResolvedEnv) (r2 : R2Env) (n : Nat)
     (Γ : Rsx.LCtx) (e : Rsx.Expr Nat) : Bool :=
@@ -807,8 +849,33 @@ def peelSuccChain (zeroRef succRef : Nat) : Nat → Nat → Rsx.Expr Nat → Opt
       else none
   | _, _, _ => none
 
+-- An inlined matcher receives its alternatives as lambdas. Contract the
+-- applications introduced by substituting an alternative, before a dummy
+-- matcher parameter can turn into an evaluated argument.
+private def instantiateInlineLambda (replacement : Rsx.Expr Nat) :
+    Rsx.Expr Nat → Nat → Rsx.Expr Nat
+  | .app f a, depth =>
+      let fn := instantiateInlineLambda replacement f depth
+      let arg := instantiateInlineLambda replacement a depth
+      match f, fn with
+      | .lam _ _, _ => .app fn arg
+      | _, .lam _ b => instantiateForErasure arg b 0
+      | _, _ => .app fn arg
+  | .lam ty b, depth =>
+      .lam (instantiateInlineLambda replacement ty depth) (instantiateInlineLambda replacement b (depth + 1))
+  | .pi ty b, depth =>
+      .pi (instantiateInlineLambda replacement ty depth) (instantiateInlineLambda replacement b (depth + 1))
+  | .letE ty val b, depth =>
+      .letE (instantiateInlineLambda replacement ty depth) (instantiateInlineLambda replacement val depth)
+        (instantiateInlineLambda replacement b (depth + 1))
+  | e, depth => instantiateForErasure replacement e depth
+
 def betaReduceLams : Rsx.Expr Nat → List (Rsx.Expr Nat) → Rsx.Expr Nat × List (Rsx.Expr Nat)
-  | .lam _ b, a :: rest => betaReduceLams (Rsx.instantiate0 a b) rest
+  | .lam _ b, a :: rest =>
+      let b' := match a with
+        | .lam _ _ => instantiateInlineLambda a b 0
+        | _ => instantiateForErasure a b 0
+      betaReduceLams b' rest
   | head, rest => (head, rest)
 
 def eraseR2With (r2 : R2Env) (irr : Rsx.LCtx → Rsx.Expr Nat → Bool)
@@ -822,7 +889,7 @@ def eraseR2With (r2 : R2Env) (irr : Rsx.LCtx → Rsx.Expr Nat → Bool)
   | f + 1, Γ, .const r ls =>
       if irr Γ (.const r ls) then some .box
       else if (r2.lit.map (·.zeroRef)) == some r then some (.lit 0)
-      else if r2.isLitPrim r then some (.rigid r)
+      else if r2.isRigidPrim r then some (.rigid r)
       else
         match gi r with
         | some i => some (.glob i)
@@ -848,9 +915,9 @@ def eraseR2With (r2 : R2Env) (irr : Rsx.LCtx → Rsx.Expr Nat → Bool)
             let (head, spineArgs) := Rsx.appsSpine e
             match head with
             | .const r ls =>
-                if !r2.isLitPrim r && (gi r).isNone && r2.isInlineRef r then
+                if !r2.isRigidPrim r && (gi r).isNone && r2.isInlineRef r then
                   match Rsx.transparentBody E r ls with
-                  | some body@(.lam _ _) =>
+                  | some body =>
                       let (redHead, redRest) := betaReduceLams body spineArgs
                       eraseR2With r2 irr gi E f Γ (Rsx.foldApps redHead redRest)
                   | _ =>
@@ -858,7 +925,7 @@ def eraseR2With (r2 : R2Env) (irr : Rsx.LCtx → Rsx.Expr Nat → Bool)
                       | some g', some a' => some (smartAppR2 r2 g' a')
                       | _, _ => none
                 else
-                  match if !r2.isLitPrim r && (gi r).isNone then r2.findCases (casesOnTag r) else none with
+                  match if !r2.isRigidPrim r && (gi r).isNone then r2.findCases (casesOnTag r) else none with
                   | some cRule =>
                       if spineArgs.length ≥ cRule.arity then
                         let recArgs := spineArgs.take cRule.arity
@@ -1477,7 +1544,7 @@ theorem good_of_goodWfSameTy {S : SigTable} (progs : Programs S S) (E : Resolved
   exact h lf fv T v t w h0 h1 h2 h3 h4 h5 h6 h7 h8 (erasable_of_traceErasable h9)
 
 /-- Every member of `E` is closed and admitted by the waist typing `HasTyT`
-    (D-RCIC-0 / MetaCoq `wf Σ`): its declared type is typed at a sort, and
+    (compare MetaCoq `wf Σ`): its declared type is typed at a sort, and
     any body is typed at its declared type. -/
 def EnvWf (E : ResolvedEnv) : Prop :=
   EnvClosed E ∧
@@ -11631,7 +11698,7 @@ theorem good_beta_ctor_of_eval {S : SigTable} (progs : Programs S S)
    λ, lit, or a constant with no transparent body (`adeqConstHead`).
    An application, a let, or a transparent constant is refused by the
    open statement's name. This is not a certificate of the chain sources
-   in `P1-SOURCE-CERT-CLOSE` (`rsdc/Compile.rsd`, `rsc/rsc.rsd`, `lib/rt`),
+   (`rsdc/Compile.rsd`, `rsc/rsc.rsd`, `lib/rt`),
    and it is not `source_cert=1`. -/
 def certRefusal (E : ResolvedEnv) : Expr Nat → Option String
   | .bvar _ => none
@@ -21031,7 +21098,7 @@ theorem vfLet2_not_traceErasable : ¬ TraceErasable convFlip2Env 0 5 vfLet2 :=
 /-! ### Decidable `rsx -> scm` source certification (`checkRsxCert`,
     `checkRsxCert_sound`, `checkRsxCert_sound_via_adequacyClosed`,
     `walkExprConstructs`, `certifyBatch`, `allCertified_sound`) and
-    positive/negative controls (`P1-SOURCE-CERT-CLOSE` `rsx -> scm` layer) -/
+    positive/negative controls for the RSX-to-SCM layer -/
 
 def isDataTy (E : ResolvedEnv) (T : Expr Nat) : Bool :=
   match appsSpine T with
@@ -22207,7 +22274,7 @@ theorem walkExprConstructs_accepts_fuel_cap_succ :
     walkExprConstructs ctlEnv 2 g03 = .ok { constHead := 1, app := 1, lit := 1 } := rfl
 
 /-! ### Per-kind refusal tallying, accounting conservation laws, 1-to-1 `cap` vs `cap + 1`
-    boundary pairs, and source-bound endpoint certificates (`P1-SOURCE-CERT-CLOSE`) -/
+    boundary pairs, and source-bound endpoint certificates -/
 
 theorem rsxConstructCounts_add_comm (a b : RsxConstructCounts) :
     RsxConstructCounts.add a b = RsxConstructCounts.add b a := by

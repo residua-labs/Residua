@@ -32,4 +32,9 @@ lean_lib NfCompose where
   roots := #[`NfCompose.Basic, `NfCompose.Bridge, `NfCompose.Sum,
     `NfCompose.Seq, `NfCompose.Prod, `NfCompose.AtMostOne,
     `NfCompose.Dispatch, `NfCompose.Axioms, `NfCompose.Hop, `NfCompose.Rec,
-    `NfCompose.HopCompose]
+    `NfCompose.HopCompose, `NfCompose.RelationalHop, `NfCompose.Observation,
+    `NfCompose.ForwardBackward, `NfCompose.RuntimeRefinement,
+    `NfCompose.ObservationHop, `NfCompose.ObservationRuntime, `NfCompose.Round1Axioms,
+    `NfCompose.IndexedRun, `NfCompose.NamedPassage, `NfCompose.IndexedRelationalHop,
+    `NfCompose.ModelRunPassage, `NfCompose.IndexedW5Shape, `NfCompose.IndexedLegacy,
+    `NfCompose.Round2Axioms]

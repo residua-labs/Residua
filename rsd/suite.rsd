@@ -16,11 +16,15 @@
 --   name kind program program_q entry args input_q expected expected_q
 --   oracle eval extras
 --   kind: rsd | rscm | wasm. entry: rsd → root fn name; rscm/wasm → sig
---   index. args: `-` or a comma list of i64 text. expected: `value:<text>`,
+--   index. args: `-` or a comma list of i64 text; an Int or Nat parameter's
+--   text goes to the hosts as `int:<text>` or `nat:<text>`, and the ex-arg_*
+--   rows give malformed text on purpose. expected: `value:<text>`,
 --   an outcome tag, `-`, or a `v1:` class (normalized before compare).
 --   eval: `self` (the same rscm+entry), `emit` (EmitFast, needs the emit
 --   env), `<path>:<N>`, or `-`. extras: k=v pairs — fuel, efuel, ret,
---   arity, lib, cap.
+--   arity, lib, cap, hostargs. hostargs=raw hands a row's argument text to the
+--   hosts unchecked (the ex-arg_* rows test the hosts' own refusal); without it a
+--   non-i64 argument stops at the stage as main_args, as on the command line.
 --
 -- Concatenate after common.rsd + RefQBase + rsdc.rsd (build.sh).
 -- External tools resolve from env (no absolute paths in the repo):
@@ -185,9 +189,14 @@ def sV2Residue (k : Nat) : String :=
   else if k == 2 then "residue:nonExact"
   else s!"residue:{k}"
 
+-- The hosts' named refusals of a malformed typed argument (rsd-host.c and the
+-- generated runhost.cjs): the outcome keeps the name, so the columns must agree on it.
+def sHostArgRefusals : List String := ["invalid_int_arg", "invalid_nat_arg"]
+
 def sDecodeOutcome (status detail : String) : String :=
   if status == "value" then "value"
-  else if status == "trap" then "trap"
+  else if status == "trap" then
+    if sHostArgRefusals.contains detail then s!"trap:{detail}" else "trap"
   else if status == "residue" then
     match detail.toInt? with
     | some d =>
@@ -291,10 +300,11 @@ def sTool (key deflt : String) : IO String := do
 def sSpawnTimed (cap : Nat) (argv : List String) : IO (UInt32 × String × String × Nat × Nat) := do
   let tbin ← sTool "RSD_TIMEBIN" "/usr/bin/time"
   let tout ← sTool "RSD_TIMEOUT" "timeout"
+  let tflag := if System.Platform.isOSX then "-l" else "-v"
   match argv with
   | [] => return ((1 : UInt32), "", "empty argv", 0, 0)
   | cmd :: rest =>
-    let full := ["nice", "-n", "15", tbin, "-l", tout, "-k", "5", toString cap, cmd] ++ rest
+    let full := ["nice", "-n", "15", tbin, tflag, tout, "-k", "5", toString cap, cmd] ++ rest
     let t0 ← IO.monoNanosNow
     let r ← try
         IO.Process.output { cmd := full.head!, args := full.tail!.toArray }
@@ -303,7 +313,11 @@ def sSpawnTimed (cap : Nat) (argv : List String) : IO (UInt32 × String × Strin
     let wall := (← IO.monoNanosNow) - t0
     let mut peak : Nat := 0
     for l in r.stderr.splitOn "\n" do
-      if sHasSub l "maximum resident set size" then
+      if sHasSub l "Maximum resident set size" then
+        match (l.splitOn ":").getLast? with
+        | some v => peak := v.trim.toNat?.getD 0
+        | none => pure ()
+      else if sHasSub l "maximum resident set size" then
         peak := ((l.trim.splitOn " ").headD "0").toNat?.getD 0 / 1024
     return (r.exitCode, r.stdout, r.stderr, wall / 1000000, peak)
 
@@ -410,18 +424,18 @@ def sRowLine (r : SRow) (cfg col outcome value : String) (wall peak : Nat)
 -- The rsdc front end over a .rsd program: REF-Q closure then emitStages
 -- under the row's entry name. Refusals come back named by stage.
 def sCompileRsd (ctx : SCtx) (r : SRow)
-    : IO (String × String × Int × Int × Nat) := do
+    : IO (String × String × Int × Int × List Int) := do
   let progPath := sResolve ctx.home r.prog
   let raw ← IO.FS.readFile progPath
   let feed := stripShebang raw
   let imps := headerImportList feed
   match imps.find? toolchainImport with
-  | some t => return (s!"import_toolchain {t}", "", 0, 0, 0)
+  | some t => return (s!"import_toolchain {t}", "", 0, 0, [])
   | none => pure ()
   let libDir := (sEx r "lib").getD (if ctx.o.libDir == "" then s!"{ctx.home}/lib" else ctx.o.libDir)
   let (imErr, _, decls, _) ← loadModuleGo libDir ctx.store 64 [] [] [] imps
   if imErr != "" then
-    return ((imErr.splitOn " ").headD "import_unresolved", "", 0, 0, 0)
+    return ((imErr.splitOn " ").headD "import_unresolved", "", 0, 0, [])
   let (_, scriptDecls) := computeModuleDecls "Script" feed decls
   for (q, bytes) in objectPairs scriptDecls do
     let path := s!"{ctx.store}/q/{q}"
@@ -431,18 +445,22 @@ def sCompileRsd (ctx : SCtx) (r : SRow)
   let rootIds := moduleClosureRootIds manifest ["Script"]
   let clos ← resolveClosureVia (fun q => readQDir ctx.store q) manifest rootIds
   if !clos.ok then
-    return (s!"closure_{clos.residue}", "", 0, 0, 0)
+    return (s!"closure_{clos.residue}", "", 0, 0, [])
   let clk ← clockNew
   let em ← emitStages clk r.entry clos.assembledSource
   if em.err != 0 then
     let lc := lcOf 0 (clos.assembledSource.toUTF8.data.toList.map (fun b => (b.toNat : Int))) em.pos
     let ps := if em.pos < 0 then "-" else s!"{nthI lc 0}:{nthI lc 1}"
-    return (s!"rsdc_{errName em.err}@{em.stage}@{ps}", "", 0, 0, 0)
+    return (s!"rsdc_{errName em.err}@{em.stage}@{ps}", "", 0, 0, [])
   if em.mainWire < 0 then
     let nm := if r.entry == "main" then "main_absent" else s!"entry_absent {r.entry}"
-    return (nm, "", 0, 0, 0)
-  let rscmQ ← storePut ctx.store (intListToByteArray em.rscm)
-  return ("", rscmQ, em.mainWire, em.mainRet, em.mainPs.length)
+    return (nm, "", 0, 0, [])
+  let rscmList := if !em.rscm.isEmpty then em.rscm
+    else match em.wire with
+      | some w => [82, 83, 67, 77, 1] ++ leb (Int.ofNat w.nTotal) ++ w.sigs ++ w.bodies
+      | none => []
+  let rscmQ ← storePut ctx.store (intListToByteArray rscmList)
+  return ("", rscmQ, em.mainWire, em.mainRet, em.mainPs)
 
 -- rsc compile under cfg, cached by (rscmQ, cfg, rscBinQ) → wasmQ.
 def sCompileCfg (ctx : SCtx) (cfg rscmQ : String) : IO (String × String) := do
@@ -691,20 +709,21 @@ def suiteRow (ctx : SCtx) (r : SRow) : IO (List String) := do
   let mut wasmQ := ""
   let mut entry := r.entry
   let mut ret : Int := sRowRet r
+  let mut paramTys : List Int := []
   let mut upstream := ""
   let mut upstreamStage := "compile"
   if r.kind == "rsd" then
-    let (err, q, wire, rt, ar) ← sCompileRsd ctx r
+    let (err, q, wire, rt, ps) ← sCompileRsd ctx r
     if err != "" then
       upstream := ((err.splitOn "@").headD err)
       upstreamStage := (((err.splitOn "@").get? 1).getD "compile")
       out := out ++ [sRowLine r "-" "stage" upstream "-" 0 0 upstreamStage err]
     else
-      rscmQ := q; entry := toString wire; ret := rt
-      if args.length != ar then
+      rscmQ := q; entry := toString wire; ret := rt; paramTys := ps
+      if args.length != ps.length then
         upstream := "main_arity"
-        out := out ++ [sRowLine r "-" "stage" "main_arity" "-" 0 0 "compile" s!"main takes {ar} args, got {args.length}"]
-      else if !(args.all intArgOk) then
+        out := out ++ [sRowLine r "-" "stage" "main_arity" "-" 0 0 "compile" s!"main takes {ps.length} args, got {args.length}"]
+      else if !(args.all intArgOk) && sEx r "hostargs" != some "raw" then
         upstream := "main_args"
         out := out ++ [sRowLine r "-" "stage" "main_args" "-" 0 0 "compile" "non-i64 argument"]
   else if r.kind == "rscm" then
@@ -739,7 +758,7 @@ def suiteRow (ctx : SCtx) (r : SRow) : IO (List String) := do
     else
       let mut cols : List SRes := []
       for col in wcols do
-        match ← sColArgv ctx col wq s!"{ctx.store}/q/{rscmQ}" entry (sRowFuel r ctx.o) ret args with
+        match ← sColArgv ctx col wq s!"{ctx.store}/q/{rscmQ}" entry (sRowFuel r ctx.o) ret (marshalArgs paramTys args) with
         | none =>
           let nm := if col == "node" then "no_node" else if col == "aot" then "no_aot" else "no_host"
           cols := cols ++ [sBlankRes col nm]
@@ -867,4 +886,5 @@ end Rsd
 def main (argv : List String) : IO UInt32 :=
   match argv with
   | "suite" :: rest => Rsd.suiteMain rest
+  | "bend" :: rest => Rsd.bendMain rest
   | _ => Rsd.rsdcMain argv

@@ -1,0 +1,130 @@
+-- Row proving that `lib/lrc/RC.rsd:185` (`xrIsPersistent e := fapClosed e`) is the right rule for this stage:
+-- a non-closed nullary call (`mkFap 1 []`, d=0) returning a fresh heap object (rc=1) is used twice (`consI [x, x]`)
+-- and used once (`proj[0] x`). Under `lib/lrc/Emit.rsd:2074,2077`, `opInc`/`opDec` with `rcPersistent` (d=1) are
+-- omitted. With our rule (`fapClosed`), both runs succeed with `live=[]`; with Lean's rule (`xs.isEmpty`), used-twice
+-- hits double release (`use after free of object 0`) and used-once leaks (`live=[0]`).
+-- Run from repo root: `lean --run instruments/lrc-host/RowRCPersistent.rsd`
+-- provenance: ours (searched: instruments/lrc-host: no row covers persistent closed-call RC under Sem.rsd .counted)
+-- closure_claim = 0.
+import Lean
+
+private def stripImports (src : String) : String :=
+  "\n".intercalate <| src.splitOn "\n" |>.filter fun l =>
+    let t := l.trimLeft
+    !(t.startsWith "import " || t.startsWith "#eval " || t.startsWith "#print ")
+
+private def bodyCode : String := "
+open Lrc Lrc.Sem
+
+namespace Lrc.Host.RowRCPersistent
+
+def consI : Lrc.CtorInfo := { cidx := 1, size := 2, ssize := 0, tid := 2 }
+def boxI : Lrc.CtorInfo := { cidx := 0, size := 1, ssize := 0, tid := 2 }
+
+-- Emit.rsd:2074,2077 omits `opInc`/`opDec` when `rcPersistent n` (d=1).
+partial def stripPersistentRC (n : Lrc.N) : Lrc.N :=
+  if (n.op == Lrc.opInc || n.op == Lrc.opDec) && Lrc.rcPersistent n then
+    stripPersistentRC (Lrc.bodyOf n)
+  else if n.op == Lrc.opVDecl then
+    { n with kids := [Lrc.vdeclExpr n, stripPersistentRC (Lrc.bodyOf n)] }
+  else if n.op == Lrc.opJDecl then
+    { n with kids := [stripPersistentRC (Lrc.jdeclBody n), stripPersistentRC (Lrc.bodyOf n)] }
+  else if n.op == Lrc.opCase then
+    { n with kids := (Lrc.caseAlts n).map (fun a => Lrc.altSetBody a (stripPersistentRC (Lrc.altBody a))) }
+  else if Lrc.isTerminal n then n
+  else Lrc.setBody n (stripPersistentRC (Lrc.bodyOf n))
+
+def applyEmitView (ds : List Lrc.Decl) : List Lrc.Decl :=
+  ds.map fun d => if d.ext then d else { d with body := stripPersistentRC d.body }
+
+partial def markVarPersistent (v : Int) (n : Lrc.N) : Lrc.N :=
+  if (n.op == Lrc.opInc || n.op == Lrc.opDec) && n.a == v then
+    { n with d := 1, kids := [markVarPersistent v (Lrc.bodyOf n)] }
+  else if n.op == Lrc.opVDecl then
+    { n with kids := [Lrc.vdeclExpr n, markVarPersistent v (Lrc.bodyOf n)] }
+  else if n.op == Lrc.opJDecl then
+    { n with kids := [markVarPersistent v (Lrc.jdeclBody n), markVarPersistent v (Lrc.bodyOf n)] }
+  else if n.op == Lrc.opCase then
+    { n with kids := (Lrc.caseAlts n).map (fun a => Lrc.altSetBody a (markVarPersistent v (Lrc.altBody a))) }
+  else if Lrc.isTerminal n then n
+  else Lrc.setBody n (markVarPersistent v (Lrc.bodyOf n))
+
+def fFresh : Lrc.Decl :=
+  { f := 1, ext := false, xs := [], rets := [Lrc.tyTObj],
+    body :=
+      Lrc.mkVDecl 1 Lrc.tyTObj (Lrc.mkCtor { cidx := 7, size := 0, ssize := 0, tid := 2 } []) (
+      Lrc.mkVDecl 2 Lrc.tyTObj (Lrc.mkCtor boxI [1]) (
+      Lrc.mkRet [2])) }
+
+def fUseTwice : Lrc.Decl :=
+  { f := 0, ext := false, xs := [], rets := [Lrc.tyTObj],
+    body :=
+      Lrc.mkVDecl 2 Lrc.tyTObj (Lrc.mkFap 1 []) (
+      Lrc.mkVDecl 3 Lrc.tyTObj (Lrc.mkCtor consI [2, 2]) (
+      Lrc.mkRet [3])) }
+
+def fUseOnce : Lrc.Decl :=
+  { f := 0, ext := false, xs := [], rets := [Lrc.tyTObj],
+    body :=
+      Lrc.mkVDecl 2 Lrc.tyTObj (Lrc.mkFap 1 []) (
+      Lrc.mkVDecl 3 Lrc.tyTObj (Lrc.mkProj 0 2) (
+      Lrc.mkRet [3])) }
+
+def evalCounted (ds : List Lrc.Decl) : Except String (List V × List Nat) :=
+  let img := applyEmitView ds
+  let prog : M (List V) := do
+    let rs ← exec img .counted 2000 (.call 50 0 [])
+    rs.forM (decV .counted 200)
+    return rs
+  match prog.run { heap := [], nImg := 0 } with
+  | .error e => .error e
+  | .ok (rs, st) => .ok (rs, Lrc.Sem.liveAddrs st.heap)
+
+end Lrc.Host.RowRCPersistent
+
+open Lrc.Host.RowRCPersistent in
+def main : IO UInt32 := do
+  let dsTwiceOurs := Lrc.explicitRC [fUseTwice, fFresh]
+  let dsTwiceLean := dsTwiceOurs.map fun d => if d.f == 0 then { d with body := markVarPersistent 2 d.body } else d
+  let dsOnceOurs := Lrc.explicitRC [fUseOnce, fFresh]
+  let dsOnceLean := dsOnceOurs.map fun d => if d.f == 0 then { d with body := markVarPersistent 2 d.body } else d
+  let r1 := evalCounted dsTwiceOurs
+  let r2 := evalCounted dsTwiceLean
+  let r3 := evalCounted dsOnceOurs
+  let r4 := evalCounted dsOnceLean
+  IO.println s!\"used-twice ours (fapClosed):  {reprStr r1}\"
+  IO.println s!\"used-twice Lean (xs.isEmpty): {reprStr r2}\"
+  IO.println s!\"used-once  ours (fapClosed):  {reprStr r3}\"
+  IO.println s!\"used-once  Lean (xs.isEmpty): {reprStr r4}\"
+  let ok1 := match r1 with | .ok (_, []) => true | _ => false
+  let ok2 := match r2 with | .error e => e == \"use after free of object 0\" | _ => false
+  let ok3 := match r3 with | .ok ([.box 7], []) => true | _ => false
+  let ok4 := match r4 with | .ok ([.box 7], [0]) => true | _ => false
+  if ok1 && ok2 && ok3 && ok4 then
+    IO.println \"row_rc_persistent=ok\"
+    return 0
+  else
+    IO.println s!\"row_rc_persistent=fail ok=({ok1},{ok2},{ok3},{ok4})\"
+    return 1
+"
+
+def main : IO UInt32 := do
+  let mods := [
+    "lib/Limb.rsd", "lib/Num.rsd", "lib/Vec.rsd", "lib/Coll.rsd", "lib/Float.rsd", "semantics/F64.rsd",
+    "lib/AvlMap.rsd", "lib/Tarjan.rsd", "lib/lrc/Ir.rsd", "lib/lrc/Set.rsd",
+    "lib/lrc/CallGraph.rsd", "lib/lrc/FreeVars.rsd", "lib/lrc/LiveVars.rsd",
+    "lib/lrc/Prim.rsd", "lib/lrc/Borrow.rsd", "lib/lrc/RC.rsd", "semantics/Lrc/Sem.rsd"
+  ]
+  let mut parts : List String := ["import Lean"]
+  for m in mods do
+    let s ← IO.FS.readFile m
+    parts := parts ++ [stripImports s]
+  parts := parts ++ [bodyCode]
+  let tmp := "/tmp/row_rc_persistent_run.lean"
+  IO.FS.writeFile tmp ("\n".intercalate parts)
+  let lean ← IO.getEnv "LEAN"
+  let exe := lean.getD "lean"
+  let out ← IO.Process.output { cmd := exe, args := #["--run", tmp] }
+  IO.print out.stdout
+  if !out.stderr.isEmpty then IO.eprint out.stderr
+  return out.exitCode

@@ -1,0 +1,370 @@
+import Lean
+-- provenance: ours (searched: instruments/lrc-host: no check runs the sink analysis' rows and planted faults)
+
+/- OUT-0 Step A verifier: checks all 18 row verdicts (8 sink, 10 not-sink) + 2 bare IR rows
+   and reference interpreter equivalence (sink ON vs sink OFF) on `instruments/lrc-host/img/sink.rscm`,
+   and checks that every planted fault in `instruments/lrc-host/MutantsSink.tsv` is caught by a named
+   row via the analysis verdict (`primArrSink` present or absent).
+   Usage:
+     lean --run instruments/lrc-host/CheckSink.rsd           (generate and run)
+     lean --run instruments/lrc-host/CheckSink.rsd gen OUT   (generate OUT only)
+   closure_claim = 0. -/
+
+open System
+
+def lrcFiles : List String :=
+  ["lib/AvlMap.rsd", "lib/Tarjan.rsd", "lib/ownership/Borrow.rsd", "lib/ObjectLayout.rsd", "lib/Fuel.rsd", "lib/RscBase.rsd",
+   "lib/lrc/Ir.rsd", "lib/lrc/Set.rsd", "lib/lrc/CallGraph.rsd", "lib/lrc/FreeVars.rsd", "lib/lrc/LiveVars.rsd",
+   "lib/lrc/NormIds.rsd", "lib/lrc/AlphaEqv.rsd", "lib/lrc/Prim.rsd", "lib/lrc/Classes.rsd", "lib/lrc/FromWire.rsd",
+   "lib/lrc/PushProj.rsd", "lib/lrc/ElimDead.rsd", "lib/lrc/SimpCase.rsd", "lib/lrc/ElimDeadBranches.rsd",
+   "lib/lrc/ResetReuse.rsd", "lib/lrc/Borrow.rsd", "lib/lrc/RC.rsd", "lib/lrc/ExpandResetReuse.rsd",
+   "lib/lrc/Inline.rsd", "lib/lrc/Cse.rsd", "lib/lrc/GuardElim.rsd", "lib/lrc/DropSpec.rsd", "lib/lrc/Trmc.rsd",
+   "lib/lrc/Pack.rsd", "lib/lrc/SinkProj.rsd", "lib/lrc/SinkInc.rsd", "lib/lrc/Closed.rsd", "lib/lrc/Range.rsd",
+   "lib/lrc/JoinOnce.rsd", "lib/lrc/Loops.rsd", "lib/lrc/Sink.rsd", "lib/lrc/Closures.rsd", "lib/lrc/Pipeline.rsd", "lib/lrc/Emit.rsd",
+   "instruments/lrc-host/Image.rsd", "instruments/lrc-host/Interp.rsd"]
+
+def strip (text : String) : String :=
+  "\n".intercalate ((text.splitOn "\n").filter (fun l => !l.startsWith "import "))
+
+def parseMutants (text : String) : IO (List (String × String × String)) := do
+  let lines := (text.splitOn "\n").filter (fun l => l != "" && !l.startsWith "#")
+  let mut out : List (String × String × String) := []
+  for l in lines do
+    match l.splitOn "\t" with
+    | [f, frm, to] => out := out ++ [(f, frm, to)]
+    | _ => throw (IO.userError s!"bad mutant row: {l}")
+  return out
+
+def wrapMutantSink (idx : Nat) (sinkText : String) (frm to : String) : IO String := do
+  let parts := sinkText.splitOn frm
+  unless parts.length == 2 do
+    throw (IO.userError s!"mutant {idx}: expected 1 occurrence, got {parts.length - 1} of: {frm}")
+  let patched := to.intercalate parts
+  let body := strip patched
+  let replaced := (body.replace "namespace Lrc" s!"namespace LrcMut{idx}\nopen Lrc").replace "end Lrc" s!"end LrcMut{idx}"
+  return replaced
+
+def driver (nMut : Nat) : String :=
+  let mutCalls := "\n".intercalate ((List.range nMut).map fun i =>
+    let k := i + 1
+    s!"    let c{k} := checkMutant {k} (LrcMut{k}.sinkArrays nImg dsPre) (LrcMut{k}.sinkArrays 3 bareDecls) (LrcMut{k}.sinkArrays 16 directDecls)\n    caught := caught + (if c{k}.isEmpty then 0 else 1)\n    IO.println s!\"mutant {k}: caught=\{!c{k}.isEmpty} by=\{c{k}}\"")
+"
+namespace SinkCheck
+
+open Lrc
+
+partial def countPrim (p : Nat) (n : N) : Nat :=
+  if n.op == opVDecl then
+    let e := vdeclExpr n
+    let c := if e.op == opPrim && primOp e == p then 1 else 0
+    c + countPrim p (bodyOf n)
+  else if n.op == opJDecl then countPrim p (jdeclBody n) + countPrim p (bodyOf n)
+  else if n.op == opCase then (caseAlts n).foldl (fun acc a => acc + countPrim p (altBody a)) 0
+  else if isTerminal n then 0
+  else countPrim p (bodyOf n)
+
+-- (name, entryId, expectedSinkCount, arg)
+def sinkRows : List (String × Nat × Nat × Int) := [
+  (\"sinkPush\",               9,  1, 5),
+  (\"sinkAppendDst\",          7,  1, 5),
+  (\"sinkPassFn\",             21, 1, 5),
+  (\"sinkRec\",                24, 1, 3),
+  (\"sinkMutRec\",             18, 1, 3),
+  (\"sinkJoin\",               8,  1, 0),
+  (\"sinkStruct\",             15, 1, 2),
+  (\"sinkPushAppend\",         10, 1, 5),
+  (\"noSinkSize\",             5,  0, 5),
+  (\"noSinkGet\",              1,  0, 5),
+  (\"noSinkTwice\",            6,  0, 5),
+  (\"noSinkStructTwice\",      14, 0, 2),
+  (\"noSinkCalleeReads\",      19, 0, 5),
+  (\"noSinkKeptInStruct\",     3,  0, 5),
+  (\"noSinkReturnedByKeeper\", 12, 0, 5),
+  (\"noSinkJoinRead\",         2,  0, 0),
+  (\"noSinkNotResult\",        4,  0, 5),
+  (\"noSinkAppendSrc\",        0,  0, 5)
+]
+
+-- Three bare-IR declarations to isolate primArrGetW without bounds-check primArrUSize (Mutant 2),
+-- heap-allocated struct field projected twice without Pack unboxing (Mutant 5), and
+-- primArrAppend dst vs src directly (Mutant 6).
+def bareDecls : List Decl :=
+  let dGet : Decl := {
+    f := 0, xs := [], rets := [tyObj], ext := false,
+    body :=
+      mkVDecl 1 tyI64 (mkLit 0)
+        (mkVDecl 2 tyObj (mkPrim primArrEmpty 1 0 [1])
+          (mkVDecl 3 tyI64 (mkPrim primArrGetW 1 0 [2, 1])
+            (mkVDecl 4 tyObj (mkPrim primArrPushW 1 0 [2, 3])
+              (mkRet [4]))))
+  }
+  let stInfo : CtorInfo := { cidx := 0, size := 1, ssize := 0, tid := 0 }
+  let dStructTwice : Decl := {
+    f := 1, xs := [], rets := [tyObj], ext := false,
+    body :=
+      mkVDecl 1 tyI64 (mkLit 0)
+        (mkVDecl 2 tyObj (mkPrim primArrEmpty 1 0 [1])
+          (mkVDecl 3 tyObj (mkCtor stInfo [2])
+            (mkVDecl 4 tyObj (mkProj 0 3)
+              (mkVDecl 5 tyObj (mkProj 0 3)
+                (mkVDecl 6 tyObj (mkPrim primArrAppend 1 0 [4, 5])
+                  (mkRet [6]))))))
+  }
+  let dAppendDst : Decl := {
+    f := 2, xs := [{ x := 10, borrow := false, ty := tyObj }], rets := [tyObj], ext := false,
+    body :=
+      mkVDecl 1 tyI64 (mkLit 0)
+        (mkVDecl 2 tyObj (mkPrim primArrEmpty 1 0 [1])
+          (mkVDecl 3 tyObj (mkPrim primArrAppend 1 0 [2, 10])
+            (mkRet [3])))
+  }
+  [dGet, dStructTwice, dAppendDst]
+
+-- Direct-lowering (RSX-LRC-W10 DirectLrc.rsd) and R1/R2/R3 root-rule rows (nImg = 16, nHelpers = 20):
+--   f0  (directTwinWrapperShared): non-recursive image entry called only by boundary twin f40 on both
+--       branches of a case, with an opInc-shared primArrEmpty used first by non-sink helper f1
+--       and then consumed as owned by primArrPushW (mirrors fasta f85 -> f7 + CSE-shared v12).
+--   f1  (directHelperReads): non-sink helper that reads primArrUSize (mirrors alu.toUTF8 consumer).
+--   f2  (directRecWithTwin): recursive image entry called by boundary twin f41 (mirrors noSinkBoxedParam).
+--   f5  (noSinkTwoInStructBare): root entry returning a 2-field struct holding two scalar arrays -> sink=0.
+--   f6  (noSinkPapOnly): image builder referenced ONLY by opPap in f7 -> sink=0 (R1a).
+--   f8  (noSinkPapAndRoot): image builder called cleanly by root f9 AND captured by opPap in f9 -> sink=0 (R1b).
+--   f10 (noSinkClosedOnlyBare): image builder called ONLY from closed decl f11 -> sink=0 (R2a).
+--   f12 (noSinkRootAndClosedBare): image builder called cleanly from root f13 AND from closed decl f14 -> sink=0 (R2b).
+--   f17 (noSinkInternalHelper): unreferenced stage helper (nImg + 1) -> sink=0 (R3a).
+--   f18 (noSinkPromotedHelper): stage helper (nImg + 2) called cleanly by root f15 -> sink=0 (R3b).
+--   f40 (directTwinWrapper): boundary twin (>= nImg + nHelpers, rets=[tyObj]) calling f0 on both arms.
+--   f41 (directTwinRec): boundary twin (>= nImg + nHelpers) calling recursive f2.
+--   f42 (directTwinInlined): boundary twin (>= nImg + nHelpers, refs=0) with inlined sink body (mirrors mandelbrot f66).
+def directDecls : List Decl :=
+  let mkClosedBody (b : N) : N := { n0 opMData with a := 2, kids := [b] }
+  let mkSimpleBuilder (fn : Nat) : Decl := {
+    f := fn, xs := [{ x := 1, borrow := false, ty := tyI64 }], rets := [tyObj], ext := false,
+    body :=
+      mkVDecl 2 tyI64 (mkLit 0)
+        (mkVDecl 3 tyObj (mkPrim primArrEmpty 1 0 [2])
+          (mkVDecl 4 tyObj (mkPrim primArrPushW 1 0 [3, 1])
+            (mkRet [4])))
+  }
+  let d0 : Decl := {
+    f := 0, xs := [{ x := 10, borrow := false, ty := tyI64 }], rets := [tyObj], ext := false,
+    body :=
+      mkVDecl 1 tyI64 (mkLit 0)
+        (mkVDecl 2 tyObj (mkPrim primArrEmpty 1 0 [1])
+          (mkInc 2 1 true false
+            (mkVDecl 3 tyI64 (mkFap 1 [2])
+              (mkVDecl 4 tyObj (mkPrim primArrPushW 1 0 [2, 3])
+                (mkRet [4])))))
+  }
+  let d1 : Decl := {
+    f := 1, xs := [{ x := 1, borrow := false, ty := tyObj }], rets := [tyI64], ext := false,
+    body :=
+      mkVDecl 2 tyI64 (mkPrim primArrUSize 0 0 [1])
+        (mkDec 1 1 true false
+          (mkRet [2]))
+  }
+  let d2 : Decl := {
+    f := 2, xs := [{ x := 1, borrow := false, ty := tyI64 }], rets := [tyObj], ext := false,
+    body :=
+      mkCase 1 tyI64 [
+        mkAltCtor { cidx := 0, size := 0, ssize := 0, tid := 0 }
+          (mkVDecl 2 tyI64 (mkLit 0)
+            (mkVDecl 3 tyObj (mkPrim primArrEmpty 1 0 [2])
+              (mkVDecl 4 tyObj (mkPrim primArrPushW 1 0 [3, 2])
+                (mkRet [4])))),
+        mkAltDefault
+          (mkVDecl 5 tyObj (mkFap 2 [1])
+            (mkRet [5]))
+      ]
+  }
+  let pairInfo : CtorInfo := { cidx := 0, size := 2, ssize := 0, tid := 0 }
+  let d5 : Decl := {
+    f := 5, xs := [{ x := 1, borrow := false, ty := tyI64 }], rets := [tyObj], ext := false,
+    body :=
+      mkVDecl 2 tyI64 (mkLit 0)
+        (mkVDecl 3 tyObj (mkPrim primArrEmpty 1 0 [2])
+          (mkVDecl 4 tyObj (mkPrim primArrEmpty 1 0 [2])
+            (mkVDecl 5 tyObj (mkPrim primArrPushW 1 0 [3, 1])
+              (mkVDecl 6 tyObj (mkPrim primArrPushW 1 0 [4, 1])
+                (mkVDecl 7 tyObj (mkCtor pairInfo [5, 6])
+                  (mkRet [7]))))))
+  }
+  -- R1a: f6 captured only by opPap in f7
+  let d6 := mkSimpleBuilder 6
+  let d7 : Decl := {
+    f := 7, xs := [{ x := 1, borrow := false, ty := tyI64 }], rets := [tyI64], ext := false,
+    body :=
+      mkVDecl 2 tyObj (mkPap 6 [])
+        (mkVDecl 3 tyObj (mkAp 2 [1])
+          (mkVDecl 4 tyI64 (mkPrim primArrUSize 0 0 [3])
+            (mkDec 3 1 true false
+              (mkRet [4]))))
+  }
+  -- R1b: f8 called cleanly from root f9 AND captured by opPap in f9
+  let d8 := mkSimpleBuilder 8
+  let d9 : Decl := {
+    f := 9, xs := [{ x := 1, borrow := false, ty := tyI64 }], rets := [tyObj], ext := false,
+    body :=
+      mkVDecl 2 tyObj (mkPap 8 [])
+        (mkDec 2 1 true false
+          (mkVDecl 3 tyObj (mkFap 8 [1])
+            (mkRet [3])))
+  }
+  -- R2a: f10 called ONLY from closed declaration f11
+  let d10 := mkSimpleBuilder 10
+  let d11 : Decl := {
+    f := 11, xs := [], rets := [tyObj], ext := false,
+    body := mkClosedBody
+      (mkVDecl 1 tyI64 (mkLit 7)
+        (mkVDecl 2 tyObj (mkFap 10 [1])
+          (mkRet [2])))
+  }
+  -- R2b: f12 called cleanly from root f13 AND called from closed declaration f14
+  let d12 := mkSimpleBuilder 12
+  let d13 : Decl := {
+    f := 13, xs := [{ x := 1, borrow := false, ty := tyI64 }], rets := [tyObj], ext := false,
+    body := mkVDecl 2 tyObj (mkFap 12 [1]) (mkRet [2])
+  }
+  let d14 : Decl := {
+    f := 14, xs := [], rets := [tyObj], ext := false,
+    body := mkClosedBody
+      (mkVDecl 1 tyI64 (mkLit 7)
+        (mkVDecl 2 tyObj (mkFap 12 [1])
+          (mkRet [2])))
+  }
+  -- R3b: root f15 calls stage helper f18 cleanly
+  let d15 : Decl := {
+    f := 15, xs := [{ x := 1, borrow := false, ty := tyI64 }], rets := [tyObj], ext := false,
+    body := mkVDecl 2 tyObj (mkFap 18 [1]) (mkRet [2])
+  }
+  -- R3a: unreferenced stage helper f17 (nImg + 1)
+  let d17 := mkSimpleBuilder 17
+  -- R3b: stage helper f18 (nImg + 2)
+  let d18 := mkSimpleBuilder 18
+  -- Boundary twins (>= nImg + nHelpers = 36, single-object ABI return [tyTObj])
+  let d40 : Decl := {
+    f := 40, xs := [{ x := 1, borrow := false, ty := tyI64 }], rets := [tyTObj], ext := false,
+    body :=
+      mkCase 1 tyI64 [
+        mkAltCtor { cidx := 0, size := 0, ssize := 0, tid := 0 }
+          (mkVDecl 2 tyObj (mkFap 0 [1]) (mkRet [2])),
+        mkAltDefault
+          (mkVDecl 3 tyObj (mkFap 0 [1]) (mkRet [3]))
+      ]
+  }
+  let d41 : Decl := {
+    f := 41, xs := [{ x := 1, borrow := false, ty := tyI64 }], rets := [tyTObj], ext := false,
+    body :=
+      mkVDecl 2 tyObj (mkFap 2 [1]) (mkRet [2])
+  }
+  let d42 : Decl := { mkSimpleBuilder 42 with rets := [tyTObj] }
+  [d0, d1, d2, d5, d6, d7, d8, d9, d10, d11, d12, d13, d14, d15, d17, d18, d40, d41, d42]
+
+def directRowSpecs : List (String × Nat × Nat) := [
+  (\"directTwinWrapperShared\", 0, 1),
+  (\"directHelperReads\",       1, 0),
+  (\"directRecWithTwin\",       2, 0),
+  (\"noSinkTwoInStructBare\",   5, 0),
+  (\"noSinkPapOnly\",           6, 0),
+  (\"noSinkPapAndRoot\",        8, 0),
+  (\"noSinkClosedOnlyBare\",   10, 0),
+  (\"noSinkRootAndClosedBare\",12, 0),
+  (\"noSinkInternalHelper\",   17, 0),
+  (\"noSinkPromotedHelper\",   18, 0),
+  (\"directTwinInlined\",      42, 1)
+]
+
+def sinksOfEntry (ds : List Decl) (f : Nat) : Nat :=
+  match ds.find? (fun d => d.f == f) with
+  | some d => countPrim primArrSink d.body
+  | none => 999
+
+def checkMutant (_idx : Nat) (dsMut : List Decl) (bareMut : List Decl) (directMut : List Decl) : List String :=
+  let c1 := sinkRows.filterMap fun (name, f, want, _) =>
+    let got := sinksOfEntry dsMut f
+    if got != want then some s!\"{name}(want={want},got={got})\" else none
+  let c2 := [(\"noSinkGetBare\", 0, 0), (\"noSinkStructTwiceBare\", 1, 0), (\"sinkAppendDstBare\", 2, 1)].filterMap fun (name, f, want) =>
+    let got := sinksOfEntry bareMut f
+    if got != want then some s!\"{name}(want={want},got={got})\" else none
+  let c3 := directRowSpecs.filterMap fun (name, f, want) =>
+    let got := sinksOfEntry directMut f
+    if got != want then some s!\"{name}(want={want},got={got})\" else none
+  c1 ++ c2 ++ c3
+
+def runInterp (nImg : Nat) (tr : Translated) (ds : List Decl) (f : Nat) (arg : Int) : String :=
+  let ef := pubEntry tr.pubs f
+  let r := Lrc.Host.runEntry ds ef [arg] 500 true nImg false
+  s!\"{r.status}:{r.text}:leaked={r.leaked}\"
+
+def main : IO UInt32 := do
+  let bytes ← IO.FS.readBinFile \"instruments/lrc-host/img/sink.rscm\"
+  let wire := bytes.toList.map (fun b => (b.toNat : Int))
+  let nImg := match Lrc.Host.loadImage wire with | .ok im => im.n | .error _ => 0
+  match Lrc.Host.imageAdmit wire \"\" with
+  | .ok (.ok tr) =>
+    let dsPre := pipelineWith (2 + 8388608) nImg tr.decls
+    let dsSink := pipelineWith 2 nImg tr.decls
+    let bareSink := sinkArrays 3 bareDecls
+    let directSink := sinkArrays 16 directDecls
+    let mut sinkOk := 0
+    let mut noSinkOk := 0
+    let mut interpOk := 0
+    for (name, f, want, arg) in sinkRows do
+      let got := sinksOfEntry dsSink f
+      let rOn := runInterp nImg tr dsSink f arg
+      let rOff := runInterp nImg tr dsPre f arg
+      let vOk := got == want
+      let iOk := rOn == rOff && rOn.startsWith \"value:\"
+      if vOk then
+        if want == 1 then sinkOk := sinkOk + 1 else noSinkOk := noSinkOk + 1
+      if iOk then interpOk := interpOk + 1
+      IO.println s!\"row {name} (f{f}): sink={got}/{want} ok={vOk} interp_eq={iOk} val={rOn}\"
+    for (name, f, want) in [(\"noSinkGetBare\", 0, 0), (\"noSinkStructTwiceBare\", 1, 0), (\"sinkAppendDstBare\", 2, 1)] do
+      let got := sinksOfEntry bareSink f
+      let vOk := got == want
+      if vOk then
+        if want == 1 then sinkOk := sinkOk + 1 else noSinkOk := noSinkOk + 1
+      IO.println s!\"bare {name} (f{f}): sink={got}/{want} ok={vOk}\"
+    for (name, f, want) in directRowSpecs do
+      let got := sinksOfEntry directSink f
+      let vOk := got == want
+      if vOk then
+        if want == 1 then sinkOk := sinkOk + 1 else noSinkOk := noSinkOk + 1
+      IO.println s!\"direct {name} (f{f}): sink={got}/{want} ok={vOk}\"
+    let mut caught := 0
+" ++ mutCalls ++ "
+    IO.println s!\"SUMMARY sink_rows={sinkOk}/11 not_sink_rows={noSinkOk}/21 interp_eq={interpOk}/18 planted={caught}/" ++ toString nMut ++ "\"
+    if sinkOk == 11 && noSinkOk == 21 && interpOk == 18 && caught == " ++ toString nMut ++ " then return 0 else return 1
+  | _ =>
+    IO.println \"admit failed\"
+    return 1
+
+end SinkCheck
+
+def main : IO UInt32 := SinkCheck.main
+"
+
+def main (args : List String) : IO UInt32 := do
+  let sinkText ← IO.FS.readFile "lib/lrc/Sink.rsd"
+  let muts ← parseMutants (← IO.FS.readFile "instruments/lrc-host/MutantsSink.tsv")
+  let mut src := "import Lean\n"
+  for f in lrcFiles do
+    src := src ++ strip (← IO.FS.readFile f) ++ "\n"
+  let mut idx := 0
+  for (_, frm, to) in muts do
+    idx := idx + 1
+    src := src ++ (← wrapMutantSink idx sinkText frm to) ++ "\n"
+  src := src ++ driver muts.length
+  match args with
+  | ["gen", outPath] =>
+    IO.FS.writeFile outPath src
+    IO.println s!"wrote {outPath} ({muts.length} mutants)"
+    return 0
+  | _ =>
+    IO.FS.createDirAll "out/lrc"
+    let outPath := "out/lrc/CheckSinkRun.lean"
+    IO.FS.writeFile outPath src
+    let r ← IO.Process.output { cmd := "lean", args := #["-M", "6144", "--run", outPath] }
+    IO.print r.stdout
+    IO.eprint r.stderr
+    return r.exitCode

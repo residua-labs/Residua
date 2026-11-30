@@ -1,19 +1,19 @@
 # Stage-14274 bootstrap on a wasm runtime
 
-The two Wasm files in this directory are the seed cut from the fixed point at
-`6d56d5b29ccc485253cc7ea9e7007927ebecb335`. The public entries are `f896`
-for rsdc at word 0 and `f2615` for rsc at construction word 14274; the recipe
-below reads them from `CUT.tsv`, which is the cut's record of itself. The
-seed-recut check at that head recorded the four fixed-point comparisons; the
-producer commands and their receipts are in reports/rel04/
-(repository-side, not in this archive). From this cut the
-wasm route compiles with the `narrow` layer as its default; the native
-route stays 64-bit.
+The seed cut at `818400ff01d93d5a31dbf29cf9c0b616826b3b15` produced
+matching entry tables, RSCM images and raw Wasm modules in two successive
+compiler stages. The recipe reads the public entries from `CUT.tsv`.
+They are `f933` for rsdc at word 0 and `f3271` for rsc at construction
+word 14274. The Wasm route uses the `narrow` layer by default. The
+native route uses 64-bit words.
+
+The [release verification](../../../docs/VERIFY-RELEASE.md) checks the
+shipped source members and rebuilds both seed images.
 
 The two whole-module inputs in `sources/` are the exact RSD byte streams
 from that run. They include generated runtime definitions from the original
 assembly. Their hashes are in `SHA256SUMS`. The live member checks bind the
-cut to 55 source references across the two roots, with 54 distinct files.
+cut to 59 source references across the two roots, with 58 distinct files.
 A changed source member requires a new cut. rsdc emits both RSCM inputs
 during the run.
 

@@ -1,0 +1,724 @@
+-- provenance: ours (searched: lib/lrc/Sink.rsd at main 8916a199cb: the original append-only analysis; OUT-0B r2 ece88e1eab for the streaming-sink rules)
+-- The append-only array sink as it was before its flows were kept and its uses read once (lib/lrc/Sink.rsd
+-- "What a body says once"): the reference that instruments/lrc-host/CheckSinkRef.rsd compares the pass with.
+-- Every walk binds every join point it passes and scans for every use: simple, and on a body with a chain of
+-- join points far too slow to be the pass. closure_claim = 0.
+
+-- Root and promotion rule (R1, R2, R3):
+--   Every non-external declaration in the module — closed declarations (`declIsClosed`) included —
+--   is walked over every IR operator that names a function (`opFap` and `opPap`, the only two
+--   function-naming operators in `lib/lrc/Ir.rsd`): any `opPap` reference counts as a reference
+--   and marks its target bad, while any `opFap` reference counts as a reference and marks its
+--   target bad unless the caller is a non-closed initial root flowing return slot 0 strictly
+--   append-only to `skDirect 0` (which records a good call).
+--   An initial root (`roots0`) is a non-external, non-closed declaration with zero internal
+--   references that is host-facing — either an image entry (`d.f < nImg`) or a boundary twin
+--   (`d.f >= nImg + nHelpers`, non-recursive, single-object return `[tyTObj]`, unreachable
+--   internally and therefore host-reachable only via `pubs`) — and a promoted root is a
+--   non-external, non-closed, non-recursive image entry (`d.f < nImg`) with at least one good
+--   call from `roots0` and no bad reference anywhere in the module.
+import Lib.Lrc.CallGraph
+import Lib.Lrc.FreeVars
+import Lib.Lrc.Prim
+
+namespace Lrc.SinkRef
+
+/-! ## Slot codes for append-only flow
+
+A variable's append-only flow in a body is encoded as a `Nat`:
+* `0`: not append-only (bottom).
+* `1`: optimistic / unreachable path (top, neutral for `skJoin`).
+* `2 + r` (for `0 <= r < 1022`): flows directly to return slot `r` (`ret [..., v, ...]`).
+* `1024 + r * 64 + fi` (for `0 <= r`, `0 <= fi < 64`): flows to object field `fi` of a
+  freshly constructed structure returned at slot `r`, and nowhere else. -/
+
+def skNot : Nat := 0
+def skTop : Nat := 1
+
+def skDirect (r : Nat) : Nat := 2 + r
+def skIsDirect (s : Nat) : Bool := s >= 2 && s < 1024
+def skDirectPos (s : Nat) : Nat := s - 2
+
+def skField (r fi : Nat) : Nat := 1024 + r * 64 + fi
+def skIsField (s : Nat) : Bool := s >= 1024
+def skFieldPos (s : Nat) : Nat := (s - 1024) / 64
+def skFieldIdx (s : Nat) : Nat := (s - 1024) % 64
+
+def skJoin (a b : Nat) : Nat :=
+  if a == skTop then b
+  else if b == skTop then a
+  else if a == b then a
+  else skNot
+
+-- Key for parameter mode map: `(f, argIdx)` packed as one integer
+def skParamKey (f idx : Nat) : Nat := f * 256 + idx
+
+-- Key for join-point parameter mode map: `(jp, idx + 1)` (0 reserved for free-var flow)
+def skJpKey (j idx : Nat) : Nat := j * 256 + idx + 1
+def skJpFreeKey (j : Nat) : Nat := j * 256
+
+def skGetMode (m : IMap) (k : Nat) : Nat :=
+  if imContains m k then (imFind m k).toNat else skNot
+
+def skGetJpMode (m : IMap) (k : Nat) : Nat :=
+  if imContains m k then (imFind m k).toNat else skNot
+
+-- Count occurrences of variable `v` in an argument list, and return (count, firstIdx)
+def skArgCountGo (v : Int) : Nat → List Int → Nat × Nat
+  | _, [] => (0, 0)
+  | i, y :: ys =>
+    let rest := skArgCountGo v (i + 1) ys
+    if y == v then (rest.1 + 1, i) else rest
+
+def skArgCount (v : Nat) (ys : List Int) : Nat × Nat :=
+  skArgCountGo (v : Int) 0 ys
+
+-- Result variable at position `r` of a `vdecl` (`vdeclVar` for r=0, else `extra[2*(r-1)]`)
+def skVDeclResAt (n : N) (r : Nat) : Int :=
+  if r == 0 then n.a
+  else
+    let off := (r - 1) * 2
+    if off < n.ys.length then intAt off n.ys else argIrr
+
+-- Semantic occurrence check: does `v` occur anywhere in `n` outside RC bookkeeping (`inc`/`dec`/`del`)?
+def skExprUses (e : N) (v : Nat) : Bool :=
+  let vi : Int := (v : Int)
+  if e.op == opCtor || e.op == opFap || e.op == opPrim then
+    (skArgCountGo vi 0 e.ys).1 > 0
+  else if e.op == opPap then
+    (skArgCountGo vi 0 (papArgs e)).1 > 0
+  else if e.op == opAp then
+    apVar e == v || (skArgCountGo vi 0 (apArgs e)).1 > 0
+  else if e.op == opReuse then
+    (skArgCountGo vi 0 (reuseVar e :: reuseArgs e)).1 > 0
+  else if e.op == opReset then resetVar e == v
+  else if e.op == opProj then projVar e == v
+  else if e.op == opSProj then sprojVar e == v
+  else if e.op == opUProj then uprojVar e == v
+  else if e.op == opBox then boxVar e == v
+  else if e.op == opUnbox then unboxVar e == v
+  else if e.op == opIsShared then isSharedVar e == v
+  else false
+
+mutual
+partial def skUsedIn (n : N) (v : Nat) : Bool :=
+  if n.op == opVDecl then
+    skExprUses (vdeclExpr n) v || skUsedIn (bodyOf n) v
+  else if n.op == opJDecl then
+    skUsedIn (jdeclBody n) v || skUsedIn (bodyOf n) v
+  else if n.op == opCase then
+    caseVar n == v || skUsedInAlts (caseAlts n) v
+  else if n.op == opRet then
+    (skArgCount v (retArgs n)).1 > 0
+  else if n.op == opJmp then
+    (skArgCount v (jmpArgs n)).1 > 0
+  else if n.op == opUnreachable then false
+  else if n.op == opSet then
+    setVar n == v || setArg n == (v : Int) || (setIsAt n && setAtVar n == v) || skUsedIn (bodyOf n) v
+  else if n.op == opSSet then
+    ssetVar n == v || ssetArg n == v || skUsedIn (bodyOf n) v
+  else if n.op == opUSet then
+    usetVar n == v || usetArg n == v || skUsedIn (bodyOf n) v
+  else if n.op == opSetTag then
+    n.a.toNat == v || skUsedIn (bodyOf n) v
+  else
+    -- opInc, opDec, opDel, opMData: RC bookkeeping / fuel guards are not semantic reads
+    skUsedIn (bodyOf n) v
+partial def skUsedInAlts : List N → Nat → Bool
+  | [], _ => false
+  | alt :: alts, v => skUsedIn (altBody alt) v || skUsedInAlts alts v
+end
+
+-- Check whether a struct variable `s` is used semantically in `n` in ANY way other than
+-- projecting fields != `fi` (or `sproj`, or `inc`/`dec`/`del`).
+-- Used to verify that after extracting `proj fi s`, field `fi` is never read again and `s` does not escape.
+def skExprUsesField (e : N) (s : Nat) (fi : Nat) : Bool :=
+  if e.op == opProj then projVar e == s && projIdx e == fi
+  else if e.op == opSProj then false
+  else skExprUses e s
+
+mutual
+partial def skUsedFieldIn (n : N) (s : Nat) (fi : Nat) : Bool :=
+  if n.op == opVDecl then
+    skExprUsesField (vdeclExpr n) s fi || skUsedFieldIn (bodyOf n) s fi
+  else if n.op == opJDecl then
+    skUsedFieldIn (jdeclBody n) s fi || skUsedFieldIn (bodyOf n) s fi
+  else if n.op == opCase then
+    caseVar n == s || skUsedFieldInAlts (caseAlts n) s fi
+  else if n.op == opRet then
+    (skArgCount s (retArgs n)).1 > 0
+  else if n.op == opJmp then
+    (skArgCount s (jmpArgs n)).1 > 0
+  else if n.op == opUnreachable then false
+  else if n.op == opSet then
+    setVar n == s || setArg n == (s : Int) || (setIsAt n && setAtVar n == s) || skUsedFieldIn (bodyOf n) s fi
+  else if n.op == opSSet then
+    ssetArg n == s || skUsedFieldIn (bodyOf n) s fi
+  else if n.op == opUSet then
+    usetVar n == s || usetArg n == s || skUsedFieldIn (bodyOf n) s fi
+  else if n.op == opSetTag then
+    n.a.toNat == s || skUsedFieldIn (bodyOf n) s fi
+  else
+    skUsedFieldIn (bodyOf n) s fi
+partial def skUsedFieldInAlts : List N → Nat → Nat → Bool
+  | [], _, _ => false
+  | alt :: alts, s, fi => skUsedFieldIn (altBody alt) s fi || skUsedFieldInAlts alts s fi
+end
+
+-- Core flow analysis:
+--   `skFlow pmodes jp hasFree n v`: append-only return slot of scalar-array variable `v` in body `n`.
+--   `skFlowStruct pmodes jp n s fi`: append-only return slot of field `fi` of structure `s` in body `n`.
+mutual
+partial def skFlow (pmodes : IMap) (jp : IMap) (hasFree : Bool) (n : N) (v : Nat) : Nat :=
+  if n.op == opUnreachable then skTop
+  else if n.op == opRet then
+    let c := skArgCount v (retArgs n)
+    if c.1 == 1 then skDirect c.2 else skNot
+  else if n.op == opJmp then
+    let j := jmpId n
+    let c := skArgCount v (jmpArgs n)
+    let freeM := skGetJpMode jp (skJpFreeKey j)
+    if c.1 == 0 then freeM
+    else if c.1 == 1 && freeM == skNot then
+      -- `v` passed to join point `j` at parameter `c.2`, and not also used free in `j`
+      skGetJpMode jp (skJpKey j c.2)
+    else skNot
+  else if n.op == opCase then
+    if caseVar n == v then skNot
+    else skFlowAlts pmodes jp hasFree (caseAlts n) v skTop
+  else if n.op == opJDecl then
+    let j := jdeclId n
+    let jb := jdeclBody n
+    let jp1 := skBindJpParams pmodes jp j jb 0 (jdeclParams n)
+    let freeM := if hasFree || skUsedIn jb v then skFlow pmodes jp hasFree jb v else skNot
+    let jp2 := imInsert jp1 (skJpFreeKey j) freeM
+    skFlow pmodes jp2 (hasFree || freeM != skNot) (bodyOf n) v
+  else if n.op == opInc || n.op == opDec || n.op == opDel || n.op == opMData then
+    skFlow pmodes jp hasFree (bodyOf n) v
+  else if n.op == opSetTag then
+    if n.a.toNat == v then skNot else skFlow pmodes jp hasFree (bodyOf n) v
+  else if n.op == opSet then
+    if setVar n == v || setArg n == (v : Int) || (setIsAt n && setAtVar n == v) then skNot
+    else skFlow pmodes jp hasFree (bodyOf n) v
+  else if n.op == opSSet then
+    if ssetVar n == v || ssetArg n == v then skNot
+    else skFlow pmodes jp hasFree (bodyOf n) v
+  else if n.op == opUSet then
+    if usetVar n == v || usetArg n == v then skNot
+    else skFlow pmodes jp hasFree (bodyOf n) v
+  else if n.op == opVDecl then
+    let e := vdeclExpr n
+    let b := bodyOf n
+    if !skExprUses e v then
+      skFlow pmodes jp hasFree b v
+    else if skUsedIn b v then
+      -- `v` used both in `e` and later in `b`: two occurrences on one path
+      skNot
+    else if e.op == opPrim then
+      let p := primOp e
+      let ys := primArgs e
+      if (p == primArrPushW && e.b > 0) || p == primArrPush then
+        if ys.length == 2 && intAt 0 ys == (v : Int) && intAt 1 ys != (v : Int) then
+          skFlow pmodes jp false b (vdeclVar n)
+        else skNot
+      else if p == primArrAppend && e.b > 0 then
+        -- Destination operand (index 0) only; source operand (index 1) is a read
+        let dst := intAt 0 ys
+        let src := intAt 1 ys
+        if ys.length == 2 && dst == (v : Int) && src != (v : Int) then
+          skFlow pmodes jp false b (vdeclVar n)
+        else skNot
+      else skNot
+    else if e.op == opFap then
+      let f := fapFn e
+      let ys := fapArgs e
+      let c := skArgCount v ys
+      if c.1 != 1 then skNot
+      else
+        let pm := skGetMode pmodes (skParamKey f c.2)
+        if pm == skNot then skNot
+        else if pm == skTop then
+          -- Optimistic recursive call: check that some result slot of this call flows cleanly
+          if skFindOptResFlow pmodes jp b n 0 != skNot then skTop else skNot
+        else if skIsDirect pm then
+          let rv := skVDeclResAt n (skDirectPos pm)
+          if rv < 0 then skNot else skFlow pmodes jp false b rv.toNat
+        else if skIsField pm then
+          let rv := skVDeclResAt n (skFieldPos pm)
+          if rv < 0 then skNot else skFlowStruct pmodes jp b rv.toNat (skFieldIdx pm)
+        else skNot
+    else if e.op == opCtor then
+      let c := skArgCount v (ctorArgs e)
+      if c.1 == 1 && c.2 < 64 then
+        skFlowStruct pmodes jp b (vdeclVar n) c.2
+      else skNot
+    else if e.op == opReuse then
+      if reuseVar e == v then skNot
+      else
+        let c := skArgCount v (reuseArgs e)
+        if c.1 == 1 && c.2 < 64 then
+          skFlowStruct pmodes jp b (vdeclVar n) c.2
+        else skNot
+    else skNot
+  else skNot
+
+partial def skFlowAlts (pmodes : IMap) (jp : IMap) (hasFree : Bool) : List N → Nat → Nat → Nat
+  | [], _, acc => acc
+  | alt :: alts, v, acc =>
+    let r := skFlow pmodes jp hasFree (altBody alt) v
+    let acc1 := skJoin acc r
+    if acc1 == skNot then skNot else skFlowAlts pmodes jp hasFree alts v acc1
+
+partial def skBindJpParams (pmodes : IMap) (jp : IMap) (j : Nat) (jb : N) : Nat → List Param → IMap
+  | _, [] => jp
+  | idx, p :: ps =>
+    let m := if tyIsObj p.ty then skFlow pmodes jp false jb p.x else skNot
+    skBindJpParams pmodes (imInsert jp (skJpKey j idx) m) j jb (idx + 1) ps
+
+-- Check if `s` has a valid single-field struct flow for some object field `fi` in 0..7 (for optimistic recursive calls)
+partial def skFindOptStructFlow (pmodes : IMap) (jp : IMap) (b : N) (s : Nat) (fi : Nat) : Nat :=
+  if fi >= 8 then skNot
+  else
+    let r := skFlowStruct pmodes jp b s fi
+    if r != skNot then r else skFindOptStructFlow pmodes jp b s (fi + 1)
+
+-- Check if any result slot `ri` of a `vdecl` flows cleanly (directly or via struct field)
+partial def skFindOptResFlow (pmodes : IMap) (jp : IMap) (b : N) (n : N) (ri : Nat) : Nat :=
+  let rv := skVDeclResAt n ri
+  if rv < 0 then skNot
+  else
+    let df := skFlow pmodes jp false b rv.toNat
+    if df != skNot then df
+    else
+      let sf := skFindOptStructFlow pmodes jp b rv.toNat 0
+      if sf != skNot then sf
+      else skFindOptResFlow pmodes jp b n (ri + 1)
+
+-- Track object field `fi` of structure `s` in body `n`:
+-- allowed uses of `s` are:
+--   - `proj fj s` with `fj != fi` or `sproj ... s` (reading other fields, e.g. `rng.last`)
+--   - `proj fi s` ONCE on a path (then the projected variable takes over as a direct append-only array,
+--     and `s` may never have field `fi` read again nor escape)
+--   - `ret [..., s, ...]` ONCE on a path (returns `skField r fi`)
+partial def skFlowStruct (pmodes : IMap) (jp : IMap) (n : N) (s : Nat) (fi : Nat) : Nat :=
+  if n.op == opUnreachable then skTop
+  else if n.op == opRet then
+    let c := skArgCount s (retArgs n)
+    if c.1 == 1 then skField c.2 fi else skNot
+  else if n.op == opJmp then
+    skNot
+  else if n.op == opCase then
+    if caseVar n == s then skNot
+    else skFlowStructAlts pmodes jp (caseAlts n) s fi skTop
+  else if n.op == opJDecl then
+    -- Conservative: if `s` is used inside a join point body, reject
+    if skUsedFieldIn (jdeclBody n) s fi then skNot
+    else skFlowStruct pmodes jp (bodyOf n) s fi
+  else if n.op == opInc || n.op == opDec || n.op == opDel || n.op == opMData then
+    skFlowStruct pmodes jp (bodyOf n) s fi
+  else if n.op == opSetTag then
+    if n.a.toNat == s then skNot else skFlowStruct pmodes jp (bodyOf n) s fi
+  else if n.op == opSet then
+    if setVar n == s || setArg n == (s : Int) || (setIsAt n && setAtVar n == s) then skNot
+    else skFlowStruct pmodes jp (bodyOf n) s fi
+  else if n.op == opSSet then
+    if ssetArg n == s then skNot
+    else skFlowStruct pmodes jp (bodyOf n) s fi
+  else if n.op == opUSet then
+    if usetVar n == s || usetArg n == s then skNot
+    else skFlowStruct pmodes jp (bodyOf n) s fi
+  else if n.op == opVDecl then
+    let e := vdeclExpr n
+    let b := bodyOf n
+    if e.op == opProj && projVar e == s then
+      if projIdx e == fi then
+        -- Extracting field `fi`: must not extract field `fi` again or let `s` escape in `b`
+        if skUsedFieldIn b s fi then skNot
+        else skFlow pmodes jp false b (vdeclVar n)
+      else
+        -- Projecting another field `fj != fi` is fine
+        skFlowStruct pmodes jp b s fi
+    else if e.op == opSProj && sprojVar e == s then
+      -- Projecting a scalar field of `s` is fine
+      skFlowStruct pmodes jp b s fi
+    else if skExprUses e s then
+      -- Any other use of `s` (call, ctor, prim, etc.)
+      skNot
+    else
+      skFlowStruct pmodes jp b s fi
+  else skNot
+
+partial def skFlowStructAlts (pmodes : IMap) (jp : IMap) : List N → Nat → Nat → Nat → Nat
+  | [], _, _, acc => acc
+  | alt :: alts, s, fi, acc =>
+    let r := skFlowStruct pmodes jp (altBody alt) s fi
+    let acc1 := skJoin acc r
+    if acc1 == skNot then skNot else skFlowStructAlts pmodes jp alts s fi acc1
+end
+
+/-! ## Fixed point over the call graph -/
+
+def skInitParams (f : Nat) : Nat → List Param → IMap → IMap
+  | _, [], m => m
+  | i, p :: ps, m =>
+    let v := if tyIsObj p.ty then skTop else skNot
+    skInitParams f (i + 1) ps (imInsert m (skParamKey f i) v)
+
+def skInitMap : List Decl → IMap → IMap
+  | [], m => m
+  | d :: ds, m =>
+    if d.ext then skInitMap ds m
+    else skInitMap ds (skInitParams d.f 0 d.xs m)
+
+structure SkStepRes where
+  modes : IMap
+  changed : Bool
+  deriving Inhabited
+
+def skUpdateParams (d : Decl) : Nat → List Param → SkStepRes → SkStepRes
+  | _, [], r => r
+  | i, p :: ps, r =>
+    let k := skParamKey d.f i
+    let oldM := skGetMode r.modes k
+    if oldM == skNot then
+      skUpdateParams d (i + 1) ps r
+    else
+      let rawM := skFlow r.modes imEmpty false d.body p.x
+      let newM :=
+        if oldM == skTop then rawM
+        else if rawM == skTop then oldM
+        else if rawM == oldM then oldM
+        else skNot
+      let r1 :=
+        if newM != oldM then { modes := imInsert r.modes k newM, changed := true }
+        else r
+      skUpdateParams d (i + 1) ps r1
+
+def skRoundDecls : List Decl → SkStepRes → SkStepRes
+  | [], r => r
+  | d :: ds, r =>
+    if d.ext then skRoundDecls ds r
+    else skRoundDecls ds (skUpdateParams d 0 d.xs r)
+
+partial def skFixpoint (decls : List Decl) (modes : IMap) (fuel : Nat) : IMap :=
+  if fuel == 0 then modes
+  else
+    let r := skRoundDecls decls { modes := modes, changed := false }
+    if r.changed then skFixpoint decls r.modes (fuel - 1)
+    else r.modes
+
+-- Finalize any remaining `skTop` (e.g. non-returning loops) to `skNot`
+def skFinalizeParams (f : Nat) : Nat → List Param → IMap → IMap
+  | _, [], m => m
+  | i, _ :: ps, m =>
+    let k := skParamKey f i
+    let m1 := if skGetMode m k == skTop then imInsert m k skNot else m
+    skFinalizeParams f (i + 1) ps m1
+
+def skFinalizeMap : List Decl → IMap → IMap
+  | [], m => m
+  | d :: ds, m => skFinalizeMap ds (skFinalizeParams d.f 0 d.xs m)
+
+def skAnalyzeParams (decls : List Decl) : IMap :=
+  let m0 := skInitMap decls imEmpty
+  let m1 := skFixpoint decls m0 64
+  skFinalizeMap decls m1
+
+/-! ## Counting internal references (`opFap` + `opPap`) and finding host-facing root sink entries -/
+
+def skIncRef (fn : Nat) (m : IMap) : IMap :=
+  let cur : Nat := if imContains m fn then (imFind m fn).toNat else 0
+  imInsert m fn (cur + 1)
+
+-- Count every IR operator that names a function (`opFap` and `opPap`, the only two function-naming
+-- operators in `lib/lrc/Ir.rsd`), across ALL non-external declarations (closed declarations included).
+mutual
+partial def skCountRefsBody (n : N) (m : IMap) : IMap :=
+  if n.op == opVDecl then
+    let e := vdeclExpr n
+    let m1 :=
+      if e.op == opFap then skIncRef (fapFn e) m
+      else if e.op == opPap then skIncRef (papFn e) m
+      else m
+    skCountRefsBody (bodyOf n) m1
+  else if n.op == opJDecl then
+    skCountRefsBody (bodyOf n) (skCountRefsBody (jdeclBody n) m)
+  else if n.op == opCase then
+    skCountRefsAlts (caseAlts n) m
+  else if isTerminal n then m
+  else skCountRefsBody (bodyOf n) m
+
+partial def skCountRefsAlts : List N → IMap → IMap
+  | [], m => m
+  | alt :: alts, m => skCountRefsAlts alts (skCountRefsBody (altBody alt) m)
+end
+
+def skCountRefs : List Decl → IMap → IMap
+  | [], m => m
+  | d :: ds, m =>
+    if d.ext then skCountRefs ds m
+    else skCountRefs ds (skCountRefsBody d.body m)
+
+-- Compatibility alias for host checks inspecting caller/reference counts.
+def skCountCallers (ds : List Decl) (m : IMap) : IMap :=
+  skCountRefs ds m
+
+-- Collect bad targets and good-call targets across ALL non-external declarations (closed included):
+--   * any `opPap` reference unconditionally marks its target bad (R1);
+--   * any `opFap` reference in a closed or non-root declaration, or whose return slot 0 does not
+--     flow strictly append-only to `skDirect 0` of a root, marks its target bad (R2);
+--   * any `opFap` reference in a non-closed root flowing return slot 0 to `skDirect 0` records a
+--     good call (promotion requires at least one good call and no bad reference).
+structure SkRefState where
+  bad : VSet
+  good : VSet
+  deriving Inhabited
+
+mutual
+partial def skCollectBadGood (pmodes : IMap) (callerIsRoot : Bool)
+    (jp : IMap) (n : N) (st : SkRefState) : SkRefState :=
+  if n.op == opVDecl then
+    let e := vdeclExpr n
+    let b := bodyOf n
+    let st1 :=
+      if e.op == opPap then
+        { st with bad := vsInsert st.bad (papFn e) }
+      else if e.op == opFap then
+        let g := fapFn e
+        let okSite :=
+          callerIsRoot &&
+          (let rv := skVDeclResAt n 0
+           rv >= 0 && skFlow pmodes jp false b rv.toNat == skDirect 0)
+        if okSite then { st with good := vsInsert st.good g }
+        else { st with bad := vsInsert st.bad g }
+      else st
+    skCollectBadGood pmodes callerIsRoot jp b st1
+  else if n.op == opJDecl then
+    let j := jdeclId n
+    let jb := jdeclBody n
+    let jp1 := skBindJpParams pmodes jp j jb 0 (jdeclParams n)
+    let st1 := skCollectBadGood pmodes callerIsRoot jp jb st
+    skCollectBadGood pmodes callerIsRoot jp1 (bodyOf n) st1
+  else if n.op == opCase then
+    skCollectBadGoodAlts pmodes callerIsRoot jp (caseAlts n) st
+  else if isTerminal n then st
+  else skCollectBadGood pmodes callerIsRoot jp (bodyOf n) st
+
+partial def skCollectBadGoodAlts (pmodes : IMap) (callerIsRoot : Bool)
+    (jp : IMap) : List N → SkRefState → SkRefState
+  | [], st => st
+  | alt :: alts, st =>
+    skCollectBadGoodAlts pmodes callerIsRoot jp alts
+      (skCollectBadGood pmodes callerIsRoot jp (altBody alt) st)
+end
+
+def skBadGoodDecls (pmodes : IMap) (roots : VSet) : List Decl → SkRefState → SkRefState
+  | [], st => st
+  | d :: ds, st =>
+    if d.ext then skBadGoodDecls pmodes roots ds st
+    else
+      let isR := !declIsClosed d && vsContains roots d.f
+      skBadGoodDecls pmodes roots ds (skCollectBadGood pmodes isR imEmpty d.body st)
+
+-- Boundary-twin recognition (R3): a public ABI boundary twin generated by `FromWire.pubTwin` or
+-- `DirectLrc.buildPubTwin` has `d.f >= nImg + nHelpers` (not an image function, not a stage helper
+-- `isOwnFn`), is non-recursive, and returns a single object word `[tyTObj]` (the `ByteArray` /
+-- scalar-array ABI return). Because `refs[d.f] == 0` checks every `opFap` and `opPap` in the
+-- module, such a declaration is unreachable internally and reachable only via `pubs` if live.
+def skIsBoundaryTwin (nImg : Nat) (recs : VSet) (d : Decl) : Bool :=
+  d.f >= nImg + nHelpers && !vsContains recs d.f && d.rets == [tyTObj]
+
+def skIsHostFacing (nImg : Nat) (recs : VSet) (d : Decl) : Bool :=
+  d.f < nImg || skIsBoundaryTwin nImg recs d
+
+-- W9's indirect callers name a slot, so the explicit reference scan cannot see them.
+def skCanBeRoot (d : Decl) : Bool :=
+  !d.ext && !declIsClosed d && d.cloSlot.isNone
+
+def skInitRoots (nImg : Nat) (recs : VSet) (refs : IMap) : List Decl → VSet → VSet
+  | [], r => r
+  | d :: ds, r =>
+    let r1 :=
+      if skCanBeRoot d && skIsHostFacing nImg recs d &&
+         (!imContains refs d.f || imFind refs d.f == 0) then
+        vsInsert r d.f
+      else r
+    skInitRoots nImg recs refs ds r1
+
+-- Promote non-recursive image entries (`d.f < nImg`) that have at least one good call from
+-- `roots0` and no bad reference anywhere in the module (e.g., DirectLrc's boundary twin
+-- `f85 -> f7` for `fasta (n : Nat)`). Closures (R1), closed-term callees (R2), non-image helpers
+-- (R3), and recursive entries with boundary twins (`noSinkBoxedParam`) stay out.
+def skPromoteRoots (nImg : Nat) (recs : VSet) (bad : VSet) (good : VSet) : List Decl → VSet → VSet
+  | [], r => r
+  | d :: ds, r =>
+    let r1 :=
+      if skCanBeRoot d && d.f < nImg && !vsContains recs d.f &&
+         vsContains good d.f && !vsContains bad d.f then
+        vsInsert r d.f
+      else r
+    skPromoteRoots nImg recs bad good ds r1
+
+def skFindRoots (nImg : Nat) (decls : List Decl) (pmodes : IMap) (refs : IMap) : VSet :=
+  let recs := (callScc decls).recs
+  let roots0 := skInitRoots nImg recs refs decls vsEmpty
+  let st := skBadGoodDecls pmodes roots0 decls { bad := vsEmpty, good := vsEmpty }
+  skPromoteRoots nImg recs st.bad st.good decls roots0
+
+/-! ## Splitting a CSE-shared empty scalar array at its single owned sink use -/
+
+def skIsDirectArrReadPrim (e : N) : Bool :=
+  if e.op != opPrim then false
+  else
+    let p := primOp e
+    p == primArrGetW || p == primArrGet || p == primArrUSize || p == primArrSize ||
+    p == primArrSliceW || p == primArrSlice || p == primArrToListW || p == primArrToList
+
+def skOwnedParamAt : List Param → Nat → Bool
+  | [], _ => false
+  | p :: _, 0 => !p.borrow
+  | _ :: ps, i + 1 => skOwnedParamAt ps i
+
+def skParamIsOwned (tab : DeclTab) (f idx : Nat) : Bool :=
+  match dtFind tab f with
+  | some d => skOwnedParamAt d.xs idx
+  | none => false
+
+def skConsumesOwned (tab : DeclTab) (e : N) (v : Nat) : Bool :=
+  if e.op == opPrim then
+    let p := primOp e
+    let ys := primArgs e
+    if (p == primArrPushW && e.b > 0) || p == primArrPush || (p == primArrAppend && e.b > 0) then
+      ys.length == 2 && intAt 0 ys == (v : Int) && intAt 1 ys != (v : Int)
+    else false
+  else if e.op == opFap then
+    let c := skArgCount v (fapArgs e)
+    c.1 == 1 && skParamIsOwned tab (fapFn e) c.2
+  else false
+
+def skSubstArgs (oldV newV : Int) : List Int → List Int
+  | [] => []
+  | y :: ys => (if y == oldV then newV else y) :: skSubstArgs oldV newV ys
+
+def skSubstExpr (e : N) (oldV newV : Nat) : N :=
+  { e with ys := skSubstArgs (oldV : Int) (newV : Int) e.ys }
+
+-- Walk a straight-line scope of a refcount-shared `primArrEmpty` (`sawInc == true`) to find
+-- its final semantic use; if that use consumes `v` as owned and flows append-only to `skDirect 0`,
+-- split out a fresh `primArrSink` there and `dec v` to balance RC (OUT-0.md note 1, second form).
+partial def skTrySplitShared (tab : DeclTab) (pmodes : IMap) (jp : IMap)
+    (v : Nat) (arrTy : Int) (elemW : Int) (nextVar : Nat) (sawInc : Bool) (n : N)
+    : Option (N × Nat) :=
+  if n.op == opInc then
+    let s1 := sawInc || rcVar n == v
+    match skTrySplitShared tab pmodes jp v arrTy elemW nextVar s1 (bodyOf n) with
+    | some (b', nv') => some (setBody n b', nv')
+    | none => none
+  else if n.op == opDec || n.op == opDel || n.op == opMData then
+    match skTrySplitShared tab pmodes jp v arrTy elemW nextVar sawInc (bodyOf n) with
+    | some (b', nv') => some (setBody n b', nv')
+    | none => none
+  else if n.op == opVDecl then
+    let e := vdeclExpr n
+    let b := bodyOf n
+    if !skExprUses e v then
+      match skTrySplitShared tab pmodes jp v arrTy elemW nextVar sawInc b with
+      | some (b', nv') => some ({ n with kids := [e, b'] }, nv')
+      | none => none
+    else if (skUsedIn b v : Bool) then
+      -- Earlier use of `v` on the same path: allow only non-direct-read uses (e.g. CSE-merged call)
+      if skIsDirectArrReadPrim e then none
+      else
+        match skTrySplitShared tab pmodes jp v arrTy elemW nextVar sawInc b with
+        | some (b', nv') => some ({ n with kids := [e, b'] }, nv')
+        | none => none
+    else
+      -- Final semantic use of `v` on this path
+      if !sawInc || !skConsumesOwned tab e v then none
+      else
+        let capV := nextVar
+        let sinkV := nextVar + 1
+        let e' := skSubstExpr e v sinkV
+        let cand := { n with kids := [e', b] }
+        if skFlow pmodes jp false cand sinkV == skDirect 0 then
+          let wrapped :=
+            mkDec v 1 true false
+              (mkVDecl capV tyI64 (mkLit 0)
+                (mkVDecl sinkV arrTy (mkPrim primArrSink elemW 0 [(capV : Int)]) cand))
+          some (wrapped, nextVar + 2)
+        else none
+  else none
+
+/-! ## Rewrite: `primArrEmpty` -> `primArrSink` in eligible public entries -/
+
+-- Rewrite any scalar `primArrEmpty` (`e.b > 0`) in body `n` whose variable flows append-only
+-- directly to return slot 0 (`skDirect 0`) of this root public entry.
+mutual
+partial def skRewriteBody (tab : DeclTab) (pmodes : IMap) (jp : IMap) (nextVar : Nat) (n : N) : N × Nat × Nat :=
+  if n.op == opVDecl then
+    let e := vdeclExpr n
+    let b := bodyOf n
+    let x := vdeclVar n
+    if e.op == opPrim && primOp e == primArrEmpty && e.b > 0 then
+      let flow := skFlow pmodes jp false b x
+      if flow == skDirect 0 then
+        let rb := skRewriteBody tab pmodes jp nextVar b
+        let e' := { e with a := (primArrSink : Int) }
+        ({ n with kids := [e', rb.1] }, rb.2.1 + 1, rb.2.2)
+      else
+        match skTrySplitShared tab pmodes jp x (vdeclTy n) e.b nextVar false b with
+        | some (bSplit, nv1) =>
+          let rb := skRewriteBody tab pmodes jp nv1 bSplit
+          ({ n with kids := [e, rb.1] }, rb.2.1 + 1, rb.2.2)
+        | none =>
+          let rb := skRewriteBody tab pmodes jp nextVar b
+          ({ n with kids := [e, rb.1] }, rb.2.1, rb.2.2)
+    else
+      let rb := skRewriteBody tab pmodes jp nextVar b
+      ({ n with kids := [e, rb.1] }, rb.2.1, rb.2.2)
+  else if n.op == opJDecl then
+    let j := jdeclId n
+    let jb := jdeclBody n
+    let jp1 := skBindJpParams pmodes jp j jb 0 (jdeclParams n)
+    let rj := skRewriteBody tab pmodes jp nextVar jb
+    let rb := skRewriteBody tab pmodes jp1 rj.2.2 (bodyOf n)
+    ({ n with kids := [rj.1, rb.1] }, rj.2.1 + rb.2.1, rb.2.2)
+  else if n.op == opCase then
+    let ra := skRewriteAlts tab pmodes jp nextVar (caseAlts n)
+    ({ n with kids := ra.1 }, ra.2.1, ra.2.2)
+  else if isTerminal n then (n, 0, nextVar)
+  else
+    let rb := skRewriteBody tab pmodes jp nextVar (bodyOf n)
+    (setBody n rb.1, rb.2.1, rb.2.2)
+
+partial def skRewriteAlts (tab : DeclTab) (pmodes : IMap) (jp : IMap) (nextVar : Nat) : List N → List N × Nat × Nat
+  | [] => ([], 0, nextVar)
+  | alt :: alts =>
+    let r1 := skRewriteBody tab pmodes jp nextVar (altBody alt)
+    let r2 := skRewriteAlts tab pmodes jp r1.2.2 alts
+    (altSetBody alt r1.1 :: r2.1, r1.2.1 + r2.2.1, r2.2.2)
+end
+
+-- Check if `d` is a root sink entry whose return slot 0 is never read by an internal caller
+def skIsRootEntry (_nImg : Nat) (roots : VSet) (d : Decl) : Bool :=
+  !d.ext && vsContains roots d.f
+
+def skRewriteDecls (nImg : Nat) (tab : DeclTab) (pmodes : IMap) (roots : VSet) : List Decl → List Decl
+  | [] => []
+  | d :: ds =>
+    let d' :=
+      if skIsRootEntry nImg roots d then
+        let r := skRewriteBody tab pmodes imEmpty (declMaxIndex d + 1) d.body
+        { d with body := r.1 }
+      else d
+    d' :: skRewriteDecls nImg tab pmodes roots ds
+
+-- Main pipeline entry point: `sinkArrays nImg decls`
+def sinkArrays (nImg : Nat) (decls : List Decl) : List Decl :=
+  let pmodes := skAnalyzeParams decls
+  let refs := skCountRefs decls imEmpty
+  let roots := skFindRoots nImg decls pmodes refs
+  let tab := dtOfList decls
+  skRewriteDecls nImg tab pmodes roots decls
+
+end Lrc.SinkRef

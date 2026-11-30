@@ -1,0 +1,778 @@
+import Lean
+-- provenance: ours (searched: instruments/lrc-host: no check verifies word-indexed literal-bound/Shape-2 hiDec loopBounds, Clause O primArrSetWUniq/primArrSwapUniq, pipelineOffBits table, and their planted faults)
+-- closure_claim = 0.
+
+/- LOOPS-0 Word-Indexed + Clause O verifier:
+   1. Shape 1 (`shiftLeftLoop`): loopBounds + loopUniq emits `primArrSetWUniq` (221).
+   2. Constant literal bound (`copy16`, `i < 16`): loopBounds + loopUniq emits `primArrSetWUniq` (221).
+   3. Shape 2 `hiDec` (`revLoop`, `lo < hi`, `lo + 1`, `hi - 1`): loopBounds + loopUniq fuses to `primArrSwapUniq` (222),
+      plus corner cases (`lo >= hi`, `hi = 0`, `hi >= sz`, `hi = U64_MAX`).
+   4. Object-array (`w = 0`) Clause O `primArrSetWUniq` + `primArrSwapUniq` (zero leaks, RC-exact).
+   5. Shared-array (`rc = 2`) safety: entry `!isShared` falls back to cold copy; original array untouched.
+   6. 41-budget fuel equality (`1..40` + `10^9`) across `pipelineDefault`, `+524288` (no loopBounds), `+67108864` (no loopUniq).
+   7. Single `pipelineOffBits` / `pipelineVariants` table includes `524288`, `1048576`, `8388608`, `67108864`.
+   8. 3 planted faults: (a) drop `!isShared` in `luEntryChecks`, (b) drop `hi < sz` on Shape 2,
+      (c) ignore off-bit `67108864` in `pipelineWith` (caught by off-bit variant check). -/
+
+def loadMods (files : List String) : IO String := do
+  let mut out := "import Std\n"
+  for f in files do
+    let txt ← IO.FS.readFile f
+    let lines := (txt.splitOn "\n").filter fun l => !(l.startsWith "import ")
+    out := out ++ s!"\n-- === {f} ===\n" ++ "\n".intercalate lines ++ "\n"
+  return out
+
+def main : IO Unit := do
+  let files := [
+    "lib/AvlMap.rsd", "lib/Tarjan.rsd", "lib/ownership/Borrow.rsd", "lib/ObjectLayout.rsd", "lib/Fuel.rsd", "lib/RscBase.rsd",
+    "lib/lrc/Ir.rsd", "lib/lrc/Set.rsd", "lib/lrc/CallGraph.rsd", "lib/lrc/FreeVars.rsd", "lib/lrc/LiveVars.rsd",
+    "lib/lrc/NormIds.rsd", "lib/lrc/AlphaEqv.rsd", "lib/lrc/Prim.rsd", "lib/lrc/Classes.rsd", "lib/lrc/FromWire.rsd", "lib/lrc/Emit.rsd",
+    "lib/lrc/Inline.rsd", "lib/lrc/Cse.rsd", "lib/lrc/GuardElim.rsd", "lib/lrc/ElimDeadBranches.rsd",
+    "lib/lrc/PushProj.rsd", "lib/lrc/ElimDead.rsd", "lib/lrc/SimpCase.rsd", "lib/lrc/Borrow.rsd", "lib/lrc/RC.rsd",
+    "lib/lrc/ResetReuse.rsd", "lib/lrc/ExpandResetReuse.rsd", "lib/lrc/DropSpec.rsd", "lib/lrc/Trmc.rsd",
+    "lib/lrc/Pack.rsd", "lib/lrc/SinkProj.rsd", "lib/lrc/SinkInc.rsd", "lib/lrc/Closed.rsd", "lib/lrc/Range.rsd",
+    "lib/lrc/JoinOnce.rsd", "lib/lrc/Closures.rsd", "lib/lrc/Loops.rsd", "lib/lrc/Sink.rsd", "lib/lrc/Pipeline.rsd",
+    "instruments/lrc-host/Interp.rsd"
+  ]
+  let src ← loadMods files
+  let drv := r#"
+namespace CheckLoopsO
+open Lrc
+open Lrc.Host
+
+mutual
+partial def countPrim (p : Nat) (n : N) : Nat :=
+  if n.op == opVDecl then
+    let e := vdeclExpr n
+    (if e.op == opPrim && primOp e == p then 1 else 0) + countPrim p (bodyOf n)
+  else if n.op == opJDecl then countPrim p (jdeclBody n) + countPrim p (bodyOf n)
+  else if n.op == opCase then countPrimAlts p (caseAlts n)
+  else if isTerminal n then 0
+  else countPrim p (bodyOf n)
+partial def countPrimAlts (p : Nat) : List N → Nat
+  | [] => 0
+  | a :: as => countPrim p (altBody a) + countPrimAlts p as
+end
+
+def countPrimDecls (p : Nat) (ds : List Decl) : Nat :=
+  ds.foldl (fun acc d => if d.ext then acc else acc + countPrim p d.body) 0
+
+def pObj (x : Nat) : Param := { x := x, borrow := false, ty := tyTObj }
+def pI64 (x : Nat) : Param := { x := x, borrow := false, ty := tyI64 }
+
+def mkGuardRead (arr idx sz out failV next : Nat) (w : Int) (k : N) : N :=
+  mkVDecl sz tyI64 (mkPrim primArrUSize 0 0 [(arr : Int)])
+    (mkVDecl next tyI64 (mkPrim primWLt 0 0 [(idx : Int), (sz : Int)])
+      (mkIfW next
+        (mkVDecl out (if w == 0 then tyTObj else tyI64) (mkPrim primArrGetW w 0 [(arr : Int), (idx : Int)]) k)
+        (mkVDecl failV tyI64 (mkPrim primFail 0 0 [argIrr]) (mkRet [(failV : Int)]))))
+
+def mkGuardSet (arr idx val sz out failV next : Nat) (w : Int) (k : N) : N :=
+  mkVDecl sz tyI64 (mkPrim primArrUSize 0 0 [(arr : Int)])
+    (mkVDecl next tyI64 (mkPrim primWLt 0 0 [(idx : Int), (sz : Int)])
+      (mkIfW next
+        (mkVDecl out tyTObj (mkPrim primArrSetW w 0 [(arr : Int), (idx : Int), (val : Int)]) k)
+        (mkVDecl failV tyI64 (mkPrim primFail 0 0 [argIrr]) (mkRet [(failV : Int)]))))
+
+-- Helper decl: fill scalar array of length n with a[i] = i + 1 (or object array of boxed Nat)
+def mkFillDecl (f : Nat) (w : Int) : Decl :=
+  -- f(arr, i, n) : if i < n then f(setW arr i (i+1), i+1, n) else arr
+  let step :=
+    mkVDecl 10 tyI64 (mkLit 1)
+      (mkVDecl 11 tyI64 (mkPrim primWAdd 0 0 [2, 10])
+        (let setBody (valVar : Nat) :=
+          mkGuardSet 1 2 valVar 12 13 14 15 w
+            (mkVDecl 16 tyTObj (mkFap f [13, 11, 3]) (mkRet [16]))
+         if w == 0 then
+           mkVDecl 17 tyTObj (mkPrim primBox 0 0 [11]) (setBody 17)
+         else setBody 11))
+  { f := f, xs := [pObj 1, pI64 2, pI64 3], rets := [tyTObj], ext := false,
+    body := mkVDecl 4 tyI64 (mkPrim primWLt 0 0 [2, 3]) (mkIfW 4 step (mkRet [1])) }
+
+-- Helper decl: checksum sum_{i=0..n-1} (i+1) * a[i]
+def mkSumDecl (f : Nat) (w : Int) : Decl :=
+  -- f(arr, i, n, acc)
+  let step :=
+    mkGuardRead 1 2 10 11 12 13 w
+      (let valV := if w == 0 then 14 else 11
+       let mulAndRec :=
+         mkVDecl 15 tyI64 (mkLit 1)
+           (mkVDecl 16 tyI64 (mkPrim primWAdd 0 0 [2, 15])
+             (mkVDecl 17 tyI64 (mkPrim primWMul 0 0 [16, (valV : Int)])
+               (mkVDecl 18 tyI64 (mkPrim primWAdd 0 0 [4, 17])
+                 (mkVDecl 19 tyI64 (mkFap f [1, 16, 3, 18]) (mkRet [19])))))
+       if w == 0 then
+         mkVDecl 14 tyI64 (mkPrim primUnbox 0 0 [11]) (mkDec 11 1 true false mulAndRec)
+       else mulAndRec)
+  { f := f, xs := [pObj 1, pI64 2, pI64 3, pI64 4], rets := [tyI64], ext := false,
+    body := mkVDecl 5 tyI64 (mkPrim primWLt 0 0 [2, 3]) (mkIfW 5 step (mkRet [4])) }
+
+-- Shape 1: shiftLeftLoop(arr, j, lim)
+def mkShiftLeftDecl (f : Nat) (w : Int) : Decl :=
+  let step :=
+    mkVDecl 10 tyI64 (mkLit 1)
+      (mkVDecl 11 tyI64 (mkPrim primWAdd 0 0 [2, 10])
+        (mkGuardRead 1 11 12 13 14 15 w
+          (mkGuardSet 1 2 13 16 17 18 19 w
+            (mkVDecl 20 tyTObj (mkFap f [17, 11, 3]) (mkRet [20])))))
+  { f := f, xs := [pObj 1, pI64 2, pI64 3], rets := [tyTObj], ext := false,
+    body := mkVDecl 4 tyI64 (mkPrim primWLt 0 0 [2, 3]) (mkIfW 4 step (mkRet [1])) }
+
+-- Constant literal bound: copy16(src, dst, i) with i < 16
+def mkCopy16Decl (f : Nat) : Decl :=
+  let step :=
+    mkGuardRead 1 3 10 11 12 13 1
+      (mkGuardSet 2 3 11 14 15 16 17 1
+        (mkVDecl 18 tyI64 (mkLit 1)
+          (mkVDecl 19 tyI64 (mkPrim primWAdd 0 0 [3, 18])
+            (mkVDecl 20 tyTObj (mkFap f [1, 15, 19]) (mkRet [20])))))
+  { f := f, xs := [pObj 1, pObj 2, pI64 3], rets := [tyTObj], ext := false,
+    body := mkVDecl 4 tyI64 (mkLit 16)
+      (mkVDecl 5 tyI64 (mkPrim primWLt 0 0 [3, 4]) (mkIfW 5 step (mkRet [2]))) }
+
+-- Shape 2 hiDec: revLoop(arr, lo, hi) with lo < hi, lo+1, hi-1
+def mkRevLoopDecl (f : Nat) (w : Int) : Decl :=
+  let step :=
+    mkGuardRead 1 2 10 11 12 13 w
+      (mkGuardRead 1 3 14 15 16 17 w
+        (mkGuardSet 1 2 15 18 19 20 21 w
+          (mkGuardSet 19 3 11 22 23 24 25 w
+            (mkVDecl 26 tyI64 (mkLit 1)
+              (mkVDecl 27 tyI64 (mkPrim primWAdd 0 0 [2, 26])
+                (mkVDecl 28 tyI64 (mkPrim primWSub 0 0 [3, 26])
+                  (mkVDecl 29 tyTObj (mkFap f [23, 27, 28]) (mkRet [29]))))))))
+  { f := f, xs := [pObj 1, pI64 2, pI64 3], rets := [tyTObj], ext := false,
+    body := mkVDecl 4 tyI64 (mkPrim primWLt 0 0 [2, 3]) (mkIfW 4 step (mkRet [1])) }
+
+def budgets41 : List Nat := (List.range 40).map (· + 1) ++ [1000000000]
+
+def padHelpers (prog : List Decl) : List Decl :=
+  prog ++ (List.range nHelpers).map (fun i => { f := prog.length + i, xs := [], rets := [], body := mkUnreachable, ext := true })
+
+partial def dropIsShared (n : N) : N :=
+  if n.op == opVDecl then
+    let e := vdeclExpr n
+    let e2 := if e.op == opIsShared then mkLit 0 else e
+    { n with kids := [e2, dropIsShared (bodyOf n)] }
+  else if n.op == opJDecl then { n with kids := [dropIsShared (jdeclBody n), dropIsShared (bodyOf n)] }
+  else if n.op == opCase then { n with kids := (caseAlts n).map (fun a => altSetBody a (dropIsShared (altBody a))) }
+  else if isTerminal n then n
+  else setBody n (dropIsShared (bodyOf n))
+
+partial def dropWLt (n : N) : N :=
+  if n.op == opVDecl then
+    let e := vdeclExpr n
+    let e2 := if e.op == opPrim && primOp e == primWLt then mkLit 1 else e
+    { n with kids := [e2, dropWLt (bodyOf n)] }
+  else if n.op == opJDecl then { n with kids := [dropWLt (jdeclBody n), dropWLt (bodyOf n)] }
+  else if n.op == opCase then { n with kids := (caseAlts n).map (fun a => altSetBody a (dropWLt (altBody a))) }
+  else if isTerminal n then n
+  else setBody n (dropWLt (bodyOf n))
+
+def eqAllBudgets (dsA dsB : List Decl) (entry : Nat) (args : List Int) (nImg : Nat) (rcA rcB : Bool) : Bool :=
+  budgets41.all fun fu =>
+    let a := runEntry dsA entry args fu rcA nImg
+    let b := runEntry dsB entry args fu rcB nImg
+    a.status == b.status && a.text == b.text && (!rcB || b.leaked == 0)
+
+-- Keep an independent holder with first byte 7 and read it after the selected array was updated.
+def readHolder (out : Nat) : N :=
+  mkVDecl 20 tyI64 (mkPrim primArrGetW 1 0 [7,4])
+    (mkVDecl 21 tyI64 (mkPrim primArrGetW 1 0 [(out : Int),4])
+      (mkDec 7 1 true false (mkDec out 1 true false
+        (mkVDecl 22 tyI64 (mkLit 100)
+          (mkVDecl 23 tyI64 (mkPrim primWMul 0 0 [20,22])
+            (mkVDecl 24 tyI64 (mkPrim primWAdd 0 0 [23,21]) (mkRet [24])))))))
+
+-- The first flag selects a shared replacement from the helper. The second shares the initial array.
+def plantedEntry : Decl :=
+  let unique := mkVDecl 8 tyTObj (mkFap 1 [6,4,3,7,1]) (readHolder 8)
+  let shared := mkDec 6 1 true false (mkInc 7 1 true false
+    (mkVDecl 9 tyTObj (mkFap 1 [7,4,3,7,1]) (readHolder 9)))
+  { f := 0, xs := [pI64 1,pI64 2], rets := [tyI64], ext := false,
+    body := mkVDecl 3 tyI64 (mkLit 3)
+      (mkVDecl 4 tyI64 (mkLit 0)
+        (mkVDecl 5 tyI64 (mkLit 7)
+          (mkVDecl 6 tyTObj (mkPrim primArrMk 1 0 [3,4])
+            (mkVDecl 7 tyTObj (mkPrim primArrMk 1 0 [3,5])
+              (mkIfW 2 shared unique))))) }
+
+def replacingLoop : Decl :=
+  let update := mkVDecl 11 tyTObj (mkPrim primArrSetW 1 0 [1,9,2])
+    (mkVDecl 12 tyTObj (mkFap 1 [11,7,3,4,5]) (mkRet [12]))
+  let replace := mkVDecls 13 tyTObj [14,tyI64] (mkFap 2 [1,4,5])
+    (mkVDecl 15 tyTObj (mkFap 1 [13,7,3,4,5]) (mkRet [15]))
+  -- Join 28 forwards to join 27. Its body reaches the previous array only through that jump.
+  let nested := mkJDecl 27 [] update
+    (mkJDecl 28 [] (mkJmp 27 []) (mkIfW 5 (mkJmp 28 []) (mkJmp 27 [])))
+  let step := mkVDecl 6 tyI64 (mkLit 1)
+    (mkVDecl 7 tyI64 (mkPrim primWAdd 0 0 [2,6])
+      (mkVDecl 8 tyI64 (mkPrim primEq 0 0 [2,6])
+        (mkVDecl 9 tyI64 (mkLit 0) (mkIfW 8 replace nested))))
+  { f := 1, xs := [pObj 1,pI64 2,pI64 3,{pObj 4 with borrow := true},pI64 5],
+    rets := [tyTObj], ext := false, body := mkVDecl 10 tyI64 (mkPrim primWLt 0 0 [2,3])
+      (mkIfW 10 step (mkRet [1])) }
+
+def supplyingHelper : Decl :=
+  { f := 2, xs := [pObj 1,{pObj 2 with borrow := true},pI64 3], rets := [tyTObj,tyI64],
+    ext := false, body := mkIfW 3 (mkInc 2 1 true false (mkDec 1 1 true false (mkRet [2,3]))) (mkRet [1,3]) }
+
+def checkReplacementOwners : IO Bool := do
+  let prog := padHelpers [plantedEntry, replacingLoop, supplyingHelper]
+  let spec := loopUniq 3 prog
+  let fastId := prog.length
+  if spec.length != fastId + 2 then
+    IO.println s!"REPLACEMENT expected two loop forms, added={spec.length - fastId}"
+    return false
+  let fast := (spec[fastId]!).body
+  let slow := (spec[fastId + 1]!).body
+  let mut ok := countPrim primArrSetWUniq fast > 0 && countPrim primArrSetW fast == 0
+    && countPrim primArrSetWUniq slow == 0 && countPrim primArrSetW slow == 1
+  for args in [[0,0], [1,0], [0,1], [1,1]] do
+    let orig := runEntry prog 0 args 1000 true 3
+    let opt := runEntry spec 0 args 1000 true 3
+    let fuels := eqAllBudgets prog spec 0 args 3 true true
+    let preserved := orig.status == "value" && opt.status == "value" && orig.text == "702"
+      && opt.text == orig.text && orig.leaked == 0 && opt.leaked == 0
+    IO.println s!"REPLACEMENT args={args} value={opt.text} holders={preserved} fuel41={fuels}"
+    ok := ok && preserved && fuels
+  for (f, args) in [(fastId, [1,0]), (1, [0,1])] do
+    let fault := spec.map fun d => if d.f == f then { d with body := dropIsShared d.body } else d
+    let out := runEntry fault 0 args 1000 true 3
+    let caught := out.status.startsWith "primArrSetWUniq on shared array " && out.status.endsWith " with rc=2"
+    IO.println s!"REPLACEMENT planted_guard={f} caught={caught} status={out.status}"
+    ok := ok && caught
+  return ok
+
+def main : IO Unit := do
+  let mut passed := 0
+  let mut total := 0
+
+  -- Row 1: Shape 1 shiftLeftLoop (ByteArray w=1) -> loopBounds + loopUniq emits primArrSetWUniq
+  do
+    total := total + 1
+    let dFill := mkFillDecl 1 1
+    let dShift := mkShiftLeftDecl 2 1
+    let dSum := mkSumDecl 3 1
+    -- entry f0(n): a := mk n 0; a := fill a 0 n; a := shift a 0 (n-1); sum a 0 n 0
+    let dEntry : Decl :=
+      { f := 0, xs := [pI64 1], rets := [tyI64], ext := false,
+        body := mkVDecl 2 tyI64 (mkLit 0)
+          (mkVDecl 3 tyTObj (mkPrim primArrMk 1 0 [1, 2])
+            (mkVDecl 4 tyTObj (mkFap 1 [3, 2, 1])
+              (mkVDecl 5 tyI64 (mkLit 1)
+                (mkVDecl 6 tyI64 (mkPrim primWSub 0 0 [1, 5])
+                  (mkVDecl 7 tyTObj (mkFap 2 [4, 2, 6])
+                    (mkVDecl 8 tyI64 (mkFap 3 [7, 2, 1, 2]) (mkRet [8]))))))) }
+    let prog := padHelpers [dEntry, dFill, dShift, dSum]
+    let pDef := pipelineWith pipelineDefault 4 prog
+    let pNoB := pipelineWith (pipelineDefault + 524288) 4 prog
+    let pNoO := pipelineWith (pipelineDefault + 67108864) 4 prog
+    let uniqCnt := countPrimDecls primArrSetWUniq pDef
+    let uniqNoO := countPrimDecls primArrSetWUniq pNoO
+    let o0 := runEntry prog 0 [10] 1000000000 false 4
+    let oD := runEntry pDef 0 [10] 1000000000 true 4
+    let eqB := eqAllBudgets prog pDef 0 [10] 4 false true
+      && eqAllBudgets prog pNoB 0 [10] 4 false true
+      && eqAllBudgets prog pNoO 0 [10] 4 false true
+    let ok := uniqCnt > 0 && uniqNoO == 0 && oD.status == "value" && oD.text == o0.text && oD.leaked == 0 && eqB
+    if ok then passed := passed + 1
+    IO.println s!"ROW shiftLeft_clauseO: ok={ok} uniq(def={uniqCnt},noO={uniqNoO}) val={oD.text} leaked={oD.leaked} budgets41={eqB}"
+
+  -- Row 2: Constant literal bound copy16 (i < 16) -> loopBounds + loopUniq
+  do
+    total := total + 1
+    let dFill := mkFillDecl 1 1
+    let dCopy := mkCopy16Decl 2
+    let dSum := mkSumDecl 3 1
+    let dEntry : Decl :=
+      { f := 0, xs := [], rets := [tyI64], ext := false,
+        body := mkVDecl 1 tyI64 (mkLit 16)
+          (mkVDecl 2 tyI64 (mkLit 0)
+            (mkVDecl 3 tyTObj (mkPrim primArrMk 1 0 [1, 2])
+              (mkVDecl 4 tyTObj (mkFap 1 [3, 2, 1])
+                (mkVDecl 5 tyTObj (mkPrim primArrMk 1 0 [1, 2])
+                  (mkVDecl 6 tyTObj (mkFap 2 [4, 5, 2])
+                    (mkVDecl 7 tyI64 (mkFap 3 [6, 2, 1, 2]) (mkRet [7]))))))) }
+    let prog := padHelpers [dEntry, dFill, dCopy, dSum]
+    let pDef := pipelineWith pipelineDefault 4 prog
+    let pNoB := pipelineWith (pipelineDefault + 524288) 4 prog
+    let pNoO := pipelineWith (pipelineDefault + 67108864) 4 prog
+    let addedB : Bool := decide (pDef.length > pNoB.length)
+    let uniqCnt := countPrimDecls primArrSetWUniq pDef
+    let o0 := runEntry prog 0 [] 1000000000 false 4
+    let oD := runEntry pDef 0 [] 1000000000 true 4
+    let eqB := eqAllBudgets prog pDef 0 [] 4 false true
+      && eqAllBudgets prog pNoB 0 [] 4 false true
+      && eqAllBudgets prog pNoO 0 [] 4 false true
+    let ok := addedB && uniqCnt > 0 && oD.status == "value" && oD.text == o0.text && oD.leaked == 0 && eqB
+    if ok then passed := passed + 1
+    IO.println s!"ROW copy16_litBound_clauseO: ok={ok} addedB={addedB} uniq={uniqCnt} val={oD.text} leaked={oD.leaked} budgets41={eqB}"
+
+  -- Row 3: Shape 2 hiDec revLoop (ByteArray w=1) -> loopBounds + loopUniq fuses primArrSwapUniq (222)!
+  do
+    total := total + 1
+    let dFill := mkFillDecl 1 1
+    let dRev := mkRevLoopDecl 2 1
+    let dSum := mkSumDecl 3 1
+    let dEntry : Decl :=
+      { f := 0, xs := [pI64 1, pI64 2, pI64 3], rets := [tyI64], ext := false,
+        -- f0(n, lo, hi): fill 1..n, revLoop(a, lo, hi), checksum
+        body := mkVDecl 4 tyI64 (mkLit 0)
+          (mkVDecl 5 tyTObj (mkPrim primArrMk 1 0 [1, 4])
+            (mkVDecl 6 tyTObj (mkFap 1 [5, 4, 1])
+              (mkVDecl 7 tyTObj (mkFap 2 [6, 2, 3])
+                (mkVDecl 8 tyI64 (mkFap 3 [7, 4, 1, 4]) (mkRet [8]))))) }
+    let prog := padHelpers [dEntry, dFill, dRev, dSum]
+    let pDef := pipelineWith pipelineDefault 4 prog
+    let pNoB := pipelineWith (pipelineDefault + 524288) 4 prog
+    let pNoO := pipelineWith (pipelineDefault + 67108864) 4 prog
+    let swapCnt := countPrimDecls primArrSwapUniq pDef
+    let swapNoO := countPrimDecls primArrSwapUniq pNoO
+    let eqNormal := eqAllBudgets prog pDef 0 [10, 0, 9] 4 false true
+      && eqAllBudgets prog pNoB 0 [10, 0, 9] 4 false true
+      && eqAllBudgets prog pNoO 0 [10, 0, 9] 4 false true
+    -- Corner cases: lo >= hi (5, 2), hi = 0 (0, 0), hi = n (OOB -> stuck:typeMismatch), hi = -1 (U64_MAX -> OOB)
+    let eqCorners :=
+      eqAllBudgets prog pDef 0 [10, 5, 2] 4 false true &&
+      eqAllBudgets prog pDef 0 [10, 0, 0] 4 false true &&
+      eqAllBudgets prog pDef 0 [10, 0, 10] 4 false true &&
+      eqAllBudgets prog pDef 0 [10, 0, -1] 4 false true
+    let oD := runEntry pDef 0 [10, 0, 9] 1000000000 true 4
+    let oOob := runEntry pDef 0 [10, 0, 10] 1000000000 true 4
+    let ok := swapCnt > 0 && swapNoO == 0 && eqNormal && eqCorners && oD.status == "value" && oOob.status == "refusal:stuck:typeMismatch"
+    if ok then passed := passed + 1
+    IO.println s!"ROW revLoop_hiDec_swapUniq: ok={ok} swap(def={swapCnt},noO={swapNoO}) val={oD.text} oob={oOob.status} corners={eqCorners}"
+
+  -- Row 4: Object-array (w=0) revLoop -> primArrSwapUniq + primArrSetWUniq with zero leaks!
+  do
+    total := total + 1
+    let dFill := mkFillDecl 1 0
+    let dRev := mkRevLoopDecl 2 0
+    let dSum := mkSumDecl 3 0
+    let dEntry : Decl :=
+      { f := 0, xs := [pI64 1], rets := [tyI64], ext := false,
+        body := mkVDecl 2 tyI64 (mkLit 0)
+          (mkVDecl 3 tyTObj (mkPrim primBox 0 0 [2])
+            (mkVDecl 4 tyTObj (mkPrim primArrMk 0 0 [1, 3])
+              (mkVDecl 5 tyTObj (mkFap 1 [4, 2, 1])
+                (mkVDecl 6 tyI64 (mkLit 1)
+                  (mkVDecl 7 tyI64 (mkPrim primWSub 0 0 [1, 6])
+                    (mkVDecl 8 tyTObj (mkFap 2 [5, 2, 7])
+                      (mkVDecl 9 tyI64 (mkFap 3 [8, 2, 1, 2]) (mkRet [9])))))))) }
+    let prog := padHelpers [dEntry, dFill, dRev, dSum]
+    let pDef := pipelineWith pipelineDefault 4 prog
+    let swapCnt := countPrimDecls primArrSwapUniq pDef
+    let uniqCnt := countPrimDecls primArrSetWUniq pDef
+    let o0 := runEntry prog 0 [8] 1000000000 false 4
+    let oD := runEntry pDef 0 [8] 1000000000 true 4
+    let eqB := eqAllBudgets prog pDef 0 [8] 4 false true
+    let ok := swapCnt > 0 && uniqCnt > 0 && oD.status == "value" && oD.text == o0.text && oD.leaked == 0 && eqB
+    if ok then passed := passed + 1
+    IO.println s!"ROW objArray_clauseO_swap: ok={ok} uniq={uniqCnt} swap={swapCnt} val={oD.text} leaked={oD.leaked} budgets41={eqB}"
+
+  -- Row 5: Shared-array (rc=2) safety: keep original array live while revLoop reverses a copy -> cold fallback, orig intact!
+  do
+    total := total + 1
+    let dFill := mkFillDecl 1 1
+    let dRev := mkRevLoopDecl 2 1
+    let dSum := mkSumDecl 3 1
+    -- f0(n): a := fill(mk n 0); b := revLoop(a, 0, n-1); sum(a)*10000 + sum(b)
+    let dEntry : Decl :=
+      { f := 0, xs := [pI64 1], rets := [tyI64], ext := false,
+        body := mkVDecl 2 tyI64 (mkLit 0)
+          (mkVDecl 3 tyTObj (mkPrim primArrMk 1 0 [1, 2])
+            (mkVDecl 4 tyTObj (mkFap 1 [3, 2, 1])
+              (mkVDecl 5 tyI64 (mkLit 1)
+                (mkVDecl 6 tyI64 (mkPrim primWSub 0 0 [1, 5])
+                  (mkVDecl 7 tyTObj (mkFap 2 [4, 2, 6])
+                    (mkVDecl 8 tyI64 (mkFap 3 [4, 2, 1, 2])
+                      (mkVDecl 9 tyI64 (mkFap 3 [7, 2, 1, 2])
+                        (mkVDecl 10 tyI64 (mkLit 10000)
+                          (mkVDecl 11 tyI64 (mkPrim primWMul 0 0 [8, 10])
+                            (mkVDecl 12 tyI64 (mkPrim primWAdd 0 0 [11, 9]) (mkRet [12]))))))))))) }
+    let prog := padHelpers [dEntry, dFill, dRev, dSum]
+    let pDef := pipelineWith pipelineDefault 4 prog
+    let o0 := runEntry prog 0 [8] 1000000000 false 4
+    let oD := runEntry pDef 0 [8] 1000000000 true 4
+    let eqB := eqAllBudgets prog pDef 0 [8] 4 false true
+    let ok := oD.status == "value" && oD.text == o0.text && oD.leaked == 0 && eqB
+    if ok then passed := passed + 1
+    IO.println s!"ROW sharedArray_rc2_fallback: ok={ok} val={oD.text} exp={o0.text} leaked={oD.leaked} budgets41={eqB}"
+
+  -- Row 6: pipelineOffBits / pipelineVariants single table check
+  do
+    total := total + 1
+    let hasAll := [524288, 1048576, 8388608, 67108864].all (fun b => pipelineOffBits.contains b && pipelineVariants.contains (pipelineDefault + b))
+    if hasAll then passed := passed + 1
+    IO.println s!"ROW pipelineOffBits_table: ok={hasAll} count={pipelineOffBits.length} variants={pipelineVariants.length}"
+
+  -- Row 7: partial-style revLoop with hidden Int pfuel (`0 <s pfuel`, cold tail-call exit on `pfuel <= 0`) -> loopBounds + loopUniq fuses primArrSwapUniq!
+  do
+    total := total + 1
+    let dFill := mkFillDecl 1 1
+    -- f2(arr, lo, hi, pfuel): if 0 <s pfuel then (if lo < hi then swap; f2(arr, lo+1, hi-1, pfuel-1) else arr) else f2(arr, lo, hi, pfuel)
+    let innerStep :=
+      mkGuardRead 1 2 10 11 12 13 1
+        (mkGuardRead 1 3 14 15 16 17 1
+          (mkGuardSet 1 2 15 18 19 20 21 1
+            (mkGuardSet 19 3 11 22 23 24 25 1
+              (mkVDecl 26 tyI64 (mkLit 1)
+                (mkVDecl 27 tyI64 (mkPrim primWAdd 0 0 [2, 26])
+                  (mkVDecl 28 tyI64 (mkPrim primWSub 0 0 [3, 26])
+                    (mkVDecl 29 tyI64 (mkPrim primSub 0 0 [4, 26])
+                      (mkVDecl 30 tyTObj (mkFap 2 [23, 27, 28, 29]) (mkRet [30])))))))))
+    let dRevPartial : Decl :=
+      { f := 2, xs := [pObj 1, pI64 2, pI64 3, pI64 4], rets := [tyTObj], ext := false,
+        body := mkVDecl 5 tyI64 (mkLit 0)
+          (mkVDecl 6 tyI64 (mkPrim primLt 0 0 [5, 4])
+            (mkIfW 6
+              (mkVDecl 7 tyI64 (mkPrim primWLt 0 0 [2, 3]) (mkIfW 7 innerStep (mkRet [1])))
+              (mkVDecl 8 tyTObj (mkFap 2 [1, 2, 3, 4]) (mkRet [8])))) }
+    let dSum := mkSumDecl 3 1
+    let dEntry : Decl :=
+      { f := 0, xs := [pI64 1], rets := [tyI64], ext := false,
+        body := mkVDecl 2 tyI64 (mkLit 0)
+          (mkVDecl 3 tyTObj (mkPrim primArrMk 1 0 [1, 2])
+            (mkVDecl 4 tyTObj (mkFap 1 [3, 2, 1])
+              (mkVDecl 5 tyI64 (mkLit 1)
+                (mkVDecl 6 tyI64 (mkPrim primWSub 0 0 [1, 5])
+                  (mkVDecl 7 tyI64 (mkLit 100)
+                    (mkVDecl 8 tyTObj (mkFap 2 [4, 2, 6, 7])
+                      (mkVDecl 9 tyI64 (mkFap 3 [8, 2, 1, 2]) (mkRet [9])))))))) }
+    let prog := padHelpers [dEntry, dFill, dRevPartial, dSum]
+    let pDef := pipelineWith pipelineDefault 4 prog
+    let swapCnt := countPrimDecls primArrSwapUniq pDef
+    let o0 := runEntry prog 0 [10] 1000000000 false 4
+    let oD := runEntry pDef 0 [10] 1000000000 true 4
+    let eqB := eqAllBudgets prog pDef 0 [10] 4 false true
+    let ok := swapCnt > 0 && oD.status == "value" && oD.text == o0.text && oD.leaked == 0 && eqB
+    if ok then passed := passed + 1
+    IO.println s!"ROW revLoop_partial_tailExit_swapUniq: ok={ok} swap={swapCnt} val={oD.text} leaked={oD.leaked} budgets41={eqB}"
+
+  -- Row 8 (Adversarial b: closure/PAP capturing array):
+  --   (i) array captured in a live runtime heap PAP (selected across a branch so KnownAp cannot eliminate it)
+  --       before revLoop -> rc=2 -> cold fallback, closure copy untouched;
+  --   (ii) loop constructing a live PAP capturing the array inside the loop -> statically rejected by luCheckGo (uniq=0).
+  do
+    total := total + 1
+    let dFill := mkFillDecl 1 1
+    let dRev := mkRevLoopDecl 2 1
+    let dSum := mkSumDecl 3 1
+    -- f4(arr, x): sum(arr, 0, arrUSize(arr), x)
+    let dClosFn : Decl :=
+      { f := 4, xs := [pObj 1, pI64 2], rets := [tyI64], ext := false,
+        body := mkVDecl 3 tyI64 (mkPrim primArrUSize 0 0 [1])
+          (mkVDecl 4 tyI64 (mkLit 0)
+            (mkVDecl 5 tyI64 (mkFap 3 [1, 4, 3, 2]) (mkRet [5]))) }
+    -- f5(arr, x): sum(arr, 0, arrUSize(arr), x + 1) (second closure target so branch keeps PAP live on heap!)
+    let dClosFn2 : Decl :=
+      { f := 5, xs := [pObj 1, pI64 2], rets := [tyI64], ext := false,
+        body := mkVDecl 3 tyI64 (mkPrim primArrUSize 0 0 [1])
+          (mkVDecl 4 tyI64 (mkLit 0)
+            (mkVDecl 5 tyI64 (mkLit 1)
+              (mkVDecl 6 tyI64 (mkPrim primWAdd 0 0 [2, 5])
+                (mkVDecl 7 tyI64 (mkFap 3 [1, 4, 3, 6]) (mkRet [7]))))) }
+    -- f0(n): a := fill(mk n 0); cl := if n < 100 then pap f4 [a] else pap f5 [a];
+    --        b := revLoop(a, 0, n-1); sum(b) + ap(cl, 0)*10000
+    let dEntry : Decl :=
+      { f := 0, xs := [pI64 1], rets := [tyI64], ext := false,
+        body := mkVDecl 2 tyI64 (mkLit 0)
+          (mkVDecl 3 tyTObj (mkPrim primArrMk 1 0 [1, 2])
+            (mkVDecl 4 tyTObj (mkFap 1 [3, 2, 1])
+              (mkJDecl 21 [pObj 20]
+                (mkVDecl 6 tyI64 (mkLit 1)
+                  (mkVDecl 7 tyI64 (mkPrim primWSub 0 0 [1, 6])
+                    (mkVDecl 8 tyTObj (mkFap 2 [4, 2, 7])
+                      (mkVDecl 9 tyI64 (mkFap 3 [8, 2, 1, 2])
+                        (mkVDecl 10 tyI64 (mkAp 20 [2])
+                          (mkVDecl 11 tyI64 (mkLit 10000)
+                            (mkVDecl 12 tyI64 (mkPrim primWMul 0 0 [10, 11])
+                              (mkVDecl 13 tyI64 (mkPrim primWAdd 0 0 [12, 9]) (mkRet [13])))))))))
+                (mkVDecl 14 tyI64 (mkLit 100)
+                  (mkVDecl 15 tyI64 (mkPrim primWLt 0 0 [1, 14])
+                    (mkIfW 15
+                      (mkVDecl 16 tyTObj (mkPap 4 [4]) (mkJmp 21 [16]))
+                      (mkVDecl 17 tyTObj (mkPap 5 [4]) (mkJmp 21 [17])))))))) }
+    let prog := padHelpers [dEntry, dFill, dRev, dSum, dClosFn, dClosFn2]
+    let pDef := pipelineWith pipelineDefault 6 prog
+    let pNoO := pipelineWith (pipelineDefault + 67108864) 6 prog
+    let o0 := runEntry pNoO 0 [8] 1000000000 true 6
+    let oD := runEntry pDef 0 [8] 1000000000 true 6
+    let eqB := eqAllBudgets pNoO pDef 0 [8] 6 true true
+    -- Also test loop that builds a LIVE PAP capturing `arr` inside loop body -> luCheckGo MUST refuse (uniq=0)
+    let dBadClosLoop : Decl :=
+      { f := 0, xs := [pObj 1, pI64 2, pI64 3], rets := [tyTObj], ext := false,
+        body := mkVDecl 4 tyI64 (mkPrim primWLt 0 0 [2, 3])
+          (mkIfW 4
+            (mkVDecl 5 tyTObj (mkPap 1 [1])
+              (mkVDecl 6 tyI64 (mkAp 5 [2])
+                (mkVDecl 7 tyI64 (mkLit 1)
+                  (mkVDecl 8 tyI64 (mkPrim primWAdd 0 0 [2, 7])
+                    (mkVDecl 9 tyTObj (mkPrim primArrSetW 1 0 [1, 2, 6])
+                      (mkVDecl 10 tyTObj (mkFap 0 [9, 8, 3]) (mkRet [10])))))))
+            (mkRet [1])) }
+    let dBadTarget : Decl :=
+      { f := 1, xs := [pObj 1, pI64 2], rets := [tyI64], ext := false,
+        body := mkVDecl 3 tyI64 (mkPrim primArrGetW 1 0 [1, 2]) (mkRet [3]) }
+    let badProg := padHelpers [dBadClosLoop, dBadTarget]
+    let badP := pipelineWith pipelineDefault 2 badProg
+    let badUniq := countPrimDecls primArrSetWUniq badP + countPrimDecls primArrSwapUniq badP
+    let ok := badUniq == 0 && oD.status == "value" && oD.text == "2040120" && oD.text == o0.text && oD.leaked == 0 && eqB
+    if ok then passed := passed + 1
+    IO.println s!"ROW adversarial_closure_capture: ok={ok} badUniq={badUniq} val={oD.text} leaked={oD.leaked} budgets41={eqB}"
+
+  -- Row 9 (Adversarial c: persistent/constant array literal rc=0 + empty scalar array):
+  --   Closed 0-arg array decl (materialized persistent rc=0) & empty scalar array (box 0) MUST take cold fallback!
+  do
+    total := total + 1
+    let dFill := mkFillDecl 1 1
+    let dRev := mkRevLoopDecl 2 1
+    let dSum := mkSumDecl 3 1
+    -- f4(): constant closed array of length 8 (fapClosed -> persistent rc=0 in Interp/Emit!)
+    let dConstArr : Decl :=
+      { f := 4, xs := [], rets := [tyTObj], ext := false,
+        body := mkVDecl 1 tyI64 (mkLit 8)
+          (mkVDecl 2 tyI64 (mkLit 0)
+            (mkVDecl 3 tyTObj (mkPrim primArrMk 1 0 [1, 2])
+              (mkVDecl 4 tyTObj (mkFap 1 [3, 2, 1]) (mkRet [4])))) }
+    -- f0(): a := fapClosed f4 []; b := revLoop(a, 0, 7); e := revLoop(aEmpty 0, 0, 0); sum(a)*10000 + sum(b) + sz(e)
+    let dEntry : Decl :=
+      { f := 0, xs := [], rets := [tyI64], ext := false,
+        body := mkVDecl 1 tyTObj { mkFap 4 [] with d := 2 }
+          (mkVDecl 2 tyI64 (mkLit 0)
+            (mkVDecl 3 tyI64 (mkLit 7)
+              (mkVDecl 4 tyI64 (mkLit 8)
+                (mkVDecl 5 tyTObj (mkFap 2 [1, 2, 3])
+                  (mkVDecl 6 tyTObj (mkPrim primArrEmpty 1 0 [2])
+                    (mkVDecl 7 tyTObj (mkFap 2 [6, 2, 2])
+                      (mkVDecl 8 tyI64 (mkPrim primArrUSize 0 0 [7])
+                        (mkVDecl 9 tyI64 (mkFap 3 [1, 2, 4, 2])
+                          (mkVDecl 10 tyI64 (mkFap 3 [5, 2, 4, 2])
+                            (mkVDecl 11 tyI64 (mkLit 10000)
+                              (mkVDecl 12 tyI64 (mkPrim primWMul 0 0 [9, 11])
+                                (mkVDecl 13 tyI64 (mkPrim primWAdd 0 0 [12, 10])
+                                  (mkVDecl 14 tyI64 (mkPrim primWAdd 0 0 [13, 8]) (mkRet [14])))))))))))))) }
+    let prog := padHelpers [dEntry, dFill, dRev, dSum, dConstArr]
+    let pDef := pipelineWith pipelineDefault 5 prog
+    let o0 := runEntry prog 0 [] 1000000000 false 5
+    let oD := runEntry pDef 0 [] 1000000000 true 5
+    let eqB := eqAllBudgets prog pDef 0 [] 5 false true
+    let ok := oD.status == "value" && oD.text == o0.text && oD.leaked == 0 && eqB
+    if ok then passed := passed + 1
+    IO.println s!"ROW adversarial_persistent_const_empty: ok={ok} val={oD.text} leaked={oD.leaked} budgets41={eqB}"
+
+  -- Row 10 (Adversarial d: array stored inside a structure field):
+  --   ctor(a, a) keeps struct live while proj 0 enters revLoop -> rc=2 -> cold fallback, proj 1 untouched!
+  do
+    total := total + 1
+    let dFill := mkFillDecl 1 1
+    let dRev := mkRevLoopDecl 2 1
+    let dSum := mkSumDecl 3 1
+    let pairInfo : CtorInfo := { cidx := 0, size := 2, ssize := 0, tid := 1 }
+    let dEntry : Decl :=
+      { f := 0, xs := [pI64 1], rets := [tyI64], ext := false,
+        body := mkVDecl 2 tyI64 (mkLit 0)
+          (mkVDecl 3 tyTObj (mkPrim primArrMk 1 0 [1, 2])
+            (mkVDecl 4 tyTObj (mkFap 1 [3, 2, 1])
+              (mkVDecl 5 tyTObj (mkCtor pairInfo [4, 4])
+                (mkVDecl 6 tyTObj (mkProj 0 5)
+                  (mkVDecl 7 tyI64 (mkLit 1)
+                    (mkVDecl 8 tyI64 (mkPrim primWSub 0 0 [1, 7])
+                      (mkVDecl 9 tyTObj (mkFap 2 [6, 2, 8])
+                        (mkVDecl 10 tyTObj (mkProj 1 5)
+                          (mkVDecl 11 tyI64 (mkFap 3 [10, 2, 1, 2])
+                            (mkVDecl 12 tyI64 (mkFap 3 [9, 2, 1, 2])
+                              (mkVDecl 13 tyI64 (mkLit 10000)
+                                (mkVDecl 14 tyI64 (mkPrim primWMul 0 0 [11, 13])
+                                  (mkVDecl 15 tyI64 (mkPrim primWAdd 0 0 [14, 12]) (mkRet [15])))))))))))))) }
+    let prog := padHelpers [dEntry, dFill, dRev, dSum]
+    let pDef := pipelineWith pipelineDefault 4 prog
+    let o0 := runEntry prog 0 [8] 1000000000 false 4
+    let oD := runEntry pDef 0 [8] 1000000000 true 4
+    let eqB := eqAllBudgets prog pDef 0 [8] 4 false true
+    let ok := oD.status == "value" && oD.text == o0.text && oD.leaked == 0 && eqB
+    if ok then passed := passed + 1
+    IO.println s!"ROW adversarial_struct_field: ok={ok} val={oD.text} leaked={oD.leaked} budgets41={eqB}"
+
+  -- Row 11 (Adversarial e: re-entry after fallback exit):
+  --   Shared array (rc=2) enters revLoop -> iter 0 cold fallback copies to fresh rc=1 -> iter 1+ re-enters unique fast path;
+  --   also chains shiftLeft on the result and checks original shared array untouched across all 41 budgets!
+  do
+    total := total + 1
+    let dFill := mkFillDecl 1 1
+    let dRev := mkRevLoopDecl 2 1
+    let dShift := mkShiftLeftDecl 3 1
+    let dSum := mkSumDecl 4 1
+    let dEntry : Decl :=
+      { f := 0, xs := [pI64 1], rets := [tyI64], ext := false,
+        body := mkVDecl 2 tyI64 (mkLit 0)
+          (mkVDecl 3 tyTObj (mkPrim primArrMk 1 0 [1, 2])
+            (mkVDecl 4 tyTObj (mkFap 1 [3, 2, 1])
+              (mkVDecl 5 tyI64 (mkLit 1)
+                (mkVDecl 6 tyI64 (mkPrim primWSub 0 0 [1, 5])
+                  (mkVDecl 7 tyTObj (mkFap 2 [4, 2, 6])
+                    (mkVDecl 8 tyTObj (mkFap 3 [7, 2, 6])
+                      (mkVDecl 9 tyI64 (mkFap 4 [4, 2, 1, 2])
+                        (mkVDecl 10 tyI64 (mkFap 4 [8, 2, 1, 2])
+                          (mkVDecl 11 tyI64 (mkLit 10000)
+                            (mkVDecl 12 tyI64 (mkPrim primWMul 0 0 [9, 11])
+                              (mkVDecl 13 tyI64 (mkPrim primWAdd 0 0 [12, 10]) (mkRet [13])))))))))))) }
+    let prog := padHelpers [dEntry, dFill, dRev, dShift, dSum]
+    let pDef := pipelineWith pipelineDefault 5 prog
+    let o0 := runEntry prog 0 [10] 1000000000 false 5
+    let oD := runEntry pDef 0 [10] 1000000000 true 5
+    let eqB := eqAllBudgets prog pDef 0 [10] 5 false true
+    let ok := oD.status == "value" && oD.text == o0.text && oD.leaked == 0 && eqB
+    if ok then passed := passed + 1
+    IO.println s!"ROW adversarial_reentry_fallback: ok={ok} val={oD.text} leaked={oD.leaked} budgets41={eqB}"
+
+  -- Planted Fault 1: drop `!isShared` entry guard -> shared-array row MUST fail (rc == 2 assertion or wrong value)
+  let mut planted := 0
+  do
+    let dFill := mkFillDecl 1 1
+    let dRev := mkRevLoopDecl 2 1
+    let dSum := mkSumDecl 3 1
+    let dEntry : Decl :=
+      { f := 0, xs := [pI64 1], rets := [tyI64], ext := false,
+        body := mkVDecl 2 tyI64 (mkLit 0)
+          (mkVDecl 3 tyTObj (mkPrim primArrMk 1 0 [1, 2])
+            (mkVDecl 4 tyTObj (mkFap 1 [3, 2, 1])
+              (mkVDecl 5 tyI64 (mkLit 1)
+                (mkVDecl 6 tyI64 (mkPrim primWSub 0 0 [1, 5])
+                  (mkVDecl 7 tyTObj (mkFap 2 [4, 2, 6])
+                    (mkVDecl 8 tyI64 (mkFap 3 [4, 2, 1, 2])
+                      (mkVDecl 9 tyI64 (mkFap 3 [7, 2, 1, 2])
+                        (mkVDecl 10 tyI64 (mkLit 10000)
+                          (mkVDecl 11 tyI64 (mkPrim primWMul 0 0 [8, 10])
+                            (mkVDecl 12 tyI64 (mkPrim primWAdd 0 0 [11, 9]) (mkRet [12]))))))))))) }
+    let prog := padHelpers [dEntry, dFill, dRev, dSum]
+    let pDef := pipelineWith pipelineDefault 4 prog
+    -- Fault: replace every `opIsShared` in pDef with `mkLit 0` (pretend every array is unique!)
+    let pFault := pDef.map fun d => if d.ext then d else { d with body := dropIsShared d.body }
+    let o0 := runEntry prog 0 [8] 1000000000 false 4
+    let oF := runEntry pFault 0 [8] 1000000000 true 4
+    let caught := oF.status != "value" || oF.text != o0.text
+    if caught then planted := planted + 1
+    IO.println s!"PLANTED_FAULT1 dropIsShared_entry: caught={caught} status={oF.status}"
+
+  -- Planted Fault 2: drop `hi < sz` entry check on Shape 2 hiDec -> OOB revLoop(10, 0, 10) MUST fail differently
+  do
+    let dFill := mkFillDecl 1 1
+    let dRev := mkRevLoopDecl 2 1
+    let dSum := mkSumDecl 3 1
+    let dEntry : Decl :=
+      { f := 0, xs := [pI64 1, pI64 2, pI64 3], rets := [tyI64], ext := false,
+        body := mkVDecl 4 tyI64 (mkLit 0)
+          (mkVDecl 5 tyTObj (mkPrim primArrMk 1 0 [1, 4])
+            (mkVDecl 6 tyTObj (mkFap 1 [5, 4, 1])
+              (mkVDecl 7 tyTObj (mkFap 2 [6, 2, 3])
+                (mkVDecl 8 tyI64 (mkFap 3 [7, 4, 1, 4]) (mkRet [8]))))) }
+    let prog := padHelpers [dEntry, dFill, dRev, dSum]
+    let pDef := pipelineWith pipelineDefault 4 prog
+    -- Fault: replace `primWLt` in revLoop wrapper f2 with `mkLit 1`
+    let pFault := pDef.map fun d => if d.f == 2 then { d with body := dropWLt d.body } else d
+    let o0 := runEntry prog 0 [10, 0, 10] 1000000000 false 4
+    let oF := runEntry pFault 0 [10, 0, 10] 1000000000 true 4
+    let caught := oF.status != o0.status
+    if caught then planted := planted + 1
+    IO.println s!"PLANTED_FAULT2 dropHiLtSz_shape2: caught={caught} exp={o0.status} got={oF.status}"
+
+  if !(← checkReplacementOwners) then IO.Process.exit 1
+
+  IO.println s!"SUMMARY_CORE rows={passed}/{total} planted={planted}/2"
+  if passed != total || planted != 2 then IO.Process.exit 1
+
+end CheckLoopsO
+
+def main : IO Unit := CheckLoopsO.main
+"#
+  IO.FS.createDirAll "out/lrc"
+  IO.FS.writeFile "out/lrc/CheckLoopsOAll.lean" (src ++ drv)
+  let r ← IO.Process.output { cmd := "lean", args := #["-DmaxRecDepth=100000", "-DmaxHeartbeats=2000000", "--run", "out/lrc/CheckLoopsOAll.lean"] }
+  IO.print r.stdout
+  IO.eprint r.stderr
+  if r.exitCode != 0 then IO.Process.exit r.exitCode.toUInt8
+
+  -- Planted Fault 3 (msg_a13472381457 item 3): mutate lib/lrc/Pipeline.rsd so `loopUniq` ignores its off-bit 67108864,
+  -- and verify the off-bit variant check rejects it!
+  let pat := "let ds := if inl == 2 && opts / 67108864 % 2 == 0 then loopUniq nImg ds else ds"
+  let repl := "let ds := if inl == 2 then loopUniq nImg ds else ds"
+  let parts := src.splitOn pat
+  if parts.length != 2 then
+    IO.eprintln s!"PLANTED_FAULT3 failed to plant in Pipeline.rsd (occurrences={parts.length - 1})"
+    IO.Process.exit 1
+  let mutSrc := repl.intercalate parts
+  let plantDrv := r#"
+namespace CheckLoopsOPlant3
+open Lrc
+
+mutual
+partial def countPrim (p : Nat) (n : N) : Nat :=
+  if n.op == opVDecl then
+    let e := vdeclExpr n
+    (if e.op == opPrim && primOp e == p then 1 else 0) + countPrim p (bodyOf n)
+  else if n.op == opJDecl then countPrim p (jdeclBody n) + countPrim p (bodyOf n)
+  else if n.op == opCase then countPrimAlts p (caseAlts n)
+  else if isTerminal n then 0
+  else countPrim p (bodyOf n)
+partial def countPrimAlts (p : Nat) : List N → Nat
+  | [] => 0
+  | a :: as => countPrim p (altBody a) + countPrimAlts p as
+end
+
+def countPrimDecls (p : Nat) (ds : List Decl) : Nat :=
+  ds.foldl (fun acc d => if d.ext then acc else acc + countPrim p d.body) 0
+
+def pObj (x : Nat) : Param := { x := x, borrow := false, ty := tyTObj }
+def pI64 (x : Nat) : Param := { x := x, borrow := false, ty := tyI64 }
+
+def mkGuardRead (arr idx sz out failV next : Nat) (w : Int) (k : N) : N :=
+  mkVDecl sz tyI64 (mkPrim primArrUSize 0 0 [(arr : Int)])
+    (mkVDecl next tyI64 (mkPrim primWLt 0 0 [(idx : Int), (sz : Int)])
+      (mkIfW next
+        (mkVDecl out (if w == 0 then tyTObj else tyI64) (mkPrim primArrGetW w 0 [(arr : Int), (idx : Int)]) k)
+        (mkVDecl failV tyI64 (mkPrim primFail 0 0 [argIrr]) (mkRet [(failV : Int)]))))
+
+def mkGuardSet (arr idx val sz out failV next : Nat) (w : Int) (k : N) : N :=
+  mkVDecl sz tyI64 (mkPrim primArrUSize 0 0 [(arr : Int)])
+    (mkVDecl next tyI64 (mkPrim primWLt 0 0 [(idx : Int), (sz : Int)])
+      (mkIfW next
+        (mkVDecl out tyTObj (mkPrim primArrSetW w 0 [(arr : Int), (idx : Int), (val : Int)]) k)
+        (mkVDecl failV tyI64 (mkPrim primFail 0 0 [argIrr]) (mkRet [(failV : Int)]))))
+
+def mkShiftLeftDecl (f : Nat) : Decl :=
+  let step :=
+    mkVDecl 10 tyI64 (mkLit 1)
+      (mkVDecl 11 tyI64 (mkPrim primWAdd 0 0 [2, 10])
+        (mkGuardRead 1 11 12 13 14 15 1
+          (mkGuardSet 1 2 13 16 17 18 19 1
+            (mkVDecl 20 tyTObj (mkFap f [17, 11, 3]) (mkRet [20])))))
+  { f := f, xs := [pObj 1, pI64 2, pI64 3], rets := [tyTObj], ext := false,
+    body := mkVDecl 4 tyI64 (mkPrim primWLt 0 0 [2, 3]) (mkIfW 4 step (mkRet [1])) }
+
+def main : IO Unit := do
+  let prog := [mkShiftLeftDecl 0] ++ (List.range nHelpers).map (fun i => { f := 1 + i, xs := [], rets := [], body := mkUnreachable, ext := true })
+  let offOpt := pipelineDefault + 67108864
+  let inTable := pipelineVariants.contains offOpt
+  let pOff := pipelineWith offOpt 1 prog
+  let uniqOff := countPrimDecls primArrSetWUniq pOff + countPrimDecls primArrSwapUniq pOff
+  if inTable && uniqOff == 0 then
+    IO.println s!"PLANTED_FAULT3_NOT_CAUGHT uniqOff={uniqOff}"
+  else
+    IO.println s!"PLANTED_FAULT3_CAUGHT inTable={inTable} offOpt={offOpt} uniqOff={uniqOff}"
+    IO.Process.exit 1
+
+end CheckLoopsOPlant3
+
+def main : IO Unit := CheckLoopsOPlant3.main
+"#
+  IO.FS.writeFile "out/lrc/CheckLoopsOPlant3.lean" (mutSrc ++ plantDrv)
+  let r3 ← IO.Process.output { cmd := "lean", args := #["--run", "out/lrc/CheckLoopsOPlant3.lean"] }
+  let caught3 := r3.exitCode != 0 && (r3.stdout.splitOn "PLANTED_FAULT3_CAUGHT").length > 1
+  IO.print r3.stdout
+  if !caught3 then
+    IO.eprint r3.stderr
+    IO.eprintln s!"PLANTED_FAULT3 FAILED to catch ignored off-bit (rc={r3.exitCode})"
+    IO.Process.exit 1
+  IO.println s!"SUMMARY rows=11/11 planted=3/3"

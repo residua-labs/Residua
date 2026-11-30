@@ -8,6 +8,17 @@
 -- the primitives (lib/lrc/Prim.rsd) and the fuel guard (lib/lrc/Ir.rsd `mkGuard`).
 namespace Lrc.Host
 
+-- Only stock Lean assembles this interpreter. Use the shared primitive IDs as match patterns.
+attribute [match_pattern] Lrc.primNatAdd Lrc.primNatSub Lrc.primNatMul Lrc.primNatDiv
+attribute [match_pattern] Lrc.primNatMod Lrc.primNatDecEq Lrc.primNatDecLt Lrc.primNatDecLe
+attribute [match_pattern] Lrc.primNatLand Lrc.primNatLor Lrc.primNatXor Lrc.primNatShiftLeft
+attribute [match_pattern] Lrc.primNatShiftRight Lrc.primNatPow Lrc.primNatGcd Lrc.primNatLog2
+attribute [match_pattern] Lrc.primNatOfWord Lrc.primNatToWord Lrc.primIntNeg Lrc.primIntAdd
+attribute [match_pattern] Lrc.primIntSub Lrc.primIntMul Lrc.primIntTDiv Lrc.primIntTMod
+attribute [match_pattern] Lrc.primIntEDiv Lrc.primIntEMod Lrc.primIntDecEq Lrc.primIntDecLt
+attribute [match_pattern] Lrc.primIntDecLe Lrc.primIntDecNonneg Lrc.primIntOfNat Lrc.primIntNegSucc
+attribute [match_pattern] Lrc.primIntToNat Lrc.primIntNatAbs Lrc.primIntOfWord
+
 inductive V where
   | int (n : Int)
   | box (tag : Nat)
@@ -29,6 +40,9 @@ structure Obj where
   bytes : Nat := 0
   -- a constant cell (lib/lrc/Closed.rsd): count 0, never counted, never freed, never written
   persistent : Bool := false
+  -- the bytes of an element of a scalar array by width (lib/lrc/Emit.rsd "Scalar arrays by width"); 0 for every other
+  -- object, an array of words among them: a primitive of the one kind of array refuses the other
+  es : Nat := 0
   deriving Inhabited
 
 structure HeapSt where
@@ -139,6 +153,9 @@ RC pass nothing is counted and nothing may be written in place: every operation 
 array. -/
 
 def isArrTag (t : Nat) : Bool := t == 246 || t == 248
+-- an array of words is asked for: a scalar array by width (below) is none
+def wordsArr (what : String) (a : Nat) (o : Obj) : Except String Unit :=
+  if o.es != 0 then .error s!"{what} of object {a}, a scalar array by width where an array of words stands" else .ok ()
 def arrTag (shape : Int) : Nat := if shape == 0 then 248 else 246
 def arrBytes (cap : Nat) : Nat := 24 + 8 * cap
 partial def arrCapGo (c n : Nat) : Nat := if c >= n then c else arrCapGo (2 * c) n
@@ -203,6 +220,7 @@ def arrOfList (shape : Int) (v : V) : IM V := do
   | .box 0 => return v
   | .ptr a =>
     let o ← objAt a
+    wordsArr "the array of a list" a o
     if isArrTag o.tag then return v
     let es ← listElems shape v true #[]
     allocArr (arrTag shape) es
@@ -234,6 +252,7 @@ def arrToList (v : V) : IM V := do
   match v with
   | .ptr a =>
     let o ← objAt a
+    wordsArr "the list of an array" a o
     if !isArrTag o.tag then return v
     let counted := (← get).counted
     let unique := counted && o.rc == 1 && !o.persistent
@@ -251,6 +270,7 @@ partial def arrPush (shape : Int) (a v : V) : IM V := do
   | .box 0 => allocArr (arrTag shape) #[v]
   | .ptr p =>
     let o ← objAt p
+    wordsArr "a push" p o
     if !isArrTag o.tag then arrPush shape (← arrOfList shape a) v
     else
       let counted := (← get).counted
@@ -277,6 +297,7 @@ partial def arrSet (shape : Int) (a : V) (i : Int) (v : V) : IM V := do
   match a with
   | .ptr p =>
     let o ← objAt p
+    wordsArr "a write at an index" p o
     if !isArrTag o.tag then arrSet shape (← arrOfList shape a) i v
     else if i < 0 || i >= o.objs.size then throw s!"a write at index {i} of an array of {o.objs.size} elements"
     else
@@ -299,6 +320,7 @@ def arrSlice (shape : Int) (a : V) (lo hi : Int) : IM V := do
   | .box 0 => return a
   | .ptr p =>
     let o ← objAt p
+    wordsArr "a slice" p o
     if !isArrTag o.tag then throw s!"a slice of object {p}, which is no array"
     let l := if lo < 0 then 0 else lo.toNat
     let h := if hi > o.objs.size then o.objs.size else if hi < 0 then 0 else hi.toNat
@@ -354,6 +376,235 @@ def wordInt (n : Int) : V :=
   .int (if r > i64Max then r - wModulus else r)
 
 def wordNat (n : Int) : Nat := (n % wModulus).toNat
+
+/-! The three of the A row (lib/lrc/Prim.rsd `primArrMk`, `primArrAppend`, `primArrPop`; lib/lrc/Emit.rsd `arrMkFn`,
+`arrAppendFn`, `arrPopFn`). An array has an element: no element is the empty list. -/
+
+-- n times v (lean.h `lean_mk_array`): the one reference to v the caller gives becomes n, or none
+def arrMk (shape : Int) (n : Int) (v : V) : IM V := do
+  let counted := (← get).counted
+  if n < 0 then throw s!"an array of {n} elements"
+  if n == 0 then
+    if counted then decV v
+    return .box 0
+  roomFor (arrBytes (arrCapFor n.toNat))
+  if counted && n > 1 then incV v (n.toNat - 1)
+  allocArr (arrTag shape) (mkArray n.toNat v)
+
+-- the elements of a and then b's (`Array.append`): a is the caller's, b is read
+def arrAppend (a b : V) : IM V := do
+  match b with
+  | .box 0 => return a
+  | .ptr q =>
+    let ob ← objAt q
+    wordsArr "an append" q ob
+    if !isArrTag ob.tag then throw s!"an append of object {q}, which is no array"
+    let counted := (← get).counted
+    match a with
+    | .box 0 =>
+      -- onto the empty array: b itself, held once more
+      if counted then incV b 1
+      return b
+    | .ptr p =>
+      let oa ← objAt p
+      wordsArr "an append" p oa
+      if !isArrTag oa.tag then throw s!"an append to object {p}, which is no array"
+      if counted && oa.rc == 1 && !oa.persistent then
+        for e in ob.objs do incV e 1
+        let cap := (oa.bytes - 24) / 8
+        let need := oa.objs.size + ob.objs.size
+        if need <= cap then
+          setObj p { oa with objs := oa.objs ++ ob.objs }
+        else
+          -- a cell that holds both: the elements move, the old cell is freed
+          let nb := arrBytes (arrCapGo cap need)
+          roomFor (nb - oa.bytes)
+          setObj p { oa with objs := oa.objs ++ ob.objs, bytes := nb }
+          modify fun s => { s with allocs := s.allocs + 1, frees := s.frees + 1, liveBytes := s.liveBytes + nb - oa.bytes,
+                                   peakBytes := max s.peakBytes (s.liveBytes + nb) }
+        return a
+      else
+        if counted then
+          for e in oa.objs do incV e 1
+          for e in ob.objs do incV e 1
+        let r ← allocArr oa.tag (oa.objs ++ ob.objs)
+        if counted then decV a
+        return r
+    | _ => throw s!"an append to {repr a}, which is no array"
+  | _ => throw s!"an append of {repr b}, which is no array"
+
+-- a without its last element (lean.h `lean_array_pop`); the empty list as it is
+def arrPop (a : V) : IM V := do
+  match a with
+  | .box 0 => return a
+  | .ptr p =>
+    let o ← objAt p
+    wordsArr "a pop" p o
+    if !isArrTag o.tag then throw s!"a pop of object {p}, which is no array"
+    let counted := (← get).counted
+    let n := o.objs.size
+    if counted && o.rc == 1 && !o.persistent then
+      decV o.objs[n - 1]!
+      if n == 1 then
+        freeCell p (← objAt p)
+        return .box 0
+      setObj p { (← objAt p) with objs := o.objs.pop }
+      return a
+    else
+      if n == 1 then
+        if counted then decV a
+        return .box 0
+      let es := o.objs.pop
+      if counted then for e in es do incV e 1
+      let r ← allocArr o.tag es
+      if counted then decV a
+      return r
+  | _ => throw s!"a pop of {repr a}, which is no array"
+
+/-! Scalar arrays by width (lib/lrc/Prim.rsd `primSaGet` to `primSaToArr`; lib/lrc/Emit.rsd "Scalar arrays by
+width"; docs/OBJECT-ABI.md ScalarArray): a cell of tag 248 whose elements have `es` bytes each. An element is held as
+the unsigned number of its bytes (a word of eight bytes as the word it is). The cell has the bytes of an array of
+words that holds as many bytes (`saBytes`). -/
+
+def saBytes (es n : Nat) : Nat := arrBytes (arrCapFor ((n * es + 7) / 8))
+
+-- the word an element of es bytes holds of the word n
+def saWord (es : Nat) (n : Int) : V := if es >= 8 then .int n else .int (n % ((2 ^ (8 * es) : Nat) : Int))
+
+def allocSa (es : Nat) (elems : Array V) : IM V := do
+  let bytes := saBytes es elems.size
+  roomFor bytes
+  let s ← get
+  let a := s.heap.size
+  let live := s.live + 1
+  set { s with heap := s.heap.push { rc := 1, tag := 248, objs := elems, scalars := [], bytes := bytes, es := es }, allocs := s.allocs + 1,
+               live := live, peak := max s.peak live, liveBytes := s.liveBytes + bytes,
+               peakBytes := max s.peakBytes (s.liveBytes + bytes) }
+  return .ptr a
+
+-- the caller's reference to the array at p is given up: its cell freed when nothing else held it
+def saDrop (a : V) (p : Nat) (o : Obj) : IM Unit := do
+  if (← get).counted then
+    if o.rc == 1 && !o.persistent then freeCell p o else decV a
+
+-- in place: the cell holds the elements `es` now; a cell left for a larger one counts as one freed and one allocated
+def saInPlace (p : Nat) (o : Obj) (es : Array V) : IM Unit := do
+  let nb := saBytes o.es es.size
+  if nb <= o.bytes then setObj p { o with objs := es }
+  else
+    roomFor (nb - o.bytes)
+    setObj p { o with objs := es, bytes := nb }
+    modify fun s => { s with allocs := s.allocs + 1, frees := s.frees + 1, liveBytes := s.liveBytes + nb - o.bytes,
+                             peakBytes := max s.peakBytes (s.liveBytes + nb) }
+
+def saObj (what : String) (a : V) : IM (Nat × Obj) := do
+  match a with
+  | .ptr p =>
+    let o ← objAt p
+    if o.tag != 248 || o.es == 0 then throw s!"{what} of object {p}, which is no scalar array by width"
+    return (p, o)
+  | _ => throw s!"{what} of {repr a}, which is no scalar array"
+
+def saGet (a : V) (i : Int) : IM V := do
+  let (_, o) ← saObj "a read at an index" a
+  if i < 0 || i >= o.objs.size then throw s!"a read at index {i} of an array of {o.objs.size} elements"
+  return o.objs[i.toNat]!
+
+def saSet (a : V) (i : Int) (v : V) : IM V := do
+  let (p, o) ← saObj "a write at an index" a
+  if i < 0 || i >= o.objs.size then throw s!"a write at index {i} of an array of {o.objs.size} elements"
+  let es := o.objs.set! i.toNat (saWord o.es (← asInt v))
+  if (← get).counted && o.rc == 1 && !o.persistent then
+    setObj p { o with objs := es }
+    return a
+  let r ← allocSa o.es es
+  saDrop a p o
+  return r
+
+def saPush (es : Nat) (a v : V) : IM V := do
+  let w := saWord es (← asInt v)
+  match a with
+  | .box 0 => allocSa es #[w]
+  | _ =>
+    let (p, o) ← saObj "a push" a
+    if (← get).counted && o.rc == 1 && !o.persistent then
+      saInPlace p o (o.objs.push w)
+      return a
+    let r ← allocSa o.es (o.objs.push w)
+    saDrop a p o
+    return r
+
+def saPop (a : V) : IM V := do
+  match a with
+  | .box 0 => return a
+  | _ =>
+    let (p, o) ← saObj "a pop" a
+    if o.objs.size == 1 then
+      saDrop a p o
+      return .box 0
+    if (← get).counted && o.rc == 1 && !o.persistent then
+      setObj p { o with objs := o.objs.pop }
+      return a
+    let r ← allocSa o.es o.objs.pop
+    saDrop a p o
+    return r
+
+def saMk (es : Nat) (n : Int) (v : V) : IM V := do
+  if n < 0 then throw s!"an array of {n} elements"
+  if n == 0 then return .box 0
+  roomFor (saBytes es n.toNat)
+  allocSa es (mkArray n.toNat (saWord es (← asInt v)))
+
+def saAppend (a b : V) : IM V := do
+  match b with
+  | .box 0 => return a
+  | _ =>
+    let (_, ob) ← saObj "an append" b
+    match a with
+    | .box 0 =>
+      if (← get).counted then incV b 1
+      return b
+    | _ =>
+      let (p, oa) ← saObj "an append" a
+      if (← get).counted && oa.rc == 1 && !oa.persistent then
+        saInPlace p oa (oa.objs ++ ob.objs)
+        return a
+      let r ← allocSa oa.es (oa.objs ++ ob.objs)
+      saDrop a p oa
+      return r
+
+def saSlice (a : V) (lo hi : Int) : IM V := do
+  match a with
+  | .box 0 => return a
+  | _ =>
+    let (_, o) ← saObj "a slice" a
+    let l := min (wordNat lo) o.objs.size
+    let h := min (wordNat hi) o.objs.size
+    if l >= h then return .box 0
+    allocSa o.es (o.objs.extract l h)
+
+-- the array by width of an array of words, and back: the argument is the caller's
+def saOfArr (es : Nat) (a : V) : IM V := do
+  match a with
+  | .box 0 => return a
+  | .ptr p =>
+    let o ← objAt p
+    if o.tag != 248 || o.es != 0 then throw s!"the array by width of object {p}, which is no array of words"
+    let ws ← o.objs.mapM fun e => do return saWord es (← asInt e)
+    let r ← allocSa es ws
+    saDrop a p o
+    return r
+  | _ => throw s!"the array by width of {repr a}, which is no array"
+
+def saToArr (a : V) : IM V := do
+  match a with
+  | .box 0 => return a
+  | _ =>
+    let (p, o) ← saObj "the array of words" a
+    let r ← allocArr 248 o.objs
+    saDrop a p o
+    return r
+
 
 -- checked add, sub, mul and neg refuse as stuck (rsc/rsc.rsd `refuseChecked`)
 def checked (n : Int) : IM V :=
@@ -494,6 +745,71 @@ def fLtBits (a b : Nat) : Bool := !fIsNaN a && !fIsNaN b && fKey a < fKey b
 def fLeBits (a b : Nat) : Bool := !fIsNaN a && !fIsNaN b && fKey a <= fKey b
 def fEqBits (a b : Nat) : Bool := !fIsNaN a && !fIsNaN b && fKey a == fKey b
 
+-- NAT-0 C results use 56 payload bits for Nat and the bit pattern of
+-- a signed 32-bit integer for Int. Tag 250 holds a signed magnitude.
+def numberSmall (signed : Bool) (n : Int) : Bool :=
+  if signed then n >= -2147483648 && n <= 2147483647
+  else n >= 0 && n < 72057594037927936
+
+def allocNumber (signed : Bool) (n : Int) (persistent : Bool := false) : IM V := do
+  if numberSmall signed n then
+    return .box (if signed then (n % 4294967296).toNat else n.toNat)
+  if !signed && n < 0 then throw s!"a negative Nat: {n}"
+  let charge := if persistent then 0 else 1
+  let bytes := 32 * charge
+  if !persistent then roomFor bytes
+  let s ← get
+  let cell : Obj := { rc := if persistent then 0 else 1, tag := 250, objs := #[], scalars := [(0, n)], bytes := bytes, persistent := persistent }
+  let live := s.live + charge
+  set { s with heap := s.heap.push cell, allocs := s.allocs + charge, live := live, peak := max s.peak live, liveBytes := s.liveBytes + bytes, peakBytes := max s.peakBytes (s.liveBytes + bytes) }
+  return .ptr s.heap.size
+
+def numberMag (signed : Bool) (v : V) : IM Int := do
+  match v with
+  | .box bits =>
+    if signed then
+      if bits >= 4294967296 then throw s!"a noncanonical Int box: {bits}"
+      return if bits >= 2147483648 then (bits : Int) - 4294967296 else bits
+    -- A public boxed Nat argument can still use all 63 payload bits.
+    if bits > 9223372036854775807 then throw s!"Nat payload does not fit a box: {bits}"
+    return bits
+  | .ptr a =>
+    let o ← objAt a
+    if o.tag != 250 then throw s!"number of object {a} tag {o.tag}"
+    match o.scalars.lookup 0 with
+    | some n => if signed || n >= 0 then return n else throw s!"a negative Nat: {n}"
+    | none => throw s!"number object {a} has no magnitude"
+  | v => throw s!"number of {repr v}"
+
+def natMag (v : V) : IM Nat := do
+  return (← numberMag false v).toNat
+
+def intMag (v : V) : IM Int := numberMag true v
+
+def natResult (n : Nat) : IM V := allocNumber false n
+
+def numberDecision (b : Bool) : IM V := pure (.int (if b then 1 else 0))
+
+def natExponent (k : Nat) : IM Nat :=
+  if k <= 4294967295 then pure k else refuse "capacity:exponent"
+
+def litHexGo : List Char → Nat → Option Nat
+  | [], acc => some acc
+  | c :: cs, acc =>
+    let d := c.toNat
+    if d >= 48 && d <= 57 then litHexGo cs (acc * 16 + (d - 48))
+    else if d >= 97 && d <= 102 then litHexGo cs (acc * 16 + (d - 87))
+    else none
+
+def numberLiteral (e : Lrc.N) : IM V := do
+  if !e.ys.isEmpty || e.b < 0 || e.b > 2 || e.s.isEmpty ||
+      (e.s.startsWith "0" && e.s != "0") then throw "invalid number literal"
+  match litHexGo e.s.data 0 with
+  | none => throw "invalid number literal hex"
+  | some n =>
+    if n.log2 >= 262144 then throw "number literal exceeds 4096 limbs"
+    allocNumber (e.b != 0) (if e.b == 2 then -(n : Int) else n) true
+
 -- lib/lrc/Prim.rsd: the wire's operators (docs/GRAMMAR.md 1.3; lib/RscBase.rsd detDiv0, detInexact)
 def prim (op : Nat) (args : List V) : IM V := do
   match op, args with
@@ -560,6 +876,7 @@ def prim (op : Nat) (args : List V) : IM V := do
   -- a magnitude's word (lib/lrc/Prim.rsd `primIsScalar`, `primBox`, `primUnbox`)
   | 107, [.box _] => return .int 1
   | 107, [.ptr _] => return .int 0
+  | 107, [.int n] => return .int (wordNat n % 2)
   | 108, [.int n] =>
     if n < 0 then throw s!"a negative number was boxed: {n}"
     else if (← get).narrow && n >= 2147483648 then throw s!"a number that no narrow box holds was boxed: {n}"
@@ -582,6 +899,56 @@ def prim (op : Nat) (args : List V) : IM V := do
   | 118, [a, b] => do
     let d ← asInt b
     if d == 0 then throw "an unsigned remainder by zero" else return .int ((← asInt a).toNat % d.toNat)
+  -- NAT-0. All decisions and word conversions return raw words.
+  | Lrc.primNatAdd, [a, b] => natResult ((← natMag a) + (← natMag b))
+  | Lrc.primNatSub, [a, b] => natResult ((← natMag a) - (← natMag b))
+  | Lrc.primNatMul, [a, b] => natResult ((← natMag a) * (← natMag b))
+  | Lrc.primNatDiv, [a, b] => natResult ((← natMag a) / (← natMag b))
+  | Lrc.primNatMod, [a, b] => natResult ((← natMag a) % (← natMag b))
+  | Lrc.primNatDecEq, [a, b] => numberDecision ((← natMag a) == (← natMag b))
+  | Lrc.primNatDecLt, [a, b] => numberDecision ((← natMag a) < (← natMag b))
+  | Lrc.primNatDecLe, [a, b] => numberDecision ((← natMag a) <= (← natMag b))
+  | Lrc.primNatLand, [a, b] => natResult ((← natMag a) &&& (← natMag b))
+  | Lrc.primNatLor, [a, b] => natResult ((← natMag a) ||| (← natMag b))
+  | Lrc.primNatXor, [a, b] => natResult ((← natMag a) ^^^ (← natMag b))
+  | Lrc.primNatShiftLeft, [a, b] =>
+    let n ← natMag a
+    if n == 0 then return .box 0
+    natResult (n <<< (← natExponent (← natMag b)))
+  | Lrc.primNatShiftRight, [a, b] => natResult ((← natMag a) >>> (← natMag b))
+  | Lrc.primNatPow, [a, b] => natResult ((← natMag a) ^ (← natExponent (← natMag b)))
+  | Lrc.primNatGcd, [a, b] => natResult (Nat.gcd (← natMag a) (← natMag b))
+  | Lrc.primNatLog2, [a] => natResult (Nat.log2 (← natMag a))
+  | Lrc.primNatOfWord, [a] => natResult (wordNat (← asInt a))
+  | Lrc.primNatToWord, [a] => return wordInt (← natMag a)
+  | Lrc.primIntNeg, [a] => allocNumber true (-(← intMag a))
+  | Lrc.primIntAdd, [a, b] => allocNumber true ((← intMag a) + (← intMag b))
+  | Lrc.primIntSub, [a, b] => allocNumber true ((← intMag a) - (← intMag b))
+  | Lrc.primIntMul, [a, b] => allocNumber true ((← intMag a) * (← intMag b))
+  | Lrc.primIntTDiv, [a, b] => allocNumber true (Int.tdiv (← intMag a) (← intMag b))
+  | Lrc.primIntTMod, [a, b] => allocNumber true (Int.tmod (← intMag a) (← intMag b))
+  | Lrc.primIntEDiv, [a, b] => allocNumber true ((← intMag a) / (← intMag b))
+  | Lrc.primIntEMod, [a, b] => allocNumber true ((← intMag a) % (← intMag b))
+  | Lrc.primIntDecEq, [a, b] => numberDecision ((← intMag a) == (← intMag b))
+  | Lrc.primIntDecLt, [a, b] => numberDecision ((← intMag a) < (← intMag b))
+  | Lrc.primIntDecLe, [a, b] => numberDecision ((← intMag a) <= (← intMag b))
+  | Lrc.primIntDecNonneg, [a] => numberDecision ((← intMag a) >= 0)
+  | Lrc.primIntOfNat, [a] =>
+    let n ← natMag a
+    if (← get).counted then decV a
+    allocNumber true n
+  | Lrc.primIntNegSucc, [a] =>
+    let n ← natMag a
+    if (← get).counted then decV a
+    allocNumber true (-(n : Int) - 1)
+  | Lrc.primIntToNat, [a] =>
+    let n ← intMag a
+    if (← get).counted then decV a
+    natResult n.toNat
+  | Lrc.primIntNatAbs, [a] => natResult (← intMag a).natAbs
+  | Lrc.primIntOfWord, [a] =>
+    let n := wordNat (← asInt a)
+    allocNumber true (if n >= 9223372036854775808 then (n : Int) - wModulus else n)
   | _, _ => throw s!"primitive {op} on {args.length} arguments is not interpreted"
 
 -- The operators lib/lrc/Range.rsd writes where a fact keeps the operands in range: the wire's
@@ -611,6 +978,7 @@ def primFact (op : Nat) (imm : Int) (args : List V) : IM V := do
     | .ptr a =>
       let o ← objAt a
       let k ← asInt i
+      wordsArr "a read at an index" a o
       if !isArrTag o.tag then throw s!"a read at an index of object {a}, which is no array"
       else if k < 0 || k >= o.objs.size then throw s!"a read at index {k} of an array of {o.objs.size} elements"
       else
@@ -623,21 +991,98 @@ def primFact (op : Nat) (imm : Int) (args : List V) : IM V := do
   | 124, [xs] => arrOfList imm xs
   | 125, [a] => arrToList a
   | 126, [a, lo, hi] => do arrSlice imm a (← asInt lo) (← asInt hi)
+  | 129, [a] =>
+    -- aUSize: the array is always one (no form test); the element count as a word
+    match a with
+    | .box 0 => return .int 0
+    | .ptr a => do
+      let o ← objAt a
+      if isArrTag o.tag then return .int o.objs.size else throw s!"the size of object {a}, which is no array"
+    | _ => throw s!"the size of {repr a}, which is no array"
+  | 130, [_c] =>
+    -- aEmpty: the capacity asked for is a hint (ARRAY-0 item 0b), never part of the value
+    return .box 0
+  | 220, [_c] =>
+    -- aSink (OUT-0): same value meaning as aEmpty (the empty array)
+    return .box 0
+  | 131, [n, v] => do if imm == 0 then arrMk 1 (← asInt n) v else saMk imm.toNat (← asInt n) v
+  | 132, [a] => if imm == 0 then arrPop a else saPop a
+  | 133, [a, b] => if imm == 0 then arrAppend a b else saAppend a b
+  | 134, [a, i] =>
+    match a with
+    | .ptr a =>
+      let o ← objAt a
+      let k ← asInt i
+      if !isArrTag o.tag then throw s!"a read at an index of object {a}, which is no array"
+      else if k < 0 || k >= o.objs.size then throw s!"a read at index {k} of an array of {o.objs.size} elements"
+      else
+        let e := o.objs[k.toNat]!
+        incV e 1
+        return e
+    | _ => throw s!"a read at an index of {repr a}, which is no array"
+  | 135, [a, i, v] => do if imm == 0 then arrSet 1 a (← asInt i) v else saSet a (← asInt i) v
+  | 221, [a, i, v] => do
+    match a with
+    | .ptr addr =>
+      let o ← objAt addr
+      if (← get).counted && o.rc != 1 then throw s!"primArrSetWUniq on shared array {addr} with rc={o.rc}"
+      if imm == 0 then arrSet 1 a (← asInt i) v else saSet a (← asInt i) v
+    | _ => throw s!"primArrSetWUniq on non-pointer {repr a}"
+  | 222, [a, i, j] => do
+    match a with
+    | .ptr addr =>
+      let o ← objAt addr
+      if (← get).counted && o.rc != 1 then throw s!"primArrSwapUniq on shared array {addr} with rc={o.rc}"
+      let ki ← asInt i
+      let kj ← asInt j
+      if !isArrTag o.tag then throw s!"primArrSwapUniq on non-array {addr}"
+      else if ki < 0 || ki >= o.objs.size || kj < 0 || kj >= o.objs.size then
+        throw s!"primArrSwapUniq out of bounds ({ki}, {kj}) on size {o.objs.size}"
+      else
+        let vi := o.objs[ki.toNat]!
+        let vj := o.objs[kj.toNat]!
+        setObj addr { o with objs := (o.objs.set! ki.toNat vj).set! kj.toNat vi }
+        return .ptr addr
+    | _ => throw s!"primArrSwapUniq on non-pointer {repr a}"
+  | 136, [a, v] => if imm == 0 then arrPush 1 a v else saPush imm.toNat a v
+  | 137, [a, lo, hi] => do
+    let l : Int := wordNat (← asInt lo)
+    let h : Int := wordNat (← asInt hi)
+    if imm == 0 then arrSlice 1 a l h else saSlice a l h
+  | 138, [xs] => do if imm == 0 then arrOfList 1 xs else saOfArr imm.toNat (← arrOfList 0 xs)
+  | 139, [a] => do arrToList (← if imm == 0 then pure a else saToArr a)
   | 103, [a, b] => proved ((← asInt a) + (← asInt b))
   | 104, [a, b] => proved ((← asInt a) - (← asInt b))
   | 105, [a, b] => proved ((← asInt a) * (← asInt b))
   | 106, [a] => return .int (Int.fmod (← asInt a) (imm + 1))
   | 116, [a] => return wordInt (wordNat (← asInt a) >>> (wordNat imm % 64))
+  -- the apply worker's reads (lib/lrc/Prim.rsd `primOther`, `primLd8At`):
+  -- the header's object-field count, and the word at `8 + fw * i` — the scalar lane at offset
+  -- `fw * (i - size)` of this interpreter's object
+  | 165, [v] =>
+    match v with
+    | .ptr a => return .int ((← objAt a).objs.size : Int)
+    | _ => throw s!"other of {repr v}, which is not an object"
+  | 166, [v, i] =>
+    match v with
+    | .ptr a =>
+      let o ← objAt a
+      let k ← asInt i
+      let fw : Nat := if (← get).narrow then 4 else 8
+      let off : Int := (fw : Int) * (k - (o.objs.size : Int))
+      if off < 0 then throw s!"ld8At of field index {k} of object {a} with {o.objs.size} fields"
+      else return .int ((o.scalars.lookup off.toNat).getD 0)
+    | _ => throw s!"ld8At of {repr v}, which is not an object"
   | _, _ => prim op args
 
-def tagOfV (v : V) : IM Nat :=
+def tagOfV (v : V) : IM Int :=
   match v with
-  | .int n => pure n.toNat
-  | .box t => pure t
+  | .int n => pure n
+  | .box t => pure (t : Int)
   | .ptr a => do
     let o ← objAt a
     if isArrTag o.tag then throw s!"a case on object {a}, which is an array"
-    return o.tag
+    return (o.tag : Int)
   | _ => throw "a case on a value without a tag"
 
 mutual
@@ -702,7 +1147,22 @@ partial def evalExpr (ds : List Lrc.Decl) (fuel : Nat) (fr : Frame) (e : Lrc.N) 
     let nImg := (← get).nImg
     let own := (nImg > 0 && Lrc.isOwnFn nImg (Lrc.fapFn e)) || Lrc.fapSame e
     callFn ds (if own then fuel else fuel - 1 - Lrc.fapDepth e) (Lrc.fapFn e) (← e.ys.mapM fr.get)
+  else if e.op == Lrc.opPrim && Lrc.primOp e == 223 then
+    match ← e.ys.mapM fr.get with
+    | [k] => return [.int (if (fuel : Int) > wordNat (← asInt k) then 1 else 0)]
+    | _ => throw "primFuelGt expects 1 argument"
+  else if e.op == Lrc.opPrim && Lrc.primOp e == Lrc.primNatLit then return [← numberLiteral e]
   else if e.op == Lrc.opPrim then return [← primFact (Lrc.primOp e) e.b (← e.ys.mapM fr.get)]
+  else if e.op == Lrc.opCInd then
+    match ← fr.get (Lrc.cindIdx e) with
+    | .int slot =>
+      if slot < 0 then throw s!"call_indirect of index {slot}"
+      match Lrc.cloDeclAt slot.toNat ds with
+      | some d =>
+        if d.xs.length != Lrc.cindArity e then throw s!"call_indirect of index {slot} with wrong arity"
+        callFn ds (fuel - 1 - Lrc.cindDepth e) d.f (← (Lrc.cindArgs e).mapM fr.get)
+      | none => throw s!"call_indirect of missing index {slot}"
+    | v => throw s!"call_indirect of {repr v}, which is no table index"
   else if e.op == Lrc.opLit then return [.int e.a]
   else if Lrc.isLitObj e then
     let s ← get
@@ -753,7 +1213,7 @@ partial def runBody (ds : List Lrc.Decl) (fuel0 : Nat) (fr0 : Frame) (n0 : Lrc.N
         -- a call in tail position
         let args ← e.ys.mapM fr.get
         let nImg := (← get).nImg
-        let own := (nImg > 0 && Lrc.isOwnFn nImg (Lrc.fapFn e)) || Lrc.fapSame e
+        let own := (nImg > 0 && Lrc.isOwnFn nImg (Lrc.fapFn e)) || Lrc.fapSame e || e.c == 2
         if !own && fuel - 1 - Lrc.fapDepth e == 0 then refuse "fuel"
         match Lrc.declAt (Lrc.fapFn e) ds with
         | some d =>
@@ -826,7 +1286,7 @@ partial def runBody (ds : List Lrc.Decl) (fuel0 : Nat) (fr0 : Frame) (n0 : Lrc.N
     else if n.op == Lrc.opCase then
       let t ← tagOfV (← fr.get n.a)
       let alts := Lrc.caseAlts n
-      match alts.find? (fun alt => alt.op == Lrc.opAltCtor && alt.a.toNat == t) with
+      match alts.find? (fun alt => alt.op == Lrc.opAltCtor && alt.a == t) with
       | some alt => n := Lrc.altBody alt
       | none =>
         match alts.find? Lrc.altIsDefault with
@@ -890,6 +1350,8 @@ partial def showV (v : V) (depth : Nat := 0) : IM String := do
       let objs ← o.objs.toList.mapM (fun x => showV x (depth + 1))
       let scal := (o.scalars.toArray.qsort (fun x y => x.1 < y.1)).toList.map (fun x => toString x.2)
       return "{" ++ " ".intercalate (objs ++ scal) ++ "}"
+    else if o.tag == 250 then
+      return toString ((o.scalars.lookup 0).getD 0)
     else
       let mut out : Array String := #[]
       let mut cur := v

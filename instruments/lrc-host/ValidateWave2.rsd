@@ -1,0 +1,2865 @@
+-- RSX-LRC-W17 Item 3, Wave 2: total translation validators in pure mode.
+-- provenance: ours (searched: lib/lrc/Inline.rsd, lib/lrc/JoinOnce.rsd, lib/lrc/GuardElim.rsd, lib/lrc/SinkProj.rsd, lib/lrc/Cse.rsd)
+-- Validators live here (instruments/lrc-host/), outside the compiler's default path.
+-- Covers:
+--   5. inlineVal       (inlineOnce, inlineScalar, inlineDecls)
+--   6. splitVal        (split)
+--   7. joinVal         (joinOnce, joinSmall, foldKnown, condDown)
+--   8. guardVal        (guardElim, fuelKnown)
+--   9. sinkProjVal     (sinkProj)
+--  10. cseVal          (cse)
+--  11. literalCallsVal (literalCalls)
+-- Every definition is structurally total (zero `partial`, zero axioms). closure_claim = 0.
+import Lib.Lrc.NormIds
+import Lib.Lrc.Prim
+import LrcHost.ValidateWave1
+
+namespace Lrc.ValidateWave2
+
+open Lrc Lrc.ValidateWave1
+
+/-! ## Shared total `NatMap` (depth-bounded binary radix trie with exact `List` fallback) -/
+
+inductive NatMap (α : Type) where
+  | empty : NatMap α
+  | bucket : List (Nat × α) → NatMap α
+  | branch : Option α → NatMap α → NatMap α → NatMap α
+
+def nmAssocLookup (k : Nat) : List (Nat × α) → Option α
+  | [] => none
+  | (k', v) :: rest => if k' == k then some v else nmAssocLookup k rest
+
+def nmFind : Nat → Nat → NatMap α → Option α
+  | _, _, .empty => none
+  | _, k, .bucket xs => nmAssocLookup k xs
+  | 0, _, .branch _ _ _ => none
+  | _ + 1, 0, .branch v _ _ => v
+  | fuel + 1, k' + 1, .branch _ lo hi =>
+    let k := k' + 1
+    if k % 2 == 0 then nmFind fuel (k / 2) lo else nmFind fuel (k / 2) hi
+
+def nmInsert : Nat → Nat → α → NatMap α → NatMap α
+  | 0, k, v, .empty => .bucket [(k, v)]
+  | 0, k, v, .bucket xs => .bucket ((k, v) :: xs)
+  | 0, k, v, .branch _ _ _ => .bucket [(k, v)]
+  | _ + 1, 0, v, .empty => .branch (some v) .empty .empty
+  | _ + 1, 0, v, .bucket xs => .bucket ((0, v) :: xs)
+  | _ + 1, 0, v, .branch _ lo hi => .branch (some v) lo hi
+  | fuel + 1, k' + 1, v, .empty =>
+    let k := k' + 1
+    if k % 2 == 0 then .branch none (nmInsert fuel (k / 2) v .empty) .empty
+    else .branch none .empty (nmInsert fuel (k / 2) v .empty)
+  | _ + 1, k' + 1, v, .bucket xs => .bucket ((k' + 1, v) :: xs)
+  | fuel + 1, k' + 1, v, .branch w lo hi =>
+    let k := k' + 1
+    if k % 2 == 0 then .branch w (nmInsert fuel (k / 2) v lo) hi
+    else .branch w lo (nmInsert fuel (k / 2) v hi)
+
+def declMapOf : List Decl → NatMap Decl
+  | [] => .empty
+  | d :: ds => nmInsert 32 d.f d (declMapOf ds)
+
+def insertDeclsIntoMap : List Decl → NatMap Decl → NatMap Decl
+  | [], m => m
+  | d :: ds, m => nmInsert 32 d.f d (insertDeclsIntoMap ds m)
+
+/-! ## Shared total AST & substitution helpers -/
+
+mutual
+def nodeSize : N → Nat
+  | ⟨_, _, _, _, _, _, _, kids⟩ => 1 + nodeListSize kids
+def nodeListSize : List N → Nat
+  | [] => 0
+  | k :: ks => nodeSize k + nodeListSize ks
+end
+
+mutual
+def jpsWellFormedW2 (jids : List Nat) : N → Bool
+  | ⟨op, fa, _, _, _, _, _, kids⟩ =>
+    if op == opVDecl then
+      match kids with | [_, b] => jpsWellFormedW2 jids b | _ => false
+    else if op == opJDecl then
+      fa >= 0 && !vMem fa.toNat jids &&
+      match kids with
+      | [v, b] => jpsWellFormedW2 jids v && jpsWellFormedW2 (fa.toNat :: jids) b
+      | _ => false
+    else if op == opCase then jpsWellFormedAltsW2 jids kids
+    else if op == opJmp then fa >= 0 && vMem fa.toNat jids
+    else if op == opRet || op == opUnreachable then true
+    else
+      match kids with | [b] => jpsWellFormedW2 jids b | _ => false
+def jpsWellFormedAltsW2 (jids : List Nat) : List N → Bool
+  | [] => true
+  | ⟨_, _, _, _, _, _, _, kids⟩ :: alts =>
+    (match kids with | [b] => jpsWellFormedW2 jids b | _ => false) && jpsWellFormedAltsW2 jids alts
+end
+
+mutual
+def maxIdxGoW2 : N → Int → Int
+  | ⟨op, fa, fb, fc, fd, ys, s, kids⟩, m =>
+    let n : N := { op := op, a := fa, b := fb, c := fc, d := fd, ys := ys, s := s, kids := kids }
+    if op == opVDecl then
+      let mb := if ys.isEmpty then maxOf m fa else maxNats (bindVars ys) (maxOf m fa)
+      let e := kidAt 0 kids
+      let me := if e.op == opReuse then maxArgs (e.ys.drop 2) (maxOf mb (intAt 0 e.ys))
+        else if e.op == opLit || e.op == opLitStr then mb
+        else maxArgs e.ys mb
+      match kids with
+      | _ :: b :: _ => maxIdxGoW2 b me
+      | _ => me
+    else if op == opJDecl then
+      let m1 := maxOf m fa
+      let m2 := match kids with | jv :: _ => maxIdxGoW2 jv m1 | [] => m1
+      let m3 := if ys.isEmpty then m2 else maxNats (paramVars (jdeclParams n)) m2
+      match kids with
+      | _ :: jb :: _ => maxIdxGoW2 jb m3
+      | _ => m3
+    else if op == opCase then maxIdxAltsW2 kids (maxOf m fa)
+    else if op == opJmp then maxArgs ys (maxOf m fa)
+    else if op == opRet then maxArgs ys m
+    else if op == opUnreachable then m
+    else
+      let mi := if op == opSet then maxArgs ys (maxOf m fa)
+        else if op == opSSet then maxOf (maxOf m fa) (intAt 0 ys)
+        else if op == opSetTag || op == opInc || op == opDec || op == opDel then maxOf m fa
+        else m
+      match kids with
+      | b :: _ => maxIdxGoW2 b mi
+      | [] => mi
+def maxIdxAltsW2 : List N → Int → Int
+  | [], m => m
+  | ⟨_, _, _, _, _, _, _, akids⟩ :: alts, m =>
+    let m' := match akids with | b :: _ => maxIdxGoW2 b m | [] => m
+    maxIdxAltsW2 alts m'
+end
+
+def declMaxIdxW2 (d : Decl) : Nat :=
+  let m := if d.xs.isEmpty then 0 else maxNats (paramVars d.xs) 0
+  (if d.ext then m else maxIdxGoW2 d.body m).toNat
+
+def declExactEq (d1 d2 : Decl) : Bool :=
+  d1.f == d2.f && d1.ext == d2.ext && d1.rets == d2.rets &&
+    paramsEq d1.xs d2.xs && (d1.ext || nEq d1.body d2.body) && d1.cloSlot == d2.cloSlot
+
+def declsExactEq : List Decl → List Decl → Bool
+  | [], [] => true
+  | d1 :: ds1, d2 :: ds2 => declExactEq d1 d2 && declsExactEq ds1 ds2
+  | _, _ => false
+
+def declSigEq (d1 d2 : Decl) : Bool :=
+  d1.f == d2.f && d1.ext == d2.ext && d1.rets == d2.rets &&
+    paramsEq d1.xs d2.xs && d1.cloSlot == d2.cloSlot
+
+/-- Many-to-one variable substitution from `d1` variables (`Nat`) to `d2` arguments (`Int`:
+either `-1` for `argIrr` or `(x2 : Int)` for a `d2` variable `x2 : Nat`). -/
+abbrev Subst := List (Nat × Int)
+
+def substLookup (x : Nat) : Subst → Option Int
+  | [] => none
+  | (k, v) :: rest => if k == x then some v else substLookup x rest
+
+def substHas1 (x : Nat) : Subst → Bool
+  | [] => false
+  | (k, _) :: rest => k == x || substHas1 x rest
+
+def substHas2 (x2 : Nat) : Subst → Bool
+  | [] => false
+  | (_, v) :: rest => (v >= 0 && v.toNat == x2) || substHas2 x2 rest
+
+def substArg (σ : Subst) (y1 : Int) (y2 : Int) : Bool :=
+  if y1 < 0 then y1 == y2
+  else
+    match substLookup y1.toNat σ with
+    | some w2 => w2 == y2
+    | none => false
+
+def substEvalArg (σ : Subst) (y1 : Int) : Option Int :=
+  if y1 < 0 then some y1 else substLookup y1.toNat σ
+
+def substArgs (σ : Subst) : List Int → List Int → Bool
+  | [], [] => true
+  | a :: as, b :: bs => substArg σ a b && substArgs σ as bs
+  | _, _ => false
+
+def substExpr (σ : Subst) (e1 e2 : N) : Bool :=
+  e1.op == e2.op &&
+    (if e1.op == opAp then e1.a >= 0 && e2.a >= 0 && substArg σ e1.a e2.a else e1.a == e2.a) &&
+    e1.b == e2.b && e1.c == e2.c && e1.d == e2.d && e1.s == e2.s &&
+    (e1.op != opCtor || ctorUsize e1 == ctorUsize e2) &&
+    (e1.op != opLitStr || litBytes e1 == litBytes e2) &&
+    (!isLitObj e1 || litObjFields e1 == litObjFields e2) &&
+    ((e1.op != opReset && e1.op != opProj && e1.op != opSProj && e1.op != opBox && e1.op != opUnbox && e1.op != opUProj && e1.op != opCInd) ||
+      (!e1.ys.isEmpty && intAt 0 e1.ys >= 0 && !e2.ys.isEmpty && intAt 0 e2.ys >= 0)) &&
+    (if e1.op == opReuse then
+      substArg σ (intAt 0 e1.ys) (intAt 0 e2.ys) && intAt 1 e1.ys == intAt 1 e2.ys && substArgs σ (e1.ys.drop 2) (e2.ys.drop 2)
+     else substArgs σ e1.ys e2.ys)
+
+def substBinds : List Int → List Int → Subst → Option Subst
+  | [], [], σ => some σ
+  | x1 :: t1 :: r1, x2 :: t2 :: r2, σ =>
+    if t1 == t2 && x1 >= 0 && x2 >= 0 && !substHas1 x1.toNat σ && !substHas2 x2.toNat σ then
+      substBinds r1 r2 ((x1.toNat, (x2.toNat : Int)) :: σ)
+    else none
+  | _, _, _ => none
+
+def substParams : List Param → List Param → Subst → Option Subst
+  | [], [], σ => some σ
+  | p1 :: r1, p2 :: r2, σ =>
+    if p1.ty == p2.ty && p1.borrow == p2.borrow && !substHas1 p1.x σ && !substHas2 p2.x σ then
+      substParams r1 r2 ((p1.x, (p2.x : Int)) :: σ)
+    else none
+  | _, _, _ => none
+
+def substIdParams : List Param → Subst → Option Subst
+  | [], σ => some σ
+  | p :: ps, σ =>
+    if !substHas1 p.x σ && !substHas2 p.x σ then
+      substIdParams ps ((p.x, (p.x : Int)) :: σ)
+    else none
+
+/-! ## Validator 8 (`v=8/18`): `guardVal` (covers `guardElim`, `fuelKnown`) -/
+
+def geTotalExprW2 (e : N) : Bool :=
+  e.op == opProj || e.op == opSProj || e.op == opLit || e.op == opLitStr || e.op == opCtor ||
+    (e.op == opPrim && primTotal (primOp e))
+
+def optMax (k : Option Nat) (g : Nat) : Option Nat :=
+  match k with
+  | none => some g
+  | some m => some (if g > m then g else m)
+
+def optCovers (k : Option Nat) (g : Nat) : Bool :=
+  match k with
+  | none => false
+  | some m => g <= m
+
+def flushGuard (pend : Option Nat) (b : N) : N :=
+  match pend with
+  | none => b
+  | some g => mkGuard g b
+
+mutual
+def normGuardGo : N → Nat → Nat → Option Nat → Option Nat → Option N
+  | ⟨op, fa, fb, fc, fd, ys, s, kids⟩, nImg, self, known, pend =>
+    let n : N := { op := op, a := fa, b := fb, c := fc, d := fd, ys := ys, s := s, kids := kids }
+    if op == opMData && fa == 1 then
+      if fb >= 0 then
+        match kids with
+        | [b] =>
+          let g := fb.toNat
+          if optCovers known g then normGuardGo b nImg self known pend
+          else normGuardGo b nImg self (optMax known g) (optMax pend g)
+        | _ => none
+      else none
+    else if op == opVDecl then
+      match kids with
+      | [e, b] =>
+        if geTotalExprW2 e then
+          Option.bind (normGuardGo b nImg self known pend) fun b' =>
+            some { n with kids := [e, b'] }
+        else if e.op == opFap then
+          let fkOk := e.c == 0 ||
+            (e.c == 1 && !fapSame e && fapFn e == self && fapDepth e == 0 && e.b >= 0 && optCovers known 1)
+          if fkOk then
+            let e' := if e.c == 1 then { e with c := 0 } else e
+            let after :=
+              if !fapSame e && nImg > 0 && !isOwnFn nImg (fapFn e) then optMax known (fapDepth e + 1)
+              else known
+            Option.bind (normGuardGo b nImg self after none) fun b' =>
+              some (flushGuard pend { n with kids := [e', b'] })
+          else none
+        else
+          Option.bind (normGuardGo b nImg self known none) fun b' =>
+            some (flushGuard pend { n with kids := [e, b'] })
+      | _ => none
+    else if op == opJDecl then
+      match kids with
+      | [v, b] =>
+        Option.bind (normGuardGo v nImg self known none) fun v' =>
+          Option.bind (normGuardGo b nImg self known none) fun b' =>
+            some (flushGuard pend { n with kids := [v', b'] })
+      | _ => none
+    else if op == opCase then
+      if kids.isEmpty then
+        some (flushGuard pend n)
+      else
+        Option.bind (normGuardAltsGo kids nImg self known pend) fun alts' =>
+          some { n with kids := alts' }
+    else if op == opRet || op == opJmp || op == opUnreachable then
+      some (flushGuard pend n)
+    else
+      match kids with
+      | [b] =>
+        Option.bind (normGuardGo b nImg self known none) fun b' =>
+          some (flushGuard pend { n with kids := [b'] })
+      | _ => none
+
+def normGuardAltsGo : List N → Nat → Nat → Option Nat → Option Nat → Option (List N)
+  | [], _, _, _, _ => some []
+  | ⟨op, fa, fb, fc, fd, ys, s, kids⟩ :: alts, nImg, self, known, pend =>
+    let alt : N := { op := op, a := fa, b := fb, c := fc, d := fd, ys := ys, s := s, kids := kids }
+    match kids with
+    | [b] =>
+      Option.bind (normGuardGo b nImg self known pend) fun b' =>
+        Option.bind (normGuardAltsGo alts nImg self known pend) fun alts' =>
+          some (altSetBody alt b' :: alts')
+    | _ => none
+end
+
+def declGuardVal (nImg : Nat) (d1 d2 : Decl) : Bool :=
+  if declExactEq d1 d2 then true
+  else if !declSigEq d1 d2 || d1.ext then false
+  else
+    let initKnown : Option Nat := if !(nImg > 0 && isOwnFn nImg d1.f) then some 0 else none
+    match normGuardGo d1.body nImg d1.f initKnown none, normGuardGo d2.body nImg d2.f initKnown none with
+    | some b1, some b2 => nEq b1 b2
+    | _, _ => false
+
+def validateGuard (nImg : Nat) : List Decl → List Decl → Bool
+  | [], [] => true
+  | d1 :: ds1, d2 :: ds2 => declGuardVal nImg d1 d2 && validateGuard nImg ds1 ds2
+  | _, _ => false
+
+/-! ## Validator 9 (`v=9/18`): `sinkProjVal` (covers `sinkProj`) -/
+
+mutual
+def sjReadOnlyW2 : N → Bool
+  | ⟨op, _, _, _, _, _, _, kids⟩ =>
+    if op == opVDecl then
+      match kids with
+      | [e, b] =>
+        (e.op == opProj || e.op == opSProj || e.op == opLit || e.op == opPrim || e.op == opIsShared) &&
+          sjReadOnlyW2 b
+      | _ => false
+    else if op == opJDecl then
+      match kids with
+      | [v, b] => sjReadOnlyW2 v && sjReadOnlyW2 b
+      | _ => false
+    else if op == opCase then sjReadOnlyAltsW2 kids
+    else if op == opMData then
+      match kids with
+      | [b] => sjReadOnlyW2 b
+      | _ => false
+    else op == opJmp || op == opRet || op == opUnreachable
+def sjReadOnlyAltsW2 : List N → Bool
+  | [] => true
+  | ⟨_, _, _, _, _, _, _, kids⟩ :: alts =>
+    (match kids with | [b] => sjReadOnlyW2 b | _ => false) && sjReadOnlyAltsW2 alts
+end
+
+def isSinkableExpr (e : N) : Bool :=
+  (e.op == opProj && !e.ys.isEmpty && intAt 0 e.ys >= 0) ||
+  (e.op == opSProj && !e.ys.isEmpty && intAt 0 e.ys >= 0) ||
+  e.op == opLit
+
+def exprHasVarW2 (x : Nat) (e : N) : Bool :=
+  if e.op == opReuse then
+    (intAt 0 e.ys >= 0 && (intAt 0 e.ys).toNat == x) || listHasVar x (e.ys.drop 2)
+  else if e.op == opAp then
+    (if e.a < 0 then x == 0 else e.a.toNat == x) || listHasVar x e.ys
+  else if e.op == opLit || e.op == opLitStr then false
+  else
+    let zeroFallback :=
+      x == 0 &&
+      (e.op == opReset || e.op == opProj || e.op == opSProj ||
+       e.op == opBox || e.op == opUnbox || e.op == opUProj || e.op == opCInd) &&
+      (e.ys.isEmpty || intAt 0 e.ys <= 0)
+    zeroFallback || listHasVar x e.ys
+
+mutual
+/-- True iff variable `x` has a free occurrence in `n` (checking actual variable slots `fa`/`ys`,
+never immediate flags like `fc`, and stopping along paths where `x` is shadowed by `vdeclBinds` or `jdeclParams`). -/
+def varFreeIn (x : Nat) : N → Bool
+  | ⟨op, fa, fb, fc, fd, ys, s, kids⟩ =>
+    let n : N := { op := op, a := fa, b := fb, c := fc, d := fd, ys := ys, s := s, kids := kids }
+    if op == opVDecl then
+      exprHasVarW2 x (kidAt 0 kids) ||
+      (!bindsHaveVar x (vdeclBinds n) &&
+       match kids with | _ :: b :: _ => varFreeIn x b | _ => false)
+    else if op == opJDecl then
+      (match kids with
+       | [] => false
+       | [v] => !paramsHaveVar x (jdeclParams n) && varFreeIn x v
+       | v :: b :: _ => (!paramsHaveVar x (jdeclParams n) && varFreeIn x v) || varFreeIn x b)
+    else if op == opCase then
+      (fa >= 0 && fa.toNat == x) || varFreeInAlts x kids
+    else if op == opJmp || op == opRet then listHasVar x ys
+    else if op == opUnreachable then false
+    else if op == opMData then
+      match kids with | b :: _ => varFreeIn x b | [] => false
+    else
+      let zeroInsFallback :=
+        x == 0 &&
+        (((op == opSSet || op == opUSet) && (ys.isEmpty || intAt 0 ys <= 0)) ||
+         (op == opSet && fc == 1 && (ys.length < 2 || intAt 1 ys <= 0)))
+      zeroInsFallback || (fa >= 0 && fa.toNat == x) || listHasVar x ys ||
+      (match kids with | b :: _ => varFreeIn x b | [] => false)
+def varFreeInAlts (x : Nat) : List N → Bool
+  | [] => false
+  | ⟨_, _, _, _, _, _, _, kids⟩ :: alts =>
+    (match kids with | b :: _ => varFreeIn x b | [] => false) || varFreeInAlts x alts
+end
+
+def noFreeVarInJps (x : Nat) : List (Nat × N) → Bool
+  | [] => true
+  | (_, v) :: rest => !varFreeIn x v && noFreeVarInJps x rest
+
+def sunkListHasVar (x : Nat) : List (Nat × Int × N) → Bool
+  | [] => false
+  | (z, _, e) :: rest => z == x || exprHasVarW2 x e || sunkListHasVar x rest
+
+def sunkBindsDisjoint : List Int → List (Nat × Int × N) → Bool
+  | [], _ => true
+  | x :: _ :: rest, sunk => x >= 0 && !sunkListHasVar x.toNat sunk && sunkBindsDisjoint rest sunk
+  | _, _ => false
+
+def sunkParamsDisjoint : List Param → List (Nat × Int × N) → Bool
+  | [], _ => true
+  | p :: rest, sunk => !sunkListHasVar p.x sunk && sunkParamsDisjoint rest sunk
+
+/-- Partition `sunk` across `opJDecl` when `sjReadOnlyW2 b1`: entries unused in `b1` (and in
+later `stay` entries) move into `jdeclBody` (`toJp`), while remaining entries stay on `b1`. -/
+def splitSunkForJDecl (b1 : N) :
+    List (Nat × Int × N) → List (Nat × Int × N) × List (Nat × Int × N)
+  | [] => ([], [])
+  | (x1, ty1, e1) :: rest =>
+    let (toJp, stay) := splitSunkForJDecl b1 rest
+    let usedInStay := stay.any (fun (_, _, es) => exprHasVarW2 x1 es)
+    if !varFreeIn x1 b1 && !usedInStay then
+      ((x1, ty1, e1) :: toJp, stay)
+    else
+      (toJp, (x1, ty1, e1) :: stay)
+
+/-- Drop any entries in `sunk` that do not occur free in `n1`, `jps1`, or later `sunk` entries. -/
+def pruneDeadSunk (n1 : N) (jps1 : List (Nat × N)) : List (Nat × Int × N) → List (Nat × Int × N)
+  | [] => []
+  | (x1, ty1, e1) :: rest =>
+    let rest' := pruneDeadSunk n1 jps1 rest
+    let usedInRest := rest'.any (fun (_, _, es) => exprHasVarW2 x1 es)
+    if !varFreeIn x1 n1 && noFreeVarInJps x1 jps1 && !usedInRest then rest'
+    else (x1, ty1, e1) :: rest'
+
+/-- Pick and remove the first ready entry `(x1, ty1, e1)` from `sunk` matching `(ty2, e2)` under `rv`,
+ensuring `e1` does not read any earlier still-unmaterialized variable in `sunk`. -/
+def pickFromSunk (rv : List (Nat × Nat)) (ty2 : Int) (e2 : N) :
+    List (Nat × Int × N) → List Nat → Option (Nat × List (Nat × Int × N))
+  | [], _ => none
+  | (x1, ty1, e1) :: rest, earlierVars =>
+    let dependsOnEarlier := earlierVars.any (fun z => exprHasVarW2 z e1)
+    if !dependsOnEarlier && ty1 == ty2 && aExpr rv e1 e2 then
+      some (x1, rest)
+    else
+      match pickFromSunk rv ty2 e2 rest (x1 :: earlierVars) with
+      | some (picked, rest') => some (picked, (x1, ty1, e1) :: rest')
+      | none => none
+
+mutual
+def checkSinkGo : Nat → List (Nat × Nat) → List (Nat × Nat) → List (Nat × N) → List (Nat × N) →
+    List (Nat × Int × N) → N → N → Bool
+  | 0, _, _, _, _, _, _, _ => false
+  | fuel + 1, rv, rj, jps1, jps2, sunk, n1, n2 =>
+    -- 1. If `n2` starts with a `vdecl` that materializes a pending `sunk` read, consume it first.
+    let tryMat : Bool :=
+      if !sunk.isEmpty && n2.op == opVDecl && n2.ys.isEmpty && n2.a >= 0 && !rvHas2 n2.a.toNat rv then
+        match n2.kids with
+        | [e2, b2] =>
+          match pickFromSunk rv n2.b e2 sunk [] with
+          | some (x1, sunk') => checkSinkGo fuel ((x1, n2.a.toNat) :: rv) rj jps1 jps2 sunk' n1 b2
+          | none => false
+        | _ => false
+      else false
+    if tryMat then true
+    else
+      -- 2. If `n1` starts with a sinkable `vdecl`, we may either match it directly with `n2` or sink it.
+      if n1.op == opVDecl then
+        match n1.kids with
+        | [e1, b1] =>
+          let direct : Bool :=
+            if n2.op == opVDecl && (sunk.isEmpty || ((isReadOnlyExpr e1 || e1.op == opPrim) && sunkBindsDisjoint (vdeclBinds n1) sunk)) then
+              match n2.kids with
+              | [e2, b2] =>
+                match aBinds (vdeclBinds n1) (vdeclBinds n2) rv with
+                | some rv' => aExpr rv e1 e2 && checkSinkGo fuel rv' rj jps1 jps2 sunk b1 b2
+                | none => false
+              | _ => false
+            else false
+          if direct then true
+          else if n1.ys.isEmpty && n1.a >= 0 && !rvHas1 n1.a.toNat rv && isSinkableExpr e1 then
+            let opOk := e1.op == opLit ||
+              (let y := (intAt 0 e1.ys).toNat
+               rvHas1 y rv || sunk.any (fun (z, _, _) => z == y))
+            opOk && checkSinkGo fuel rv rj jps1 jps2 (sunk ++ [(n1.a.toNat, n1.b, e1)]) b1 n2
+          else false
+        | _ => false
+      else if n1.op != n2.op then false
+      else if n1.op == opJDecl then
+        match n1.kids, n2.kids with
+        | [v1, b1], [v2, b2] =>
+          if n1.a >= 0 && n2.a >= 0 && !jpMem n1.a.toNat jps1 && !jpMem n2.a.toNat jps2 &&
+             sunkParamsDisjoint (jdeclParams n1) sunk then
+            match aParams (jdeclParams n1) (jdeclParams n2) rv with
+            | some rv' =>
+              if sunk.isEmpty then
+                checkSinkGo fuel rv' rj jps1 jps2 [] v1 v2 &&
+                checkSinkGo fuel rv ((n1.a.toNat, n2.a.toNat) :: rj)
+                  ((n1.a.toNat, v1) :: jps1) ((n2.a.toNat, v2) :: jps2) [] b1 b2
+              else if sjReadOnlyW2 b1 then
+                let (toJp, stay) := splitSunkForJDecl b1 sunk
+                stay.all (fun (x1, _, _) => !varFreeIn x1 v1) &&
+                checkSinkGo fuel rv' rj jps1 jps2 toJp v1 v2 &&
+                checkSinkGo fuel rv ((n1.a.toNat, n2.a.toNat) :: rj)
+                  ((n1.a.toNat, v1) :: jps1) ((n2.a.toNat, v2) :: jps2) stay b1 b2
+              else false
+            | none => false
+          else false
+        | _, _ => false
+      else if n1.op == opCase then
+        aArg rv n1.a n2.a && checkSinkAltsGo fuel rv rj jps1 jps2 sunk n1.kids n2.kids
+      else if n1.op == opMData then
+        n1.a == n2.a && n1.b == n2.b &&
+        match n1.kids, n2.kids with
+        | [b1], [b2] => checkSinkGo fuel rv rj jps1 jps2 sunk b1 b2
+        | _, _ => false
+      else if !sunk.isEmpty then false
+      else if n1.op == opJmp then
+        n1.a >= 0 && n2.a >= 0 && aArg rj n1.a n2.a && aArgs rv n1.ys n2.ys
+      else if n1.op == opRet then
+        aArgs rv n1.ys n2.ys
+      else if n1.op == opUnreachable then true
+      else
+        n1.a >= 0 && n2.a >= 0 && aArg rv n1.a n2.a &&
+        n1.b == n2.b && n1.c == n2.c && n1.d == n2.d && aArgs rv n1.ys n2.ys &&
+        ((n1.op != opSet && n1.op != opSSet && n1.op != opUSet) || !n1.ys.isEmpty) &&
+        ((n1.op != opSSet && n1.op != opUSet) || intAt 0 n1.ys >= 0) &&
+        (n1.op != opSet || n1.c != 1 || (n1.ys.length >= 2 && intAt 1 n1.ys >= 0)) &&
+        match n1.kids, n2.kids with
+        | [b1], [b2] => checkSinkGo fuel rv rj jps1 jps2 [] b1 b2
+        | _, _ => false
+
+def checkSinkAltsGo : Nat → List (Nat × Nat) → List (Nat × Nat) → List (Nat × N) → List (Nat × N) →
+    List (Nat × Int × N) → List N → List N → Bool
+  | _, _, _, _, _, _, [], [] => true
+  | 0, _, _, _, _, _, _, _ => false
+  | fuel + 1, rv, rj, jps1, jps2, sunk, a1 :: r1, a2 :: r2 =>
+    a1.op == a2.op && a1.a == a2.a && a1.b == a2.b && a1.c == a2.c && a1.d == a2.d &&
+      (match a1.kids, a2.kids with
+       | [b1], [b2] => checkSinkGo fuel rv rj jps1 jps2 (pruneDeadSunk b1 jps1 sunk) b1 b2
+       | _, _ => false) &&
+      checkSinkAltsGo fuel rv rj jps1 jps2 sunk r1 r2
+  | _, _, _, _, _, _, _, _ => false
+end
+
+def declSinkProjVal (d1 d2 : Decl) : Bool :=
+  if declExactEq d1 d2 then true
+  else if d1.f != d2.f || d1.ext != d2.ext || d1.rets != d2.rets || d1.cloSlot != d2.cloSlot then false
+  else
+    match aParams d1.xs d2.xs [] with
+    | none => false
+    | some rv0 =>
+      d1.ext ||
+        (jpsWellFormedW2 [] d1.body && jpsWellFormedW2 [] d2.body &&
+         checkSinkGo (3 * nodeSize d1.body + 3 * nodeSize d2.body + 16) rv0 [] [] [] [] d1.body d2.body)
+
+def validateSinkProj : List Decl → List Decl → Bool
+  | [], [] => true
+  | d1 :: ds1, d2 :: ds2 => declSinkProjVal d1 d2 && validateSinkProj ds1 ds2
+  | _, _ => false
+
+/-! ## Validator 7 (`v=7/18`): `joinVal` (covers `joinOnce`, `joinSmall`, `foldKnown`, `condDown`) -/
+
+/-- Entry in the active join-point context of `checkJoinInlGo`:
+`(j1, j2_opt, ps1, σ_decl, rj_decl, jps_len_at_decl, v1)`.
+Using `jps_len_at_decl` (`jps.drop (jps.length - len)`) avoids recursive occurrence of `JpInlEntry`
+inside itself so Lean elaborates the structure trivially. -/
+structure JpInlEntry where
+  j1 : Nat
+  j2 : Option Nat
+  ps1 : List Param
+  σ0 : Subst
+  rj0 : List (Nat × Nat)
+  depth : Nat
+  v1 : N
+
+def jpInlFind (j : Nat) : List JpInlEntry → Option JpInlEntry
+  | [] => none
+  | e :: rest => if e.j1 == j then some e else jpInlFind j rest
+
+def jpInlHas1 (j : Nat) : List JpInlEntry → Bool
+  | [] => false
+  | e :: rest => e.j1 == j || jpInlHas1 j rest
+
+def jpInlHas2 (j2 : Nat) : List JpInlEntry → Bool
+  | [] => false
+  | e :: rest => (match e.j2 with | some k => k == j2 | none => false) || jpInlHas2 j2 rest
+
+def bindJmpSubst (σCaller : Subst) : List Param → List Int → Subst → Option Subst
+  | [], [], σ => some σ
+  | p :: ps, y1 :: ys, σ =>
+    if !substHas1 p.x σ then
+      match substEvalArg σCaller y1 with
+      | some y2 => bindJmpSubst σCaller ps ys ((p.x, y2) :: σ)
+      | none => none
+    else none
+  | _, _, _ => none
+
+mutual
+def checkJoinInlGo : Nat → Subst → List (Nat × Nat) → List JpInlEntry → N → N → Bool
+  | 0, _, _, _, _, _ => false
+  | fuel + 1, σ, rj, jps, n1, n2 =>
+    if n1.op == opJDecl then
+      match n1.kids with
+      | [v1, b1] =>
+        if n1.a < 0 || jpInlHas1 n1.a.toNat jps then false
+        else
+          let j1 := n1.a.toNat
+          let ps1 := jdeclParams n1
+          -- Option A: `jdecl` kept in `n2`
+          let kept : Bool :=
+            if n2.op == opJDecl && n2.a >= 0 && !jpInlHas2 n2.a.toNat jps then
+              match n2.kids with
+              | [v2, b2] =>
+                match substParams ps1 (jdeclParams n2) σ with
+                | some σ' =>
+                  let j2 := n2.a.toNat
+                  let ent : JpInlEntry :=
+                    { j1 := j1, j2 := some j2, ps1 := ps1, σ0 := σ, rj0 := rj, depth := jps.length, v1 := v1 }
+                  checkJoinInlGo fuel σ' rj jps v1 v2 &&
+                  checkJoinInlGo fuel σ ((j1, j2) :: rj) (ent :: jps) b1 b2
+                | none => false
+              | _ => false
+            else false
+          if kept then true
+          else
+            -- Option B: `jdecl` dropped in `n2` (all reachable jumps in `b1` must inline `v1`)
+            let ent : JpInlEntry :=
+              { j1 := j1, j2 := none, ps1 := ps1, σ0 := σ, rj0 := rj, depth := jps.length, v1 := v1 }
+            checkJoinInlGo fuel σ rj (ent :: jps) b1 n2
+      | _ => false
+    else if n1.op == opJmp then
+      if n1.a < 0 then false
+      else
+        let j1 := n1.a.toNat
+        -- Option A: jump kept as `opJmp`
+        let keptJmp : Bool :=
+          n2.op == opJmp && n2.a >= 0 && aArg rj n1.a n2.a && substArgs σ n1.ys n2.ys
+        if keptJmp then true
+        else
+          -- Option B: jump inlined using `v1` from `jps`
+          match jpInlFind j1 jps with
+          | some ent =>
+            match bindJmpSubst σ ent.ps1 n1.ys ent.σ0 with
+            | some σCall =>
+              let jpsAtDecl := jps.drop (jps.length - ent.depth)
+              checkJoinInlGo fuel σCall ent.rj0 jpsAtDecl ent.v1 n2
+            | none => false
+          | none => false
+    else if n1.op != n2.op then false
+    else if n1.op == opVDecl then
+      match n1.kids, n2.kids with
+      | [e1, b1], [e2, b2] =>
+        match substBinds (vdeclBinds n1) (vdeclBinds n2) σ with
+        | some σ' => substExpr σ e1 e2 && checkJoinInlGo fuel σ' rj jps b1 b2
+        | none => false
+      | _, _ => false
+    else if n1.op == opCase then
+      substArg σ n1.a n2.a && checkJoinInlAltsGo fuel σ rj jps n1.kids n2.kids
+    else if n1.op == opRet then
+      substArgs σ n1.ys n2.ys
+    else if n1.op == opUnreachable then true
+    else if n1.op == opMData then
+      n1.a == n2.a && n1.b == n2.b &&
+      match n1.kids, n2.kids with
+      | [b1], [b2] => checkJoinInlGo fuel σ rj jps b1 b2
+      | _, _ => false
+    else
+      n1.a >= 0 && n2.a >= 0 && substArg σ n1.a n2.a &&
+      n1.b == n2.b && n1.c == n2.c && n1.d == n2.d && substArgs σ n1.ys n2.ys &&
+      ((n1.op != opSet && n1.op != opSSet && n1.op != opUSet) || (!n1.ys.isEmpty && !n2.ys.isEmpty)) &&
+      ((n1.op != opSSet && n1.op != opUSet) || (intAt 0 n1.ys >= 0 && intAt 0 n2.ys >= 0)) &&
+      (n1.op != opSet || n1.c != 1 || (n1.ys.length >= 2 && intAt 1 n1.ys >= 0 && n2.ys.length >= 2 && intAt 1 n2.ys >= 0)) &&
+      match n1.kids, n2.kids with
+      | [b1], [b2] => checkJoinInlGo fuel σ rj jps b1 b2
+      | _, _ => false
+
+def checkJoinInlAltsGo : Nat → Subst → List (Nat × Nat) → List JpInlEntry → List N → List N → Bool
+  | _, _, _, _, [], [] => true
+  | 0, _, _, _, _, _ => false
+  | fuel + 1, σ, rj, jps, a1 :: r1, a2 :: r2 =>
+    a1.op == a2.op && a1.a == a2.a && a1.b == a2.b && a1.c == a2.c && a1.d == a2.d &&
+      (match a1.kids, a2.kids with
+       | [b1], [b2] => checkJoinInlGo fuel σ rj jps b1 b2
+       | _, _ => false) &&
+      checkJoinInlAltsGo fuel σ rj jps r1 r2
+  | _, _, _, _, _, _ => false
+end
+
+/-! ### `foldKnown` relational checker (`checkFoldKnownGo`) -/
+
+def knSmallW2 (v : Int) : Bool := v > -4611686018427387904 && v < 4611686018427387904
+
+def knCmpW2 (p : Nat) : Bool := p == primLt || p == primGt || p == primEq
+
+def knCmpValW2 (p : Nat) (a b : Int) : Int :=
+  if (if p == primLt then decide (a < b) else if p == primGt then decide (a > b) else a == b) then 1 else 0
+
+def fkLookup (x : Int) : List (Nat × Int × Int) → Option (Int × Int)
+  | [] => none
+  | (y, k, pay) :: rest => if x >= 0 && y == x.toNat then some (k, pay) else fkLookup x rest
+
+def fkIsLit (x : Int) (v : Int) (env : List (Nat × Int × Int)) : Bool :=
+  match fkLookup x env with
+  | some (1, pay) => pay == v
+  | _ => false
+
+def fkIsBox (x : Int) (env : List (Nat × Int × Int)) : Bool :=
+  match fkLookup x env with
+  | some (k, _) => k == 2 || k == 3
+  | none => false
+
+/-- Match `Sem.findAlt c.toNat alts` when `c >= 0` selects a specific `opAltCtor` with `tid == 0`. -/
+def fkFindAlt (c : Int) : List N → Option N
+  | [] => none
+  | alt :: alts =>
+    if alt.op == opAltCtor && alt.a >= 0 then
+      if alt.a == c && alt.d == 0 then
+        match alt.kids with
+        | [b] => some b
+        | _ => none
+      else if alt.a == c then none
+      else fkFindAlt c alts
+    else none
+
+mutual
+def checkFoldKnownGo : Nat → Subst → List (Nat × Nat) → List (Nat × Int × Int) → N → N → Bool
+  | 0, _, _, _, _, _ => false
+  | fuel + 1, σ, rj, env, n1, n2 =>
+    if n1.op == opVDecl && n1.ys.isEmpty && n1.a >= 0 && !substHas1 n1.a.toNat σ then
+      match n1.kids with
+      | [e1, rest1] =>
+        let x1 := n1.a.toNat
+        -- Evaluate `e1` under current `σ` for variable references!
+        -- Notice in `knGo`, earlier `replaceVar` calls already substituted earlier erased variables into `e1`!
+        -- With `σ`, `e1` keeps its original `d1` variables, so we resolve operands of `e1` through `σ` or `alias`!
+        -- Wait: in `knGo`, `env` keys are AFTER `replaceVar`! If we ALSO map `d1` vars through `varAlias : List (Nat × Nat)`
+        -- (`resolveVar`), `fkLookup` sees the exact `replaceVar` variable just like `knGo`!
+        let a0 := intAt 0 e1.ys
+        let b0 := intAt 1 e1.ys
+        -- Rule 1: `primUnbox` on `primBox` (`kind == 2`) or `primUnboxS` on `primBoxS` (`kind == 3`) -> binding erased, `x1` aliased to payload!
+        let tryEraseUnbox : Bool :=
+          if e1.op == opPrim && e1.ys.length == 1 && a0 >= 0 then
+            match fkLookup a0 env with
+            | some (2, pay) =>
+              primOp e1 == primUnbox && pay >= 0 &&
+              match substEvalArg σ pay with
+              | some y2 =>
+                let env' := match fkLookup pay env with
+                  | some (k, p) => (x1, k, p) :: env
+                  | none => env
+                checkFoldKnownGo fuel ((x1, y2) :: σ) rj env' rest1 n2
+              | none => false
+            | some (3, pay) =>
+              primOp e1 == primUnboxS && pay >= 0 &&
+              match substEvalArg σ pay with
+              | some y2 =>
+                let env' := match fkLookup pay env with
+                  | some (k, p) => (x1, k, p) :: env
+                  | none => env
+                checkFoldKnownGo fuel ((x1, y2) :: σ) rj env' rest1 n2
+              | none => false
+            | _ => false
+          else false
+        if tryEraseUnbox then true
+        else
+          -- Rule 2: `primAnd` with `1` -> binding erased, `x1` aliased to other operand!
+          let tryEraseAnd1 : Bool :=
+            if e1.op == opPrim && primOp e1 == primAnd && e1.ys.length == 2 then
+              if fkIsLit a0 1 env && b0 >= 0 then
+                match substEvalArg σ b0 with
+                | some y2 =>
+                  let env' := match fkLookup b0 env with
+                    | some (k, pay) => (x1, k, pay) :: env
+                    | none => env
+                  checkFoldKnownGo fuel ((x1, y2) :: σ) rj env' rest1 n2
+                | none => false
+              else if fkIsLit b0 1 env && a0 >= 0 then
+                match substEvalArg σ a0 with
+                | some y2 =>
+                  let env' := match fkLookup a0 env with
+                    | some (k, pay) => (x1, k, pay) :: env
+                    | none => env
+                  checkFoldKnownGo fuel ((x1, y2) :: σ) rj env' rest1 n2
+                | none => false
+              else false
+            else false
+          if tryEraseAnd1 then true
+          else if n2.op == opVDecl && n2.ys.isEmpty && n2.a >= 0 && n1.b == n2.b && !substHas2 n2.a.toNat σ then
+            match n2.kids with
+            | [e2, rest2] =>
+              let σ' := (x1, (n2.a.toNat : Int)) :: σ
+              -- Rule 3: `primIsScalar` on known box -> `mkLit 1`
+              if e1.op == opPrim && primOp e1 == primIsScalar && e1.ys.length == 1 && fkIsBox a0 env && nEq e2 (mkLit 1) then
+                checkFoldKnownGo fuel σ' rj ((x1, 1, 1) :: env) rest1 rest2
+              -- Rule 4: `primAnd` with `0` -> `mkLit 0`
+              else if e1.op == opPrim && primOp e1 == primAnd && e1.ys.length == 2 &&
+                      (fkIsLit a0 0 env || fkIsLit b0 0 env) && nEq e2 (mkLit 0) then
+                checkFoldKnownGo fuel σ' rj ((x1, 1, 0) :: env) rest1 rest2
+              -- Rule 5: `knCmp` on two small literals -> `mkLit r`
+              else if e1.op == opPrim && knCmpW2 (primOp e1) && e1.ys.length == 2 &&
+                      (match fkLookup a0 env, fkLookup b0 env with
+                       | some (1, va), some (1, vb) =>
+                         knSmallW2 va && knSmallW2 vb && nEq e2 (mkLit (knCmpValW2 (primOp e1) va vb))
+                       | _, _ => false) then
+                match fkLookup a0 env, fkLookup b0 env with
+                | some (1, va), some (1, vb) =>
+                  let r := knCmpValW2 (primOp e1) va vb
+                  checkFoldKnownGo fuel σ' rj ((x1, 1, r) :: env) rest1 rest2
+                | _, _ => false
+              -- Rule 6: unchanged expression (up to `σ`), recording `opLit` / `primBox` / `primBoxS` in `env`
+              else if substExpr σ e1 e2 then
+                let env' :=
+                  if e1.op == opLit then (x1, 1, e1.a) :: env
+                  else if e1.op == opPrim && primOp e1 == primBox && e1.ys.length == 1 && a0 >= 0 then
+                    let pay := match substEvalArg σ a0 with | some _ => a0 | none => a0
+                    (x1, 2, pay) :: env
+                  else if e1.op == opPrim && primOp e1 == primBoxS && e1.ys.length == 1 && a0 >= 0 then
+                    (x1, 3, a0) :: env
+                  else env
+                checkFoldKnownGo fuel σ' rj env' rest1 rest2
+              else false
+            | _ => false
+          else false
+      | _ => false
+    else if (n1.op == opInc || n1.op == opDec) && n1.a >= 0 && fkIsBox n1.a env then
+      match n1.kids with
+      | [b1] =>
+        let dropRc := checkFoldKnownGo fuel σ rj env b1 n2
+        if dropRc then true
+        else if n1.op == n2.op && n2.a >= 0 && substArg σ n1.a n2.a &&
+                n1.b == n2.b && n1.c == n2.c && n1.d == n2.d && n1.ys == n2.ys then
+          match n2.kids with
+          | [b2] => checkFoldKnownGo fuel σ rj env b1 b2
+          | _ => false
+        else false
+      | _ => false
+    else if n1.op == opCase && n1.a >= 0 then
+      let foldCase : Bool :=
+        match fkLookup n1.a env with
+        | some (1, cv) =>
+          cv >= 0 &&
+          match fkFindAlt cv n1.kids with
+          | some chosen1 => checkFoldKnownGo fuel σ rj env chosen1 n2
+          | none => false
+        | _ => false
+      if foldCase then true
+      else
+        n2.op == opCase && substArg σ n1.a n2.a && checkFoldKnownAltsGo fuel σ rj env n1.kids n2.kids
+    else if n1.op != n2.op then false
+    else if n1.op == opVDecl then
+      match n1.kids, n2.kids with
+      | [e1, b1], [e2, b2] =>
+        match substBinds (vdeclBinds n1) (vdeclBinds n2) σ with
+        | some σ' => substExpr σ e1 e2 && checkFoldKnownGo fuel σ' rj env b1 b2
+        | none => false
+      | _, _ => false
+    else if n1.op == opJDecl then
+      match n1.kids, n2.kids with
+      | [v1, b1], [v2, b2] =>
+        if n1.a >= 0 && n2.a >= 0 && !rvHas1 n1.a.toNat rj && !rvHas2 n2.a.toNat rj then
+          match substParams (jdeclParams n1) (jdeclParams n2) σ with
+          | some σ' =>
+            checkFoldKnownGo fuel σ' rj env v1 v2 &&
+            checkFoldKnownGo fuel σ ((n1.a.toNat, n2.a.toNat) :: rj) env b1 b2
+          | none => false
+        else false
+      | _, _ => false
+    else if n1.op == opJmp then
+      n1.a >= 0 && n2.a >= 0 && aArg rj n1.a n2.a && substArgs σ n1.ys n2.ys
+    else if n1.op == opRet then
+      substArgs σ n1.ys n2.ys
+    else if n1.op == opUnreachable then true
+    else if n1.op == opMData then
+      n1.a == n2.a && n1.b == n2.b &&
+      match n1.kids, n2.kids with
+      | [b1], [b2] => checkFoldKnownGo fuel σ rj env b1 b2
+      | _, _ => false
+    else
+      n1.a >= 0 && n2.a >= 0 && substArg σ n1.a n2.a &&
+      n1.b == n2.b && n1.c == n2.c && n1.d == n2.d && substArgs σ n1.ys n2.ys &&
+      ((n1.op != opSet && n1.op != opSSet && n1.op != opUSet) || (!n1.ys.isEmpty && !n2.ys.isEmpty)) &&
+      ((n1.op != opSSet && n1.op != opUSet) || (intAt 0 n1.ys >= 0 && intAt 0 n2.ys >= 0)) &&
+      (n1.op != opSet || n1.c != 1 || (n1.ys.length >= 2 && intAt 1 n1.ys >= 0 && n2.ys.length >= 2 && intAt 1 n2.ys >= 0)) &&
+      match n1.kids, n2.kids with
+      | [b1], [b2] => checkFoldKnownGo fuel σ rj env b1 b2
+      | _, _ => false
+
+def checkFoldKnownAltsGo : Nat → Subst → List (Nat × Nat) → List (Nat × Int × Int) → List N → List N → Bool
+  | _, _, _, _, [], [] => true
+  | 0, _, _, _, _, _ => false
+  | fuel + 1, σ, rj, env, a1 :: r1, a2 :: r2 =>
+    a1.op == a2.op && a1.a == a2.a && a1.b == a2.b && a1.c == a2.c && a1.d == a2.d &&
+      (match a1.kids, a2.kids with
+       | [b1], [b2] => checkFoldKnownGo fuel σ rj env b1 b2
+       | _, _ => false) &&
+      checkFoldKnownAltsGo fuel σ rj env r1 r2
+  | _, _, _, _, _, _ => false
+end
+
+/-! ### `condDown` relational checker (`checkCondDownGo`) -/
+
+def cdIsTestW2 (e : N) : Bool :=
+  e.op == opPrim &&
+    (primOp e == primLt || primOp e == primGt || primOp e == primEq || primOp e == primNot || primOp e == primIsScalar)
+
+def cdTwoW2 (alts : List N) : Option (N × N) :=
+  match alts with
+  | [a, b] =>
+    match a.kids, b.kids with
+    | [ba], [bb] =>
+      if a.op == opAltCtor && b.op == opAltCtor then
+        if a.a == 0 && b.a == 1 then some (ba, bb)
+        else if a.a == 1 && b.a == 0 then some (bb, ba)
+        else none
+      else if a.op == opAltCtor && b.op == opAltDefault then
+        if a.a == 0 then some (ba, bb)
+        else if a.a == 1 then some (bb, ba)
+        else none
+      else if a.op == opAltDefault && b.op == opAltCtor then
+        if b.a == 0 then some (bb, ba)
+        else if b.a == 1 then some (ba, bb)
+        else none
+      else none
+    | _, _ => none
+  | _ => none
+
+def cdCountArgsW2 (x : Int) : List Int → Nat
+  | [] => 0
+  | y :: ys => (if y == x then 1 else 0) + cdCountArgsW2 x ys
+
+mutual
+def cdCountW2 (x : Int) : N → Nat
+  | ⟨op, fa, _, _, _, ys, _, kids⟩ =>
+    let n : N := { op := op, a := fa, b := 0, c := 0, d := 0, ys := ys, s := "", kids := kids }
+    if op == opVDecl then
+      cdCountArgsW2 x (exprArgs (kidAt 0 kids)) +
+        (match kids with | _ :: b :: _ => cdCountW2 x b | _ => 0)
+    else if op == opJDecl then
+      (match kids with
+       | [v, b] => cdCountW2 x v + cdCountW2 x b
+       | [v] => cdCountW2 x v
+       | _ => 0)
+    else if op == opCase then (if fa == x then 1 else 0) + cdCountAltsW2 x kids
+    else if op == opJmp || op == opRet then cdCountArgsW2 x ys
+    else if op == opUnreachable then 0
+    else cdCountArgsW2 x (insUses n) + (match kids with | b :: _ => cdCountW2 x b | [] => 0)
+def cdCountAltsW2 (x : Int) : List N → Nat
+  | [] => 0
+  | ⟨_, _, _, _, _, _, _, kids⟩ :: alts =>
+    (match kids with | b :: _ => cdCountW2 x b | [] => 0) + cdCountAltsW2 x alts
+end
+
+def cdCaseBelowW2 (x : Int) : N → Bool
+  | ⟨op, fa, fb, _, _, _, _, kids⟩ =>
+    if op == opJDecl then
+      match kids with | _ :: b :: _ => cdCaseBelowW2 x b | _ => false
+    else op == opCase && fa == x && tyIsScalar fb
+
+def cdPutW2 (v : N) : N → N
+  | ⟨op, fa, fb, fc, fd, ys, s, kids⟩ =>
+    let n : N := { op := op, a := fa, b := fb, c := fc, d := fd, ys := ys, s := s, kids := kids }
+    if op == opJDecl then
+      match kids with
+      | [jv, jb] => { n with kids := [jv, cdPutW2 v jb] }
+      | _ => { v with kids := [vdeclExpr v, n] }
+    else { v with kids := [vdeclExpr v, n] }
+
+mutual
+def cdGoTotal : Nat → N → N
+  | 0, n => n
+  | fuel + 1, ⟨op, fa, fb, fc, fd, ys, s, kids⟩ =>
+    let n : N := { op := op, a := fa, b := fb, c := fc, d := fd, ys := ys, s := s, kids := kids }
+    if op == opVDecl then
+      match kids with
+      | [e, k] =>
+        if ys.isEmpty && cdIsTestW2 e && k.op == opJDecl && cdCaseBelowW2 fa k && cdCountW2 fa k == 1 then
+          cdGoTotal fuel (cdPutW2 n k)
+        else if ys.isEmpty && e.op == opPrim && primOp e == primNot && intAt 0 e.ys >= 0 &&
+                k.op == opCase && k.a == fa && tyIsScalar (caseTy k) && cdCountW2 fa k == 1 then
+          match cdTwoW2 k.kids with
+          | some (zeroB, oneB) =>
+            cdGoTotal fuel (mkCase (intAt 0 e.ys).toNat (caseTy k) [mkAltCtor (boolInfo 0) oneB, mkAltDefault zeroB])
+          | none => { n with kids := [e, cdGoTotal fuel k] }
+        else { n with kids := [e, cdGoTotal fuel k] }
+      | _ => n
+    else if op == opJDecl then
+      match kids with
+      | [v, b] => { n with kids := [cdGoTotal fuel v, cdGoTotal fuel b] }
+      | _ => n
+    else if op == opCase then
+      { n with kids := cdAltsTotal fuel kids }
+    else if isTerminal n then n
+    else
+      match kids with
+      | [b] => setBody n (cdGoTotal fuel b)
+      | _ => n
+def cdAltsTotal : Nat → List N → List N
+  | _, [] => []
+  | 0, alts => alts
+  | fuel + 1, ⟨op, fa, fb, fc, fd, ys, s, kids⟩ :: alts =>
+    let alt : N := { op := op, a := fa, b := fb, c := fc, d := fd, ys := ys, s := s, kids := kids }
+    let alt' := match kids with | [b] => altSetBody alt (cdGoTotal fuel b) | _ => alt
+    alt' :: cdAltsTotal fuel alts
+end
+
+mutual
+def checkCondDown1Go : Nat → List (Nat × N) → Option (Nat × Int × N) → N → N → Bool
+  | 0, _, _, _, _ => false
+  | fuel + 1, jps, pend, n1, n2 =>
+    match pend with
+    | some (x1, ty1, e1) =>
+      -- 1. Materialize the sunk test binding in `n2` right above `case`
+      let tryMat : Bool :=
+        if n2.op == opVDecl && n2.ys.isEmpty && n2.a >= 0 &&
+           x1 == n2.a.toNat && ty1 == n2.b then
+          match n2.kids with
+          | [e2, b2] => nEq e1 e2 && checkCondDown1Go fuel jps none n1 b2
+          | _ => false
+        else false
+      if tryMat then true
+      -- 2. Or push `pend` across `opJDecl`
+      else if n1.op == opJDecl && n2.op == opJDecl then
+        match n1.kids, n2.kids with
+        | [v1, b1], [v2, b2] =>
+          n1.a >= 0 && n1.a == n2.a && n1.b == n2.b && n1.c == n2.c && n1.d == n2.d &&
+          n1.ys == n2.ys && n1.s == n2.s && !jpMem n1.a.toNat jps &&
+          !varFreeIn x1 v1 && noFreeVarInJps x1 jps &&
+          checkCondDown1Go fuel jps none v1 v2 &&
+          checkCondDown1Go fuel ((n1.a.toNat, v1) :: jps) (some (x1, ty1, e1)) b1 b2
+        | _, _ => false
+      -- 3. Or `pend` is `primNot w` arriving directly at `case x1`, flipping `case` in the same round!
+      else if n1.op == opCase && n1.a >= 0 && n1.a.toNat == x1 && tyIsScalar (caseTy n1) &&
+              e1.op == opPrim && primOp e1 == primNot && e1.ys.length == 1 && intAt 0 e1.ys >= 0 &&
+              noFreeVarInJps x1 jps then
+        match cdTwoW2 n1.kids with
+        | some (zero1, one1) =>
+          if !varFreeIn x1 zero1 && !varFreeIn x1 one1 then
+            let w := (intAt 0 e1.ys).toNat
+            let flipped1 := mkCase w (caseTy n1) [mkAltCtor (boolInfo 0) one1, mkAltDefault zero1]
+            checkCondDown1Go fuel jps none flipped1 n2
+          else false
+        | none => false
+      else false
+    | none =>
+      if n1.op == opVDecl then
+        match n1.kids with
+        | [e1, k1] =>
+          -- Option A: `primNot` flip (`vdecl x _ (not z) (case x cty [a, b])`)
+          let tryFlipReal : Bool :=
+            if n1.ys.isEmpty && n1.a >= 0 && e1.op == opPrim && primOp e1 == primNot &&
+               e1.ys.length == 1 && intAt 0 e1.ys >= 0 &&
+               k1.op == opCase && k1.a == n1.a && tyIsScalar (caseTy k1) &&
+               noFreeVarInJps n1.a.toNat jps then
+              match cdTwoW2 k1.kids with
+              | some (zero1, one1) =>
+                if !varFreeIn n1.a.toNat zero1 && !varFreeIn n1.a.toNat one1 then
+                  let z := (intAt 0 e1.ys).toNat
+                  let flipped1 := mkCase z (caseTy k1) [mkAltCtor (boolInfo 0) one1, mkAltDefault zero1]
+                  checkCondDown1Go fuel jps none flipped1 n2
+                else false
+              | none => false
+            else false
+          if tryFlipReal then true
+          -- Option B: sink `cdIsTestW2` across `jdecl`s
+          else if n1.ys.isEmpty && n1.a >= 0 && cdIsTestW2 e1 && k1.op == opJDecl then
+            let sunkOk := checkCondDown1Go fuel jps (some (n1.a.toNat, n1.b, e1)) k1 n2
+            if sunkOk then true
+            else if n2.op == opVDecl && n1.a == n2.a && n1.b == n2.b &&
+                    n1.c == n2.c && n1.d == n2.d && n1.ys == n2.ys && n1.s == n2.s then
+              match n2.kids with
+              | [e2, k2] => nEq e1 e2 && checkCondDown1Go fuel jps none k1 k2
+              | _ => false
+            else false
+          -- Option C: unchanged `vdecl`
+          else if n2.op == opVDecl && n1.a == n2.a && n1.b == n2.b &&
+                  n1.c == n2.c && n1.d == n2.d && n1.ys == n2.ys && n1.s == n2.s then
+            match n2.kids with
+            | [e2, k2] => nEq e1 e2 && checkCondDown1Go fuel jps none k1 k2
+            | _ => false
+          else false
+        | _ => false
+      else if n1.op != n2.op then false
+      else if n1.op == opJDecl then
+        match n1.kids, n2.kids with
+        | [v1, b1], [v2, b2] =>
+          n1.a >= 0 && n1.a == n2.a && n1.b == n2.b && n1.c == n2.c && n1.d == n2.d &&
+          n1.ys == n2.ys && n1.s == n2.s && !jpMem n1.a.toNat jps &&
+          checkCondDown1Go fuel jps none v1 v2 &&
+          checkCondDown1Go fuel ((n1.a.toNat, v1) :: jps) none b1 b2
+        | _, _ => false
+      else if n1.op == opCase then
+        n1.a == n2.a && n1.b == n2.b && n1.c == n2.c && n1.d == n2.d &&
+        n1.ys == n2.ys && n1.s == n2.s && checkCondDown1AltsGo fuel jps n1.kids n2.kids
+      else if n1.op == opRet || n1.op == opJmp || n1.op == opUnreachable then
+        nEq n1 n2
+      else
+        n1.a == n2.a && n1.b == n2.b && n1.c == n2.c && n1.d == n2.d &&
+        n1.ys == n2.ys && n1.s == n2.s &&
+        match n1.kids, n2.kids with
+        | [b1], [b2] => checkCondDown1Go fuel jps none b1 b2
+        | _, _ => false
+
+def checkCondDown1AltsGo : Nat → List (Nat × N) → List N → List N → Bool
+  | _, _, [], [] => true
+  | 0, _, _, _ => false
+  | fuel + 1, jps, a1 :: r1, a2 :: r2 =>
+    a1.op == a2.op && a1.a == a2.a && a1.b == a2.b && a1.c == a2.c && a1.d == a2.d &&
+      (match a1.kids, a2.kids with
+       | [b1], [b2] => checkCondDown1Go fuel jps none b1 b2
+       | _, _ => false) &&
+      checkCondDown1AltsGo fuel jps r1 r2
+  | _, _, _, _ => false
+end
+
+def checkCondDown3 (d1Body d2Body : N) : Bool :=
+  let cFuel := 3 * nodeSize d1Body + 3 * nodeSize d2Body + 16
+  let m1 := cdGoTotal cFuel d1Body
+  let m2 := cdGoTotal cFuel m1
+  let f1 := 2 * nodeSize d1Body + 2 * nodeSize m1 + 8
+  let f2 := 2 * nodeSize m1 + 2 * nodeSize m2 + 8
+  let f3 := 2 * nodeSize m2 + 2 * nodeSize d2Body + 8
+  checkCondDown1Go f1 [] none d1Body m1 &&
+  checkCondDown1Go f2 [] none m1 m2 &&
+  checkCondDown1Go f3 [] none m2 d2Body
+
+def declJoinVal (d1 d2 : Decl) : Bool :=
+  if declExactEq d1 d2 then true
+  else if !declSigEq d1 d2 || d1.ext then false
+  else
+    let fuel := 3 * nodeSize d1.body + 3 * nodeSize d2.body + 8
+    match substIdParams d1.xs [] with
+    | none => false
+    | some σ0 =>
+      checkJoinInlGo fuel σ0 [] [] d1.body d2.body ||
+      checkFoldKnownGo fuel σ0 [] [] d1.body d2.body ||
+      checkCondDown3 d1.body d2.body
+
+def validateJoin : List Decl → List Decl → Bool
+  | [], [] => true
+  | d1 :: ds1, d2 :: ds2 => declJoinVal d1 d2 && validateJoin ds1 ds2
+  | _, _ => false
+
+/-! ### Checked source conditions for join rewrites -/
+
+inductive JoinRewrite where
+  | fold
+  | condition
+
+/-- Bounds on integer values established by source expressions. No fact comes
+from a parameter's type code, since the pure entry accepts raw integers. -/
+abbrev JoinIntBounds := List (Nat × Option (Int × Int))
+
+def joinWithin (bounds : JoinIntBounds) (arg lo hi : Int) : Bool :=
+  arg >= 0 &&
+    match bounds.lookup arg.toNat with
+    | some (some (a, b)) => lo <= a && b <= hi
+    | _ => false
+
+def joinResultBounds (e : N) : Option (Int × Int) :=
+  if e.op == opLit then some (e.a, e.a)
+  else if e.op == opPrim then
+    let p := primOp e
+    if p == primLt || p == primGt || p == primEq || p == primAnd ||
+        p == primOr || p == primNot || p == primIsScalar then some (0, 1)
+    else none
+  else none
+
+/- Collect the variables written in a subtree once. When a jump enters a
+join body, a fact from the declaring frame survives only if neither the
+join parameters nor any nested binder can change its variable. -/
+mutual
+def joinWrites : N → NatMap Unit → NatMap Unit
+  | ⟨op, a, _, _, _, ys, _, kids⟩, acc =>
+    let vars := if op == opVDecl then a.toNat :: bindVars ys
+      else if op == opJDecl then (paramsOf ys).map Param.x
+      else if op == opAltCtor then (ys.filter (fun y => y >= 0)).map Int.toNat
+      else []
+    joinWritesList kids (vars.foldl (fun m x => nmInsert 32 x () m) acc)
+def joinWritesList : List N → NatMap Unit → NatMap Unit
+  | [], acc => acc
+  | n :: ns, acc => joinWritesList ns (joinWrites n acc)
+end
+
+def joinInherited (bounds : JoinIntBounds) (n : N) : JoinIntBounds :=
+  match bounds with
+  | [] => []
+  | _ :: _ =>
+    let writes := joinWrites n .empty
+    bounds.filter (fun pair => (nmFind 32 pair.1 writes).isNone)
+
+/-- Install result facts in the same left-to-right order as `Sem.bindAll`.
+A later result may shadow the Boolean second result or the primary binder. -/
+def joinBindExtra (bounds : JoinIntBounds) (vars : List Nat) (secondBool : Bool) : JoinIntBounds :=
+  match vars with
+  | [] => bounds
+  | x :: xs =>
+    xs.foldl (fun acc y => (y, none) :: acc)
+      ((x, if secondBool then some (0, 1) else none) :: bounds)
+
+/- A recursive helper may return its third integer argument as its second
+result. Check every return and every recursive call before using this summary.
+The recursive assumption is justified by induction on the finite call tree. -/
+mutual
+def joinHelperReturnsBool (fn : Nat) (bounds : JoinIntBounds) : N → Bool
+  | ⟨op, a, b, c, d, ys, s, kids⟩ =>
+    let n : N := ⟨op, a, b, c, d, ys, s, kids⟩
+    if op == opVDecl then
+      match kids with
+      | [e, body] =>
+        let bounds' := (a.toNat, if ys.isEmpty then joinResultBounds e else none) :: bounds
+        let secondBool := !ys.isEmpty && e.op == opFap && e.a == fn &&
+          e.ys.length >= 3 && joinWithin bounds (intAt 2 e.ys) 0 1
+        let bounds' := joinBindExtra bounds' (bindVars ys) secondBool
+        joinHelperReturnsBool fn bounds' body
+      | _ => false
+    else if op == opJDecl then
+      match kids with
+      | [value, body] =>
+        let valueBounds := joinInherited bounds n
+        joinHelperReturnsBool fn valueBounds value &&
+          joinHelperReturnsBool fn bounds body
+      | _ => false
+    else if op == opCase then joinHelperAltsBool fn bounds kids
+    else if op == opRet then ys.length >= 2 && joinWithin bounds (intAt 1 ys) 0 1
+    else if op == opJmp || op == opUnreachable then true
+    else
+      match kids with
+      | [body] => joinHelperReturnsBool fn bounds body
+      | _ => false
+def joinHelperAltsBool (fn : Nat) (bounds : JoinIntBounds) : List N → Bool
+  | [] => true
+  | ⟨op, a, b, c, d, ys, s, kids⟩ :: alts =>
+    (match kids with
+     | [body] => joinHelperReturnsBool fn bounds body
+     | _ => false) && joinHelperAltsBool fn bounds alts
+end
+
+def joinHelperSecondBool (source : List Decl) (fn : Nat) : Bool :=
+  match declAt fn source with
+  | some src =>
+    !src.ext &&
+      match src.xs, src.rets with
+      | _ :: _ :: third :: later, _ :: second :: _ =>
+        let bounds := later.foldl (fun acc p => (p.x, none) :: acc) [(third.x, some (0, 1))]
+        third.ty == tyI64 && second == tyI64 && jpsWellFormedW2 [] src.body &&
+          joinHelperReturnsBool fn bounds src.body
+      | _, _ => false
+  | none => false
+
+/-- A summary used in a condition-sinking stage must describe the callee in
+that stage. An unchanged callee has the same definition at every stage. -/
+def joinUnchangedHelper (source target : List Decl) (fn : Nat) : Bool :=
+  match declAt fn source, declAt fn target with
+  | some a, some b => declExactEq a b && joinHelperSecondBool source fn
+  | _, _ => false
+
+/- A column is true exactly when every incoming jump supplies a Boolean at
+that argument position. zipWith truncates to the shortest jump's arity.
+A missing row denotes a join with no incoming jumps. A malformed tree
+invalidates every column, including those for joins with no incoming jumps. -/
+abbrev JoinJumpFacts := NatMap (List Bool)
+
+def joinRecordJump (facts : JoinJumpFacts) (jid : Nat) (args : List Bool) : JoinJumpFacts :=
+  let combined := match nmFind 32 jid facts with
+    | none => args
+    | some prior => prior.zipWith (fun a b => a && b) args
+  nmInsert 32 jid combined facts
+
+/-- Summarized calls and ordinary expression results install the same facts
+during jump collection and during the source check. -/
+def joinAfterBinding (helper : Nat → Bool) (bounds : JoinIntBounds)
+    (binder : Int) (extra : List Int) (e : N) : JoinIntBounds :=
+  let bounds' := (binder.toNat, if extra.isEmpty then joinResultBounds e else none) :: bounds
+  let secondBool := !extra.isEmpty && e.op == opFap && e.a >= 0 &&
+    e.ys.length >= 3 && joinWithin bounds (intAt 2 e.ys) 0 1 && helper e.a.toNat
+  joinBindExtra bounds' (bindVars extra) secondBool
+
+mutual
+def joinCollectJumpsWith (helper : Nat → Bool) (bounds : JoinIntBounds) : N → JoinJumpFacts → Option JoinJumpFacts
+  | ⟨op, a, b, c, d, ys, s, kids⟩, facts =>
+    if op == opVDecl then
+      match kids with
+      | [e, body] =>
+        joinCollectJumpsWith helper (joinAfterBinding helper bounds a ys e) body facts
+      | _ => none
+    else if op == opJDecl then
+      match kids with
+      | [value, body] => do
+        let inherited := joinInherited bounds ⟨op, a, b, c, d, ys, s, kids⟩
+        let afterValue ← joinCollectJumpsWith helper inherited value facts
+        joinCollectJumpsWith helper bounds body afterValue
+      | _ => none
+    else if op == opCase then joinCollectJumpAltsWith helper bounds kids facts
+    else if op == opJmp then
+      if a < 0 then some facts
+      else some (joinRecordJump facts a.toNat (ys.map (fun y => joinWithin bounds y 0 1)))
+    else if op == opRet || op == opUnreachable then some facts
+    else
+      match kids with
+      | [body] => joinCollectJumpsWith helper bounds body facts
+      | _ => none
+def joinCollectJumpAltsWith (helper : Nat → Bool) (bounds : JoinIntBounds) : List N → JoinJumpFacts → Option JoinJumpFacts
+  | [], facts => some facts
+  | ⟨_, _, _, _, _, _, _, kids⟩ :: alts, facts =>
+    match kids with
+    | [body] => do
+      let afterBody ← joinCollectJumpsWith helper bounds body facts
+      joinCollectJumpAltsWith helper bounds alts afterBody
+    | _ => none
+end
+
+def joinCollectJumps (bounds : JoinIntBounds) (n : N) (facts : JoinJumpFacts) : Option JoinJumpFacts :=
+  joinCollectJumpsWith (fun _ => false) bounds n facts
+
+def joinJumpArgBool (facts : Option JoinJumpFacts) (jid index : Nat) : Bool :=
+  match facts with
+  | none => false
+  | some table =>
+    match nmFind 32 jid table with
+    | none => true
+    | some columns => columns[index]?.getD false
+
+def joinAllJumpsBool (jid index : Nat) (bounds : JoinIntBounds) (root : N) : Bool :=
+  joinJumpArgBool (joinCollectJumps bounds root .empty) jid index
+
+def joinExprAllowed (rewrite : JoinRewrite) (bounds : JoinIntBounds) (e : N) : Bool :=
+  if e.op != opPrim then true
+  else match rewrite with
+  | .fold =>
+    if primOp e == primAnd then
+      match e.ys with
+      | [a, b] => joinWithin bounds a 0 1 && joinWithin bounds b 0 1
+      | _ => false
+    else if primOp e == primBoxS then
+      match e.ys with
+      | [a] => joinWithin bounds a (-4611686018427387904) 4611686018427387903
+      | _ => false
+    else true
+  | .condition =>
+    if primOp e != primNot then true
+    else match e.ys with
+    | [a] => joinWithin bounds a 0 9223372036854775807
+    | _ => false
+
+def joinSetterAllowed (n : N) : Bool :=
+  if n.op == opSet then
+    if n.c == 1 then n.ys.length >= 2 else !n.ys.isEmpty
+  else if n.op == opSSet || n.op == opUSet then !n.ys.isEmpty
+  else true
+
+/- Source check with facts acquired from all jumps and verified helper
+summaries. Facts are still cleared by rebinding. -/
+mutual
+def joinSourceIssueWithJumps (source target : List Decl) (rewrite : JoinRewrite)
+    (jumps : Option JoinJumpFacts) (bounds : JoinIntBounds) : N → Option N
+  | ⟨op, a, b, c, d, ys, s, kids⟩ =>
+    let n : N := ⟨op, a, b, c, d, ys, s, kids⟩
+    if op == opVDecl then
+      match kids with
+      | [e, body] =>
+        if !joinExprAllowed rewrite bounds e then some e
+        else
+          let bounds' := joinAfterBinding (joinUnchangedHelper source target) bounds a ys e
+          joinSourceIssueWithJumps source target rewrite jumps bounds' body
+      | _ => some n
+    else if op == opJDecl then
+      match kids with
+      | [value, body] =>
+        let indexed := (paramsOf ys).zip (List.range (paramsOf ys).length)
+        let inherited := joinInherited bounds n
+        let valueBounds := indexed.foldl (fun acc pair =>
+          (pair.1.x, if a >= 0 && joinJumpArgBool jumps a.toNat pair.2
+            then some (0, 1) else none) :: acc) inherited
+        match joinSourceIssueWithJumps source target rewrite jumps valueBounds value with
+        | some issue => some issue
+        | none => joinSourceIssueWithJumps source target rewrite jumps bounds body
+      | _ => some n
+    else if op == opCase then joinSourceAltsIssueWithJumps source target rewrite jumps bounds kids
+    else if op == opRet || op == opJmp || op == opUnreachable then none
+    else if !joinSetterAllowed n then some n
+    else
+      match kids with
+      | [body] => joinSourceIssueWithJumps source target rewrite jumps bounds body
+      | _ => some n
+def joinSourceAltsIssueWithJumps (source target : List Decl) (rewrite : JoinRewrite)
+    (jumps : Option JoinJumpFacts) (bounds : JoinIntBounds) : List N → Option N
+  | [] => none
+  | ⟨op, a, b, c, d, ys, s, kids⟩ :: alts =>
+    match kids with
+    | [body] =>
+      match joinSourceIssueWithJumps source target rewrite jumps bounds body with
+      | some issue => some issue
+      | none => joinSourceAltsIssueWithJumps source target rewrite jumps bounds alts
+    | _ => some ⟨op, a, b, c, d, ys, s, kids⟩
+end
+
+def joinSourceIssueCtx (source target : List Decl) (rewrite : JoinRewrite)
+    (root : N) (bounds : JoinIntBounds) (n : N) : Option N :=
+  let jumps := joinCollectJumpsWith (joinUnchangedHelper source target) [] root .empty
+  joinSourceIssueWithJumps source target rewrite jumps bounds n
+
+mutual
+/-- Find the first source node whose operand or setter condition is unproved.
+Join bodies start with empty facts because jumps install parameters in the
+caller's frame. A rebinding clears any fact for that variable. -/
+def joinSourceIssue (rewrite : JoinRewrite) (bounds : JoinIntBounds) : N → Option N
+  | ⟨op, a, b, c, d, ys, s, kids⟩ =>
+    let n : N := ⟨op, a, b, c, d, ys, s, kids⟩
+    if op == opVDecl then
+      match kids with
+      | [e, body] =>
+        if !joinExprAllowed rewrite bounds e then some e
+        else
+          let bounds' := (a.toNat, if ys.isEmpty then joinResultBounds e else none) :: bounds
+          let bounds' := (bindVars ys).foldl (fun acc x => (x, none) :: acc) bounds'
+          joinSourceIssue rewrite bounds' body
+      | _ => some n
+    else if op == opJDecl then
+      match kids with
+      | [value, body] =>
+        match joinSourceIssue rewrite [] value with
+        | some issue => some issue
+        | none => joinSourceIssue rewrite bounds body
+      | _ => some n
+    else if op == opCase then joinSourceAltsIssue rewrite bounds kids
+    else if op == opRet || op == opJmp || op == opUnreachable then none
+    else if !joinSetterAllowed n then some n
+    else
+      match kids with
+      | [body] => joinSourceIssue rewrite bounds body
+      | _ => some n
+
+def joinSourceAltsIssue (rewrite : JoinRewrite) (bounds : JoinIntBounds) : List N → Option N
+  | [] => none
+  | ⟨op, a, b, c, d, ys, s, kids⟩ :: alts =>
+    match kids with
+    | [body] =>
+      match joinSourceIssue rewrite bounds body with
+      | some issue => some issue
+      | none => joinSourceAltsIssue rewrite bounds alts
+    | _ => some ⟨op, a, b, c, d, ys, s, kids⟩
+end
+
+def joinCondSourcesAllowed (source target : N) : Bool :=
+  (joinSourceIssue .condition [] source).isNone &&
+    let fuel := 3 * nodeSize source + 3 * nodeSize target + 16
+    let first := cdGoTotal fuel source
+    let second := cdGoTotal fuel first
+    jpsWellFormedW2 [] first && jpsWellFormedW2 [] second &&
+      (joinSourceIssue .condition [] first).isNone &&
+      (joinSourceIssue .condition [] second).isNone
+
+/-- Require the original rewrite check and, on the selected route, its checked
+source conditions. Identity rows need no source operand facts. -/
+def declJoinVal' (d1 d2 : Decl) : Bool :=
+  if declExactEq d1 d2 then true
+  else if !declSigEq d1 d2 || d1.ext then false
+  else
+    let fuel := 3 * nodeSize d1.body + 3 * nodeSize d2.body + 8
+    match substIdParams d1.xs [] with
+    | none => false
+    | some σ0 =>
+      jpsWellFormedW2 [] d1.body && jpsWellFormedW2 [] d2.body &&
+        (checkJoinInlGo fuel σ0 [] [] d1.body d2.body ||
+         ((joinSourceIssue .fold [] d1.body).isNone &&
+           checkFoldKnownGo fuel σ0 [] [] d1.body d2.body) ||
+         (joinCondSourcesAllowed d1.body d2.body && checkCondDown3 d1.body d2.body))
+
+def joinCondSourcesAllowedCtx (source target : List Decl) (firstBody lastBody : N) : Bool :=
+  (joinSourceIssueCtx source target .condition firstBody [] firstBody).isNone &&
+    let fuel := 3 * nodeSize firstBody + 3 * nodeSize lastBody + 16
+    let middle := cdGoTotal fuel firstBody
+    let second := cdGoTotal fuel middle
+    jpsWellFormedW2 [] middle && jpsWellFormedW2 [] second &&
+      (joinSourceIssueCtx source target .condition middle [] middle).isNone &&
+      (joinSourceIssueCtx source target .condition second [] second).isNone
+
+def declJoinValCtx (source target : List Decl) (d1 d2 : Decl) : Bool :=
+  declJoinVal' d1 d2 ||
+    (declSigEq d1 d2 && !d1.ext &&
+      let fuel := 3 * nodeSize d1.body + 3 * nodeSize d2.body + 8
+      match substIdParams d1.xs [] with
+      | none => false
+      | some σ0 =>
+        jpsWellFormedW2 [] d1.body && jpsWellFormedW2 [] d2.body &&
+          (((joinSourceIssueCtx source target .fold d1.body [] d1.body).isNone &&
+              checkFoldKnownGo fuel σ0 [] [] d1.body d2.body) ||
+            (joinCondSourcesAllowedCtx source target d1.body d2.body &&
+              checkCondDown3 d1.body d2.body)))
+
+def validateJoinWith (source target : List Decl) : List Decl → List Decl → Bool
+  | [], [] => true
+  | d1 :: ds1, d2 :: ds2 =>
+    declJoinValCtx source target d1 d2 && validateJoinWith source target ds1 ds2
+  | _, _ => false
+
+def validateJoin' (source target : List Decl) : Bool :=
+  validateJoinWith source target source target
+
+/-! ## Validator 5 (`v=5/18`): `inlineVal` (covers `inlineOnce`, `inlineScalar`, `inlineDecls`) -/
+
+mutual
+def ilDeepenW2 (nImg k : Nat) : N → N
+  | ⟨op, fa, fb, fc, fd, ys, s, kids⟩ =>
+    let n : N := { op := op, a := fa, b := fb, c := fc, d := fd, ys := ys, s := s, kids := kids }
+    if op == opVDecl then
+      match kids with
+      | [e, b] =>
+        let e2 := if e.op == opFap && !isOwnFn nImg (fapFn e) then { e with b := e.b + (k : Int) } else e
+        { n with kids := [e2, ilDeepenW2 nImg k b] }
+      | _ => n
+    else if op == opJDecl then
+      match kids with
+      | [v, b] => { n with kids := [ilDeepenW2 nImg k v, ilDeepenW2 nImg k b] }
+      | _ => n
+    else if op == opCase then
+      { n with kids := ilDeepenAltsW2 nImg k kids }
+    else if isTerminal n then n
+    else if op == opMData && fa == 1 then
+      match kids with
+      | [b] => { n with b := fb + (k : Int), kids := [ilDeepenW2 nImg k b] }
+      | _ => n
+    else
+      match kids with
+      | [b] => setBody n (ilDeepenW2 nImg k b)
+      | _ => n
+def ilDeepenAltsW2 (nImg k : Nat) : List N → List N
+  | [] => []
+  | ⟨op, fa, fb, fc, fd, ys, s, kids⟩ :: alts =>
+    let alt : N := { op := op, a := fa, b := fb, c := fc, d := fd, ys := ys, s := s, kids := kids }
+    let alt' := match kids with | [b] => altSetBody alt (ilDeepenW2 nImg k b) | _ => alt
+    alt' :: ilDeepenAltsW2 nImg k alts
+end
+
+mutual
+def ilRetToJmpW2 (j : Nat) (bare : Bool) : N → N
+  | ⟨op, fa, fb, fc, fd, ys, s, kids⟩ =>
+    let n : N := { op := op, a := fa, b := fb, c := fc, d := fd, ys := ys, s := s, kids := kids }
+    if op == opRet then mkJmp j (if bare then [] else ys)
+    else if op == opVDecl then
+      match kids with
+      | [e, b] => { n with kids := [e, ilRetToJmpW2 j bare b] }
+      | _ => n
+    else if op == opJDecl then
+      match kids with
+      | [v, b] => { n with kids := [ilRetToJmpW2 j bare v, ilRetToJmpW2 j bare b] }
+      | _ => n
+    else if op == opCase then
+      { n with kids := ilRetToJmpAltsW2 j bare kids }
+    else if isTerminal n then n
+    else
+      match kids with
+      | [b] => setBody n (ilRetToJmpW2 j bare b)
+      | _ => n
+def ilRetToJmpAltsW2 (j : Nat) (bare : Bool) : List N → List N
+  | [] => []
+  | ⟨op, fa, fb, fc, fd, ys, s, kids⟩ :: alts =>
+    let alt : N := { op := op, a := fa, b := fb, c := fc, d := fd, ys := ys, s := s, kids := kids }
+    let alt' := match kids with | [b] => altSetBody alt (ilRetToJmpW2 j bare b) | _ => alt
+    alt' :: ilRetToJmpAltsW2 j bare alts
+end
+
+def ilLiveVarsW2 : List Int → List Int
+  | x :: ty :: rest => if tyIsIrr ty then ilLiveVarsW2 rest else x :: ilLiveVarsW2 rest
+  | _ => []
+
+def ilLiveParamsW2 : List Int → List Param
+  | x :: ty :: rest =>
+    if tyIsIrr ty then ilLiveParamsW2 rest
+    else { x := x.toNat, borrow := false, ty := ty } :: ilLiveParamsW2 rest
+  | _ => []
+
+def ilBindW2 : List Param → List Int → IMap → IMap
+  | p :: ps, y :: ys, m => ilBindW2 ps ys (imInsert m p.x (if y >= 0 then y.toNat else irrIdx))
+  | _, _, m => m
+
+def ilIsTailW2 (binds : List Int) (k : N) : Bool :=
+  k.op == opRet && (k.ys == ilLiveVarsW2 binds || ((ilLiveVarsW2 binds).isEmpty && k.ys == [argIrr]))
+
+mutual
+/-- Verify that every `opRet` in `g.body` has return arity matching `binds`. -/
+def retMatchesBinds (liveCount : Nat) (allIrr : Bool) : N → Bool
+  | ⟨op, _, _, _, _, ys, _, kids⟩ =>
+    if op == opRet then
+      if allIrr then ys.isEmpty || ys == [argIrr]
+      else ys.length == liveCount
+    else if op == opVDecl then
+      match kids with | [_, b] => retMatchesBinds liveCount allIrr b | _ => false
+    else if op == opJDecl then
+      match kids with | [v, b] => retMatchesBinds liveCount allIrr v && retMatchesBinds liveCount allIrr b | _ => false
+    else if op == opCase then retMatchesBindsAlts liveCount allIrr kids
+    else if op == opJmp || op == opUnreachable then true
+    else match kids with | [b] => retMatchesBinds liveCount allIrr b | _ => false
+def retMatchesBindsAlts (liveCount : Nat) (allIrr : Bool) : List N → Bool
+  | [] => true
+  | ⟨_, _, _, _, _, _, _, kids⟩ :: alts =>
+    (match kids with | [b] => retMatchesBinds liveCount allIrr b | _ => false) &&
+      retMatchesBindsAlts liveCount allIrr alts
+end
+
+def findVerifiedDecl (fn : Nat) : List Decl → Option Decl
+  | [] => none
+  | d :: ds => if d.f == fn then some d else findVerifiedDecl fn ds
+
+mutual
+/-- Match `n1` against `n2` threading `next : Nat` exactly like `ilGo`, where any inlined
+callee `fn` must come from `verified` (ensuring strict DAG acyclicity!). -/
+def checkInlineGo : NatMap Decl → Nat → List Nat → N → N → Nat → Option Nat
+  | verified, nImg, activeJps, ⟨op1, a1, b1, c1, d1, ys1, s1, k1⟩, n2, next =>
+    let n1 : N := { op := op1, a := a1, b := b1, c := c1, d := d1, ys := ys1, s := s1, kids := k1 }
+    if op1 == opVDecl then
+      match k1 with
+      | [e1, cont1] =>
+        -- Try keeping `vdecl` un-inlined first when `n2` starts with matching `vdecl`
+        let tryKeep : Option Nat :=
+          if n2.op == opVDecl && a1 == n2.a && b1 == n2.b && c1 == n2.c &&
+             d1 == n2.d && ys1 == n2.ys && s1 == n2.s then
+            match n2.kids with
+            | [e2, cont2] =>
+              if nEq e1 e2 then checkInlineGo verified nImg activeJps cont1 cont2 next else none
+            | _ => none
+          else none
+        match tryKeep with
+        | some next' => some next'
+        | none =>
+          -- Inlined `opFap` site
+          if e1.op == opFap && !fapClosed e1 && (fapSame e1 || e1.b >= 0) then
+            let fn := fapFn e1
+            match nmFind 32 fn verified with
+            | some g =>
+              let own := isOwnFn nImg fn
+              if g.ext || g.xs.length != e1.ys.length || (own && nImg == 0) then none
+              else
+                let live := ilLiveVarsW2 (vdeclBinds n1)
+                if !retMatchesBinds live.length live.isEmpty g.body then none
+                else
+                  let c := normGo g.body (ilBindW2 g.xs e1.ys imEmpty) next
+                  if c.next >= irrIdx then none
+                  else
+                    let depth := if own || fapSame e1 then 0 else fapDepth e1 + 1
+                    let body := if depth == 0 then c.node else mkGuard depth (ilDeepenW2 nImg depth c.node)
+                    if ilIsTailW2 (vdeclBinds n1) cont1 then
+                      if nEq n2 body then some c.next else none
+                    else
+                      let j := c.next
+                      let ps := ilLiveParamsW2 (vdeclBinds n1)
+                      if j + 1 >= irrIdx then none
+                      else if n2.op == opJDecl && n2.a == (j : Int) && n2.ys == paramsTo ps &&
+                         !vMem j activeJps then
+                        match n2.kids with
+                        | [rNode, jmpBody] =>
+                          if nEq jmpBody (ilRetToJmpW2 j ps.isEmpty body) && noJpIn j rNode then
+                            checkInlineGo verified nImg activeJps cont1 rNode (j + 1)
+                          else none
+                        | _ => none
+                      else none
+            | none => none
+          else none
+      | _ => none
+    else if op1 != n2.op || a1 != n2.a || b1 != n2.b || c1 != n2.c ||
+            d1 != n2.d || ys1 != n2.ys || s1 != n2.s then none
+    else if op1 == opJDecl then
+      match k1, n2.kids with
+      | [v1, cont1], [v2, cont2] =>
+        if a1 >= 0 && !vMem a1.toNat activeJps then
+          Option.bind (checkInlineGo verified nImg activeJps v1 v2 next) fun next1 =>
+            checkInlineGo verified nImg (a1.toNat :: activeJps) cont1 cont2 next1
+        else none
+      | _, _ => none
+    else if op1 == opCase then
+      checkInlineAltsGo verified nImg activeJps k1 n2.kids next
+    else if op1 == opRet || op1 == opJmp || op1 == opUnreachable then
+      some next
+    else
+      match k1, n2.kids with
+      | [cont1], [cont2] => checkInlineGo verified nImg activeJps cont1 cont2 next
+      | _, _ => none
+
+def checkInlineAltsGo : NatMap Decl → Nat → List Nat → List N → List N → Nat → Option Nat
+  | _, _, _, [], [], next => some next
+  | verified, nImg, activeJps, ⟨op1, a1, b1, c1, d1, ys1, s1, k1⟩ :: r1, a2 :: r2, next =>
+    if op1 == a2.op && a1 == a2.a && b1 == a2.b && c1 == a2.c &&
+       d1 == a2.d && ys1 == a2.ys && s1 == a2.s then
+      match k1, a2.kids with
+      | [cont1], [cont2] =>
+        Option.bind (checkInlineGo verified nImg activeJps cont1 cont2 next) fun next1 =>
+          checkInlineAltsGo verified nImg activeJps r1 r2 next1
+      | _, _ => none
+    else none
+  | _, _, _, _, _, _ => none
+end
+
+def checkInlineDeclPair (verified : NatMap Decl) (nImg : Nat) (d1 d2 : Decl) : Bool :=
+  declSigEq d1 d2 &&
+    (d1.ext || declExactEq d1 d2 ||
+      (checkInlineGo verified nImg [] d1.body d2.body (declMaxIdxW2 d1 + 1)).isSome)
+
+def partitionInlineRound (verified : NatMap Decl) (nImg : Nat) :
+    List (Decl × Decl) → List Decl × List (Decl × Decl)
+  | [] => ([], [])
+  | (d1, d2) :: rest =>
+    let (newlyOk, rem) := partitionInlineRound verified nImg rest
+    if checkInlineDeclPair verified nImg d1 d2 then (d2 :: newlyOk, rem)
+    else (newlyOk, (d1, d2) :: rem)
+
+def inlineRounds : Nat → Nat → NatMap Decl → List (Decl × Decl) → Bool
+  | _, _, _, [] => true
+  | 0, _, _, _ :: _ => false
+  | fuel + 1, nImg, verified, pending =>
+    let (newlyOk, rem) := partitionInlineRound verified nImg pending
+    if newlyOk.isEmpty then false
+    else inlineRounds fuel nImg (insertDeclsIntoMap newlyOk verified) rem
+
+def declsUniqueIdsLoop : List Decl → NatMap Unit → Bool
+  | [], _ => true
+  | d :: ds, seen =>
+    (nmFind 32 d.f seen).isNone && declsUniqueIdsLoop ds (nmInsert 32 d.f () seen)
+
+def zipDeclsCheckSigs : List Decl → List Decl → Option (List (Decl × Decl))
+  | [], [] => some []
+  | d1 :: ds1, d2 :: ds2 =>
+    if declSigEq d1 d2 then
+      Option.bind (zipDeclsCheckSigs ds1 ds2) fun rest => some ((d1, d2) :: rest)
+    else none
+  | _, _ => none
+
+def validateInline (nImg : Nat) (ds1 ds2 : List Decl) : Bool :=
+  if declsExactEq ds1 ds2 then true
+  else if !declsUniqueIdsLoop ds1 .empty then false
+  else
+    match zipDeclsCheckSigs ds1 ds2 with
+    | none => false
+    | some pairs => inlineRounds (pairs.length + 1) nImg .empty pairs
+
+/-! ## Validator 6 (`v=6/18`): `splitVal` (covers `split`) -/
+
+def spAllLiveW2 : List Int → Bool
+  | [] => true
+  | ty :: tys => !tyIsIrr ty && spAllLiveW2 tys
+
+def bindsMatchRetArgs : List Int → List Int → List (Nat × Nat) → Option (List (Nat × Nat))
+  | [], [], acc => some acc
+  | x :: ty :: restB, r :: restR, acc =>
+    if !tyIsIrr ty && x >= 0 && x == r && !rvHas1 x.toNat acc then
+      bindsMatchRetArgs restB restR ((x.toNat, x.toNat) :: acc)
+    else none
+  | _, _, _ => none
+
+def findX1InRv (target2 : Nat) (fullRv : List (Nat × Nat)) : List (Nat × Nat) → Option Nat
+  | [] => none
+  | (b1, b2) :: rest =>
+    if b2 == target2 then if renPairMatch b1 target2 fullRv then some b1 else none
+    else findX1InRv target2 fullRv rest
+
+def buildSplitCalleeRv : List (Nat × Nat) → List Int → List Param → List (Nat × Nat) → Option (List (Nat × Nat))
+  | _, [], [], acc => some acc
+  | rv, y2 :: ys2, p :: ps, acc =>
+    if y2 >= 0 && !rvHas2 p.x acc then
+      match findX1InRv y2.toNat rv rv with
+      | some x1 =>
+        if !rvHas1 x1 acc then buildSplitCalleeRv rv ys2 ps ((x1, p.x) :: acc)
+        else none
+      | none => none
+    else none
+  | _, _, _, _ => none
+
+mutual
+def jpsClosedIn (jps : List Nat) : N → Bool
+  | ⟨op, fa, _, _, _, _, _, kids⟩ =>
+    if op == opVDecl then
+      match kids with | [_, b] => jpsClosedIn jps b | _ => false
+    else if op == opJDecl then
+      match kids with
+      | [v, b] => fa >= 0 && jpsClosedIn jps v && jpsClosedIn (fa.toNat :: jps) b
+      | _ => false
+    else if op == opCase then jpsClosedInAlts jps kids
+    else if op == opJmp then fa >= 0 && vMem fa.toNat jps
+    else if op == opRet || op == opUnreachable then true
+    else match kids with | [b] => jpsClosedIn jps b | _ => false
+def jpsClosedInAlts (jps : List Nat) : List N → Bool
+  | [] => true
+  | ⟨_, _, _, _, _, _, _, kids⟩ :: alts =>
+    (match kids with | [b] => jpsClosedIn jps b | _ => false) && jpsClosedInAlts jps alts
+end
+
+-- Check whether the target calls an outlined helper and returns its results.
+def splitOutlineCheck (m : NatMap Decl) (rv : List (Nat × Nat)) (n1 n2 : N) : Bool :=
+  if n2.op == opVDecl then
+    match n2.kids with
+    | [e2, ret2] =>
+      if e2.op == opFap && fapSame e2 && ret2.op == opRet then
+        match bindsMatchRetArgs (vdeclBinds n2) ret2.ys [] with
+        | some retPairs =>
+          match nmFind 32 (fapFn e2) m with
+          | some g =>
+            g.f == fapFn e2 && !g.ext && g.xs.length == e2.ys.length &&
+            jpsWellFormedW2 [] n1 && jpsWellFormedW2 [] g.body &&
+            retMatchesBinds retPairs.length false n1 &&
+            match buildSplitCalleeRv rv e2.ys g.xs [] with
+            | some rvCallee => alphaEqvPure rvCallee [] [] [] n1 g.body
+            | none => false
+          | none => false
+        | none => false
+      else false
+    | _ => false
+  else false
+
+mutual
+def checkSplitGo : NatMap Decl → List (Nat × Nat) → List (Nat × Nat) → List (Nat × N) → List (Nat × N) → N → N → Bool
+  | addedMap, rv, rj, jps1, jps2, ⟨op1, a1, b1, c1, d1, ys1, s1, k1⟩, n2 =>
+    let n1 : N := { op := op1, a := a1, b := b1, c := c1, d := d1, ys := ys1, s := s1, kids := k1 }
+    if splitOutlineCheck addedMap rv n1 n2 then true
+    else if op1 == opVDecl && n2.op == opVDecl then
+      match k1, n2.kids with
+      | [e1, body1], [e2, body2] =>
+        match aBinds (vdeclBinds n1) (vdeclBinds n2) rv with
+        | some rv' => aExpr rv e1 e2 && checkSplitGo addedMap rv' rj jps1 jps2 body1 body2
+        | none => false
+      | _, _ => false
+    else if op1 != n2.op then false
+    else if op1 == opJDecl then
+      match k1, n2.kids with
+      | [v1, body1], [v2, body2] =>
+        if a1 >= 0 && n2.a >= 0 && !jpMem a1.toNat jps1 && !jpMem n2.a.toNat jps2 then
+          match aParams (jdeclParams n1) (jdeclParams n2) rv with
+          | some rv' =>
+            checkSplitGo addedMap rv' rj jps1 jps2 v1 v2 &&
+            checkSplitGo addedMap rv ((a1.toNat, n2.a.toNat) :: rj)
+              ((a1.toNat, v1) :: jps1) ((n2.a.toNat, v2) :: jps2) body1 body2
+          | none => false
+        else false
+      | _, _ => false
+    else if op1 == opCase then
+      aArg rv a1 n2.a && checkSplitAltsGo addedMap rv rj jps1 jps2 k1 n2.kids
+    else if op1 == opJmp then
+      a1 >= 0 && n2.a >= 0 && aArg rj a1 n2.a && aArgs rv ys1 n2.ys
+    else if op1 == opRet then
+      aArgs rv ys1 n2.ys
+    else if op1 == opUnreachable then true
+    else if op1 == opMData then
+      a1 == n2.a && b1 == n2.b &&
+      match k1, n2.kids with
+      | [body1], [body2] => checkSplitGo addedMap rv rj jps1 jps2 body1 body2
+      | _, _ => false
+    else
+      a1 >= 0 && n2.a >= 0 && aArg rv a1 n2.a && b1 == n2.b && c1 == n2.c && d1 == n2.d && aArgs rv ys1 n2.ys &&
+      ((op1 != opSet && op1 != opSSet && op1 != opUSet) || !ys1.isEmpty) &&
+      ((op1 != opSSet && op1 != opUSet) || intAt 0 ys1 >= 0) &&
+      (op1 != opSet || c1 != 1 || (ys1.length >= 2 && intAt 1 ys1 >= 0)) &&
+      match k1, n2.kids with
+      | [body1], [body2] => checkSplitGo addedMap rv rj jps1 jps2 body1 body2
+      | _, _ => false
+
+def checkSplitAltsGo : NatMap Decl → List (Nat × Nat) → List (Nat × Nat) → List (Nat × N) → List (Nat × N) →
+    List N → List N → Bool
+  | _, _, _, _, _, [], [] => true
+  | addedMap, rv, rj, jps1, jps2, ⟨op1, a1, b1, c1, d1, _, _, k1⟩ :: r1, alts2 =>
+    match alts2 with
+    | ⟨op2, a2, b2, c2, d2, _, _, k2⟩ :: r2 =>
+      op1 == op2 && a1 == a2 && b1 == b2 && c1 == c2 && d1 == d2 &&
+        (match k1, k2 with
+         | [b1'], [b2'] => checkSplitGo addedMap rv rj jps1 jps2 b1' b2'
+         | _, _ => false) &&
+        checkSplitAltsGo addedMap rv rj jps1 jps2 r1 r2
+    | [] => false
+  | _, _, _, _, _, [], _ :: _ => false
+end
+
+mutual
+def fnMentionedInN (fn : Nat) : N → Bool
+  | ⟨op, fa, _, _, _, _, _, kids⟩ =>
+    ((op == opFap || op == opPap) && fa.toNat == fn) || fnMentionedInList fn kids
+def fnMentionedInList (fn : Nat) : List N → Bool
+  | [] => false
+  | k :: ks => fnMentionedInN fn k || fnMentionedInList fn ks
+end
+
+mutual
+def noMapFnMentionedInN (m : NatMap Decl) : N → Bool
+  | ⟨op, fa, _, _, _, _, _, kids⟩ =>
+    (!(op == opFap || op == opPap) || (nmFind 32 fa.toNat m).isNone) && noMapFnMentionedInList m kids
+def noMapFnMentionedInList (m : NatMap Decl) : List N → Bool
+  | [] => true
+  | k :: ks => noMapFnMentionedInN m k && noMapFnMentionedInList m ks
+end
+
+def noMapFnCalledInDecls (m : NatMap Decl) : List Decl → Bool
+  | [] => true
+  | d :: ds => (d.ext || noMapFnMentionedInN m d.body) && noMapFnCalledInDecls m ds
+
+def addedFreshIdsFast (nImg : Nat) (ds1Map : NatMap Decl) : List Decl → NatMap Unit → Bool
+  | [], _ => true
+  | g :: gs, seen =>
+    !g.ext && g.f > 0 && !(nImg > 0 && isOwnFn nImg g.f) && g.f >= nImg &&
+      (nmFind 32 g.f ds1Map).isNone && (nmFind 32 g.f seen).isNone &&
+      (g.cloSlot.isNone && addedFreshIdsFast nImg ds1Map gs (nmInsert 32 g.f () seen))
+
+mutual
+def noFakeCloOrAddedPapN (addedMap : NatMap Decl) : N → Bool
+  | ⟨op, fa, fb, fc, fd, ys, s, kids⟩ =>
+    let e : N := { op := op, a := fa, b := fb, c := fc, d := fd, ys := ys, s := s, kids := kids }
+    let okHere : Bool :=
+      if op == opPap then (nmFind 32 (papFn e % 4294967296) addedMap).isNone
+      else if op == opCtor || op == opReuse then (infoOf e).cidx != cloTag
+      else if isLitObj e then litObjTag e != cloTag
+      else if op == opSetTag then fb.toNat != cloTag
+      else true
+    okHere && noFakeCloOrAddedPapList addedMap kids
+def noFakeCloOrAddedPapList (addedMap : NatMap Decl) : List N → Bool
+  | [] => true
+  | k :: ks => noFakeCloOrAddedPapN addedMap k && noFakeCloOrAddedPapList addedMap ks
+end
+
+def declsNoFakeCloOrAddedPap (addedMap : NatMap Decl) : List Decl → Bool
+  | [] => true
+  | d :: ds => (d.ext || noFakeCloOrAddedPapN addedMap d.body) && declsNoFakeCloOrAddedPap addedMap ds
+
+def checkSplitDecls (nImg : Nat) (addedMap : NatMap Decl) : List Decl → List Decl → Bool
+  | [], [] => true
+  | d1 :: ds1, d2 :: ds2 =>
+    let ok :=
+      if declExactEq d1 d2 then true
+      else if d1.f != d2.f || d1.ext || d2.ext || d1.rets != d2.rets ||
+              (nImg > 0 && isOwnFn nImg d1.f) || !spAllLiveW2 d1.rets then false
+      else
+        match aParams d1.xs d2.xs [] with
+        | some rv0 =>
+          jpsWellFormedW2 [] d1.body && jpsWellFormedW2 [] d2.body &&
+          checkSplitGo addedMap rv0 [] [] [] d1.body d2.body
+        | none => false
+    ok && (d1.cloSlot == d2.cloSlot && checkSplitDecls nImg addedMap ds1 ds2)
+  | _, _ => false
+
+def validateSplit (nImg : Nat) (ds1 ds2 : List Decl) : Bool :=
+  if declsExactEq ds1 ds2 then true
+  else if ds2.length < ds1.length then false
+  else
+    let main2 := ds2.take ds1.length
+    let added := ds2.drop ds1.length
+    let ds1Map := declMapOf ds1
+    let addedMap := declMapOf added
+    addedFreshIdsFast nImg ds1Map added .empty &&
+      noMapFnCalledInDecls addedMap ds1 &&
+      noMapFnCalledInDecls addedMap added &&
+      declsNoFakeCloOrAddedPap addedMap ds1 &&
+      declsNoFakeCloOrAddedPap addedMap ds2 &&
+      checkSplitDecls nImg addedMap ds1 main2
+
+/-! ## Validator 10 (`v=10/18`): `cseVal` (covers `cse`) -/
+
+def csKeyW2 (e : N) : Bool :=
+  e.op == opFap || e.op == opPrim || e.op == opProj || e.op == opSProj ||
+  e.op == opLit || e.op == opLitStr || (e.op == opCtor && (infoOf e).isScalar)
+
+def csTypesW2 : List Int → List Int
+  | _ :: ty :: rest => ty :: csTypesW2 rest
+  | _ => []
+
+def csVarsW2 : List Int → List Int
+  | x :: _ :: rest => x :: csVarsW2 rest
+  | _ => []
+
+def bindCseSubst : List Int → List Int → Subst → Option Subst
+  | [], [], σ => some σ
+  | x1 :: xs1, y2 :: ys2, σ =>
+    if x1 >= 0 && y2 >= 0 && !substHas1 x1.toNat σ then
+      bindCseSubst xs1 ys2 ((x1.toNat, (y2.toNat : Int)) :: σ)
+    else none
+  | _, _, _ => none
+
+/-- Available computations in `d2`'s variable namespace along the current dominating path:
+`(e2, tys, vars2)` for `csKey` bindings, `(x2, e2)` for single-var definitions,
+`(x2, ty2, e2, litSsetsKey)` for immutable closed cells, and `(x2, info)` for case constructor facts. -/
+structure CseEnv where
+  exprs : List (N × List Int × List Int)
+  defs : List (Nat × N)
+  cells : List (Nat × Int × N × List Int)
+  facts : List (Nat × CtorInfo)
+
+def cseEnv0 : CseEnv := { exprs := [], defs := [], cells := [], facts := [] }
+
+def cseFindExpr (σ : Subst) (e1 : N) (tys : List Int) : List (N × List Int × List Int) → Option (List Int)
+  | [] => none
+  | (e2, tys2, vars2) :: rest =>
+    if tys == tys2 && substExpr σ e1 e2 then some vars2
+    else cseFindExpr σ e1 tys rest
+
+def cseDefOf (v2 : Int) : List (Nat × N) → N
+  | [] => mkUnreachable
+  | (x2, e2) :: rest => if v2 >= 0 && x2 == v2.toNat then e2 else cseDefOf v2 rest
+
+def cseFactMatch (x2 : Nat) (i : CtorInfo) : List (Nat × CtorInfo) → Bool
+  | [] => false
+  | (y2, j) :: rest =>
+    if x2 == y2 then
+      j.tid == i.tid && j.cidx == i.cidx && j.size == i.size && j.ssize == i.ssize
+    else cseFactMatch x2 i rest
+
+def cseFieldsOf (σ : Subst) (x2 : Nat) (defs : List (Nat × N)) : Nat → List Int → Bool
+  | _, [] => true
+  | idx, y1 :: ys1 =>
+    match substEvalArg σ y1 with
+    | some y2 =>
+      let d := cseDefOf y2 defs
+      d.op == opProj && d.a == (idx : Int) && intAt 0 d.ys == (x2 : Int) &&
+        cseFieldsOf σ x2 defs (idx + 1) ys1
+    | none => false
+
+/-- Peel `sset`s on `y1` copying scalar fields from `x2` at identical `(n, off, width)`, returning `(bytes, rest1)`. -/
+def csePeelDiscrRun (σ : Subst) (y1 : Int) (x2 : Nat) (defs : List (Nat × N)) : N → Option (Nat × N)
+  | ⟨op, fa, fb, fc, fd, ys, s, kids⟩ =>
+    let n : N := { op := op, a := fa, b := fb, c := fc, d := fd, ys := ys, s := s, kids := kids }
+    if op == opSSet && fa == y1 then
+      match kids with
+      | [b1] =>
+        match substEvalArg σ (intAt 0 ys) with
+        | some v2 =>
+          let d := cseDefOf v2 defs
+          if d.op == opSProj && d.a == fb && d.b == fc && intAt 0 d.ys == (x2 : Int) &&
+             sprojWidth d == tyWidth fd then
+            Option.bind (csePeelDiscrRun σ y1 x2 defs b1) fun (bytes, rest1) =>
+              some (bytes + tyWidth fd, rest1)
+          else none
+        | none => none
+      | _ => none
+    else some (0, n)
+
+def cseDiscrCand (σ : Subst) (e1 : N) (next1 : N) (defs : List (Nat × N)) : Option Nat :=
+  if !e1.ys.isEmpty then
+    match substEvalArg σ (intAt 0 e1.ys) with
+    | some y2 =>
+      let d0 := cseDefOf y2 defs
+      if d0.op == opProj && intAt 0 d0.ys >= 0 then some (intAt 0 d0.ys).toNat else none
+    | none => none
+  else if next1.op == opSSet then
+    match substEvalArg σ (intAt 0 next1.ys) with
+    | some y2 =>
+      let d1 := cseDefOf y2 defs
+      if d1.op == opSProj && intAt 0 d1.ys >= 0 then some (intAt 0 d1.ys).toNat else none
+    | none => none
+  else none
+
+def cseIsClosedArg (σ : Subst) (defs : List (Nat × N)) (y1 : Int) : Bool :=
+  match substEvalArg σ y1 with
+  | some y2 =>
+    if y2 < 0 then false
+    else
+      let d := cseDefOf y2 defs
+      d.op == opLit || d.op == opLitStr || d.op == opCtor ||
+        (d.op == opPrim && (primOp d == primBox || primOp d == primBoxS) &&
+          (cseDefOf (intAt 0 d.ys) defs).op == opLit)
+  | none => false
+
+def csePeelLitRun (σ : Subst) (y1 : Int) (defs : List (Nat × N)) : N → Option (List Int × N)
+  | ⟨op, fa, fb, fc, fd, ys, s, kids⟩ =>
+    let n : N := { op := op, a := fa, b := fb, c := fc, d := fd, ys := ys, s := s, kids := kids }
+    if op == opSSet && fa == y1 then
+      match kids with
+      | [b1] =>
+        match substEvalArg σ (intAt 0 ys) with
+        | some v2 =>
+          if (cseDefOf v2 defs).op == opLit then
+            Option.bind (csePeelLitRun σ y1 defs b1) fun (key, rest1) =>
+              some (fb :: fc :: fd :: v2 :: key, rest1)
+          else none
+        | none => none
+      | _ => none
+    else some ([], n)
+
+mutual
+def bodyWritesVar (x : Int) : N → Bool
+  | ⟨op, fa, _, _, _, _, _, kids⟩ =>
+    if op == opVDecl then
+      match kids with | [_, b] => bodyWritesVar x b | _ => false
+    else if op == opJDecl then
+      match kids with | [v, b] => bodyWritesVar x v || bodyWritesVar x b | _ => false
+    else if op == opCase then altsWriteVar x kids
+    else if op == opRet || op == opJmp || op == opUnreachable then false
+    else
+      ((op == opSet || op == opSSet || op == opSetTag || op == opUSet) && fa == x) ||
+        (match kids with | [b] => bodyWritesVar x b | _ => false)
+def altsWriteVar (x : Int) : List N → Bool
+  | [] => false
+  | ⟨_, _, _, _, _, _, _, kids⟩ :: alts =>
+    (match kids with | [b] => bodyWritesVar x b | _ => false) || altsWriteVar x alts
+end
+
+def cseFindCell (σ : Subst) (e1 : N) (ty1 : Int) (key : List Int) :
+    List (Nat × Int × N × List Int) → Option Nat
+  | [] => none
+  | (x2, ty2, e2, key2) :: rest =>
+    if ty1 == ty2 && key == key2 && substExpr σ e1 e2 then some x2
+    else cseFindCell σ e1 ty1 key rest
+
+-- Verify that in `ds1`, heap writes only ever initialize freshly allocated, not-yet-read `opCtor` cells
+-- via `opSSet` (no `opSet`, `opSetTag`, `opUSet`, and no `opSSet` on any variable that has already been
+-- read or passed anywhere), so once any cell is read or its `sset`s finish it is 100% immutable!
+mutual
+def freshSSetOnly (freshCtors : List Nat) : N → Bool
+  | ⟨op, fa, _, _, _, ys, _, kids⟩ =>
+    if op == opSSet then
+      match kids with
+      | [b] =>
+        fa > 0 && vMem fa.toNat freshCtors && !ys.isEmpty && intAt 0 ys >= 0 &&
+          (intAt 0 ys).toNat != fa.toNat &&
+          freshSSetOnly (freshCtors.filter (fun c => c != (intAt 0 ys).toNat)) b
+      | _ => false
+    else if op == opSet || op == opSetTag || op == opUSet then false
+    else if op == opVDecl then
+      match kids with
+      | [e, b] =>
+        let surv := freshCtors.filter (fun c => !Lrc.exprHasVar e c && !bindsHaveVar c (fa :: 0 :: ys))
+        let nextCtors := if e.op == opCtor && ys.isEmpty && fa > 0 then fa.toNat :: surv else surv
+        freshSSetOnly nextCtors b
+      | _ => false
+    else if op == opJDecl then
+      match kids with
+      | [v, b] => freshSSetOnly [] v && freshSSetOnly [] b
+      | _ => false
+    else if op == opCase then freshSSetOnlyAlts kids
+    else if op == opRet || op == opJmp || op == opUnreachable then true
+    else
+      match kids with
+      | [b] =>
+        let surv := freshCtors.filter (fun c => (fa < 0 || fa.toNat != c) && !listHasVar c ys)
+        freshSSetOnly surv b
+      | _ => false
+def freshSSetOnlyAlts : List N → Bool
+  | [] => true
+  | ⟨_, _, _, _, _, _, _, kids⟩ :: alts =>
+    (match kids with | [b] => freshSSetOnly [] b | _ => false) && freshSSetOnlyAlts alts
+end
+
+def declsFreshSSetOnly : List Decl → Bool
+  | [] => true
+  | d :: ds => (d.ext || freshSSetOnly [] d.body) && declsFreshSSetOnly ds
+
+mutual
+def checkCseGo : Nat → Subst → List (Nat × Nat) → CseEnv → N → N → Bool
+  | 0, _, _, _, _, _ => false
+  | fuel + 1, σ, rj, env, n1, n2 =>
+    if n1.op == opVDecl then
+      match n1.kids with
+      | [e1, b1] =>
+        let info := infoOf e1
+        -- Rule 1: Rebuilt constructor (`DiscrM`: `y1 := ctor info [proj 0 x, ...]; ssets... ~> x`)
+        let tryDiscr : Bool :=
+          if e1.op == opCtor && info.isRef && n1.ys.isEmpty && n1.a >= 0 && !substHas1 n1.a.toNat σ then
+            match cseDiscrCand σ e1 b1 env.defs with
+            | some x2 =>
+              if cseFactMatch x2 info env.facts && e1.ys.length == info.size &&
+                 cseFieldsOf σ x2 env.defs 0 e1.ys then
+                match csePeelDiscrRun σ n1.a x2 env.defs b1 with
+                | some (bytes, rest1) =>
+                  bytes == info.ssize && !bodyWritesVar n1.a rest1 &&
+                  checkCseGo fuel ((n1.a.toNat, (x2 : Int)) :: σ) rj env rest1 n2
+                | none => false
+              else false
+            | none => false
+          else false
+        if tryDiscr then true
+        else
+          -- Rule 2: Shared closed constructor cell (`ctor + lit ssets ~> y2`)
+          let tryClosedCell : Bool :=
+            if e1.op == opCtor && info.isRef && n1.ys.isEmpty && n1.a >= 0 && !substHas1 n1.a.toNat σ &&
+               e1.ys.all (cseIsClosedArg σ env.defs) then
+              match csePeelLitRun σ n1.a env.defs b1 with
+              | some (key, rest1) =>
+                if !bodyWritesVar n1.a rest1 then
+                  match cseFindCell σ e1 n1.b key env.cells with
+                  | some y2 =>
+                    checkCseGo fuel ((n1.a.toNat, (y2 : Int)) :: σ) rj env rest1 n2
+                  | none => false
+                else false
+              | none => false
+            else false
+          if tryClosedCell then true
+          else
+            -- Rule 3: Common subexpression (`csKeyW2 e1`) eliminated via `env.exprs`
+            let tryCseKey : Bool :=
+              if csKeyW2 e1 then
+                match cseFindExpr σ e1 (csTypesW2 (vdeclBinds n1)) env.exprs with
+                | some vars2 =>
+                  match bindCseSubst (csVarsW2 (vdeclBinds n1)) vars2 σ with
+                  | some σ' => checkCseGo fuel σ' rj env b1 n2
+                  | none => false
+                | none => false
+              else false
+            if tryCseKey then true
+            -- Rule 4: Kept `vdecl` in `n2` (recording in `env`)
+            else if n2.op == opVDecl then
+              match n2.kids with
+              | [e2, b2] =>
+                match substBinds (vdeclBinds n1) (vdeclBinds n2) σ with
+                | some σ' =>
+                  if substExpr σ e1 e2 then
+                    let addedCell : Option (Nat × Int × N × List Int) :=
+                      if e1.op == opCtor && info.isRef && n1.ys.isEmpty && n2.ys.isEmpty && n2.a >= 0 &&
+                         e1.ys.all (cseIsClosedArg σ env.defs) then
+                        match csePeelLitRun σ n1.a env.defs b1 with
+                        | some (key, rest1) =>
+                          if !bodyWritesVar n1.a rest1 && !bodyWritesVar n2.a b2 then
+                            some (n2.a.toNat, n2.b, e2, key)
+                          else none
+                        | none => none
+                      else none
+                    let cells' := match addedCell with | some c => c :: env.cells | none => env.cells
+                    let exprs' :=
+                      if csKeyW2 e2 then (e2, csTypesW2 (vdeclBinds n2), csVarsW2 (vdeclBinds n2)) :: env.exprs
+                      else env.exprs
+                    let defs' :=
+                      if (csKeyW2 e2 || addedCell.isSome) && n2.ys.isEmpty && n2.a >= 0 then
+                        (n2.a.toNat, e2) :: env.defs
+                      else env.defs
+                    checkCseGo fuel σ' rj { env with defs := defs', exprs := exprs', cells := cells' } b1 b2
+                  else false
+                | none => false
+              | _ => false
+            else false
+      | _ => false
+    else if n1.op != n2.op then false
+    else if n1.op == opJDecl then
+      match n1.kids, n2.kids with
+      | [v1, b1], [v2, b2] =>
+        if n1.a >= 0 && n2.a >= 0 && !rvHas1 n1.a.toNat rj && !rvHas2 n2.a.toNat rj then
+          match substParams (jdeclParams n1) (jdeclParams n2) σ with
+          | some σ' =>
+            checkCseGo fuel σ' rj env v1 v2 &&
+            checkCseGo fuel σ ((n1.a.toNat, n2.a.toNat) :: rj) env b1 b2
+          | none => false
+        else false
+      | _, _ => false
+    else if n1.op == opCase then
+      substArg σ n1.a n2.a && n1.b == n2.b &&
+        checkCseAltsGo fuel σ rj env n2.a (tyIsObj (caseTy n1)) n1.kids n2.kids
+    else if n1.op == opJmp then
+      n1.a >= 0 && n2.a >= 0 && aArg rj n1.a n2.a && substArgs σ n1.ys n2.ys
+    else if n1.op == opRet then
+      substArgs σ n1.ys n2.ys
+    else if n1.op == opUnreachable then true
+    else if n1.op == opMData then
+      n1.a == n2.a && n1.b == n2.b &&
+      match n1.kids, n2.kids with
+      | [b1], [b2] => checkCseGo fuel σ rj env b1 b2
+      | _, _ => false
+    else
+      n1.a >= 0 && n2.a >= 0 && substArg σ n1.a n2.a &&
+      n1.b == n2.b && n1.c == n2.c && n1.d == n2.d && substArgs σ n1.ys n2.ys &&
+      ((n1.op != opSet && n1.op != opSSet && n1.op != opUSet) || (!n1.ys.isEmpty && !n2.ys.isEmpty)) &&
+      ((n1.op != opSSet && n1.op != opUSet) || (intAt 0 n1.ys >= 0 && intAt 0 n2.ys >= 0)) &&
+      (n1.op != opSet || n1.c != 1 || (n1.ys.length >= 2 && intAt 1 n1.ys >= 0 && n2.ys.length >= 2 && intAt 1 n2.ys >= 0)) &&
+      match n1.kids, n2.kids with
+      | [b1], [b2] => checkCseGo fuel σ rj env b1 b2
+      | _, _ => false
+
+def checkCseAltsGo : Nat → Subst → List (Nat × Nat) → CseEnv → Int → Bool → List N → List N → Bool
+  | _, _, _, _, _, _, [], [] => true
+  | 0, _, _, _, _, _, _, _ => false
+  | fuel + 1, σ, rj, env, subj2, isObj, a1 :: r1, a2 :: r2 =>
+    a1.op == a2.op && a1.a == a2.a && a1.b == a2.b && a1.c == a2.c && a1.d == a2.d &&
+      (let facts2 :=
+        if isObj && !altIsDefault a2 && subj2 >= 0 then
+          (subj2.toNat, infoOf a2) :: env.facts
+        else env.facts
+       match a1.kids, a2.kids with
+       | [b1], [b2] => checkCseGo fuel σ rj { env with facts := facts2 } b1 b2
+       | _, _ => false) &&
+      checkCseAltsGo fuel σ rj env subj2 isObj r1 r2
+  | _, _, _, _, _, _, _, _ => false
+end
+
+def declCseVal (d1 d2 : Decl) : Bool :=
+  if declExactEq d1 d2 then true
+  else if !declSigEq d1 d2 || d1.ext then false
+  else
+    match substIdParams d1.xs [] with
+    | none => false
+    | some σ0 =>
+      let fuel := 2 * nodeSize d1.body + 2 * nodeSize d2.body + 4
+      checkCseGo fuel σ0 [] cseEnv0 d1.body d2.body
+
+def checkCseDecls : List Decl → List Decl → Bool
+  | [], [] => true
+  | d1 :: ds1, d2 :: ds2 => declCseVal d1 d2 && checkCseDecls ds1 ds2
+  | _, _ => false
+
+def validateCse (ds1 ds2 : List Decl) : Bool :=
+  if declsExactEq ds1 ds2 then true
+  else declsFreshSSetOnly ds1 && checkCseDecls ds1 ds2
+
+/-! ## Validator 11 (`v=11/18`): `literalCallsVal` (covers `literalCalls`) -/
+
+def knKLookup (z : Int) : List Int → Int
+  | y :: k :: _ :: r => if z == y then k else knKLookup z r
+  | _ => 0
+
+def knPLookup (z : Int) : List Int → Int
+  | y :: _ :: p :: r => if z == y then p else knPLookup z r
+  | _ => 0
+
+-- Total replay of `knGo` (`foldKnown`) and `joGo` (`joinOnce`) ONLY for generating the canonical
+-- un-rewritten witness body of each `lcForm` clone in `validateLiteralCalls` (soundness follows
+-- directly from `checkFoldKnownGo` + `checkJoinInlGo` + `alphaEqvPure`!).
+mutual
+def knGoTotal : Nat → N → List Int → N
+  | 0, n, _ => n
+  | fuel + 1, ⟨op, fa, fb, fc, fd, ys, s, kids⟩, env =>
+    let n : N := { op := op, a := fa, b := fb, c := fc, d := fd, ys := ys, s := s, kids := kids }
+    if op == opVDecl && ys.isEmpty then
+      match kids with
+      | [e, rest] =>
+        let x : Int := (fa.toNat : Int)
+        let a := intAt 0 e.ys
+        let b := intAt 1 e.ys
+        let isBx := fun (z : Int) => knKLookup z env == 2 || knKLookup z env == 3
+        let isLt := fun (z v : Int) => knKLookup z env == 1 && knPLookup z env == v
+        if e.op == opLit then { n with kids := [e, knGoTotal fuel rest (x :: 1 :: e.a :: env)] }
+        else if e.op != opPrim then { n with kids := [e, knGoTotal fuel rest env] }
+        else if primOp e == primBox && a >= 0 then { n with kids := [e, knGoTotal fuel rest (x :: 2 :: a :: env)] }
+        else if primOp e == primBoxS && a >= 0 then { n with kids := [e, knGoTotal fuel rest (x :: 3 :: a :: env)] }
+        else if primOp e == primIsScalar && isBx a then { n with kids := [mkLit 1, knGoTotal fuel rest (x :: 1 :: 1 :: env)] }
+        else if primOp e == primUnboxS && knKLookup a env == 3 then knGoTotal fuel (replaceVar x.toNat (knPLookup a env).toNat rest) env
+        else if primOp e == primUnbox && knKLookup a env == 2 then knGoTotal fuel (replaceVar x.toNat (knPLookup a env).toNat rest) env
+        else if primOp e == primAnd && (isLt a 0 || isLt b 0) then { n with kids := [mkLit 0, knGoTotal fuel rest (x :: 1 :: 0 :: env)] }
+        else if primOp e == primAnd && isLt a 1 && b >= 0 then knGoTotal fuel (replaceVar x.toNat b.toNat rest) env
+        else if primOp e == primAnd && isLt b 1 && a >= 0 then knGoTotal fuel (replaceVar x.toNat a.toNat rest) env
+        else if knCmpW2 (primOp e) && knKLookup a env == 1 && knKLookup b env == 1 && knSmallW2 (knPLookup a env) && knSmallW2 (knPLookup b env) then
+          let r := knCmpValW2 (primOp e) (knPLookup a env) (knPLookup b env)
+          { n with kids := [mkLit r, knGoTotal fuel rest (x :: 1 :: r :: env)] }
+        else { n with kids := [e, knGoTotal fuel rest env] }
+      | _ => n
+    else if op == opVDecl then
+      match kids with | [e, b] => { n with kids := [e, knGoTotal fuel b env] } | _ => n
+    else if op == opJDecl then
+      match kids with | [v, b] => { n with kids := [knGoTotal fuel v env, knGoTotal fuel b env] } | _ => n
+    else if op == opCase then
+      let cv : Int := (fa.toNat : Int)
+      if knKLookup cv env == 1 then
+        match fkFindAlt (knPLookup cv env) kids with
+        | some body => knGoTotal fuel body env
+        | none => { n with kids := knAltsTotal fuel kids env }
+      else { n with kids := knAltsTotal fuel kids env }
+    else if isTerminal n then n
+    else if (op == opInc || op == opDec) && (let k := knKLookup (fa.toNat : Int) env; k == 2 || k == 3) then
+      match kids with | [b] => knGoTotal fuel b env | _ => n
+    else
+      match kids with | [b] => setBody n (knGoTotal fuel b env) | _ => n
+
+def knAltsTotal : Nat → List N → List Int → List N
+  | _, [], _ => []
+  | 0, alts, _ => alts
+  | fuel + 1, ⟨op, fa, fb, fc, fd, ys, s, kids⟩ :: alts, env =>
+    let alt : N := { op := op, a := fa, b := fb, c := fc, d := fd, ys := ys, s := s, kids := kids }
+    let alt' := match kids with | [b] => altSetBody alt (knGoTotal fuel b env) | _ => alt
+    alt' :: knAltsTotal fuel alts env
+end
+
+mutual
+def joCountTotal (j : Nat) : N → Nat
+  | ⟨op, fa, _, _, _, _, _, kids⟩ =>
+    if op == opJmp then if fa.toNat == j then 1 else 0
+    else if op == opVDecl then match kids with | [_, b] => joCountTotal j b | _ => 0
+    else if op == opJDecl then match kids with | [v, b] => joCountTotal j v + joCountTotal j b | _ => 0
+    else if op == opCase then joCountAltsTotal j kids
+    else if op == opRet || op == opUnreachable then 0
+    else match kids with | [b] => joCountTotal j b | _ => 0
+def joCountAltsTotal (j : Nat) : List N → Nat
+  | [] => 0
+  | ⟨_, _, _, _, _, _, _, kids⟩ :: alts =>
+    (match kids with | [b] => joCountTotal j b | _ => 0) + joCountAltsTotal j alts
+end
+
+mutual
+def joPutTotal (j : Nat) (ps : List Param) (v : N) : N → N
+  | ⟨op, fa, fb, fc, fd, ys, s, kids⟩ =>
+    let n : N := { op := op, a := fa, b := fb, c := fc, d := fd, ys := ys, s := s, kids := kids }
+    if op == opJmp then
+      if fa.toNat == j then mapVarsGo (ilBindW2 ps ys imEmpty) v else n
+    else if op == opVDecl then
+      match kids with | [e, b] => { n with kids := [e, joPutTotal j ps v b] } | _ => n
+    else if op == opJDecl then
+      match kids with | [jv, b] => { n with kids := [joPutTotal j ps v jv, joPutTotal j ps v b] } | _ => n
+    else if op == opCase then { n with kids := joPutAltsTotal j ps v kids }
+    else if op == opRet || op == opUnreachable then n
+    else match kids with | [b] => setBody n (joPutTotal j ps v b) | _ => n
+def joPutAltsTotal (j : Nat) (ps : List Param) (v : N) : List N → List N
+  | [] => []
+  | ⟨op, fa, fb, fc, fd, ys, s, kids⟩ :: alts =>
+    let alt : N := { op := op, a := fa, b := fb, c := fc, d := fd, ys := ys, s := s, kids := kids }
+    let alt' := match kids with | [b] => altSetBody alt (joPutTotal j ps v b) | _ => alt
+    alt' :: joPutAltsTotal j ps v alts
+end
+
+mutual
+def joGoTotal : N → N
+  | ⟨op, fa, fb, fc, fd, ys, s, kids⟩ =>
+    let n : N := { op := op, a := fa, b := fb, c := fc, d := fd, ys := ys, s := s, kids := kids }
+    if op == opJDecl then
+      match kids with
+      | [jv, jb] =>
+        let v := joGoTotal jv
+        let b := joGoTotal jb
+        if joCountTotal fa.toNat b == 1 then joPutTotal fa.toNat (jdeclParams n) v b
+        else { n with kids := [v, b] }
+      | _ => n
+    else if op == opVDecl then
+      match kids with | [e, b] => { n with kids := [e, joGoTotal b] } | _ => n
+    else if op == opCase then { n with kids := joAltsTotal kids }
+    else if op == opRet || op == opUnreachable then n
+    else match kids with | [b] => setBody n (joGoTotal b) | _ => n
+def joAltsTotal : List N → List N
+  | [] => []
+  | ⟨op, fa, fb, fc, fd, ys, s, kids⟩ :: alts =>
+    let alt : N := { op := op, a := fa, b := fb, c := fc, d := fd, ys := ys, s := s, kids := kids }
+    let alt' := match kids with | [b] => altSetBody alt (joGoTotal b) | _ => alt
+    alt' :: joAltsTotal alts
+end
+
+/-- Specialization record `(cloneFn, origFn, paramIdx, kind, litVal)`. -/
+structure LcSpec where
+  gFn : Nat
+  origFn : Nat
+  idx : Nat
+  kind : Int
+  lit : Int
+
+def lcFindSpec (gFn : Nat) : List LcSpec → Option LcSpec
+  | [] => none
+  | s :: ss => if s.gFn == gFn then some s else lcFindSpec gFn ss
+
+def argAtOpt : Nat → List Int → Option Int
+  | _, [] => none
+  | 0, y :: _ => some y
+  | i + 1, _ :: ys => argAtOpt i ys
+
+def lcArgMatchesSpec (env : List (Nat × Int × Int)) (ys : List Int) (sp : LcSpec) : Bool :=
+  match argAtOpt sp.idx ys with
+  | none => false
+  | some y =>
+    if y < 0 then false
+    else if sp.kind == 1 then fkIsLit y sp.lit env
+    else if sp.kind == 2 || sp.kind == 3 then
+      match fkLookup y env with
+      | some (k, pay) => k == sp.kind && fkIsLit pay sp.lit env
+      | none => false
+    else false
+
+def specsMapOf : List LcSpec → NatMap LcSpec
+  | [] => .empty
+  | s :: ss => nmInsert 32 s.gFn s (specsMapOf ss)
+
+-- Check that `b2` equals `b1` up to `alphaEqvPure`-style renaming (`rv`, `rj`) PLUS rewriting
+-- selected `opFap origFn` calls to `opFap gFn` when `lcArgMatchesSpec` holds in `b1`'s literal/box env!
+mutual
+def checkLcCallsGo : NatMap LcSpec → List (Nat × Nat) → List (Nat × Nat) → List (Nat × N) → List (Nat × N) →
+    List (Nat × Int × Int) → N → N → Bool
+  | specsMap, rv, rj, jps1, jps2, env, ⟨op1, a1, b1, c1, d1, ys1, s1, k1⟩, n2 =>
+    let n1 : N := { op := op1, a := a1, b := b1, c := c1, d := d1, ys := ys1, s := s1, kids := k1 }
+    if op1 == opVDecl && n2.op == opVDecl then
+      match k1, n2.kids with
+      | [e1, body1], [e2, body2] =>
+        match aBinds (vdeclBinds n1) (vdeclBinds n2) rv with
+        | none => false
+        | some rv' =>
+          let callRewritten : Bool :=
+            if e1.op == opFap && e2.op == opFap && !fapClosed e1 && e1.a >= 0 && e2.a >= 0 &&
+               e1.b == e2.b && e1.c == e2.c && e1.d == e2.d && e1.s == e2.s && aArgs rv e1.ys e2.ys then
+              match nmFind 32 (fapFn e2) specsMap with
+              | some sp => sp.gFn == fapFn e2 && sp.origFn == fapFn e1 && lcArgMatchesSpec env e1.ys sp
+              | none => false
+            else false
+          let exprOk := callRewritten || aExpr rv e1 e2
+          if exprOk then
+            let env' :=
+              if ys1.isEmpty && a1 >= 0 then
+                let x1 := a1.toNat
+                let y0 := intAt 0 e1.ys
+                if e1.op == opLit then (x1, 1, e1.a) :: env
+                else if e1.op == opPrim && primOp e1 == primBox && e1.ys.length == 1 && y0 >= 0 then (x1, 2, y0) :: env
+                else if e1.op == opPrim && primOp e1 == primBoxS && e1.ys.length == 1 && y0 >= 0 then (x1, 3, y0) :: env
+                else env
+              else env
+            checkLcCallsGo specsMap rv' rj jps1 jps2 env' body1 body2
+          else false
+      | _, _ => false
+    else if op1 != n2.op then false
+    else if op1 == opJDecl then
+      match k1, n2.kids with
+      | [v1, body1], [v2, body2] =>
+        if a1 >= 0 && n2.a >= 0 && !jpMem a1.toNat jps1 && !jpMem n2.a.toNat jps2 then
+          match aParams (jdeclParams n1) (jdeclParams n2) rv with
+          | some rv' =>
+            checkLcCallsGo specsMap rv' rj jps1 jps2 env v1 v2 &&
+            checkLcCallsGo specsMap rv ((a1.toNat, n2.a.toNat) :: rj)
+              ((a1.toNat, v1) :: jps1) ((n2.a.toNat, v2) :: jps2) env body1 body2
+          | none => false
+        else false
+      | _, _ => false
+    else if op1 == opCase then
+      aArg rv a1 n2.a && checkLcCallsAltsGo specsMap rv rj jps1 jps2 env k1 n2.kids
+    else if op1 == opJmp then
+      a1 >= 0 && n2.a >= 0 && aArg rj a1 n2.a && aArgs rv ys1 n2.ys
+    else if op1 == opRet then
+      aArgs rv ys1 n2.ys
+    else if op1 == opUnreachable then true
+    else if op1 == opMData then
+      a1 == n2.a && b1 == n2.b &&
+      match k1, n2.kids with
+      | [body1], [body2] => checkLcCallsGo specsMap rv rj jps1 jps2 env body1 body2
+      | _, _ => false
+    else
+      a1 >= 0 && n2.a >= 0 && aArg rv a1 n2.a && b1 == n2.b && c1 == n2.c && d1 == n2.d && aArgs rv ys1 n2.ys &&
+      ((op1 != opSet && op1 != opSSet && op1 != opUSet) || !ys1.isEmpty) &&
+      ((op1 != opSSet && op1 != opUSet) || intAt 0 ys1 >= 0) &&
+      (op1 != opSet || c1 != 1 || (ys1.length >= 2 && intAt 1 ys1 >= 0)) &&
+      match k1, n2.kids with
+      | [body1], [body2] => checkLcCallsGo specsMap rv rj jps1 jps2 env body1 body2
+      | _, _ => false
+
+def checkLcCallsAltsGo : NatMap LcSpec → List (Nat × Nat) → List (Nat × Nat) → List (Nat × N) → List (Nat × N) →
+    List (Nat × Int × Int) → List N → List N → Bool
+  | _, _, _, _, _, _, [], [] => true
+  | specsMap, rv, rj, jps1, jps2, env, ⟨op1, a1, b1, c1, d1, _, _, k1⟩ :: r1, alts2 =>
+    match alts2 with
+    | ⟨op2, a2, b2, c2, d2, _, _, k2⟩ :: r2 =>
+      op1 == op2 && a1 == a2 && b1 == b2 && c1 == c2 && d1 == d2 &&
+        (match k1, k2 with
+         | [b1'], [b2'] => checkLcCallsGo specsMap rv rj jps1 jps2 env b1' b2'
+         | _, _ => false) &&
+        checkLcCallsAltsGo specsMap rv rj jps1 jps2 env r1 r2
+    | [] => false
+  | _, _, _, _, _, _, [], _ :: _ => false
+end
+
+def lcFirstLitInEnv (env : List (Nat × Int × Int)) : Nat → List Int → Option (Nat × Int × Int)
+  | _, [] => none
+  | i, y :: yr =>
+    if y < 0 then lcFirstLitInEnv env (i + 1) yr
+    else
+      match fkLookup y env with
+      | some (1, c) => some (i, 1, c)
+      | some (k, pay) =>
+        if k == 2 || k == 3 then
+          match fkLookup pay env with
+          | some (1, c) => some (i, k, c)
+          | _ => lcFirstLitInEnv env (i + 1) yr
+        else lcFirstLitInEnv env (i + 1) yr
+      | none => lcFirstLitInEnv env (i + 1) yr
+
+-- Untrusted linear extractor: zip `(ds1, main2)` to read `gFn ↦ (origFn, idx, kind, lit)` directly
+-- from each rewritten `opFap origFn -> opFap gFn` call site! Soundness never trusts this map: every
+-- `g ∈ added` is independently checked by `buildVerifiedSpecWitness` + `checkLcDecls`.
+mutual
+def extractLcSiteMapBody (env : List (Nat × Int × Int)) :
+    N → N → NatMap (Nat × Nat × Int × Int) → NatMap (Nat × Nat × Int × Int)
+  | ⟨op1, fa1, _, _, _, ys1, _, k1⟩, n2, m =>
+    if op1 == opVDecl && n2.op == opVDecl then
+      match k1, n2.kids with
+      | [e1, b1], [e2, b2] =>
+        if e1.op == opFap && e2.op == opFap && fapFn e1 != fapFn e2 then
+          let m' :=
+            if (nmFind 32 (fapFn e2) m).isSome then m
+            else
+              match lcFirstLitInEnv env 0 e1.ys with
+              | some (i, k, c) => nmInsert 32 (fapFn e2) (fapFn e1, i, k, c) m
+              | none => m
+          extractLcSiteMapBody env b1 b2 m'
+        else
+          let env' :=
+            if ys1.isEmpty && fa1 >= 0 then
+              let x1 := fa1.toNat
+              let y0 := intAt 0 e1.ys
+              if e1.op == opLit then (x1, 1, e1.a) :: env
+              else if e1.op == opPrim && primOp e1 == primBox && e1.ys.length == 1 && y0 >= 0 then (x1, 2, y0) :: env
+              else if e1.op == opPrim && primOp e1 == primBoxS && e1.ys.length == 1 && y0 >= 0 then (x1, 3, y0) :: env
+              else env
+            else env
+          extractLcSiteMapBody env' b1 b2 m
+      | _, _ => m
+    else if op1 != n2.op then m
+    else if op1 == opJDecl then
+      match k1, n2.kids with
+      | [v1, b1], [v2, b2] => extractLcSiteMapBody env b1 b2 (extractLcSiteMapBody env v1 v2 m)
+      | _, _ => m
+    else if op1 == opCase then extractLcSiteMapAlts env k1 n2.kids m
+    else if op1 == opRet || op1 == opJmp || op1 == opUnreachable then m
+    else
+      match k1, n2.kids with
+      | [b1], [b2] => extractLcSiteMapBody env b1 b2 m
+      | _, _ => m
+
+def extractLcSiteMapAlts (env : List (Nat × Int × Int)) :
+    List N → List N → NatMap (Nat × Nat × Int × Int) → NatMap (Nat × Nat × Int × Int)
+  | [], _, m => m
+  | ⟨_, _, _, _, _, _, _, k1⟩ :: r1, alts2, m =>
+    match alts2 with
+    | ⟨_, _, _, _, _, _, _, k2⟩ :: r2 =>
+      let m1 := match k1, k2 with | [b1], [b2] => extractLcSiteMapBody env b1 b2 m | _, _ => m
+      extractLcSiteMapAlts env r1 r2 m1
+    | [] => m
+end
+
+def extractLcSiteMapDecls :
+    List Decl → List Decl → NatMap (Nat × Nat × Int × Int) → NatMap (Nat × Nat × Int × Int)
+  | [], _, m => m
+  | _, [], m => m
+  | d1 :: ds1, d2 :: ds2, m =>
+    let m' := if d1.ext || declIsClosed d1 || declExactEq d1 d2 then m else extractLcSiteMapBody [] d1.body d2.body m
+    extractLcSiteMapDecls ds1 ds2 m'
+
+def paramAtOpt : Nat → List Param → Option Param
+  | _, [] => none
+  | 0, p :: _ => some p
+  | i + 1, _ :: ps => paramAtOpt i ps
+
+def lcReplacementBody (d : Decl) (p : Param) (kind : Int) : N :=
+  let m := declMaxIdxW2 d
+  replaceVar p.x (if kind == 1 then m + 1 else m + 2) d.body
+
+def lcSeedBody (d : Decl) (p : Param) (kind lit : Int) : N :=
+  let m := declMaxIdxW2 d
+  let body := lcReplacementBody d p kind
+  let boxed := mkVDecl (m + 2) tyTObj
+    (mkPrim (if kind == 2 then primBox else primBoxS) 0 0 [((m + 1 : Nat) : Int)]) body
+  mkVDecl (m + 1) (if kind == 1 then p.ty else tyI64) (mkLit lit)
+    (if kind == 1 then body else boxed)
+
+def lcFoldBody (n : N) : N :=
+  knGoTotal (2 * nodeSize n + 4) n []
+
+/-- Build the specialized intermediate body for `(d, idx, kind, lit)` and verify the 4-step
+`foldKnown -> joinOnce -> foldKnown -> joinOnce` chain using `checkFoldKnownGo` & `checkJoinInlGo`! -/
+def buildVerifiedSpecWitness (nImg : Nat) (ds1Map : NatMap Decl) (gFn origFn idx : Nat) (kind lit : Int) : Option (LcSpec × Decl) :=
+  let kindOk := kind == 1 || (kind == 2 && lit >= 0) || (kind == 3 && knSmallW2 lit)
+  if !kindOk then none
+  else
+    match nmFind 32 origFn ds1Map with
+    | none => none
+    | some d =>
+      if d.f != origFn || d.ext || declIsClosed d || (nImg > 0 && isOwnFn nImg d.f) != (nImg > 0 && isOwnFn nImg gFn) then none
+      else
+        match paramAtOpt idx d.xs with
+        | none => none
+        | some p =>
+          if kind == 1 && p.ty != tyI64 && (p.ty < 10 || p.ty > 12) then none
+          else if kind != 1 && p.ty != tyTObj then none
+          else
+            let m := declMaxIdxW2 d
+            if varFreeIn (m + 1) d.body || varFreeIn (m + 2) d.body then none
+            else
+              let bInit := lcSeedBody d p kind lit
+              let b1 := lcFoldBody bInit
+              let b2 := joGoTotal b1
+              let b3 := lcFoldBody b2
+              let b4 := joGoTotal b3
+              match substIdParams d.xs [] with
+              | none => none
+              | some σ0 =>
+                let f1 := 3 * nodeSize bInit + 3 * nodeSize b1 + 8
+                let f2 := 3 * nodeSize b1 + 3 * nodeSize b2 + 8
+                let f3 := 3 * nodeSize b2 + 3 * nodeSize b3 + 8
+                let f4 := 3 * nodeSize b3 + 3 * nodeSize b4 + 8
+                if checkFoldKnownGo f1 σ0 [] [] bInit b1 &&
+                   checkJoinInlGo f2 σ0 [] [] b1 b2 &&
+                   checkFoldKnownGo f3 σ0 [] [] b2 b3 &&
+                   checkJoinInlGo f4 σ0 [] [] b3 b4 then
+                  some ({ gFn := gFn, origFn := origFn, idx := idx, kind := kind, lit := lit },
+                        { d with f := gFn, body := b4, cloSlot := none })
+                else none
+
+def verifyAddedClones (nImg : Nat) (ds1Map : NatMap Decl) (siteMap : NatMap (Nat × Nat × Int × Int)) :
+    List Decl → Option (List LcSpec × List Decl)
+  | [] => some ([], [])
+  | g :: gs =>
+    match nmFind 32 g.f siteMap with
+    | none => none
+    | some (origFn, idx, kind, lit) =>
+      Option.bind (buildVerifiedSpecWitness nImg ds1Map g.f origFn idx kind lit) fun (sp, wDecl) =>
+        Option.bind (verifyAddedClones nImg ds1Map siteMap gs) fun (sps, ws) =>
+          some (sp :: sps, wDecl :: ws)
+
+def checkLcDecls (specsMap : NatMap LcSpec) : List Decl → List Decl → Bool
+  | [], [] => true
+  | d1 :: ds1, d2 :: ds2 =>
+    let ok :=
+      if declExactEq d1 d2 then true
+      else if d1.f != d2.f || d1.ext != d2.ext || d1.rets != d2.rets || d1.cloSlot != d2.cloSlot then false
+      else
+        match aParams d1.xs d2.xs [] with
+        | some rv0 =>
+          d1.ext ||
+            (jpsWellFormedW2 [] d1.body && jpsWellFormedW2 [] d2.body &&
+             checkLcCallsGo specsMap rv0 [] [] [] [] d1.body d2.body)
+        | none => false
+    ok && checkLcDecls specsMap ds1 ds2
+  | _, _ => false
+
+def validateLiteralCallsWith (checkSeeds : NatMap Decl → List Decl → List LcSpec → List Decl → Bool)
+    (nImg : Nat) (ds1 ds2 : List Decl) : Bool :=
+  if declsExactEq ds1 ds2 then true
+  else if ds2.length <= ds1.length then false
+  else
+    let main2 := ds2.take ds1.length
+    let added := ds2.drop ds1.length
+    let ds1Map := declMapOf ds1
+    let addedMap := declMapOf added
+    if !addedFreshIdsFast nImg ds1Map added .empty ||
+       !noMapFnCalledInDecls addedMap ds1 ||
+       !declsNoFakeCloOrAddedPap addedMap ds1 ||
+       !declsNoFakeCloOrAddedPap addedMap ds2 then false
+    else
+      let siteMap := extractLcSiteMapDecls ds1 main2 .empty
+      match verifyAddedClones nImg ds1Map siteMap added with
+      | none => false
+      | some (specs, witnessClones) =>
+        let specsMap := specsMapOf specs
+        checkLcDecls specsMap ds1 main2 && checkLcDecls specsMap witnessClones added &&
+          checkSeeds ds1Map ds1 specs witnessClones
+
+def validateLiteralCalls (nImg : Nat) (ds1 ds2 : List Decl) : Bool :=
+  validateLiteralCallsWith (fun _ _ _ _ => true) nImg ds1 ds2
+
+/-- Closed scalar values computed along one path of a literal specialization. -/
+inductive LcPathVal where
+  | word (v : Int)
+  | box (v : Nat)
+  deriving BEq
+
+abbrev LcPathVars := List (Nat × LcPathVal)
+
+def lcPathRead (vars : LcPathVars) (arg : Int) : Option LcPathVal :=
+  if arg < 0 then none else vars.lookup arg.toNat
+
+/-- Only operations with a state-independent value on the supplied operands. -/
+def lcPathPrim (op : Nat) (values : List LcPathVal) : Option LcPathVal :=
+  match values with
+  | [.word x] =>
+    if op == primBox && 0 ≤ x then some (.box x.toNat) else none
+  | [.box v] =>
+    if op == primIsScalar then some (.word 1)
+    else if op == primUnbox then some (.word (v : Int)) else none
+  | [.word x, .word y] =>
+    if op == primEq then some (.word (if x == y then 1 else 0)) else none
+  | _ => none
+
+def lcPathExpr (vars : LcPathVars) (e : N) : Option LcPathVal :=
+  if e.op == opLit then some (.word e.a)
+  else if e.op == opPrim then
+    (e.ys.mapM (lcPathRead vars)).bind (lcPathPrim (primOp e))
+  else none
+
+def lcPathCtor (tag : Int) (alts : List N) : Option N :=
+  alts.find? (fun alt => alt.op == opAltCtor && alt.a == tag)
+
+/-- Follow literal tests and known single-argument jumps. A return ends the
+operand obligations for the fold; unknown values and unsupported effects decline. -/
+def lcFoldPath : Nat → LcPathVars → List (Nat × (List Param × N)) → N → Bool
+  | 0, _, _, _ => false
+  | left + 1, vars, joins, n =>
+    if n.op == opRet || n.op == opUnreachable then true
+    else if n.op == opVDecl then
+      if n.ys.isEmpty then
+        match lcPathExpr vars (vdeclExpr n) with
+        | some value => lcFoldPath left ((n.a.toNat, value) :: vars) joins (bodyOf n)
+        | none => false
+      else false
+    else if n.op == opJDecl then
+      lcFoldPath left vars ((jdeclId n, jdeclParams n, jdeclBody n) :: joins) (bodyOf n)
+    else if n.op == opJmp then
+      match joins.lookup (jmpId n), n.ys with
+      | some ([p], body), [arg] =>
+        match lcPathRead vars arg with
+        | some value => lcFoldPath left ((p.x, value) :: vars) joins body
+        | none => false
+      | _, _ => false
+    else if n.op == opCase then
+      match lcPathRead vars n.a with
+      | some (.word tag) =>
+        match lcPathCtor tag (caseAlts n) with
+        | some alt => lcFoldPath left vars joins (altBody alt)
+        | none => false
+      | _ => false
+    else if n.op == opMData || n.op == opDec then lcFoldPath left vars joins (bodyOf n)
+    else false
+
+def lcFoldSourceChecked (ambient : List Decl) (source target : N) : Bool :=
+  nEq source target ||
+    (jpsWellFormedW2 [] source &&
+      ((joinSourceIssue .fold [] source).isNone ||
+        (joinSourceIssueCtx ambient ambient .fold source [] source).isNone ||
+        lcFoldPath (nodeSize source + 1) [] [] source))
+
+def lcSeedChecked (ambient : List Decl) (d : Decl) (p : Param) (kind lit : Int) : Bool :=
+  match aParams d.xs d.xs [] with
+  | none => false
+  | some rv =>
+    let m := declMaxIdxW2 d
+    let y := if kind == 1 then m + 1 else m + 2
+    let replacement := lcReplacementBody d p kind
+    let seed := lcSeedBody d p kind lit
+    let first := lcFoldBody seed
+    let inlined := joGoTotal first
+    (kind == 1 || !rvHas2 (m + 1) rv) &&
+      jpsWellFormedW2 [] d.body && jpsWellFormedW2 [] replacement &&
+      alphaEqvPure ((p.x, y) :: rv) [] [] [] d.body replacement &&
+      lcFoldSourceChecked ambient seed first &&
+      lcFoldSourceChecked ambient inlined (lcFoldBody inlined)
+
+def lcSeedsChecked (sourceMap : NatMap Decl) (source : List Decl)
+    (specs : List LcSpec) (witnesses : List Decl) : Bool :=
+  let ambient := source ++ witnesses
+  specs.all fun sp =>
+    match nmFind 32 sp.origFn sourceMap with
+    | none => false
+    | some d =>
+      match paramAtOpt sp.idx d.xs with
+      | none => false
+      | some p => lcSeedChecked ambient d p sp.kind sp.lit
+
+def lcAlphaRow (a b : Decl) : Bool :=
+  if declExactEq a b then true
+  else
+    a.f == b.f && a.ext == b.ext && a.rets == b.rets && a.cloSlot == b.cloSlot &&
+      match aParams a.xs b.xs [] with
+      | none => false
+      | some rv => jpsWellFormedW2 [] a.body && jpsWellFormedW2 [] b.body &&
+          alphaEqvPure rv [] [] [] a.body b.body
+
+/-- Rebuild the specialization from the target callee and compare it with the actual clone. -/
+def lcTargetWitnessChecked (nImg : Nat) (target : List Decl) (targetMap : NatMap Decl)
+    (sp : LcSpec) : Bool :=
+  match nmFind 32 sp.origFn targetMap, nmFind 32 sp.gFn targetMap with
+  | some d, some g =>
+    match paramAtOpt sp.idx d.xs,
+        buildVerifiedSpecWitness nImg targetMap sp.gFn sp.origFn sp.idx sp.kind sp.lit with
+    | some p, some (_, w) => lcSeedChecked target d p sp.kind sp.lit && lcAlphaRow w g
+    | _, _ => false
+  | _, _ => false
+
+def lcTablesChecked (nImg : Nat) (target : List Decl) (sourceMap : NatMap Decl) (source : List Decl)
+    (specs : List LcSpec) (witnesses : List Decl) : Bool :=
+  let witnessMap := declMapOf witnesses
+  let targetMap := declMapOf target
+  lcSeedsChecked sourceMap source specs witnesses &&
+    addedFreshIdsFast nImg sourceMap witnesses .empty &&
+    noMapFnCalledInDecls witnessMap source &&
+    declsNoFakeCloOrAddedPap witnessMap source && declsNoFakeCloOrAddedPap witnessMap witnesses &&
+    specs.all (lcTargetWitnessChecked nImg target targetMap)
+
+/-- Check the source and target specializations at the declaration tables where they execute. -/
+def validateLiteralCalls' (nImg : Nat) (ds1 ds2 : List Decl) : Bool :=
+  validateLiteralCallsWith (lcTablesChecked nImg ds2) nImg ds1 ds2
+
+/-- An entry must belong to the source image before a new specialization can be called. -/
+def validateLiteralCallsAt (nImg f : Nat) (src dst : List Decl) : Bool :=
+  (declAt f src).isSome && validateLiteralCalls' nImg src dst
+
+end Lrc.ValidateWave2

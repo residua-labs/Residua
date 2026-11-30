@@ -1,0 +1,64 @@
+-- Checked source to the Bend target via the in-memory wire handoff.
+-- provenance: ours (searched: rsd/, rsc/, rsdc/ at ef2119b5a4)
+-- The source compiler places the entry and emits its wire image in one pass.
+-- closure_claim = 0.
+
+namespace Rsd
+
+private def bendEntry (entry : String) (rows : List Int) : Option Nat := do
+  let data := ByteArray.mk (rows.toArray.map (fun b => b.toNat.toUInt8))
+  let source ← String.fromUTF8? data
+  (source.splitOn "\n").findSome? (fun row =>
+    match row.splitOn "\t" with
+    | ["entry", id, name] => if name == entry then id.toNat? else none
+    | _ => none)
+
+def bendMain (argv : List String) : IO UInt32 := do
+  let [mode, file, entry, operands, output] := argv
+    | refuse "bend_usage" "bend seq|par|metal SOURCE ENTRY ARG[,ARG...]|- OUTPUT.c" 2
+  let some route := Rsc.BendRoute.ofName mode | refuse "bend_route" mode 2
+  let args ← match Rsc.Gpu.Bend.Driver.parseArgsCsv operands with
+    | .ok args => pure args
+    | .error e => return ← refuse "bend_operands" e 2
+  try
+    let some home ← findHome { file := file }
+      | return ← refuse "host_unavailable" "no repo home (set RSD_HOME)" 70
+    let source := stripShebang (← IO.FS.readFile file)
+    if !(Lib.Rsd.RefQRun.headerImportList source).isEmpty then
+      return ← refuse "bend_imports" "expected a standalone source file" 60
+    let bytes := source.toUTF8.data.toList.map (fun b => Int.ofNat b.toNat)
+    let w := emitWireNamedParsed (fuelBudget 0) (parseSrc 0 bytes)
+    if w.err != 0 then
+      return ← refuseRsdc {} (emitStageName w.stage) (Int.ofNat w.err) w.pos source
+    let some fid := bendEntry entry w.entryBytes
+      | return ← refuse "bend_entry_absent" entry 62
+    let image ← match Rsc.Gpu.Bend.Driver.loadWireImage w.nTotal w.sigs w.bodies with
+      | .ok image => pure image
+      | .error e => return ← refuse "bend_lrc" e 40
+    let rt := s!"{home}/instruments/bend2-rt"
+    let runtime ← IO.FS.readFile s!"{rt}/runtime.c.tpl"
+    let out ← IO.FS.readFile s!"{rt}/print.c"
+    let err ← IO.FS.readFile s!"{rt}/print_err.c"
+    let request : Rsc.Gpu.Bend.Adapt.Request := {
+      decls := image.decls, entry := fid, args := args,
+      nImg := image.nImg, sigWs := image.sigWs, pubs := image.pubs,
+      effs := [("print.c", "", out), ("print_err.c", "", err)] }
+    let countedBounds ← match route with
+      | .metal => pure false
+      | _ => pure ((← IO.getEnv "RSD_BEND_COUNTED_BOUNDS") != some "0")
+    let compiled := Rsc.compileBendTarget route
+      (Rsc.Gpu.Bend.Driver.compileRequest request runtime
+        (routeHooks := true) (countedBounds := countedBounds))
+    match compiled with
+    | .error e => refuse "bend_target" e 40
+    | .ok c =>
+      let tmp := s!"{output}.tmp.{← IO.monoNanosNow}"
+      try
+        IO.FS.writeFile tmp c
+        IO.FS.rename tmp output
+      finally
+        if ← System.FilePath.pathExists tmp then IO.FS.removeFile tmp
+      return 0
+  catch e => refuse "bend_file" (toString e) 70
+
+end Rsd

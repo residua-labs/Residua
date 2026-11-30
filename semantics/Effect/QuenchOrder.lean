@@ -2,7 +2,7 @@ import Lean
 import Lean.Util.FoldConsts
 import Lean.Util.SCC
 
-/-! Causal ordering for Quench V1, which admits declarations in file order. -/
+/-! Causal ordering for the first declaration scheduler, which admits declarations in file order. -/
 open Lean
 
 private def dependencies (ci : ConstantInfo) : Array Name :=

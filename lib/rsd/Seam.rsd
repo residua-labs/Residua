@@ -1,0 +1,1092 @@
+-- provenance: ours (searched: lib/rsd/store.rsd, lib/rsd/DirStore.rsd, reports/rsd-dogfood/tools/rsd-s0: no dual-backend git|store Q-FORMAT 1 seam existed)
+-- lib/rsd/Seam.rsd
+-- Dual-backend storage and history seam behind Rsd verbs (`git` default | `store`).
+-- Answers cross the seam strictly by Q-FORMAT 1 (`q`); git object IDs (40-hex SHA-1)
+-- stay private inside `git` backend internals and never appear in any output.
+-- closure_claim = 0.
+import Lean
+import GraphStore
+
+namespace Lib.Rsd.Seam
+
+open Rhizome.Store
+
+/-! ### String / JSON / Path Helpers -/
+
+def jsonEsc (s : String) : String := Id.run do
+  let mut out := ""
+  for c in s.toList do
+    if c == '"' then out := out ++ "\\\""
+    else if c == '\\' then out := out ++ "\\\\"
+    else if c == '\n' then out := out ++ "\\n"
+    else if c == '\r' then out := out ++ "\\r"
+    else if c == '\t' then out := out ++ "\\t"
+    else out := out.push c
+  return out
+
+def jsonStr (s : String) : String :=
+  "\"" ++ jsonEsc s ++ "\""
+
+def hasGitSha1Leak (s : String) : Bool := Id.run do
+  let cs := s.toList.toArray
+  let isHex (c : Char) := ('0' ≤ c && c ≤ '9') || ('a' ≤ c && c ≤ 'f')
+  let mut run : Nat := 0
+  for i in [:cs.size] do
+    if isHex (cs.get! i) then
+      run := run + 1
+    else
+      if run == 40 then return true
+      run := 0
+  return run == 40
+
+def parentDir (p : String) : String :=
+  let ps := p.splitOn "/"
+  if ps.length ≤ 1 then "" else String.intercalate "/" ps.dropLast
+
+def baseName (p : String) : String :=
+  (p.splitOn "/").getLastD p
+
+def parentDirList (d : String) : List String := Id.run do
+  let mut acc : List String := [d]
+  let mut cur := d
+  while !cur.isEmpty do
+    cur := parentDir cur
+    acc := cur :: acc
+  return acc
+
+def safeMkdirP (p : String) : IO Unit := do
+  if !p.isEmpty then
+    IO.FS.createDirAll p
+
+def defaultSeamDir (backend : String) : IO String := do
+  if backend == "store" then
+    defaultRhzDir
+  else
+    match ← IO.getEnv "RSD_SEAM_DIR" with
+    | some d => if !d.isEmpty then return d
+    | none => pure ()
+    let rhz ← defaultRhzDir
+    return rhz ++ "/rsd-git-backend"
+
+def findRepoRoot (explicit : Option String) : IO String := do
+  match explicit with
+  | some r =>
+    let res ← IO.Process.output { cmd := "git", args := #["-C", r, "rev-parse", "--show-toplevel"] }
+    if res.exitCode == 0 then return res.stdout.trim else return r
+  | none =>
+    let cwd ← IO.currentDir
+    let mut cur := cwd
+    for _ in [:24] do
+      if ← System.FilePath.pathExists (cur / ".git") then
+        return cur.toString
+      match cur.parent with
+      | none => break
+      | some p => if p == cur then break else cur := p
+    return cwd.toString
+
+/-! ### Git Subprocess Helpers (private to git backend + import oracle) -/
+
+def gitRun (repo : String) (args : List String) : IO String := do
+  let r ← IO.Process.output { cmd := "git", args := #["-C", repo] ++ args.toArray }
+  if r.exitCode != 0 then
+    throw (IO.userError s!"git {String.intercalate " " args} rc={r.exitCode}: {r.stderr.trim.take 240}")
+  return r.stdout
+
+def gitRunWithStdin (repo : String) (args : List String) (stdinData : String) : IO String := do
+  let tmpIn := s!"/tmp/rhz-git-in-{← IO.monoNanosNow}"
+  IO.FS.writeFile tmpIn stdinData
+  let cmdStr := s!"exec git -C {shQuote repo} {String.intercalate " " (args.map shQuote)} < {shQuote tmpIn}"
+  let r ← IO.Process.output { cmd := "/bin/sh", args := #["-c", cmdStr] }
+  try IO.FS.removeFile tmpIn catch _ => pure ()
+  if r.exitCode != 0 then
+    throw (IO.userError s!"git {String.intercalate " " args} rc={r.exitCode}: {r.stderr.trim.take 240}")
+  return r.stdout
+
+/-- List all blobs `(path, mode, gitSha1)` in `treeIsh`. -/
+def gitLsTree (repo treeIsh : String) : IO (List (String × String × String)) := do
+  let out ← gitRun repo ["ls-tree", "-r", treeIsh]
+  let mut rows : List (String × String × String) := []
+  for l in (out.splitOn "\n").filter (· != "") do
+    let parts := l.splitOn "\t"
+    if parts.length >= 2 then
+      let metaParts := (parts.getD 0 "").splitOn " "
+      let mode := metaParts.getD 0 ""
+      let ty := metaParts.getD 1 ""
+      let sha := metaParts.getD 2 ""
+      let path := parts.getD 1 ""
+      if ty == "blob" then
+        rows := rows ++ [(path, mode, sha)]
+  return rows
+
+/-- Stream `git cat-file --batch` into `<tmpDir>/<sha>` via shell pipeline? No: spawn & readN cleanly. -/
+partial def readExact (h : IO.FS.Handle) (n : USize) (acc : ByteArray := {}) : IO ByteArray := do
+  if acc.size.toUSize >= n then return acc
+  let chunk ← h.read (n - acc.size.toUSize)
+  if chunk.isEmpty then return acc
+  readExact h n (acc ++ chunk)
+
+partial def readLineLF (h : IO.FS.Handle) : IO String := do
+  let s ← h.getLine
+  return s
+
+def gitCatFileToMap (repo : String) (shas : List String) : IO (Std.HashMap String ByteArray) := do
+  if shas.isEmpty then return {}
+  let uniq := shas.eraseDups
+  let proc ← IO.Process.spawn
+    { cmd := "git", args := #["-C", repo, "cat-file", "--batch"],
+      stdin := .piped, stdout := .piped, stderr := .piped }
+  let (stdin, proc) ← proc.takeStdin
+  let mut out : Std.HashMap String ByteArray := {}
+  for sha in uniq do
+    stdin.putStr (sha ++ "\n")
+    stdin.flush
+    let hdr ← readLineLF proc.stdout
+    let hp := hdr.trim.splitOn " "
+    if hp.length >= 3 && hp.getD 1 "" == "blob" then
+      let sz := (hp.getD 2 "").toNat?.getD 0
+      let buf ← readExact proc.stdout (sz + 1).toUSize
+      if buf.size >= sz then
+        out := out.insert sha (buf.extract 0 sz)
+  return out
+
+def gitHashObjectsBatch (repo : String) (raws : List ByteArray) : IO (List String) := do
+  if raws.isEmpty then return []
+  let tmpDir := s!"/tmp/rhz-git-put-{← IO.monoNanosNow}"
+  IO.FS.createDirAll tmpDir
+  try
+    let mut paths : List String := []
+    let mut i := 0
+    for raw in raws do
+      let fp := s!"{tmpDir}/b{i}"
+      IO.FS.writeBinFile fp raw
+      paths := paths ++ [fp]
+      i := i + 1
+    let out ← gitRunWithStdin repo ["hash-object", "-w", "--stdin-paths"] (String.intercalate "\n" paths ++ "\n")
+    let shas := (out.splitOn "\n").filter (· != "")
+    if shas.length != raws.length then
+      throw (IO.userError s!"hash-object count mismatch: expected {raws.length}, got {shas.length}")
+    return shas
+  finally
+    let _ ← IO.Process.output { cmd := "/bin/rm", args := #["-rf", tmpDir] }
+
+/-- Pack `[(path, mode, gitBlobSha1)]` bottom-up into a git tree SHA-1 using `git mktree`. -/
+def packGitTreeFromEntries (repo : String) (entries : List (String × String × String)) : IO String := do
+  let mut kids : Std.HashMap String (List (String × String × String × String)) := {}
+  let mut dirSet : Std.HashSet String := ({} : Std.HashSet String).insert ""
+  for (p, m, o) in entries do
+    let d := parentDir p
+    let nm := if d.isEmpty then p else p.drop (d.length + 1)
+    let cur := kids.getD d []
+    kids := kids.insert d ((m, "blob", o, nm) :: cur)
+    for anc in parentDirList d do
+      dirSet := dirSet.insert anc
+  let depth (s : String) : Nat := if s.isEmpty then 0 else (s.splitOn "/").length
+  let sortedDirs := dirSet.toList.toArray.qsort (fun a b =>
+    let da := depth a
+    let db := depth b
+    if da != db then da > db else a < b) |>.toList
+  let mut treeOf : Std.HashMap String String := {}
+  for d in sortedDirs do
+    let mut lines : List String := []
+    for (m, ty, o, nm) in (kids.getD d []).reverse do
+      lines := lines ++ [s!"{m} {ty} {o}\t{nm}"]
+    for (sub, s) in treeOf.toList do
+      if !sub.isEmpty && parentDir sub == d then
+        let nm := if d.isEmpty then sub else sub.drop (d.length + 1)
+        lines := lines ++ [s!"040000 tree {s}\t{nm}"]
+    let payload := if lines.isEmpty then "" else String.intercalate "\n" lines ++ "\n"
+    let tSha ← gitRunWithStdin repo ["mktree"] payload
+    treeOf := treeOf.insert d tSha.trim
+  return treeOf.getD "" ""
+
+/-! ### Normalized Deterministic USTAR Archive Builder (matches SourceArchive.rsd) -/
+
+private partial def octalStrGo (x : Nat) (acc : List Char) : List Char :=
+  if x == 0 then acc
+  else octalStrGo (x / 8) (Char.ofNat ('0'.toNat + x % 8) :: acc)
+
+private def octalStr (n width : Nat) : String :=
+  let s := if n == 0 then "0" else String.mk (octalStrGo n [])
+  let pad := if width > s.length then width - s.length else 0
+  String.mk (List.replicate pad '0') ++ s
+
+private def splitUstarPath (path : String) : IO (String × String) := do
+  let bs := path.toUTF8
+  if bs.size <= 100 then return (path, "")
+  let parts := path.splitOn "/"
+  let mut nm : List String := []
+  let mut pf : List String := parts
+  for _ in [:parts.length] do
+    if pf.isEmpty then break
+    let last := pf.getLast!
+    pf := pf.dropLast
+    nm := last :: nm
+    let name := String.intercalate "/" nm
+    let pfx := String.intercalate "/" pf
+    if name.toUTF8.size <= 100 && pfx.toUTF8.size <= 155 then
+      return (name, pfx)
+  storeThrow .badForm s!"path too long for ustar: {path}"
+
+private def writeField (buf : ByteArray) (off width : Nat) (s : String) : ByteArray := Id.run do
+  let bs := s.toUTF8
+  let mut out := buf
+  let lim := min bs.size width
+  for i in [:lim] do
+    out := out.set! (off + i) (bs.get! i)
+  return out
+
+private def tarHeader (path mode : String) (size : Nat) : IO ByteArray := do
+  let (nm, pf) ← splitUstarPath path
+  let perm := if mode == "100755" then 0o755 else 0o644
+  let mut hdr := ByteArray.mk (Array.mkArray 512 0)
+  hdr := writeField hdr 0 100 nm
+  hdr := writeField hdr 100 8 (octalStr perm 7)
+  hdr := writeField hdr 108 8 (octalStr 0 7)
+  hdr := writeField hdr 116 8 (octalStr 0 7)
+  hdr := writeField hdr 124 12 (octalStr size 11)
+  hdr := writeField hdr 136 12 (octalStr 0 11)
+  hdr := writeField hdr 148 8 "        "
+  hdr := hdr.set! 156 (UInt8.ofNat '0'.toNat)
+  hdr := writeField hdr 257 6 "ustar"
+  hdr := hdr.set! 263 (UInt8.ofNat '0'.toNat)
+  hdr := hdr.set! 264 (UInt8.ofNat '0'.toNat)
+  -- uname/gname left NUL (empty), matching SourceArchive.rsd verbatim!
+  if !pf.isEmpty then
+    hdr := writeField hdr 345 155 pf
+  let mut sum : Nat := 0
+  for i in [:512] do
+    sum := sum + (hdr.get! i).toNat
+  hdr := writeField hdr 148 7 (octalStr sum 6)
+  hdr := hdr.set! 155 (UInt8.ofNat ' '.toNat)
+  return hdr
+
+structure TarResult where
+  fileCount : Nat
+  rawBytes : Nat
+  tarBytes : Nat
+  tarSha256 : String
+  manifest : List (String × String × Nat) -- (path, contentSha256, bytes)
+
+def buildNormalizedUstar (items : List (String × String × ByteArray)) (outTar : String) : IO TarResult := do
+  let sorted := items.toArray.qsort (fun a b => a.1 < b.1) |>.toList
+  if let some parent := System.FilePath.parent ⟨outTar⟩ then
+    IO.FS.createDirAll parent
+  let tmpTar := outTar ++ s!".tmp-{← IO.monoNanosNow}"
+  let mut tarBuf := ByteArray.empty
+  let mut rawBytes := 0
+  let mut manifest : List (String × String × Nat) := []
+  for (path, mode, data) in sorted do
+    rawBytes := rawBytes + data.size
+    manifest := manifest ++ [(path, sha256Hex data, data.size)]
+    let hdr ← tarHeader path mode data.size
+    tarBuf := tarBuf ++ hdr ++ data
+    let rem := data.size % 512
+    if rem != 0 then
+      tarBuf := tarBuf ++ ByteArray.mk (Array.mkArray (512 - rem) 0)
+  tarBuf := tarBuf ++ ByteArray.mk (Array.mkArray 1024 0)
+  IO.FS.writeBinFile tmpTar tarBuf
+  IO.FS.rename tmpTar outTar
+  return {
+    fileCount := sorted.length
+    rawBytes := rawBytes
+    tarBytes := tarBuf.size
+    tarSha256 := sha256Hex tarBuf
+    manifest := manifest
+  }
+
+/-! ### Shared Data Types Across the Seam -/
+
+structure TreeEntry where
+  path : String
+  mode : String
+  blobQ : ByteArray
+  deriving BEq
+
+def entryJsonBytes (path mode : String) (bq : ByteArray) : ByteArray :=
+  ("[" ++ jsonStr path ++ "," ++ jsonStr mode ++ "," ++ jsonStr (bytesToHex bq) ++ "]").toUTF8
+
+def encodeEntriesTsv (entries : List TreeEntry) : String :=
+  String.intercalate "\n" (entries.map fun e => s!"{e.path}\t{e.mode}\t{bytesToHex e.blobQ}")
+
+def decodeEntriesTsv (s : String) : IO (List TreeEntry) := do
+  let mut out : List TreeEntry := []
+  for l in (s.splitOn "\n").filter (· != "") do
+    let ps := l.splitOn "\t"
+    let some bq := hexToBytes? (ps.getD 2 "") | storeThrow .badForm "corrupt tree entry q"
+    out := out ++ [{ path := ps.getD 0 "", mode := ps.getD 1 "100644", blobQ := bq }]
+  return out
+
+structure RevInfo where
+  revQ : String
+  treeQ : String
+  parentRevQ : String
+  bookmark : String
+  metaJson : String
+
+def revCanonicalBytes (bm treeQHex parentHex metaJson : String) : ByteArray :=
+  -- Matches Python json.dumps({"bookmark":bm,"tree_q":t,"parent":p,"meta":...}, sort_keys=True, separators=(",",":"))
+  ("{\"bookmark\":" ++ jsonStr bm ++ ",\"meta\":" ++ metaJson ++
+   ",\"parent\":" ++ jsonStr parentHex ++ ",\"tree_q\":" ++ jsonStr treeQHex ++ "}").toUTF8
+
+structure DiffResult where
+  added : List (String × String × String)              -- (path, mode, blobQ)
+  changed : List (String × String × String × String × String) -- (path, mA, mB, qA, qB)
+  removed : List (String × String × String)            -- (path, mode, blobQ)
+  subtreesSkipped : Nat
+
+structure ExportResult where
+  backend : String
+  treeQ : String
+  fileCount : Nat
+  rawBytes : Nat
+  tarPath : String := ""
+  tarBytes : Nat := 0
+  tarSha256 : String := ""
+  pubRevQ : String := ""
+  dryRepo : String := ""
+  deltaAdded : Nat := 0
+  deltaChanged : Nat := 0
+  deltaRemoved : Nat := 0
+  subtreesSkipped : Nat := 0
+  mapNodesWritten : Nat := 0
+  storeBytesWritten : Nat := 0
+  manifest : List (String × String × Nat) := []
+
+/-! ### Local Dry Publication Builder (shared by both backends; never pushes to GitHub) -/
+
+def createDryPubRepo (dryPubDir : String) (baseItems candItems : List (String × String × ByteArray)) (label : String) : IO String := do
+  let dryRepo := dryPubDir ++ "/dry-pub.git"
+  IO.FS.createDirAll dryPubDir
+  if !(← System.FilePath.pathExists dryRepo) then
+    let _ ← IO.Process.output { cmd := "git", args := #["init", "--bare", "-q", dryRepo] }
+  -- Use `git fast-import --quiet` to stream base + cand commits in one call!
+  let mut parts : List ByteArray := []
+  let addCommit := fun (ref msg : String) (items : List (String × String × ByteArray)) (fromRef : Option String) => Id.run do
+    let mut b : ByteArray := s!"commit {ref}\n".toUTF8
+    b := b ++ "committer Residua Labs <release@residua.invalid> 1764075600 +0000\n".toUTF8
+    let mb := msg.toUTF8
+    b := b ++ s!"data {mb.size}\n".toUTF8 ++ mb ++ "\n".toUTF8
+    if let some fr := fromRef then
+      b := b ++ s!"from {fr}\n".toUTF8
+    b := b ++ "deleteall\n".toUTF8
+    for (p, m, data) in items do
+      let ms := if m == "100755" then "100755" else "100644"
+      b := b ++ s!"M {ms} inline {p}\n".toUTF8 ++ s!"data {data.size}\n".toUTF8 ++ data ++ "\n".toUTF8
+    return b
+  parts := [
+    addCommit "refs/heads/rsd-0.4-base" "rsd 0.4 base tree (dry)" baseItems none,
+    addCommit s!"refs/heads/{label}" s!"rsd {label} dry publication" candItems (some "refs/heads/rsd-0.4-base")
+  ]
+  let tmpFi := s!"/tmp/rhz-fi-{← IO.monoNanosNow}"
+  IO.FS.writeBinFile tmpFi (parts.foldl (· ++ ·) ByteArray.empty)
+  let r ← IO.Process.output { cmd := "/bin/sh", args := #["-c", s!"exec git -C {shQuote dryRepo} fast-import --quiet --force < {shQuote tmpFi}"] }
+  try IO.FS.removeFile tmpFi catch _ => pure ()
+  if r.exitCode != 0 then
+    throw (IO.userError s!"dry-pub fast-import failed: {r.stderr.trim}")
+  return dryRepo
+
+/-! ### Backend Handle (`git` | `store`) -/
+
+structure SeamHandle where
+  backend : String
+  repo : String
+  seamDir : String
+  gitDb : String
+  gs : GraphStore
+
+def gitBackendSchema : String :=
+  "PRAGMA journal_mode=WAL;\n" ++
+  "CREATE TABLE IF NOT EXISTS blobs(\n" ++
+  "  q TEXT PRIMARY KEY, kind TEXT NOT NULL, git_sha1 TEXT NOT NULL, byte_len INTEGER NOT NULL\n" ++
+  ");\n" ++
+  "CREATE TABLE IF NOT EXISTS trees(\n" ++
+  "  tree_q TEXT PRIMARY KEY, git_tree TEXT NOT NULL, entries_tsv TEXT NOT NULL\n" ++
+  ");\n" ++
+  "CREATE TABLE IF NOT EXISTS revs(\n" ++
+  "  rev_q TEXT PRIMARY KEY, git_commit TEXT NOT NULL, tree_q TEXT NOT NULL, parent_rev_q TEXT NOT NULL, bookmark TEXT NOT NULL, meta_json TEXT NOT NULL, rev_json TEXT NOT NULL\n" ++
+  ");\n" ++
+  "CREATE TABLE IF NOT EXISTS bookmarks(\n" ++
+  "  name TEXT PRIMARY KEY, rev_q TEXT NOT NULL\n" ++
+  ");"
+
+def openSeam (backendOpt : Option String) (repoOpt : Option String) (storeOpt : Option String) : IO SeamHandle := do
+  let envBe := (← IO.getEnv "RSD_BACKEND").getD ""
+  let rawBe := match backendOpt with | some b => if b.isEmpty then envBe else b | none => envBe
+  let bname := if rawBe.isEmpty then "git" else rawBe.trim.toLower
+  if bname != "git" && bname != "store" then
+    storeThrow .badForm s!"unknown backend {bname} (expected git|store)"
+  let repo ← findRepoRoot repoOpt
+  let sdir ← match storeOpt with
+    | some d => if !d.isEmpty then pure d else defaultSeamDir bname
+    | none => defaultSeamDir bname
+  IO.FS.createDirAll sdir
+  let gitDb := sdir ++ "/git-index.sqlite"
+  let gs ← openGraphStore (sdir ++ "/graph-store-v1.sqlite")
+  if bname == "git" then
+    let _ ← sqlExec gitDb gitBackendSchema
+  else
+    IO.FS.createDirAll (sdir ++ "/objects/q")
+  return { backend := bname, repo, seamDir := sdir, gitDb, gs }
+
+/-! ### StoreBackend Atomic Objects (`objects/q/<hex>`) -/
+
+def objPath (h : SeamHandle) (q : ByteArray) : String :=
+  h.seamDir ++ "/objects/q/" ++ bytesToHex q
+
+def storeObjPut (h : SeamHandle) (kind : String) (raw : ByteArray) : IO (ByteArray × Bool × Nat) := do
+  if (kindCode? kind).isNone then storeThrow .unknownKind s!"unknown kind {kind}"
+  let q := qOf kind raw
+  let dst := objPath h q
+  if ← System.FilePath.pathExists dst then
+    let existing ← IO.FS.readBinFile dst
+    if qOf kind existing != q then
+      storeThrow .badQ s!"rsd object {bytesToHex q} corrupted on disk"
+    let _ ← putObject h.gs kind raw
+    return (q, false, 0)
+  let tmp := h.seamDir ++ s!"/objects/q/.tmp-{← IO.monoNanosNow}"
+  IO.FS.writeBinFile tmp raw
+  IO.FS.rename tmp dst
+  let _ ← putObject h.gs kind raw
+  return (q, true, raw.size)
+
+def storeObjGet (h : SeamHandle) (kind : String) (q : ByteArray) : IO ByteArray := do
+  if (kindCode? kind).isNone then storeThrow .unknownKind s!"unknown kind {kind}"
+  let dst := objPath h q
+  if !(← System.FilePath.pathExists dst) then
+    storeThrow .missingPayload s!"rsd object {bytesToHex q} missing"
+  let raw ← IO.FS.readBinFile dst
+  if qOf kind raw != q then
+    storeThrow .badQ s!"rsd object {bytesToHex q} hash mismatch"
+  return raw
+
+/-! ### Unified Seam Verbs (`put`, `get`, `tree`, `readTree`, `rev`, `readRev`, `diff`, `importCut`, `exportCut`) -/
+
+def seamPut (h : SeamHandle) (kind : String) (raw : ByteArray) : IO ByteArray := do
+  if (kindCode? kind).isNone then storeThrow .unknownKind s!"unknown kind {kind}"
+  if h.backend == "store" then
+    let (q, _, _) ← storeObjPut h kind raw
+    return q
+  let q := qOf kind raw
+  let qHex := bytesToHex q
+  let rows ← sqlLines h.gitDb s!"SELECT git_sha1 FROM blobs WHERE q = {sqlStrLit qHex};"
+  if let some gs := rows.head? then
+    let chk ← IO.Process.output { cmd := "git", args := #["-C", h.repo, "cat-file", "-e", gs ++ "^{blob}"] }
+    if chk.exitCode == 0 then return q
+  let shas ← gitHashObjectsBatch h.repo [raw]
+  let gsha := shas.headD ""
+  let _ ← sqlExec h.gitDb s!"INSERT OR REPLACE INTO blobs(q, kind, git_sha1, byte_len) VALUES ({sqlStrLit qHex}, {sqlStrLit kind}, {sqlStrLit gsha}, {raw.size});"
+  return q
+
+def seamGet (h : SeamHandle) (kind : String) (q : ByteArray) : IO ByteArray := do
+  if h.backend == "store" then
+    return ← storeObjGet h kind q
+  let qHex := bytesToHex q
+  let rows ← sqlLines h.gitDb s!"SELECT kind, git_sha1 FROM blobs WHERE q = {sqlStrLit qHex};"
+  let some l := rows.head? | storeThrow .missingPayload s!"git backend missing q={qHex}"
+  let ps := l.splitOn "\t"
+  let sk := ps.getD 0 ""
+  let gs := ps.getD 1 ""
+  if sk != kind then storeThrow .badQ s!"kind mismatch for {qHex}: expected {kind}, stored {sk}"
+  let m ← gitCatFileToMap h.repo [gs]
+  let some raw := m.get? gs | storeThrow .missingPayload s!"git blob missing for q={qHex}"
+  if qOf kind raw != q then storeThrow .badQ s!"git backend corrupt object for q={qHex}"
+  return raw
+
+def seamGetManyBlobs (h : SeamHandle) (qs : List ByteArray) : IO (List ByteArray) := do
+  if h.backend == "store" then
+    let mut out : List ByteArray := []
+    for q in qs do
+      out := out ++ [← storeObjGet h "blob" q]
+    return out
+  let rows ← sqlLines h.gitDb "SELECT q, kind, git_sha1 FROM blobs WHERE kind = 'blob';"
+  let mut qToSha : Std.HashMap String String := {}
+  for r in rows do
+    let ps := r.splitOn "\t"
+    qToSha := qToSha.insert (ps.getD 0 "") (ps.getD 2 "")
+  let mut needShas : List String := []
+  for q in qs do
+    let qh := bytesToHex q
+    let some gs := qToSha.get? qh | storeThrow .missingPayload s!"git backend missing blob q={qh}"
+    needShas := gs :: needShas
+  let shaMap ← gitCatFileToMap h.repo needShas
+  let mut out : List ByteArray := []
+  for q in qs do
+    let qh := bytesToHex q
+    let gs := qToSha.getD qh ""
+    let some raw := shaMap.get? gs | storeThrow .missingPayload s!"git blob missing for q={qh}"
+    if qOf "blob" raw != q then storeThrow .badQ s!"git backend corrupt blob q={qh}"
+    out := out ++ [raw]
+  return out
+
+def seamTree (h : SeamHandle) (entries : List TreeEntry) : IO (ByteArray × GMapStats) := do
+  let norm := entries.toArray.qsort (fun a b => a.path < b.path) |>.toList
+  let mut kv : List (ByteArray × ByteArray) := []
+  let mut entryBytesList : List ByteArray := []
+  for e in norm do
+    let eb := entryJsonBytes e.path e.mode e.blobQ
+    entryBytesList := entryBytesList ++ [eb]
+    let eq := qOf "statement" eb
+    kv := kv ++ [(sha256BA e.path.toUTF8, eq)]
+  if h.backend == "store" then
+    let mut objBatch : List (String × ByteArray) := []
+    for eb in entryBytesList do
+      let eq := qOf "statement" eb
+      let dst := objPath h eq
+      if !(← System.FilePath.pathExists dst) then
+        let tmp := h.seamDir ++ s!"/objects/q/.tmp-{← IO.monoNanosNow}"
+        IO.FS.writeBinFile tmp eb
+        IO.FS.rename tmp dst
+      objBatch := ("statement", eb) :: objBatch
+    let _ ← putObjectsBatch h.gs objBatch.reverse
+    let (rootH, stats) ← buildGmap h.gs kv
+    gmapAudit h.gs rootH
+    return (rootH, stats)
+  -- git backend: compute canonical gmap/1 root in memory & build git tree
+  let (rootH, _, _) ← buildGmapInMem kv
+  let blobRows ← sqlLines h.gitDb "SELECT q, git_sha1 FROM blobs;"
+  let mut qToSha : Std.HashMap String String := {}
+  for r in blobRows do
+    let ps := r.splitOn "\t"
+    qToSha := qToSha.insert (ps.getD 0 "") (ps.getD 1 "")
+  let mut packEntries : List (String × String × String) := []
+  for e in norm do
+    let qh := bytesToHex e.blobQ
+    let some gs := qToSha.get? qh | storeThrow .missingPayload s!"tree references unknown blob q={qh}"
+    packEntries := packEntries ++ [(e.path, e.mode, gs)]
+  let gitTree ← packGitTreeFromEntries h.repo packEntries
+  let tsv := encodeEntriesTsv norm
+  let _ ← sqlExec h.gitDb
+    s!"INSERT OR REPLACE INTO trees(tree_q, git_tree, entries_tsv) VALUES ({sqlStrLit (bytesToHex rootH)}, {sqlStrLit gitTree}, {sqlStrLit tsv});"
+  return (rootH, {})
+
+def seamReadTree (h : SeamHandle) (treeQ : ByteArray) : IO (List TreeEntry) := do
+  if h.backend == "store" then
+    let gEntries ← gmapEntries h.gs treeQ
+    let mut out : List TreeEntry := []
+    for (_, eq) in gEntries do
+      let raw ← storeObjGet h "statement" eq
+      -- statement bytes are `["path","mode","blobQ"]`
+      let s := (String.fromUTF8? raw).getD ""
+      let inner := (s.drop 1).dropRight 1
+      let cols := inner.splitOn ","
+      let unq := fun (x : String) => ((x.trim.drop 1).dropRight 1).replace "\\\"" "\""
+      let p := unq (cols.getD 0 "")
+      let m := unq (cols.getD 1 "100644")
+      let bqh := unq (cols.getD 2 "")
+      let some bq := hexToBytes? bqh | storeThrow .badForm "corrupt statement entry q"
+      out := out ++ [{ path := p, mode := m, blobQ := bq }]
+    return out.toArray.qsort (fun a b => a.path < b.path) |>.toList
+  let rows ← sqlLines h.gitDb s!"SELECT hex(CAST(entries_tsv AS BLOB)) FROM trees WHERE tree_q = {sqlStrLit (bytesToHex treeQ)};"
+  let some hexTsv := rows.head? | storeThrow .missingPayload s!"git backend missing tree {bytesToHex treeQ}"
+  let some rawTsv := hexToBytes? hexTsv | storeThrow .badForm "corrupt entries_tsv hex"
+  decodeEntriesTsv (String.fromUTF8! rawTsv)
+
+def seamRev (h : SeamHandle) (bmName : String) (treeQ : ByteArray) (parentRevQ? : Option ByteArray) (metaJson : String := "{}") : IO ByteArray := do
+  let treeQHex := bytesToHex treeQ
+  let parentHex := match parentRevQ? with | some p => bytesToHex p | none => ""
+  let canonical := revCanonicalBytes bmName treeQHex parentHex metaJson
+  let revQ := qOf "unit_revision" canonical
+  let revQHex := bytesToHex revQ
+  if h.backend == "store" then
+    let (revOid, _) ← putObject h.gs "unit_revision" canonical
+    let _ ← storeObjPut h "unit_revision" canonical
+    let _ ← putObject h.gs "statement" (s!"{bmName}\t{treeQHex}\t{parentHex}\t{metaJson}").toUTF8
+    setBookmark h.gs 1 bmName revOid
+    let _ ← setBookmark h.gs 2 revQHex revOid
+    let _ ← recordEvent h.gs "seam-store" 2 revQ
+    return revQ
+  let trows ← sqlLines h.gitDb s!"SELECT git_tree FROM trees WHERE tree_q = {sqlStrLit treeQHex};"
+  let some gitTree := trows.head? | storeThrow .missingPayload s!"cannot rev unknown tree {treeQHex}"
+  let mut parentCommitArgs : List String := []
+  if !parentHex.isEmpty then
+    let prows ← sqlLines h.gitDb s!"SELECT git_commit FROM revs WHERE rev_q = {sqlStrLit parentHex};"
+    if let some pc := prows.head? then
+      parentCommitArgs := ["-p", pc]
+  let _ ← seamPut h "unit_revision" canonical
+  let cEnvCmd :=
+    "GIT_AUTHOR_NAME='Residua Labs' GIT_AUTHOR_EMAIL='release@residua.invalid' " ++
+    "GIT_COMMITTER_NAME='Residua Labs' GIT_COMMITTER_EMAIL='release@residua.invalid' " ++
+    "GIT_AUTHOR_DATE='2026-11-27T08:00:00+0000' GIT_COMMITTER_DATE='2026-11-27T08:00:00+0000' " ++
+    s!"git -C {shQuote h.repo} commit-tree {shQuote gitTree} " ++
+    (String.intercalate " " (parentCommitArgs.map shQuote)) ++
+    s!" -m {shQuote s!"rsd rev {bmName} {revQHex.take 16}"}"
+  let rc ← IO.Process.output { cmd := "/bin/sh", args := #["-c", cEnvCmd] }
+  if rc.exitCode != 0 then throw (IO.userError s!"commit-tree failed: {rc.stderr}")
+  let gitCommit := rc.stdout.trim
+  let safeBm := (bmName.replace ".." "_").dropWhile (· == '/')
+  let _ ← gitRun h.repo ["update-ref", "refs/rsd/bookmarks/" ++ safeBm, gitCommit]
+  let revJson := String.fromUTF8! canonical
+  let sql :=
+    "BEGIN IMMEDIATE;\n" ++
+    s!"INSERT OR REPLACE INTO revs(rev_q, git_commit, tree_q, parent_rev_q, bookmark, meta_json, rev_json) VALUES ({sqlStrLit revQHex}, {sqlStrLit gitCommit}, {sqlStrLit treeQHex}, {sqlStrLit parentHex}, {sqlStrLit bmName}, {sqlStrLit metaJson}, {sqlStrLit revJson});\n" ++
+    s!"INSERT OR REPLACE INTO bookmarks(name, rev_q) VALUES ({sqlStrLit bmName}, {sqlStrLit revQHex});\n" ++
+    "COMMIT;"
+  let _ ← sqlExec h.gitDb sql
+  return revQ
+
+def seamReadRev? (h : SeamHandle) (bmOrRevQ : String) : IO (Option RevInfo) := do
+  if h.backend == "store" then
+    let rq? ← if isHex64 bmOrRevQ then pure (hexToBytes? bmOrRevQ) else getBookmark? h.gs 1 bmOrRevQ
+    let some rq := rq? | return none
+    let raw ← storeObjGet h "unit_revision" rq
+    -- Look up or parse rev canonical JSON minimally (fields bookmark, meta, parent, tree_q)
+    let s := String.fromUTF8! raw
+    let findField := fun (k : String) =>
+      let needle := "\"" ++ k ++ "\":\""
+      match (s.splitOn needle) with
+      | _ :: rest :: _ => ((rest.splitOn "\"").headD "")
+      | _ => ""
+    let metaSlice :=
+      match (s.splitOn "\"meta\":") with
+      | _ :: r :: _ => ((r.splitOn ",\"parent\":").headD "{}")
+      | _ => "{}"
+    return some {
+      revQ := bytesToHex rq
+      treeQ := findField "tree_q"
+      parentRevQ := findField "parent"
+      bookmark := findField "bookmark"
+      metaJson := metaSlice
+    }
+  let rqHex ← if isHex64 bmOrRevQ then pure bmOrRevQ
+    else do
+      let bms ← sqlLines h.gitDb s!"SELECT rev_q FROM bookmarks WHERE name = {sqlStrLit bmOrRevQ};"
+      match bms.head? with | some r => pure r | none => return none
+  let rows ← sqlLines h.gitDb s!"SELECT tree_q, parent_rev_q, bookmark, meta_json FROM revs WHERE rev_q = {sqlStrLit rqHex};"
+  let some l := rows.head? | return none
+  let ps := l.splitOn "\t"
+  return some {
+    revQ := rqHex
+    treeQ := ps.getD 0 ""
+    parentRevQ := ps.getD 1 ""
+    bookmark := ps.getD 2 ""
+    metaJson := ps.getD 3 "{}"
+  }
+
+def seamDiff (h : SeamHandle) (treeAQ? : Option ByteArray) (treeB : ByteArray) : IO DiffResult := do
+  if h.backend == "store" then
+    let ds ← gmapDiff h.gs treeAQ? treeB
+    let parseEntry := fun (eq : ByteArray) => do
+      let raw ← storeObjGet h "statement" eq
+      let s := String.fromUTF8! raw
+      let inner := (s.drop 1).dropRight 1
+      let cols := inner.splitOn ","
+      let unq := fun (x : String) => ((x.trim.drop 1).dropRight 1).replace "\\\"" "\""
+      return (unq (cols.getD 0 ""), unq (cols.getD 1 "100644"), unq (cols.getD 2 ""))
+    let mut added := []
+    for (_, vb) in ds.added do added := added ++ [← parseEntry vb]
+    let mut changed := []
+    for (_, va, vb) in ds.changed do
+      let (pa, ma, bqa) ← parseEntry va
+      let (_, mb, bqb) ← parseEntry vb
+      changed := changed ++ [(pa, ma, mb, bqa, bqb)]
+    let mut removed := []
+    for (_, va) in ds.removed do removed := removed ++ [← parseEntry va]
+    return {
+      added := added.toArray.qsort (·.1 < ·.1) |>.toList
+      changed := changed.toArray.qsort (·.1 < ·.1) |>.toList
+      removed := removed.toArray.qsort (·.1 < ·.1) |>.toList
+      subtreesSkipped := ds.subtreesSkipped
+    }
+  let eaList ← match treeAQ? with | some ta => seamReadTree h ta | none => pure []
+  let ebList ← seamReadTree h treeB
+  let mut ea : Std.HashMap String (String × String) := {}
+  let mut eb : Std.HashMap String (String × String) := {}
+  for e in eaList do ea := ea.insert e.path (e.mode, bytesToHex e.blobQ)
+  for e in ebList do eb := eb.insert e.path (e.mode, bytesToHex e.blobQ)
+  let mut allPaths : Std.HashSet String := {}
+  for e in eaList do allPaths := allPaths.insert e.path
+  for e in ebList do allPaths := allPaths.insert e.path
+  let sortedPaths := allPaths.toList.toArray.qsort (· < ·) |>.toList
+  let mut added := []
+  let mut changed := []
+  let mut removed := []
+  for p in sortedPaths do
+    match ea.get? p, eb.get? p with
+    | none, some (mb, qb) => added := added ++ [(p, mb, qb)]
+    | some (ma, qa), none => removed := removed ++ [(p, ma, qa)]
+    | some (ma, qa), some (mb, qb) =>
+      if ma != mb || qa != qb then
+        changed := changed ++ [(p, ma, mb, qa, qb)]
+    | none, none => pure ()
+  return { added, changed, removed, subtreesSkipped := 0 }
+
+def seamImportCut (h : SeamHandle) (treeIsh : String) (bm? : Option String) (parentRevQ? : Option ByteArray) (metaJson : String := "{}")
+    : IO (ByteArray × Option ByteArray × Nat × Nat) := do
+  let lsRows ← gitLsTree h.repo treeIsh
+  let shas := (lsRows.map (·.2.2)).eraseDups
+  let blobMap ← gitCatFileToMap h.repo shas
+  let mut entries : List TreeEntry := []
+  let mut rawTotal := 0
+  if h.backend == "store" then
+    let mut objBatch : List (String × ByteArray) := []
+    for (p, m, sha) in lsRows do
+      let some data := blobMap.get? sha | storeThrow .missingPayload s!"git ls-tree sha missing {sha}"
+      rawTotal := rawTotal + data.size
+      let bq := qOf "blob" data
+      let dst := objPath h bq
+      if !(← System.FilePath.pathExists dst) then
+        let tmp := h.seamDir ++ s!"/objects/q/.tmp-{← IO.monoNanosNow}"
+        IO.FS.writeBinFile tmp data
+        IO.FS.rename tmp dst
+      entries := entries ++ [{ path := p, mode := m, blobQ := bq }]
+      objBatch := ("blob", data) :: objBatch
+    let _ ← putObjectsBatch h.gs objBatch.reverse
+  else
+    -- git backend: blobs ALREADY exist in h.repo at `sha`; batch register in git-index.sqlite
+    let mut stmts : List String := ["BEGIN IMMEDIATE;"]
+    for (p, m, sha) in lsRows do
+      let some data := blobMap.get? sha | storeThrow .missingPayload s!"git ls-tree sha missing {sha}"
+      rawTotal := rawTotal + data.size
+      let bq := qOf "blob" data
+      let qHex := bytesToHex bq
+      entries := entries ++ [{ path := p, mode := m, blobQ := bq }]
+      stmts := stmts ++ [s!"INSERT OR REPLACE INTO blobs(q, kind, git_sha1, byte_len) VALUES ({sqlStrLit qHex}, 'blob', {sqlStrLit sha}, {data.size});"]
+    stmts := stmts ++ ["COMMIT;"]
+    let _ ← sqlExec h.gitDb (String.intercalate "\n" stmts)
+  let (tq, _gstats) ← seamTree h entries
+  let rq? ← match bm? with
+    | some bm =>
+      if !bm.isEmpty then pure (some (← seamRev h bm tq parentRevQ? metaJson))
+      else pure none
+    | none => pure none
+  return (tq, rq?, entries.length, rawTotal)
+
+def seamExportCut (h : SeamHandle) (treeQ : ByteArray)
+    (outDir? tarPath? dryPubDir? : Option String) (baseTreeQ? : Option ByteArray) (label? : Option String)
+    : IO ExportResult := do
+  let entries ← seamReadTree h treeQ
+  let raws ← seamGetManyBlobs h (entries.map (·.blobQ))
+  let mut loaded : List (String × String × ByteArray) := []
+  let mut rawTotal := 0
+  for (e, b) in entries.zip raws do
+    loaded := loaded ++ [(e.path, e.mode, b)]
+    rawTotal := rawTotal + b.size
+  if let some outDir := outDir? then
+    IO.FS.createDirAll outDir
+    for (p, m, b) in loaded do
+      let dst := outDir ++ "/" ++ p
+      if let some par := System.FilePath.parent ⟨dst⟩ then
+        IO.FS.createDirAll par
+      IO.FS.writeBinFile dst b
+      if m == "100755" then
+        let _ ← IO.Process.output { cmd := "chmod", args := #["0755", dst] }
+  let mut res : ExportResult := {
+    backend := h.backend
+    treeQ := bytesToHex treeQ
+    fileCount := loaded.length
+    rawBytes := rawTotal
+  }
+  if let some tp := tarPath? then
+    let tr ← buildNormalizedUstar loaded tp
+    res := { res with tarPath := tp, tarBytes := tr.tarBytes, tarSha256 := tr.tarSha256, manifest := tr.manifest }
+  if let some dpd := dryPubDir? then
+    let some baseTQ := baseTreeQ? | storeThrow .badForm "--base-tree-q is required with --dry-pub-dir"
+    let baseEntries ← seamReadTree h baseTQ
+    let baseRaws ← seamGetManyBlobs h (baseEntries.map (·.blobQ))
+    let baseLoaded := (baseEntries.zip baseRaws).map fun (e, b) => (e.path, e.mode, b)
+    let lbl := label?.getD "dry"
+    let dryRepo ← createDryPubRepo dpd baseLoaded loaded lbl
+    let df ← seamDiff h (some baseTQ) treeQ
+    let tarDst := dpd ++ "/rsd-src.tar"
+    let tr ← buildNormalizedUstar loaded tarDst
+    let pubRevCanon := ("{\"base_tree_q\":" ++ jsonStr (bytesToHex baseTQ) ++
+      ",\"label\":" ++ jsonStr lbl ++
+      ",\"tar_sha256\":" ++ jsonStr tr.tarSha256 ++
+      ",\"tree_q\":" ++ jsonStr (bytesToHex treeQ) ++ "}").toUTF8
+    let pubRevQ := qOf "unit_revision" pubRevCanon
+    res := { res with
+      dryRepo := dryRepo
+      pubRevQ := bytesToHex pubRevQ
+      tarPath := tarDst
+      tarBytes := tr.tarBytes
+      tarSha256 := tr.tarSha256
+      manifest := tr.manifest
+      deltaAdded := df.added.length
+      deltaChanged := df.changed.length
+      deltaRemoved := df.removed.length
+      subtreesSkipped := df.subtreesSkipped
+    }
+  return res
+
+/-! ### CLI Argument Parser & JSON Emitter + Selftest -/
+
+structure CliOpts where
+  backend : Option String := none
+  repo : Option String := none
+  storeDir : Option String := none
+  kind : Option String := none
+  inFile : Option String := none
+  outPath : Option String := none
+  tarPath : Option String := none
+  dryPubDir : Option String := none
+  baseTreeQ : Option String := none
+  label : Option String := none
+  bookmark : Option String := none
+  parent : Option String := none
+  metaJson : Option String := none
+  fromTsv : Option String := none
+  readArg : Option String := none
+  asJson : Bool := false
+  positionals : List String := []
+
+def parseCliOpts (args : List String) : IO CliOpts := do
+  let mut o : CliOpts := {}
+  let mut rest := args
+  while !rest.isEmpty do
+    let a := rest.head!
+    rest := rest.tail!
+    let takeVal := fun (r : List String) (flag : String) => do
+      if r.isEmpty then throw (IO.userError s!"missing value for {flag}")
+      return (r.head!, r.tail!)
+    if a == "--json" then o := { o with asJson := true }
+    else if a == "--read" then
+      match rest.head? with
+      | some v => if !v.startsWith "-" then o := { o with readArg := some v }; rest := rest.tail! else o := { o with readArg := some "" }
+      | none => o := { o with readArg := some "" }
+    else if a == "--backend" then let (v, r) ← takeVal rest a; o := { o with backend := some v }; rest := r
+    else if a == "--repo" then let (v, r) ← takeVal rest a; o := { o with repo := some v }; rest := r
+    else if a == "--store" || a == "--store-dir" then let (v, r) ← takeVal rest a; o := { o with storeDir := some v }; rest := r
+    else if a == "--kind" then let (v, r) ← takeVal rest a; o := { o with kind := some v }; rest := r
+    else if a == "--in" then let (v, r) ← takeVal rest a; o := { o with inFile := some v }; rest := r
+    else if a == "--out" then let (v, r) ← takeVal rest a; o := { o with outPath := some v }; rest := r
+    else if a == "--tar" then let (v, r) ← takeVal rest a; o := { o with tarPath := some v }; rest := r
+    else if a == "--dry-pub-dir" then let (v, r) ← takeVal rest a; o := { o with dryPubDir := some v }; rest := r
+    else if a == "--base-tree-q" then let (v, r) ← takeVal rest a; o := { o with baseTreeQ := some v }; rest := r
+    else if a == "--label" then let (v, r) ← takeVal rest a; o := { o with label := some v }; rest := r
+    else if a == "--bookmark" then let (v, r) ← takeVal rest a; o := { o with bookmark := some v }; rest := r
+    else if a == "--parent" then let (v, r) ← takeVal rest a; o := { o with parent := some v }; rest := r
+    else if a == "--meta" then let (v, r) ← takeVal rest a; o := { o with metaJson := some v }; rest := r
+    else if a == "--from-tsv" then let (v, r) ← takeVal rest a; o := { o with fromTsv := some v }; rest := r
+    else if a.startsWith "--" then throw (IO.userError s!"unknown flag {a}")
+    else o := { o with positionals := o.positionals ++ [a] }
+  return o
+
+def requireQ64 (s : String) : IO ByteArray := do
+  let t := s.trim.toLower
+  if !isHex64 t then storeThrow .badQ s!"expected 64-hex q, got {s}"
+  match hexToBytes? t with
+  | some b => return b
+  | none => storeThrow .badQ s!"invalid hex {s}"
+
+def runSelftest (repoOpt : Option String) : IO UInt32 := do
+  IO.println "== rsd storage/history seam selftest (git default & store backends, Lean .rsd) =="
+  let repo ← findRepoRoot repoOpt
+  let rsd04Tree := "5609fbe0f697bd7e80c1c98b5d749909bda14cbb"
+  let td := s!"/tmp/rsd-seam-rsd-{← IO.monoNanosNow}"
+  IO.FS.createDirAll td
+  let mut t0Git := ""
+  let mut t1Git := ""
+  let mut tarGit := ""
+  let mut t0Store := ""
+  let mut t1Store := ""
+  let mut tarStore := ""
+  try
+    for (bname, sub) in [("git", "git-seam"), ("store", "store-seam")] do
+      let h ← openSeam (some bname) (some repo) (some (td ++ "/" ++ sub))
+      let (t0, r0?, fc0, _) ← seamImportCut h rsd04Tree (some "selftest-rsd-0.4") none "{\"release\":\"rsd-0.4\"}"
+      let some r0 := r0? | throw (IO.userError "missing rev_q on import")
+      let t0h := bytesToHex t0
+      let r0h := bytesToHex r0
+      if hasGitSha1Leak t0h || hasGitSha1Leak r0h then throw (IO.userError "git sha leak")
+      if fc0 != 639 then throw (IO.userError s!"expected 639 files for rsd-0.4, got {fc0}")
+
+      let sample := "hello rsd rsd seam\n".toUTF8
+      let qS ← seamPut h "blob" sample
+      if (← seamGet h "blob" qS) != sample then throw (IO.userError "put/get roundtrip mismatch")
+
+      let entries0 ← seamReadTree h t0
+      let qReadme ← seamPut h "blob" "updated readme\n".toUTF8
+      let qNew ← seamPut h "blob" "added doc\n".toUTF8
+      let entries1 := (entries0.map fun e => if e.path == "README.md" then { e with blobQ := qReadme } else e) ++
+        [{ path := "docs/SEAM_RSD_TEST.md", mode := "100644", blobQ := qNew }]
+      let (t1, _) ← seamTree h entries1
+      let r1 ← seamRev h "selftest-0.41" t1 (some r0) "{\"label\":\"selftest\"}"
+      let some revRec ← seamReadRev? h "selftest-0.41" | throw (IO.userError "missing bookmark")
+      if revRec.revQ != bytesToHex r1 || hasGitSha1Leak revRec.revQ || hasGitSha1Leak revRec.treeQ then
+        throw (IO.userError "rev mismatch or git sha leak")
+
+      let df ← seamDiff h (some t0) t1
+      if df.added.length != 1 || df.changed.length != 1 || df.removed.length != 0 then
+        throw (IO.userError "seamDiff count mismatch")
+
+      let pubDir := td ++ "/pub-" ++ bname
+      let exp ← seamExportCut h t1 none none (some pubDir) (some t0) (some ("selftest-" ++ bname))
+      if hasGitSha1Leak exp.pubRevQ || hasGitSha1Leak exp.treeQ || hasGitSha1Leak exp.tarSha256 then
+        throw (IO.userError "git sha leak in export")
+
+      -- Planted corruption refusal (bad_q)
+      if bname == "git" then
+        let _ ← sqlExec h.gitDb s!"UPDATE blobs SET kind = 'statement' WHERE q = {sqlStrLit (bytesToHex qS)};"
+      else
+        IO.FS.writeBinFile (objPath h qS) ("TAMPER_BAD_Q".toUTF8)
+      let mut caught := false
+      try
+        let _ ← seamGet h "blob" qS
+      catch e =>
+        if isStoreErrCode e .badQ then caught := true else throw e
+      if !caught then throw (IO.userError s!"planted bad_q not caught on {bname}")
+
+      if bname == "git" then
+        t0Git := t0h; t1Git := bytesToHex t1; tarGit := exp.tarSha256
+      else
+        t0Store := t0h; t1Store := bytesToHex t1; tarStore := exp.tarSha256
+
+    if t0Git != t0Store || t1Git != t1Store || tarGit != tarStore then
+      throw (IO.userError s!"git != store parity mismatch: {t0Git} vs {t0Store} / {tarGit} vs {tarStore}")
+
+    for bm in ["selftest-rsd-0.4", "selftest-0.41"] do
+      let _ ← IO.Process.output { cmd := "git", args := #["-C", repo, "update-ref", "-d", "refs/rsd/bookmarks/" ++ bm] }
+    IO.println s!"git==store parity: tree0={t0Git.take 16} tree1={t1Git.take 16} tar_sha256={tarGit.take 16} zero_git_sha_leak=1 planted_bad_q=caught"
+    IO.println "rsd_seam_rsd_selftest:PASS"
+    return (0 : UInt32)
+  finally
+    let _ ← IO.Process.output { cmd := "/bin/rm", args := #["-rf", td] }
+
+def runCliVerb (args : List String) : IO UInt32 := do
+  let verb :: rest := args | do
+    IO.eprintln "usage: rsd-seam <store|tree|rev|diff|import|export|selftest> [args...]"
+    return 2
+  let o ← parseCliOpts rest
+  try
+    if verb == "selftest" then
+      return ← runSelftest (o.positionals.head? <|> o.repo)
+    let h ← openSeam o.backend o.repo o.storeDir
+    match verb with
+    | "store" =>
+      match o.positionals with
+      | "put" :: pRest =>
+        let kind := o.kind.getD "blob"
+        let raw ← match o.inFile with
+          | some fp => IO.FS.readBinFile fp
+          | none => match pRest.head? with | some txt => pure txt.toUTF8 | none => pure ByteArray.empty
+        let q ← seamPut h kind raw
+        let qh := bytesToHex q
+        if o.asJson then
+          IO.println s!"\{\"backend\":{jsonStr h.backend},\"bytes\":{raw.size},\"kind\":{jsonStr kind},\"ok\":true,\"q\":{jsonStr qh},\"verb\":\"store put\"}"
+        else
+          IO.println qh
+        return 0
+      | "get" :: qStr :: _ =>
+        let kind := o.kind.getD "blob"
+        let q ← requireQ64 qStr
+        let raw ← seamGet h kind q
+        if let some op := o.outPath then
+          if let some par := System.FilePath.parent ⟨op⟩ then IO.FS.createDirAll par
+          IO.FS.writeBinFile op raw
+          if o.asJson then
+            IO.println s!"\{\"backend\":{jsonStr h.backend},\"bytes\":{raw.size},\"kind\":{jsonStr kind},\"ok\":true,\"out\":{jsonStr op},\"q\":{jsonStr (bytesToHex q)},\"verb\":\"store get\"}"
+          else
+            IO.println s!"{bytesToHex q} -> {op} ({raw.size} bytes)"
+        else if o.asJson then
+          let txtJson := match String.fromUTF8? raw with
+            | some s => s!",\"utf8\":{jsonStr s}"
+            | none => ""
+          IO.println s!"\{\"backend\":{jsonStr h.backend},\"bytes\":{raw.size},\"hex\":{jsonStr (bytesToHex raw)},\"kind\":{jsonStr kind},\"ok\":true,\"q\":{jsonStr (bytesToHex q)},\"verb\":\"store get\"{txtJson}}"
+        else
+          let stdout ← IO.getStdout
+          stdout.write raw
+        return 0
+      | _ => throw (IO.userError "usage: rsd store <put|get> ...")
+    | "tree" =>
+      match o.readArg with
+      | some target =>
+        let tqStr := if target.isEmpty then o.positionals.headD "" else target
+        let tq ← requireQ64 tqStr
+        let entries ← seamReadTree h tq
+        if o.asJson then
+          let ents := String.intercalate "," (entries.map fun e => s!"[{jsonStr e.path},{jsonStr e.mode},{jsonStr (bytesToHex e.blobQ)}]")
+          IO.println s!"\{\"backend\":{jsonStr h.backend},\"entries\":[{ents}],\"ok\":true,\"tree_q\":{jsonStr (bytesToHex tq)},\"verb\":\"tree\"}"
+        else
+          for e in entries do IO.println s!"{e.mode}\t{bytesToHex e.blobQ}\t{e.path}"
+        return 0
+      | none =>
+        let tsv ← match o.fromTsv <|> o.positionals.head? with
+          | some fp => IO.FS.readFile fp
+          | none => throw (IO.userError "tree requires --from-tsv FILE or --read TREE_Q")
+        let entries ← decodeEntriesTsv tsv
+        let (tq, _) ← seamTree h entries
+        let tqh := bytesToHex tq
+        if o.asJson then
+          IO.println s!"\{\"backend\":{jsonStr h.backend},\"count\":{entries.length},\"ok\":true,\"tree_q\":{jsonStr tqh},\"verb\":\"tree\"}"
+        else
+          IO.println tqh
+        return 0
+    | "rev" =>
+      match o.readArg with
+      | some target =>
+        let key := if target.isEmpty then o.positionals.headD "" else target
+        match ← seamReadRev? h key with
+        | none =>
+          if o.asJson then
+            IO.println s!"\{\"error\":\"missing_payload\",\"ok\":false,\"target\":{jsonStr key}}"
+          else
+            IO.eprintln s!"error[missing_payload]: rev {key} not found"
+          return 1
+        | some info =>
+          if o.asJson then
+            IO.println s!"\{\"backend\":{jsonStr h.backend},\"bookmark\":{jsonStr info.bookmark},\"meta\":{info.metaJson},\"ok\":true,\"parent_rev_q\":{jsonStr info.parentRevQ},\"rev_q\":{jsonStr info.revQ},\"tree_q\":{jsonStr info.treeQ},\"verb\":\"rev\"}"
+          else
+            IO.println s!"{info.revQ}\t{info.treeQ}\t{info.bookmark}"
+          return 0
+      | none =>
+        let bm := o.positionals.getD 0 ""
+        let tqStr := o.positionals.getD 1 ""
+        if bm.isEmpty || tqStr.isEmpty then throw (IO.userError "rev requires <bookmark> <tree_q>")
+        let tq ← requireQ64 tqStr
+        let prq? ← match o.parent with | some p => if p.isEmpty then pure none else pure (some (← requireQ64 p)) | none => pure none
+        let rq ← seamRev h bm tq prq? (o.metaJson.getD "{}")
+        let rqh := bytesToHex rq
+        if o.asJson then
+          IO.println s!"\{\"backend\":{jsonStr h.backend},\"bookmark\":{jsonStr bm},\"ok\":true,\"parent_rev_q\":{jsonStr (o.parent.getD "")},\"rev_q\":{jsonStr rqh},\"tree_q\":{jsonStr tqStr},\"verb\":\"rev\"}"
+        else
+          IO.println rqh
+        return 0
+    | "diff" =>
+      let (ta?, tbStr) ← match o.positionals with
+        | [b] => pure (none, b)
+        | [a, b] => pure (some (← requireQ64 a), b)
+        | _ => throw (IO.userError "diff requires [<tree_a_q>] <tree_b_q>")
+      let tb ← requireQ64 tbStr
+      let df ← seamDiff h ta? tb
+      if o.asJson then
+        let aJ := String.intercalate "," (df.added.map fun (p, m, q) => s!"[{jsonStr p},{jsonStr m},{jsonStr q}]")
+        let cJ := String.intercalate "," (df.changed.map fun (p, ma, mb, qa, qb) => s!"[{jsonStr p},{jsonStr ma},{jsonStr mb},{jsonStr qa},{jsonStr qb}]")
+        let rJ := String.intercalate "," (df.removed.map fun (p, m, q) => s!"[{jsonStr p},{jsonStr m},{jsonStr q}]")
+        IO.println s!"\{\"added\":[{aJ}],\"backend\":{jsonStr h.backend},\"changed\":[{cJ}],\"ok\":true,\"removed\":[{rJ}],\"subtrees_skipped\":{df.subtreesSkipped},\"tree_a_q\":{jsonStr (match ta? with | some x => bytesToHex x | none => "")},\"tree_b_q\":{jsonStr tbStr},\"verb\":\"diff\"}"
+      else
+        for (p, _, q) in df.added do IO.println s!"A\t{p}\t\t{q}"
+        for (p, _, _, qa, qb) in df.changed do IO.println s!"M\t{p}\t{qa}\t{qb}"
+        for (p, _, q) in df.removed do IO.println s!"D\t{p}\t{q}\t"
+      return 0
+    | "import" =>
+      let some cutSpec := o.positionals.head? | throw (IO.userError "import requires <cut_spec>")
+      let prq? ← match o.parent with | some p => if p.isEmpty then pure none else pure (some (← requireQ64 p)) | none => pure none
+      let (tq, rq?, fc, rb) ← seamImportCut h cutSpec o.bookmark prq? (o.metaJson.getD "{}")
+      let tqh := bytesToHex tq
+      let rqh := match rq? with | some r => bytesToHex r | none => ""
+      if o.asJson then
+        IO.println s!"\{\"backend\":{jsonStr h.backend},\"bookmark\":{jsonStr (o.bookmark.getD "")},\"file_count\":{fc},\"ok\":true,\"raw_bytes\":{rb},\"rev_q\":{jsonStr rqh},\"tree_q\":{jsonStr tqh},\"verb\":\"import\"}"
+      else
+        IO.println tqh
+      return 0
+    | "export" =>
+      let some tqStr := o.positionals.head? | throw (IO.userError "export requires <tree_q>")
+      let tq ← requireQ64 tqStr
+      let btq? ← match o.baseTreeQ with | some s => if s.isEmpty then pure none else pure (some (← requireQ64 s)) | none => pure none
+      let exp ← seamExportCut h tq o.outPath o.tarPath o.dryPubDir btq? o.label
+      if o.asJson then
+        let mfJson := String.intercalate "," (exp.manifest.map fun (p, q, sz) => s!"[{jsonStr p},{jsonStr q},{sz}]")
+        IO.println s!"\{\"backend\":{jsonStr exp.backend},\"delta_added\":{exp.deltaAdded},\"delta_changed\":{exp.deltaChanged},\"delta_removed\":{exp.deltaRemoved},\"file_count\":{exp.fileCount},\"manifest\":[{mfJson}],\"ok\":true,\"pub_rev_q\":{jsonStr exp.pubRevQ},\"raw_bytes\":{exp.rawBytes},\"subtrees_skipped\":{exp.subtreesSkipped},\"tar_bytes\":{exp.tarBytes},\"tar_path\":{jsonStr exp.tarPath},\"tar_sha256\":{jsonStr exp.tarSha256},\"tree_q\":{jsonStr exp.treeQ},\"verb\":\"export\"}"
+      else
+        IO.println s!"tree_q={exp.treeQ} files={exp.fileCount} raw_bytes={exp.rawBytes} tar_sha256={exp.tarSha256}"
+      return 0
+    | _ =>
+      if o.asJson then IO.println s!"\{\"error\":\"unknown_verb\",\"ok\":false,\"verb\":{jsonStr verb}}"
+      else IO.eprintln s!"error[unknown_verb]: {verb}"
+      return 2
+  catch e =>
+    if o.asJson then IO.println s!"\{\"detail\":{jsonStr (toString e)},\"error\":\"seam_error\",\"ok\":false}"
+    else IO.eprintln (toString e)
+    return 1
+
+end Lib.Rsd.Seam

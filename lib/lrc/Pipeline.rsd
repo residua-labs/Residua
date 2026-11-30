@@ -9,7 +9,7 @@
 -- bindings are removed by `declElimDeadKeep`, which keeps a refusing call or operator that Lean's
 -- total IR would drop (lib/lrc/ElimDead.rsd).
 -- Before them, when asked for, the stage's own first-order pass: inlining (lib/lrc/Inline.rsd).
--- It is not in the default yet. Measured on GCP (fable-bo-lrc6, f3c9d9bfb, node): with it rbtree at
+-- It is opt-in. In a Node benchmark, with it rbtree at
 -- 1,000,000 inserts takes 1426 ms against 1151 ms, rbtree-ck 1899 against 1675, the other five
 -- programs within 2 percent. Cause: a parameter the callee only borrowed is in the caller an owned
 -- variable, and explicitRC counts every object projected from an owned variable (RC.lean:187, the `proj` case of processVDecl).
@@ -40,6 +40,8 @@ import Lib.Lrc.SinkInc
 import Lib.Lrc.Closed
 import Lib.Lrc.Range
 import Lib.Lrc.JoinOnce
+import Lib.Lrc.Loops
+import Lib.Lrc.Sink
 import Lib.Lrc.FromWire
 
 namespace Lrc
@@ -120,18 +122,35 @@ def plDeadResults : List Decl → List Decl
 -- modulo cons is the plain one for every function, or the one with the root for every function
 -- (lib/lrc/Trmc.rsd `trmc`, modes 1 and 2). 1024: no range facts (lib/lrc/Range.rsd).
 -- 4096: no second form for a function that counts a number down (lib/lrc/JoinOnce.rsd `unboxCounters`).
+-- 524288: no second form for an array loop (lib/lrc/Loops.rsd `loopBounds`).
+-- 1048576: no second form for a Nat-indexed array loop (lib/lrc/Loops.rsd `loopNat`).
+-- 8388608: no append-only array sink (lib/lrc/Sink.rsd `sinkArrays`).
+-- 67108864: no unique in-place array write/swap specialization (lib/lrc/Loops.rsd `loopUniq`, Clause O).
+-- 134217728: no bounded-leaf fuel hoisting (lib/lrc/Loops.rsd `loopFuel`, Clause F).
+-- 268435456: the array loop's second form without the index forms c * p + d (lib/lrc/Loops.rsd, Clause A).
+-- 4294967296: no projection sinking, at none of its three sites (lib/lrc/SinkProj.rsd). The default word keeps the
+-- pass, as before the bit: the compiler's default path does not change. The switch is for a run that wants only
+-- passes whose validator holds with no premise (the validator of this pass has a separate source read-liveness
+-- premise).
 -- 8192: a chain of cases on one variable is not merged (lib/lrc/SimpCase.rsd `mergeCases`).
 -- 16384 and 32768: the code after a reset is written twice everywhere, as Lean's pass does, or once
 -- everywhere (lib/lrc/ExpandResetReuse.rsd "One copy of the code after a reset"); else by its size.
 -- 65536: a field of an object that a constructor stores may give that constructor its cell, as in Lean's
 -- pass (lib/lrc/ResetReuse.rsd "A field of an object that the constructor stores").
 -- `nImg` is the number of the image's functions.
-def pipelineWith (opts : Nat) (nImg : Nat) (decls : List Decl) : List Decl :=
+def pipelineSinkProjBit : Nat := 4294967296
+
+def pipelineSinkProjEnabled (opts : Nat) : Bool := opts / pipelineSinkProjBit % 2 == 0
+
+-- `callerLimit`: a bound on a function's size after inlining, for a target that limits a function's body
+def pipelineWithLimit (opts : Nat) (nImg : Nat) (decls : List Decl)
+    (callerLimit : Option Nat) : List Decl :=
   let inl := opts % 4
   -- the six r2 forms become r1 forms before anything reads them (lib/lrc/Closures.rsd); an r1 program is unchanged.
   -- Option 2048: the module's object fields are four bytes (rsc's layer `narrow`), which is another box for a
   -- scalar of 32 bits here; no other pass reads the option.
-  let decls := lowerR2N (opts / 2048 % 2 == 1) decls
+  let lowered := lwLowerPartsN (opts / 2048 % 2 == 1) decls
+  let decls := lwWorkerSignatures lowered.2 (lwLinkWorkers lowered)
   -- the stage's own append in its recursive form where tail recursion modulo cons runs below and makes it a loop
   -- (lib/lrc/FromWire.rsd `declAppRec`); without that pass it stays the two reversals
   let decls := if opts / 8 % 2 == 0 && inl == 2 then appendsRec nImg decls else decls
@@ -142,15 +161,15 @@ def pipelineWith (opts : Nat) (nImg : Nat) (decls : List Decl) : List Decl :=
   -- range facts (lib/lrc/Range.rsd) on the declarations as translated: every scalar still goes
   -- into a fresh `ctor`; before the constant cells, whose scalars no store shows
   -- A function called once goes into its caller first: a clone made below would give it a second call.
-  let decls := if inl != 0 && opts / 64 % 2 == 0 then inlineOnce nImg decls else decls
+  let decls := if inl != 0 && opts / 64 % 2 == 0 then inlineOnceWith nImg decls callerLimit else decls
   -- Then the small functions with only scalar parameters go into their callers (the facts are
   -- then those of each call); after the facts a join point with one jump left is put in its place.
-  let decls := if opts / 1024 % 2 == 0 && inl != 0 then joinOnce (rangeFacts nImg (inlineScalar nImg decls))
+  let decls := if opts / 1024 % 2 == 0 && inl != 0 then joinOnce (rangeFacts nImg (inlineScalarWith nImg decls callerLimit))
                else if opts / 1024 % 2 == 0 then rangeFacts nImg decls else decls
   let decls := if opts / 32 % 2 == 0 then closedCellsWith (opts / 2048 % 2 == 1) nImg decls else decls
   let ds := decls
-  let ds := if inl == 1 then inlineDecls nImg ds else ds
-  let ds := cse (opts / 4 % 2 == 0) ds
+  let ds := if inl == 1 then inlineDeclsWith nImg ds callerLimit else ds
+  let ds := cseBeforeRC (opts / 4 % 2 == 0) ds
   let ds := guardElim nImg ds
   let ds := elimDeadBranches ds
   let ds := plPushProj ds
@@ -160,7 +179,7 @@ def pipelineWith (opts : Nat) (nImg : Nat) (decls : List Decl) : List Decl :=
   -- up there and counted down again in each branch that does not take it (rbtree's balance: two
   -- such pairs and five loads on the path that rebuilds nothing; a profile of the native route
   -- has 39 percent of rbtree's time in that function).
-  let ds := sinkProj ds
+  let ds := if pipelineSinkProjEnabled opts then sinkProj ds else ds
   let ds := if opts / 65536 % 2 == 0 then plInsertResetReuseFields ds else plInsertResetReuse ds
   let ds := plElimDead ds
   let ds := plSimpCase ds
@@ -173,7 +192,9 @@ def pipelineWith (opts : Nat) (nImg : Nat) (decls : List Decl) : List Decl :=
   let ds := plElimDead ds
   let ds := plNormalizeIds ds
   let ds := inferBorrow ds
-  let ds := plDeadResults (explicitRC ds)
+  -- The apply workers already implement the ownership transfers of lean_apply_n.
+  -- Their callers have now been counted against the workers' owned signatures.
+  let ds := lwRestoreWorkers lowered.2 (plDeadResults (explicitRC ds))
   -- a count-up goes down to the reset it pairs with (lib/lrc/SinkInc.rsd), so that the expansion
   -- below erases the pair on the unique path
   let ds := if opts / 128 % 2 == 0 then sinkInc ds else ds
@@ -181,7 +202,7 @@ def pipelineWith (opts : Nat) (nImg : Nat) (decls : List Decl) : List Decl :=
     (if opts / 16384 % 2 == 1 then 0 else if opts / 32768 % 2 == 1 then 1 else erShareLimit) ds
   let ds := plDropSpec ds
   -- Lean's second pushProj, going on past literals and operators (lib/lrc/SinkProj.rsd)
-  let ds := sinkProj ds
+  let ds := if pipelineSinkProjEnabled opts then sinkProj ds else ds
   -- after the inlining the reads go down once more: into the code that followed an inlined call. Before that
   -- a small join point goes to each of its jumps and what a jump knows is folded (lib/lrc/JoinOnce.rsd
   -- `joinSmall`, `foldKnown`): the short form of an integer operation jumps with a box.
@@ -194,14 +215,20 @@ def pipelineWith (opts : Nat) (nImg : Nat) (decls : List Decl) : List Decl :=
   -- Before the second forms: a call that names a literal calls the form of its function for that literal, and
   -- the form goes where it is called (lib/lrc/JoinOnce.rsd `literalCalls`; with no form made the declarations
   -- stay as they are). Option 262144 leaves that out.
-  let ds := if inl == 2 then inlineDecls nImg ds else ds
+  let ds := if inl == 2 then inlineDeclsWith nImg ds callerLimit else ds
   let lit := if inl == 2 && opts / 262144 % 2 == 0 then literalCalls nImg ilLimit ds else ds
-  let ds := if lit.length == ds.length then ds else inlineDecls nImg lit
+  let ds := if lit.length == ds.length then ds else inlineDeclsWith nImg lit callerLimit
   let ds := if inl == 2 && opts / 4096 % 2 == 0 then unboxCounters nImg ds else ds
+  let ds := if inl == 2 && opts / 524288 % 2 == 0 then loopBounds nImg ds (opts / 268435456 % 2 == 0) else ds
+  let ds := if inl == 2 && opts / 1048576 % 2 == 0 then loopNat nImg ds else ds
+  let ds := if inl == 2 && opts / 67108864 % 2 == 0 then loopUniq nImg ds else ds
+  let ds := if inl == 2 && opts / 134217728 % 2 == 0 then loopFuel nImg ds else ds
   let ds := if inl == 2 then
-      sinkProj (guardElim nImg (joinOnce (foldKnown (joinSmall (joinOnce (foldKnown (joinSmall ds)))))))
+      guardElim nImg (joinOnce (foldKnown (joinSmall (joinOnce (foldKnown (joinSmall ds))))))
     else ds
-  let ds := if opts / 8 % 2 == 0 then trmc nImg (opts / 256 % 4) ds else ds
+  let ds := if inl == 2 && pipelineSinkProjEnabled opts then sinkProj ds else ds
+  let ds := if inl == 2 && opts / 8388608 % 2 == 0 then sinkArrays nImg ds else ds
+  let ds := if opts / 8 % 2 == 0 then trmcWith nImg (opts / 256 % 4) ds callerLimit else ds
   -- last: where the fuel is known to be above 1, a self tail call need not test it; and a test stands
   -- directly before the case that reads it (lib/lrc/JoinOnce.rsd `condDown`)
   let ds := condDown (fuelKnown nImg ds)
@@ -211,10 +238,49 @@ def pipelineWith (opts : Nat) (nImg : Nat) (decls : List Decl) : List Decl :=
   if inl == 2 && opts / 131072 % 2 == 0 then split ds else ds
 
 -- The options the stage runs with unless a layer bit says otherwise: inlining after the passes.
--- Measured on one VM (job fable-bo-native2, the native route): rbtree 2973 ms without it, 2651
+-- Measured on one VM on the native route: rbtree 2973 ms without it, 2651
 -- with it; no row slower. Inlining before the passes stays an option: it made rbtree slower
 -- (a borrowed parameter's projections become counted ones).
 def pipelineDefault : Nat := 2
+
+-- Single table of off-switch and mode option words tested by the full host check
+-- (instruments/lrc-host/CheckImage.rsd). Every pass that reads an option bit adds its line here
+-- so a new pass cannot be left out of the full-run differential.
+def pipelineOffBits : List Nat :=
+  [ 4        -- no CSE
+  , 8        -- no TRMC
+  , 16       -- no scalar packing
+  , 32       -- no closed constructor terms
+  , 64       -- no single-use inlining (`inlineOnce`)
+  , 128      -- no count-up sinking (`sinkInc`)
+  , 256      -- TRMC mode 1 (plain)
+  , 512      -- TRMC mode 2 (with root)
+  , 1024     -- no range facts
+  , 4096     -- no `unboxCounters`
+  , 8192     -- no `mergeCases`
+  , 16384    -- `expandResetReuse` twice everywhere
+  , 32768    -- `expandResetReuse` once everywhere
+  , 32896    -- `expandResetReuse` once everywhere without `sinkInc` (32768 + 128)
+  , 131072   -- no splitting (`split`)
+  , 262144   -- no `literalCalls`
+  , 524288   -- no `loopBounds` (Clauses B+S, Shape 1 / literal bound / Shape 2 hiDec)
+  , 1048576  -- no `loopNat` (Clause N)
+  , 8388608  -- disable `sinkArrays`
+  , 67108864  -- no `loopUniq` (Clause O)
+  , 134217728 -- no `loopFuel` (Clause F)
+  , 268435456 -- `loopBounds` without the index forms c * p + d (Clause A)
+  , 4294967296 -- no projection sinking (`sinkProj`, all three sites)
+  ]
+
+def pipelineAddDefault : List Nat → List Nat
+  | [] => []
+  | b :: bs => (pipelineDefault + b) :: pipelineAddDefault bs
+
+def pipelineVariants : List Nat :=
+  0 :: 1 :: pipelineDefault :: pipelineAddDefault pipelineOffBits
+
+-- the pipeline with no bound on a function's size
+def pipelineWith (opts : Nat) (nImg : Nat) (decls : List Decl) : List Decl := pipelineWithLimit opts nImg decls none
 
 def pipeline (nImg : Nat) (decls : List Decl) : List Decl := pipelineWith pipelineDefault nImg decls
 

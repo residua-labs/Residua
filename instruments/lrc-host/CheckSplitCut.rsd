@@ -1,0 +1,487 @@
+-- provenance: ours (searched: GCC ipa-split, LLVM CodeExtractor verification; Lean has no such pass)
+-- closure_claim = 0.
+import Lean
+
+def modFiles : List String :=
+  [ "lib/AvlMap.rsd", "lib/Tarjan.rsd", "lib/ownership/Borrow.rsd", "lib/ObjectLayout.rsd", "lib/Fuel.rsd", "lib/RscBase.rsd",
+    "lib/lrc/Ir.rsd", "lib/lrc/Set.rsd", "lib/lrc/CallGraph.rsd", "lib/lrc/FreeVars.rsd", "lib/lrc/LiveVars.rsd",
+    "lib/lrc/NormIds.rsd", "lib/lrc/AlphaEqv.rsd", "lib/lrc/Prim.rsd", "lib/lrc/Classes.rsd", "lib/lrc/FromWire.rsd", "lib/lrc/Emit.rsd",
+    "lib/lrc/Inline.rsd", "lib/lrc/Cse.rsd", "lib/lrc/GuardElim.rsd", "lib/lrc/ElimDeadBranches.rsd",
+    "lib/lrc/PushProj.rsd", "lib/lrc/ElimDead.rsd", "lib/lrc/SimpCase.rsd", "lib/lrc/Borrow.rsd", "lib/lrc/RC.rsd",
+    "lib/lrc/ResetReuse.rsd", "lib/lrc/ExpandResetReuse.rsd", "lib/lrc/DropSpec.rsd", "lib/lrc/Trmc.rsd",
+    "lib/lrc/Pack.rsd", "lib/lrc/SinkProj.rsd", "lib/lrc/SinkInc.rsd", "lib/lrc/Closed.rsd", "lib/lrc/Range.rsd",
+    "lib/lrc/JoinOnce.rsd", "lib/lrc/Closures.rsd", "lib/lrc/Loops.rsd", "lib/lrc/Sink.rsd", "lib/lrc/Pipeline.rsd",
+    "instruments/lrc-host/Interp.rsd", "instruments/lrc-host/Image.rsd" ]
+
+def driver : String := r##"
+namespace CheckSplitCut
+open Lrc
+open Lrc.Host
+
+mutual
+partial def nExact (x y : N) : Bool :=
+  x.op == y.op && x.a == y.a && x.b == y.b && x.c == y.c && x.d == y.d &&
+    x.ys == y.ys && x.s == y.s && nsExact x.kids y.kids
+partial def nsExact : List N → List N → Bool
+  | [], [] => true
+  | x :: xs, y :: ys => nExact x y && nsExact xs ys
+  | _, _ => false
+end
+
+def declExact (x y : Decl) : Bool :=
+  x.f == y.f && x.xs == y.xs && x.rets == y.rets && x.ext == y.ext && nExact x.body y.body
+
+def declsExact : List Decl → List Decl → Bool
+  | [], [] => true
+  | x :: xs, y :: ys => declExact x y && declsExact xs ys
+  | _, _ => false
+
+mutual
+partial def countFnGo (f : Nat) (n : N) : Nat :=
+  if n.op == opVDecl then
+    let e := vdeclExpr n
+    (if e.op == opFap && fapFn e == f then 1 else 0) + countFnGo f (bodyOf n)
+  else if n.op == opJDecl then countFnGo f (jdeclBody n) + countFnGo f (bodyOf n)
+  else if n.op == opCase then countFnAlts f (caseAlts n)
+  else if isTerminal n then 0
+  else countFnGo f (bodyOf n)
+partial def countFnAlts (f : Nat) : List N → Nat
+  | [] => 0
+  | a :: as => countFnGo f (altBody a) + countFnAlts f as
+end
+
+
+def incCount (m : IMap) (f : Nat) : IMap :=
+  let old := imFind m f
+  imInsert m f (if old < 0 then 1 else old.toNat + 1)
+
+mutual
+partial def countAllGo (n : N) (m : IMap) : IMap :=
+  if n.op == opVDecl then
+    let e := vdeclExpr n
+    countAllGo (bodyOf n) (if e.op == opFap then incCount m (fapFn e) else m)
+  else if n.op == opJDecl then countAllGo (bodyOf n) (countAllGo (jdeclBody n) m)
+  else if n.op == opCase then countAllAlts (caseAlts n) m
+  else if isTerminal n then m
+  else countAllGo (bodyOf n) m
+partial def countAllAlts : List N → IMap → IMap
+  | [], m => m
+  | a :: as, m => countAllAlts as (countAllGo (altBody a) m)
+end
+
+def callCountsGo : List Decl → IMap → IMap
+  | [], m => m
+  | d :: ds, m => callCountsGo ds (countAllGo d.body m)
+
+def callCounts (ds : List Decl) : IMap := callCountsGo ds imEmpty
+
+def countFn (f : Nat) (ds : List Decl) : Nat :=
+  (ds.map (fun d => countFnGo f d.body)).sum
+
+mutual
+partial def apartSitesGo (n : N) (acc : List Nat) : List Nat :=
+  if n.op == opVDecl then
+    let e := vdeclExpr n
+    apartSitesGo (bodyOf n) (if fapApart e then fapFn e :: acc else acc)
+  else if n.op == opJDecl then apartSitesGo (bodyOf n) (apartSitesGo (jdeclBody n) acc)
+  else if n.op == opCase then apartSitesAlts (caseAlts n) acc
+  else if isTerminal n then acc
+  else apartSitesGo (bodyOf n) acc
+partial def apartSitesAlts : List N → List Nat → List Nat
+  | [], acc => acc
+  | a :: as, acc => apartSitesAlts as (apartSitesGo (altBody a) acc)
+end
+
+def apartSites (n : N) : List Nat := (apartSitesGo n []).reverse
+
+def siteShape (g : Nat) (n : N) : Bool :=
+  if n.op != opVDecl then false
+  else
+    let e := vdeclExpr n
+    fapApart e && fapFn e == g && (bodyOf n).op == opRet &&
+      retArgs (bodyOf n) == spArgs (bindVars (vdeclBinds n))
+
+mutual
+partial def replaceSiteGo (g : Nat) (part : N) (n : N) : N :=
+  if siteShape g n then part
+  else if n.op == opVDecl then { n with kids := [vdeclExpr n, replaceSiteGo g part (bodyOf n)] }
+  else if n.op == opJDecl then { n with kids := [replaceSiteGo g part (jdeclBody n), replaceSiteGo g part (bodyOf n)] }
+  else if n.op == opCase then { n with kids := replaceSiteAlts g part (caseAlts n) }
+  else if isTerminal n then n
+  else setBody n (replaceSiteGo g part (bodyOf n))
+partial def replaceSiteAlts (g : Nat) (part : N) : List N → List N
+  | [] => []
+  | a :: as => altSetBody a (replaceSiteGo g part (altBody a)) :: replaceSiteAlts g part as
+end
+
+def substMapGo : List Param → List Int → IMap → Option IMap
+  | [], [], m => some m
+  | p :: ps, a :: as, m =>
+    if a < 0 then none else substMapGo ps as (imInsert m p.x a.toNat)
+  | _, _, _ => none
+
+def substMap (ps : List Param) (args : List Int) : Option IMap := substMapGo ps args imEmpty
+
+def paramsRho : List Param → IMap → IMap
+  | [], m => m
+  | p :: ps, m => paramsRho ps (imInsert m p.x p.x)
+
+
+mutual
+partial def hasShapeGo (g : Nat) (n : N) : Bool :=
+  if siteShape g n then true
+  else if n.op == opVDecl then hasShapeGo g (bodyOf n)
+  else if n.op == opJDecl then hasShapeGo g (jdeclBody n) || hasShapeGo g (bodyOf n)
+  else if n.op == opCase then hasShapeAlts g (caseAlts n)
+  else if isTerminal n then false
+  else hasShapeGo g (bodyOf n)
+partial def hasShapeAlts (g : Nat) : List N → Bool
+  | [] => false
+  | a :: as => hasShapeGo g (altBody a) || hasShapeAlts g as
+end
+
+mutual
+partial def argsAtGo (g : Nat) (n : N) : Option (List Int) :=
+  if siteShape g n then some (fapArgs (vdeclExpr n))
+  else if n.op == opVDecl then argsAtGo g (bodyOf n)
+  else if n.op == opJDecl then
+    match argsAtGo g (jdeclBody n) with
+    | some x => some x
+    | none => argsAtGo g (bodyOf n)
+  else if n.op == opCase then argsAtAlts g (caseAlts n)
+  else if isTerminal n then none
+  else argsAtGo g (bodyOf n)
+partial def argsAtAlts (g : Nat) : List N → Option (List Int)
+  | [] => none
+  | a :: as =>
+    match argsAtGo g (altBody a) with
+    | some x => some x
+    | none => argsAtAlts g as
+end
+
+structure CutAcc where
+  heads : Nat := 0
+  parts : Nat := 0
+  failures : Nat := 0
+  called : List Nat := []
+  regions1 : Nat := 0
+  regions2 : Nat := 0
+  regions3 : Nat := 0
+  regions4plus : Nat := 0
+  maxDepth : Nat := 0
+  deriving Inhabited
+
+def cutFail (image : String) (word f g : Nat) (kind : String) : IO Unit :=
+  IO.println s!"SPLIT_CUT_FAILURE image={image} word={word} f={f} g={g} kind={kind}"
+
+def badAcc (a : CutAcc) : CutAcc := { a with failures := a.failures + 1 }
+
+def regionAcc (a : CutAcc) (n : Nat) : CutAcc :=
+  if n == 1 then { a with regions1 := a.regions1 + 1 }
+  else if n == 2 then { a with regions2 := a.regions2 + 1 }
+  else if n == 3 then { a with regions3 := a.regions3 + 1 }
+  else { a with regions4plus := a.regions4plus + 1 }
+
+structure PrepOut where
+  body : N
+  next : Nat
+  deriving Inhabited
+
+def prepPart (image : String) (word baseN : Nat) (scc : CallScc) (counts : IMap) (tab : DeclTab) (p1 : List Decl)
+    (d0 d1 : Decl) (host : N) (fresh : Nat) (g : Nat) : IO (Option PrepOut) := do
+  let fail (kind : String) : IO (Option PrepOut) := do
+    cutFail image word d1.f g kind
+    return none
+  if g < baseN then return ← fail "part-index-below-base"
+  if imFind counts g != 1 then return ← fail "part-call-count-not-one"
+  match dtFind tab g with
+  | none => return ← fail "part-missing"
+  | some part =>
+    if part.rets != d1.rets then return ← fail "part-result-types"
+    if paramVars part.xs != vsToList (freeIndices part.body) then return ← fail "part-params-not-free-vars"
+    let comp := sccCompNum scc (d1.f : Int)
+    if (cgCallees part.body []).any (fun c => c < (baseN : Int) && sccSameCompI (d1.f : Int) comp scc.compOf c) then
+      return ← fail "part-calls-recursive-component"
+    if spJumpsOut part.body vsEmpty then return ← fail "part-jumps-out"
+    if !hasShapeGo g host then return ← fail "region-not-call-plus-return"
+    match argsAtGo g host with
+    | none => return ← fail "region-arguments-missing"
+    | some args =>
+      match substMap part.xs args with
+      | none => return ← fail "part-argument-count"
+      | some sm =>
+        -- capture-avoiding substitution: the part's own binders are normalized above every
+        -- index already present in the head or in a part already put back
+        let rn := normGo part.body imEmpty fresh
+        return some { body := mapVarsGo sm rn.node, next := rn.next }
+
+def checkHead (image : String) (word baseN : Nat) (scc : CallScc) (counts : IMap) (tab : DeclTab) (p1 : List Decl)
+    (d0 d1 : Decl) (a : CutAcc) : IO CutAcc := do
+  let sites := apartSites d1.body
+  if sites.isEmpty then
+    cutFail image word d1.f 0 "head-without-apart-region"
+    return { (badAcc a) with heads := a.heads + 1 }
+  if d0.f != d1.f || d0.xs != d1.xs || d0.rets != d1.rets || d0.ext != d1.ext then
+    cutFail image word d1.f (sites.headD 0) "head-signature-changed"
+    return { (badAcc a) with heads := a.heads + 1 }
+  let mut out := regionAcc { a with heads := a.heads + 1 } sites.length
+  let mut reconstructed := d1.body
+  let mut bad := false
+  let mut pending := sites
+  let mut fresh := declMaxIndex d1 + 1
+  let mut depth := 0
+  let mut active := true
+  for round in List.range 32 do
+    if active && !pending.isEmpty then
+      depth := round + 1
+      for g in pending do
+        if round > 0 then
+          cutFail image word d1.f g "nested-split-part"
+          bad := true
+          out := badAcc out
+        if !out.called.contains g then out := { out with called := g :: out.called }
+        out := { out with parts := out.parts + 1 }
+        match ← prepPart image word baseN scc counts tab p1 d0 d1 reconstructed fresh g with
+        | some pr =>
+          reconstructed := replaceSiteGo g pr.body reconstructed
+          fresh := pr.next
+        | none =>
+          bad := true
+          out := badAcc out
+      if bad then
+        active := false
+      else
+        pending := apartSites reconstructed
+  out := { out with maxDepth := max out.maxDepth depth }
+  if bad then return out
+  if !pending.isEmpty then
+    cutFail image word d1.f (pending.headD 0) "inverse-depth-over-32"
+    return badAcc out
+  -- Join-point indices are structural fields in stock `alphaEqv`, not renaming keys. Both sides
+  -- are therefore normalized as whole declarations after the capture-avoiding substitution, and
+  -- the alpha comparison still checks every non-name field exactly.
+  let rd := declNormalizeIds { f := d0.f, xs := d0.xs, rets := d0.rets, body := reconstructed, ext := false }
+  let pd := declNormalizeIds { f := d0.f, xs := d0.xs, rets := d0.rets, body := d0.body, ext := false }
+  if aeqBody (paramsRho rd.xs imEmpty) rd.body pd.body then
+    return out
+  else
+    cutFail image word d1.f (sites.headD 0) "inverse-not-alpha-equal"
+    return badAcc out
+
+partial def checkPairs (image : String) (word baseN : Nat) (scc : CallScc) (counts : IMap) (tab : DeclTab) (p1 : List Decl)
+    : List (Decl × Decl) → CutAcc → IO CutAcc
+  | [], a => return a
+  | (d0, d1) :: rest, a => do
+    let a1 ←
+      if declExact d0 d1 then pure a
+      else checkHead image word baseN scc counts tab p1 d0 d1 a
+    checkPairs image word baseN scc counts tab p1 rest a1
+
+def checkProgram (image : String) (word : Nat) (p0 p1 : List Decl) : IO CutAcc := do
+  let scc := callScc p0
+  let tab := dtOfList p1
+  let counts := callCounts p1
+  let pairs := p0.zip (p1.take p0.length)
+  let a ← checkPairs image word p0.length scc counts tab p1 pairs {}
+  let mut out := a
+  for part in p1.drop p0.length do
+    if !out.called.contains part.f then
+      cutFail image word 0 part.f "part-without-head"
+      out := badAcc out
+  return out
+
+structure ImageCase where
+  names : List String
+  path : String
+  kinds : String
+  refusal : Option String
+
+def imageCases : IO (List ImageCase) := do
+  let text ← IO.FS.readFile "instruments/lrc-host/Images.tsv"
+  let mut cases : List ImageCase := []
+  for line in text.splitOn "\n" do
+    if line.trim.isEmpty || line.startsWith "#" then continue
+    match line.splitOn "\t" with
+    | name :: source :: kinds :: _entry :: _args :: value :: _ =>
+      if !source.startsWith "file:" then throw (IO.userError s!"{name}: unhandled image source {source}")
+      let path := source.drop 5
+      let refusal := if value.startsWith "!" then some (value.drop 1) else none
+      let same (c : ImageCase) := c.path == path && c.kinds == kinds
+      match cases.find? same with
+      | some c =>
+        if c.refusal != refusal then throw (IO.userError s!"{name}: conflicting admission for {path}")
+        cases := cases.map fun existing => if same existing then { existing with names := existing.names ++ [name] } else existing
+      | none => cases := cases ++ [{ names := [name], path := path, kinds := kinds, refusal := refusal }]
+    | _ => throw (IO.userError s!"invalid image table row: {line}")
+  return cases
+
+def splitWords (defaultOnly : Bool) : List Nat :=
+  if defaultOnly then [pipelineDefault]
+  else pipelineVariants.filter (fun w => w % 4 == 2 && w / 131072 % 2 == 0)
+
+def checkImageWord (name : String) (opts : Nat) (im : Translated) : IO CutAcc := do
+  let p0 := pipelineWith (opts + 131072) im.n im.decls
+  let p1 := pipelineWith opts im.n im.decls
+  let expect := split p0
+  if !declsExact p1 expect then
+    throw (IO.userError s!"SPLIT_CUT_REPLAN image={name} word={opts}: pipeline output is not split of pre-split output")
+  let a ← checkProgram name opts p0 p1
+  IO.println s!"IMAGE_SPLIT_CUT image={name} word={opts} pre_decls={p0.length} post_decls={p1.length} heads={a.heads} parts={a.parts} failures={a.failures} regions={a.regions1}/{a.regions2}/{a.regions3}/{a.regions4plus} max_depth={a.maxDepth}"
+  return a
+
+def addAcc (x y : CutAcc) : CutAcc :=
+  { heads := x.heads + y.heads, parts := x.parts + y.parts, failures := x.failures + y.failures, called := [],
+    regions1 := x.regions1 + y.regions1, regions2 := x.regions2 + y.regions2,
+    regions3 := x.regions3 + y.regions3, regions4plus := x.regions4plus + y.regions4plus,
+    maxDepth := max x.maxDepth y.maxDepth }
+
+def runImages (prefixes : List String) (words : List Nat) (exact : Bool := false) : IO UInt32 := do
+  let cases ← imageCases
+  let mut admitted := 0
+  let mut refused := 0
+  let mut aliases := 0
+  let mut total : CutAcc := {}
+  for c in cases do
+    if !prefixes.isEmpty && !c.names.any (fun name => prefixes.any (fun p => if exact then name == p else name.startsWith p)) then continue
+    aliases := aliases + c.names.length
+    let name := c.names.headD c.path
+    let bytes := (← IO.FS.readBinFile c.path).toList.map (fun b => (b.toNat : Int))
+    IO.println s!"IMAGE image={name} path={c.path} kinds={c.kinds} rows={c.names.length}"
+    match imageAdmit bytes c.kinds, c.refusal with
+    | .ok (.error e), some want =>
+      let said := refusalText e
+      if said != want then throw (IO.userError s!"{name}: gate said {said}, expected {want}")
+      refused := refused + 1
+      IO.println s!"IMAGE_REFUSED image={name} gate={said}"
+    | .ok (.ok im), none =>
+      admitted := admitted + 1
+      for opts in words do
+        let a ← checkImageWord name opts im
+        total := addAcc total a
+    | .error e, _ => throw (IO.userError s!"{name}: {e}")
+    | .ok (.error e), none => throw (IO.userError s!"{name}: {refusalText e}")
+    | .ok (.ok _), some want => throw (IO.userError s!"{name}: admitted, expected {want}")
+  IO.println s!"SUMMARY_SPLIT_CUT images={admitted}/{admitted + refused} table_rows={aliases} words={words.length} heads={total.heads} parts={total.parts} failures={total.failures} regions={total.regions1}/{total.regions2}/{total.regions3}/{total.regions4plus} max_depth={total.maxDepth}"
+  return if admitted > 0 && total.heads > 0 && total.failures == 0 then 0 else 1
+
+def main (prefixes : List String) : IO UInt32 := do
+  match prefixes with
+  | "images" :: rest => return ← runImages rest (splitWords false)
+  | "images-exact" :: rest => return ← runImages rest (splitWords false) true
+  | "images-default" :: rest => return ← runImages rest [pipelineDefault]
+  | "images-word" :: w :: rest => return ← runImages rest [w.toNat!]
+  | _ =>
+    IO.eprintln "usage: images [prefix...] | images-exact NAME... | images-default [prefix...] | images-word WORD [prefix...]"
+    return 2
+
+end CheckSplitCut
+
+def main (args : List String) : IO UInt32 := CheckSplitCut.main args
+"##
+
+structure Plant where
+  name : String
+  frm : String
+  to : String
+
+def plants : List Plant :=
+  [ { name := "arg-order"
+    , frm := "let call := mkFapApart st.next (spArgs fv)"
+    , to := "let call := mkFapApart st.next (spArgs fv).reverse" }
+  , { name := "part-missing-dec"
+    , frm := "let g : Decl := declNormalizeIds { f := st.next, xs := ps.ps, rets := cx.rets, body := n, ext := false }"
+    , to := "let rec scDropDecs (fuel : Nat) (x : N) : N :=\n        match fuel with\n        | 0 => x\n        | fd + 1 =>\n          if x.op == opDec then bodyOf x\n          else if x.op == opVDecl then { x with kids := [vdeclExpr x, scDropDecs fd (bodyOf x)] }\n          else if x.op == opJDecl then { x with kids := [scDropDecs fd (jdeclBody x), scDropDecs fd (bodyOf x)] }\n          else if x.op == opCase then { x with kids := (caseAlts x).map fun a => altSetBody a (scDropDecs fd (altBody a)) }\n          else if isTerminal x then x\n          else setBody x (scDropDecs fd (bodyOf x))\n      let g : Decl := declNormalizeIds { f := st.next, xs := ps.ps, rets := cx.rets, body := scDropDecs 100000 n, ext := false }" }
+  , { name := "instruction-duplicated"
+    , frm := "let g : Decl := declNormalizeIds { f := st.next, xs := ps.ps, rets := cx.rets, body := n, ext := false }"
+    , to := "let g : Decl := declNormalizeIds { f := st.next, xs := ps.ps, rets := cx.rets, body := (if n.op == opVDecl then { n with kids := [vdeclExpr n, n] } else if n.op == opInc || n.op == opDec || n.op == opDel || n.op == opSet || n.op == opSetTag || n.op == opSSet || n.op == opMData then { n with kids := [n] } else n), ext := false }" }
+  , { name := "ordinary-call"
+    , frm := "let call := mkFapApart st.next (spArgs fv)"
+    , to := "let call := mkFap st.next (spArgs fv)" }
+  , { name := "region-wrong-place"
+    , frm := "let g : Decl := declNormalizeIds { f := st.next, xs := ps.ps, rets := cx.rets, body := n, ext := false }"
+    , to := "let g : Decl := declNormalizeIds { f := st.next, xs := ps.ps, rets := cx.rets, body := (match st.added with | old :: _ => old.body | [] => n), ext := false }" }
+  , { name := "part-jumps-out"
+    , frm := "let g : Decl := declNormalizeIds { f := st.next, xs := ps.ps, rets := cx.rets, body := n, ext := false }"
+    , to := "let rec scBreakJumps (fuel : Nat) (x : N) : N :=\n        match fuel with\n        | 0 => x\n        | fd + 1 =>\n          if x.op == opJmp then { x with a := x.a + (1000000 : Int) }\n          else if x.op == opVDecl then { x with kids := [vdeclExpr x, scBreakJumps fd (bodyOf x)] }\n          else if x.op == opJDecl then { x with kids := [scBreakJumps fd (jdeclBody x), scBreakJumps fd (bodyOf x)] }\n          else if x.op == opCase then { x with kids := (caseAlts x).map fun a => altSetBody a (scBreakJumps fd (altBody a)) }\n          else if isTerminal x then x\n          else setBody x (scBreakJumps fd (bodyOf x))\n      let nb := scBreakJumps 100000 n\n      let nps := (vsToList (freeIndices nb)).map fun x => ({ x := x, borrow := false, ty := 0 } : Param)\n      let g : Decl := declNormalizeIds { f := st.next, xs := nps, rets := cx.rets, body := nb, ext := false }" } ]
+
+def assemble (plant : Option Plant) : IO String := do
+  let mut out := "import Lean\n"
+  for f in modFiles do
+    let txt0 ← IO.FS.readFile f
+    let txt ← match plant with
+      | some p => do
+        if p.frm.splitOn "\n" == [p.frm] && f == "lib/lrc/Inline.rsd" then
+          let parts := txt0.splitOn p.frm
+          if parts.length != 2 then throw (IO.userError s!"plant {p.name}: {parts.length - 1} occurrences")
+          pure (p.to.intercalate parts)
+        else pure txt0
+      | none => pure txt0
+    let lines := (txt.splitOn "\n").filter fun l => !(l.startsWith "import ")
+    out := out ++ s!"\n-- === {f} ===\n" ++ "\n".intercalate lines ++ "\n"
+  pure (out ++ driver ++ "\n")
+
+def runOne (args : List String) (tag : String) (plant : Option Plant) : IO IO.Process.Output := do
+  IO.FS.createDirAll "out/lrc"
+  let path := s!"out/lrc/CheckSplitCut-{tag}.lean"
+  IO.FS.writeFile path (← assemble plant)
+  IO.Process.output { cmd := "lean", args := #["-DmaxRecDepth=100000", "-DmaxHeartbeats=8000000", "--run", path] ++ args.toArray }
+
+
+def summaryLine (text : String) : String :=
+  ((text.splitOn "\n").filter (fun l => l.startsWith "SUMMARY_SPLIT_CUT ")).headD ""
+
+def fieldOf (line key : String) : String :=
+  match (line.splitOn " ").find? (fun x => x.startsWith (key ++ "=")) with
+  | some x => x.drop (key.length + 1)
+  | none => ""
+
+def splitCutCounter (cleanOut : String) (planted : Nat) : String :=
+  let line := summaryLine cleanOut
+  s!"SPLIT-CUT images={fieldOf line "images"} words={fieldOf line "words"} heads={fieldOf line "heads"} parts={fieldOf line "parts"} failures={fieldOf line "failures"} planted={planted}/{plants.length} regions={fieldOf line "regions"} max_depth={fieldOf line "max_depth"}"
+
+def runPlants : IO Nat := do
+  let mut caught := 0
+  for p in plants do
+    let r ← runOne ["images-default", "numnats", "numtail", "fold", "treebitonic", "splitwalk", "splitshape", "splitbig"] ("plant-" ++ p.name) (some p)
+    let seen := (r.stdout.splitOn "SPLIT_CUT_FAILURE").length > 1 || (r.stdout.splitOn "SPLIT_CUT_REPLAN").length > 1
+    let ok := r.exitCode != 0 && seen
+    if ok then caught := caught + 1
+    IO.println s!"PLANT_SPLIT_CUT {p.name} caught={ok} exit={r.exitCode}"
+    if !ok then
+      IO.print r.stdout
+      IO.eprint r.stderr
+  IO.println s!"SUMMARY_SPLIT_CUT_PLANTS planted={caught}/{plants.length}"
+  return caught
+
+def main (args : List String) : IO UInt32 := do
+  if let ["emit", dest] := args then
+    IO.FS.writeFile dest (← assemble none)
+    return 0
+  if let ["emit-plant", name, dest] := args then
+    match plants.find? (fun p => p.name == name) with
+    | none => IO.eprintln s!"no plant {name}"; return 2
+    | some p =>
+      IO.FS.writeFile dest (← assemble (some p))
+      return 0
+  if let ["plant", name] := args then
+    match plants.find? (fun p => p.name == name) with
+    | none => IO.eprintln s!"no plant {name}"; return 2
+    | some p =>
+      let r ← runOne ["images-default", "numnats", "numtail", "fold", "treebitonic", "splitwalk", "splitshape", "splitbig"] ("plant-" ++ name) (some p)
+      IO.print r.stdout
+      IO.eprint r.stderr
+      return r.exitCode
+  if let ["plants"] := args then
+    let caught ← runPlants
+    return if caught == plants.length then 0 else 1
+  if args.isEmpty then
+    let r ← runOne ["images"] "clean" none
+    IO.print r.stdout
+    IO.eprint r.stderr
+    let caught ← runPlants
+    IO.println (splitCutCounter r.stdout caught)
+    return if r.exitCode == 0 && caught == plants.length then 0 else 1
+  let r ← runOne args "clean" none
+  IO.print r.stdout
+  IO.eprint r.stderr
+  return r.exitCode

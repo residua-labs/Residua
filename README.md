@@ -8,20 +8,9 @@ It exists because the expensive part of verified software is not the checking �
 
 The longer-term design is a language where a program and a proof are terms of a single dependent type theory; this release ships the compilation and CLI/file execution half of that design.
 
-## What is new in 0.4 compared with 0.3
-
-| Area | 0.3 | 0.4 |
-|---|---|---|
-| Modules & I/O | single-module only; no `Proc` host | `import` across modules, `Proc` `do`-notation, `glue/std/`, and the C11 + Wasmtime `procwt` host (`glue/host/procwt.c`) |
-| Language | `UInt64`, integers, arrays, inductives | + IEEE-754 `Float` (`binary64`) end-to-end (`rsdc`, `.rscm`, `lambda-RC`, WebAssembly) |
-| Example | single-line `rsd/examples/answer.rsd` | multi-module `examples/app04/{Stats,Table,Main}.rsd` (`Float` stats + `String` table + file I/O) |
-| Seed & compiler | `19.9 MB` / `20.5 MB` wasm; `20–45 min` rebuild | `12.5 MB` / `14.3 MB` wasm (`845b99ef…` / `b52b07d1…`); `__heap_base` in `seed-host.c`; rebuild in `105 s` Linux / `191 s` macOS |
-| Map licence | `lib/AvlMap.rsd` ported from OCaml `stdlib/map.ml` (LGPL-2.1) | `lib/AvlMap.rsd` ported from Lean `v4.36.0` `Std.DTreeMap` (Apache-2.0) |
-| Specifications | product/sum/seq/dispatch composition | + multi-hop (`HopCompose.lean`) and recursion (`Rec.lean`, `NfRec/CheckedStatus.lean`) composition in `lean/nf-compose/` |
-
 ## Status
 
-Research release **0.4**. Working today: rebuilding the compiler byte-for-byte from the committed seed on Linux x86-64 and macOS arm64; compiling multi-module `.rsd` programs with `Float` (`binary64`), `String`, `Proc` `do`-notation and `glue/std/` to WebAssembly and running them on `glue/host/procwt.c`; the `rsd` build tool's verbs (`docs/BUILD.md`); the typed content-address format; the syntax engine; the formal semantics of the execution boundary and MST-NF composition (`lean/nf-compose/`, proved over the pinned model from [residua-labs/MST-NF](https://github.com/residua-labs/MST-NF), commit `4432a34`).
+Research release **0.41**. [Release notes](release/notes/0.41.md) cover the process entry point audit and changes since 0.4. Working today: rebuilding the compiler byte-for-byte from the committed seed on Linux x86-64 and macOS arm64; compiling multi-module `.rsd` programs with `Float` (`binary64`), `String`, `Proc` `do`-notation and `glue/std/` to WebAssembly and running them on `glue/host/procwt.c`; the `rsd` build tool's verbs (`docs/BUILD.md`); the typed content-address format; the syntax engine; the formal semantics of the execution boundary and MST-NF composition (`lean/nf-compose/`, proved over the pinned model from [residua-labs/MST-NF](https://github.com/residua-labs/MST-NF), commit `4432a34`).
 
 Not yet: proof checking (the R-CIC kernel), separate `.rmod` compilation for `Float` and `Proc` (`release/GAPS.tsv`), networking/subprocess host services, 64-bit WebAssembly addressing, and a publish/query entry for results. See [docs/OVERVIEW.md](docs/OVERVIEW.md) for the full picture and its limits.
 
@@ -41,7 +30,7 @@ benchmarks.
 
 ## Quick start
 
-You need a C11 compiler (`cc`), POSIX `sh`, `awk`, `curl`, `tar` (with `xz`), and `sha256sum` (`shasum -a 256` on macOS). No Lean, Node, Python or OCaml. Expect `3–6` minutes (`~193 s` on Linux x86-64, `~337 s` on macOS arm64).
+You need a C11 compiler (`cc`), POSIX `sh`, `awk`, `curl`, `tar` (with `xz`), and `sha256sum` (`shasum -a 256` on macOS). No Lean, Node, Python or OCaml. The 0.4 quick start took about `193 s` on Linux x86-64 and `337 s` on macOS arm64.
 
 Unpack and verify the source archive (outside any `.git` checkout):
 
@@ -188,7 +177,7 @@ A Rust form that would mean something else here is refused by name, with the for
 | `a - b` on `Nat` | `nat_subtraction` | `Nat::sub(a, b)`, which stops at 0 |
 | `a / b` on `Int` | `int_division` | `Int::tdiv(a, b)` (truncating) or `Int::ediv(a, b)` (Euclidean) |
 
-**Status.** This Rust-spelled proof surface is in development and not in the 0.4 archive. Today it is a syntax extension of Lean 4.14: stock Lean elaborates it, and the example above has the same kernel terms as its Lean spelling. The compiler in 0.4 reads the bootstrap surface, a subset of Lean 4.14 ([docs/LANGUAGE.md](docs/LANGUAGE.md)); its own sources and the multi-module `examples/app04/` CLI of the quick start are written in it:
+**Status.** This Rust-spelled proof surface is in development and not in this archive. Today it is a syntax extension of Lean 4.14: stock Lean elaborates it, and the example above has the same kernel terms as its Lean spelling. The compiler in this release reads the bootstrap surface, a subset of Lean 4.14 ([docs/LANGUAGE.md](docs/LANGUAGE.md)); its own sources and the multi-module `examples/app04/` CLI of the quick start are written in it:
 
 ```lean
 -- examples/app04/Main.rsd (entry excerpt)
@@ -216,7 +205,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md). Development happens in the project's pri
 | [0.1.2](https://github.com/residua-labs/Residua/releases/tag/rsd-0.1.2) | 2026-11-19 | `a3185221…` | patch: benchmark and differential test suites shipped |
 | [0.2](https://github.com/residua-labs/Residua/releases/tag/rsd-0.2) | 2026-11-20 | `151bfd4f…` | q format v1, syntax engine, effect semantics |
 | [0.3](https://github.com/residua-labs/Residua/releases/tag/rsd-0.3) | 2026-11-24 | `b07ae731…` | rsd build tool, UInt64, recut seed, restored suites, open-source docs |
-| [0.4](https://github.com/residua-labs/Residua/releases/tag/rsd-0.4) | 2026-11-25 | `d25d1c17…` | modules, Proc file/CLI I/O, Float (binary64), app04 example, smaller/faster seed, Apache-2.0 map |
+| [0.4](https://github.com/residua-labs/Residua/releases/tag/rsd-0.4) | 2026-11-25 | see the release page | modules, Proc file/CLI I/O, Float (binary64), app04 example, smaller/faster seed, Apache-2.0 map |
 
 Full history: [CHANGELOG.md](CHANGELOG.md).
 

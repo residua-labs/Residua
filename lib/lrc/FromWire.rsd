@@ -1,7 +1,7 @@
 -- LRC: the wire form of an image's functions to the IR.
 -- closure_claim = 0.
 --
--- What it does (reports/backend-opt-fable/PLAN-LRC.md, part B):
+-- The translation uses the following representations and preserves evaluation order.
 -- * A-normal form. A wire expression is a tree; the IR binds every intermediate value to a variable
 --   (Lean reaches the same form in its LCNF to IR step). An `if` whose value is used becomes a
 --   `case` whose alternatives jump to a join point that receives the value (IR/Basic.lean:252).
@@ -30,8 +30,8 @@
 -- first form that refused (`Residue` below). Under the stage's word that is a failed compile
 -- (rsc/rsc.rsd `lrcRefused`); the present lowering is asked for by its own word.
 --
--- This module is the stage's admission of an image, and it is an NF instance (NF-0,
--- contracts/interfaces/NF-0.md): `Residue` and `residueName` here, `q` and `admit` at the end.
+-- This module checks whether the stage can admit an image.
+-- `Residue` and `residueName` describe refusals. `q` and `admit` are at the end.
 import RscBase
 import AvlMap
 import Lib.Lrc.FreeVars
@@ -222,6 +222,34 @@ def fwFlat (g : Dg) (ty : List Int) : FlatR := fwFlatW false g ty
 -- the words of the boundary
 def fwFlatB (g : Dg) (ty : List Int) : FlatR := fwFlatW true g ty
 
+-- the `10 k w T` bytes the type at `bs` stands on, a `54` reference resolved; [] where the type
+-- is no sequence of an array kind (the kinds 2 and 4 are lists)
+def aSeqHead : Dg → Nat → List Int → List Int
+  | _, 0, _ => []
+  | g, f + 1, 54 :: rb =>
+    let i := readLeb rb
+    if i.ok != profile.cOk || i.n < 0 then []
+    else
+      match dgAt g i.n.toNat with
+      | 0 :: _ :: _ :: _ :: body => aSeqHead g f body
+      | _ => []
+  | _, _ + 1, 10 :: k :: w :: rest => if k == 10 || k == 12 then 10 :: k :: w :: rest else []
+  | _, _ + 1, _ => []
+
+-- does the type written at `bs` say an array object (a let's annotation marks its variable)
+def aSeqArr (g : Dg) (bs : List Int) : Bool := !(aSeqHead g 8 bs).isEmpty
+
+-- is the type at `bs` a canonical array-kind sequence (`aSeqChk` for a place that has no Cx):
+-- the boundary twin asks it of each signature position, where an array kind crosses as its array
+def aSeqAt (g : Dg) (bs : List Int) : Bool :=
+  match aSeqHead g 8 bs with
+  | 10 :: k :: w :: trest =>
+    let e := readTyD g trest
+    let ft := fwFlat g e.acc
+    let ew := match aTyHd g 8 trest with | 11 :: w' :: _ => w' | _ => 0
+    e.ok == profile.cOk && ft.ok && (if k == 10 then w == 8 && ew == 8 else w == ew)
+  | _ => false
+
 structure SliceR where
   ok : Bool
   off : Nat
@@ -255,7 +283,7 @@ def fwSlice (g : Dg) (recTy : List Int) (i : Nat) : SliceR :=
   | _ => sliceFail
 
 -- the IR type of a parameter or a result whose wire type is a Bool (`bool`) or a scalar of `w` declared bits (the type
--- table's tag 11, contracts/tasks/WIRE-SEQ-0.md revision 2; lib/RscBase.rsd `readSigWs` reads the widths of a
+-- table's tag 11, for which lib/RscBase.rsd `readSigWs` reads the widths of a
 -- signature): lean.h's uint8, uint16, uint32; `ts` for anything else. lib/lrc/Pack.rsd and lib/lrc/Range.rsd read
 -- the type there; a value's type inside a body stays the word.
 def tysOfWidth (bool : Bool) (w : Int) (ts : List Int) : List Int :=
@@ -269,28 +297,40 @@ structure SigR where
   -- the wire types: of each parameter, and of the result
   ptys : List (List Int)
   rty : List Int
+  -- 1 where a parameter's type is an array-kind sequence (ARRAY-0 "The boundary"), its
+  -- parameter's and result's words then the array object as it is
+  arrs : List Int := []
+  rarr : Int := 0
   deriving Inhabited
 
 def sigFail : SigR := { ok := false, params := [], result := [], ptys := [], rty := [] }
 
-partial def fwSigParams (abi : Bool) (g : Dg) : Nat → List Int → SigR
-  | 0, rest =>
+-- `raws`: the raw bytes each position's type stands on (lib/RscBase.rsd `readSigRaws`), one run a
+-- position, the result's last — the stream `rest` reads has them as the cells they mean, where an
+-- array kind's `10` is already gone
+partial def fwSigParams (abi : Bool) (g : Dg) : Nat → List Int → List (List Int) → SigR
+  | 0, rest, raws =>
     let t := readTyD g rest
+    let raw := raws.headD []
     if t.ok != profile.cOk then sigFail
+    else if !(aSeqHead g 8 raw).isEmpty && !aSeqAt g raw then sigFail
     else
       let r := fwFlatW abi g t.acc
-      { ok := r.ok, params := [], result := r.ts, ptys := [], rty := t.acc }
-  | k + 1, rest =>
+      { ok := r.ok, params := [], result := r.ts, ptys := [], rty := t.acc, rarr := if aSeqAt g raw then 1 else 0 }
+  | k + 1, rest, raws =>
     let t := readTyD g rest
+    let raw := raws.headD []
     if t.ok != profile.cOk then sigFail
+    else if !(aSeqHead g 8 raw).isEmpty && !aSeqAt g raw then sigFail
     else
       let a := fwFlatW abi g t.acc
-      let b := fwSigParams abi g k t.rest
-      { ok := a.ok && b.ok, params := a.ts :: b.params, result := b.result, ptys := t.acc :: b.ptys, rty := b.rty }
+      let b := fwSigParams abi g k t.rest (raws.drop 1)
+      { ok := a.ok && b.ok, params := a.ts :: b.params, result := b.result, ptys := t.acc :: b.ptys, rty := b.rty,
+        arrs := (if aSeqAt g raw then 1 else 0) :: b.arrs, rarr := b.rarr }
 
-def fwSig (g : Dg) (sig : List Int) : SigR := fwSigParams false g (sigCount sig) (sigParams sig)
+def fwSig (g : Dg) (sig : List Int) (raws : List (List Int) := []) : SigR := fwSigParams false g (sigCount sig) (sigParams sig) raws
 -- a signature in the words of the boundary
-def fwSigB (g : Dg) (sig : List Int) : SigR := fwSigParams true g (sigCount sig) (sigParams sig)
+def fwSigB (g : Dg) (sig : List Int) (raws : List (List Int) := []) : SigR := fwSigParams true g (sigCount sig) (sigParams sig) raws
 
 /-! ## The node tags of the image
 
@@ -412,6 +452,12 @@ partial def scanEGo (g : Dg) (allocs : VSet) (tab : CtorTab) (seen : VSet) (rest
     else if tag == 2 then scanSkip tab seen (skipName bs)
     else if tag == 3 then scanSkip tab seen (readLeb bs)
     else if tag == 22 || tag == 33 || tag == 37 then { ok := true, tab := tab, rest := bs, seen := seen }
+    else if tag == 99 then
+      match bs with
+      | sub :: args =>
+        let arity := stringWireArity sub
+        if arity == 0 then { ok := false, tab := tab, rest := args, seen := seen } else scanN g allocs tab seen arity args
+      | [] => { ok := false, tab := tab, rest := [], seen := seen }
     else if tag == 4 then scanTy g allocs tab seen 2 bs
     else if tag == 5 || tag == 20 || tag == 48 then scanN g allocs tab seen 3 bs
     else if tag == 6 || tag == 7 || tag == 8 || tag == 10 || tag == 11 || tag == 12 || tag == 13 || tag == 15 || tag == 16
@@ -450,6 +496,8 @@ partial def scanEGo (g : Dg) (allocs : VSet) (tab : CtorTab) (seen : VSet) (rest
             | _ => { tab with ok := false, err := some fwAllocShape }
           else tab
         scanArgs g allocs tab seen r.rest
+    else if tag == 56 then scanN g allocs tab seen 1 bs
+    else if aTag tag then scanTy g allocs tab seen (aArgs tag) bs
     else { ok := false, tab := tab, rest := bs, seen := seen }
 partial def scanSkip (tab : CtorTab) (seen : VSet) (r : Rd) : ScanR :=
   { ok := r.ok == profile.cOk, tab := tab, rest := r.rest, seen := seen }
@@ -481,7 +529,13 @@ partial def calledE (g : Dg) (acc : List Nat) (rest0 : List Int) : List Nat :=
   match drE g rest0 with
   | [] => acc
   | tag :: bs =>
-    if tag == 4 || tag == 14 then calledN g acc 2 (skipTyD g bs).rest
+    if tag == 99 then
+      match bs with
+      | sub :: args =>
+        let arity := stringWireArity sub
+        calledN g acc arity args
+      | [] => acc
+    else if tag == 4 || tag == 14 then calledN g acc 2 (skipTyD g bs).rest
     else if tag == 5 || tag == 20 || tag == 48 then calledN g acc 3 bs
     else if tag == 6 || tag == 7 || tag == 8 || tag == 10 || tag == 11 || tag == 12 || tag == 13 || tag == 15 || tag == 16
         || tag == 19 || tag == 26 || tag == 27 || tag == 28 || tag == 47 || wfBinary tag then calledN g acc 2 bs
@@ -499,6 +553,8 @@ partial def calledE (g : Dg) (acc : List Nat) (rest0 : List Int) : List Nat :=
     else if tag == 52 then
       let r := readLeb bs
       calledArgs g (if r.ok == profile.cOk && r.n >= 0 then r.n.toNat :: acc else acc) r.rest
+    else if tag == 56 then calledN g acc 1 bs
+    else if aTag tag then calledN g acc (aArgs tag) (skipTyD g bs).rest
     else acc
 partial def calledN (g : Dg) (acc : List Nat) : Nat → List Int → List Nat
   | 0, _ => acc
@@ -548,6 +604,8 @@ structure Val where
   lit : List Int := []
   -- The declared width before the wire reader canonicalizes the type to i64.
   w64 : Bool := false
+  -- the value is an array object (ARRAY-0: an A-kind sequence, the A operators' results)
+  arr : Bool := false
   deriving Inhabited
 
 def valWords (ws ts : List Int) : Val := { kind := 0, ws := ws, ts := ts }
@@ -609,6 +667,8 @@ structure FnInfo where
   resW64 : Bool
   hasNode : Bool
   inlBody : List Int
+  -- the raw bytes each position's type stands on (lib/RscBase.rsd `readSigRaws`)
+  raws : List (List Int) := []
   deriving Inhabited
 
 def fnInfo0 : FnInfo :=
@@ -629,19 +689,21 @@ structure FtRowR where
   intr : List Int
   sigs : List (List Int)
   ws : List (List Int)
+  raws : List (List (List Int))
   bodies : List Int
   deriving Inhabited
 
-partial def ftRow (g : Dg) : Nat → Nat → Nat → List Int → List (List Int) → List (List Int) → List Int → FtRowR
-  | 0, _, _, intr, sigs, ws, bodies => { row := [], intr := intr, sigs := sigs, ws := ws, bodies := bodies }
-  | k + 1, f, n, intr, sigs, ws, bodies =>
-    if f >= n then { row := [], intr := intr, sigs := sigs, ws := ws, bodies := bodies }
+partial def ftRow (g : Dg) : Nat → Nat → Nat → List Int → List (List Int) → List (List Int) → List (List (List Int)) → List Int → FtRowR
+  | 0, _, _, intr, sigs, ws, raws, bodies => { row := [], intr := intr, sigs := sigs, ws := ws, raws := raws, bodies := bodies }
+  | k + 1, f, n, intr, sigs, ws, raws, bodies =>
+    if f >= n then { row := [], intr := intr, sigs := sigs, ws := ws, raws := raws, bodies := bodies }
     else
       let ki := intr.headD 0
       let sig := sigs.headD []
       let w := ws.headD []
+      let raw := raws.headD []
       let hasNode := ki == 0 && sigHasNode g (sigCount sig) (sigParams sig)
-      let sg := fwSig g sig
+      let sg := fwSig g sig raw
       let resW64 := sg.ok && intAt sg.params.length w == 64
       let inlB : List Int := match bodies with
         | 1 :: body => if hasNode then body else []
@@ -649,15 +711,15 @@ partial def ftRow (g : Dg) : Nat → Nat → Nat → List Int → List (List Int
       let after : List Int := match bodies with
         | 1 :: body => (skipE g profile.v2Fuel body).rest
         | _ => []
-      let fi : FnInfo := { intr := ki, sig := sig, ws := w, sg := sg, resW64 := resW64, hasNode := hasNode, inlBody := inlB }
-      let r := ftRow g k (f + 1) n (intr.drop 1) (sigs.drop 1) (ws.drop 1) after
+      let fi : FnInfo := { intr := ki, sig := sig, ws := w, sg := sg, resW64 := resW64, hasNode := hasNode, inlBody := inlB, raws := raw }
+      let r := ftRow g k (f + 1) n (intr.drop 1) (sigs.drop 1) (ws.drop 1) (raws.drop 1) after
       { r with row := fi :: r.row }
 
-partial def ftGrid (g : Dg) (f n : Nat) (intr : List Int) (sigs ws : List (List Int)) (bodies : List Int) : List (List FnInfo) :=
+partial def ftGrid (g : Dg) (f n : Nat) (intr : List Int) (sigs ws : List (List Int)) (raws : List (List (List Int))) (bodies : List Int) : List (List FnInfo) :=
   if f >= n then []
   else
-    let r1 := ftRow g 64 f n intr sigs ws bodies
-    r1.row :: ftGrid g (f + 64) n r1.intr r1.sigs r1.ws r1.bodies
+    let r1 := ftRow g 64 f n intr sigs ws raws bodies
+    r1.row :: ftGrid g (f + 64) n r1.intr r1.sigs r1.ws r1.raws r1.bodies
 
 -- what is fixed while one function is translated
 structure Cx where
@@ -680,6 +742,8 @@ structure Cx where
   mag : List Int := []
   -- the image builds arrays ("Arrays"): a list may then be an array wherever one arrives
   arr : Bool := false
+  -- the module has the stage's own heap, so the A row's operators are translated
+  aRow : Bool := false
   -- `mag` names the functions that pack numbers into a node ("Numbers in nodes")
   num : Bool := false
   -- The v1 Nat-to-UInt32 conversion can use the short form for an immediate Nat.
@@ -689,6 +753,9 @@ structure Cx where
   -- the declared widths of each function's signature, its parameters' and then its result's (lib/RscBase.rsd
   -- `readSigWs`); none: no width is known
   ws : List (List Int) := []
+  -- the raw bytes of each signature's types (lib/RscBase.rsd `readSigRaws`), one function a run;
+  -- an array kind's head stands only here
+  raws : List (List (List Int)) := []
 
 structure TV where
   ok : Bool
@@ -778,10 +845,11 @@ def ftLookup (cx : Cx) (f : Nat) : FnInfo :=
     let k := intrKind cx.intr f
     let sig := sigOf cx.sigs f
     let widths0 := sigOf cx.ws f
-    let sg := fwSig cx.g sig
+    let raws := (cx.raws.drop f).headD []
+    let sg := fwSig cx.g sig raws
     let hasNode := k == 0 && sigHasNode cx.g (sigCount sig) (sigParams sig)
     { intr := k, sig := sig, ws := widths0, sg := sg, resW64 := sg.ok && intAt sg.params.length widths0 == 64,
-      hasNode := hasNode, inlBody := [] }
+      hasNode := hasNode, inlBody := [], raws := raws }
 
 -- the arguments of a call that is translated in place: their instructions, their values in order,
 -- and the stream of the callee's signature after its parameters
@@ -1204,6 +1272,12 @@ partial def fvE (g : Dg) (depth : Nat) (acc : List Nat) (rest0 : List Int) : FvR
       if ix.ok != profile.cOk || ix.n < 0 then { ok := false, acc := acc, rest := bs }
       else { ok := true, acc := (if ix.n.toNat >= depth then fvAdd (ix.n.toNat - depth) acc else acc), rest := ix.rest }
     else if tag == 22 || tag == 33 || tag == 37 then { ok := true, acc := acc, rest := bs }
+    else if tag == 99 then
+      match bs with
+      | sub :: args =>
+        let arity := stringWireArity sub
+        if arity == 0 then { ok := false, acc := acc, rest := args } else fvN g depth acc arity args
+      | [] => { ok := false, acc := acc, rest := [] }
     else if tag == 4 then
       -- let: the value, then the body under one binder
       let t := skipTyD g bs
@@ -1252,6 +1326,8 @@ partial def fvE (g : Dg) (depth : Nat) (acc : List Nat) (rest0 : List Int) : FvR
     else if tag == 52 then
       let r := readLeb bs
       if r.ok != profile.cOk then { ok := false, acc := acc, rest := bs } else fvArgs g depth acc r.rest
+    else if tag == 56 then fvN g depth acc 1 bs
+    else if aTag tag then fvTy g depth acc (aArgs tag) bs
     else { ok := false, acc := acc, rest := bs }
 partial def fvSkip (acc : List Nat) (r : Rd) : FvR := { ok := r.ok == profile.cOk, acc := acc, rest := r.rest }
 partial def fvTy (g : Dg) (depth : Nat) (acc : List Nat) (n : Nat) (bs : List Int) : FvR :=
@@ -1524,15 +1600,24 @@ def isDeclApp (n shape : Nat) (d : Decl) : Bool :=
 
 mutual
 -- does the body call function f
-partial def appCalls (f : Nat) (n : N) : Bool :=
-  if n.op == opVDecl then ((vdeclExpr n).op == opFap && fapFn (vdeclExpr n) == f) || appCalls f (bodyOf n)
-  else if n.op == opJDecl then appCalls f (jdeclBody n) || appCalls f (bodyOf n)
-  else if n.op == opCase then appCallsAlts f (caseAlts n)
-  else if isTerminal n then false
-  else appCalls f (bodyOf n)
-partial def appCallsAlts (f : Nat) : List N → Bool
+def appCalls (f : Nat) : N → Bool
+  | ⟨op, a, b, c, d, ys, s, kids⟩ =>
+    let n : N := { op := op, a := a, b := b, c := c, d := d, ys := ys, s := s, kids := kids }
+    if op == opVDecl then
+      let e := kidAt 0 kids
+      (e.op == opFap && fapFn e == f) || (match kids with | _ :: k :: _ => appCalls f k | _ => false)
+    else if op == opJDecl then
+      match kids with
+      | [] => false
+      | [j] => appCalls f j
+      | j :: k :: _ => appCalls f j || appCalls f k
+    else if op == opCase then appCallsAlts f kids
+    else if isTerminal n then false
+    else match kids with | k :: _ => appCalls f k | [] => false
+def appCallsAlts (f : Nat) : List N → Bool
   | [] => false
-  | alt :: alts => appCalls f (altBody alt) || appCallsAlts f alts
+  | ⟨_, _, _, _, _, _, _, kids⟩ :: alts =>
+    (match kids with | k :: _ => appCalls f k | [] => false) || appCallsAlts f alts
 end
 
 def appUsed (f : Nat) : List Decl → Bool
@@ -1656,8 +1741,8 @@ def declNatDigits (n : Nat) : Decl :=
 def declMagEq (n : Nat) : Decl :=
   let small := mkVDecl 6 tyI64 (mkPrim primUnbox 0 0 [1]) (mkVDecl 7 tyI64 (mkPrim primUnbox 0 0 [2])
     (mkVDecl 8 tyI64 (mkPrim primEq 0 0 [6, 7]) (mkRet [8])))
-  let lists := mkVDecl 9 tyTObj (mkFap (hNatDigits n) [1]) (mkVDecl 10 tyTObj (mkFap (hNatDigits n) [2])
-    (mkVDecl 11 tyI64 (mkFap (hEq n) [9, 10]) (mkRet [11])))
+  let lists := mkVDecl 9 tyTObj { mkFap (hNatDigits n) [1] with d := 1 } (mkVDecl 10 tyTObj { mkFap (hNatDigits n) [2] with d := 1 }
+    (mkVDecl 11 tyI64 { mkFap (hEq n) [9, 10] with d := 1 } (mkRet [11])))
   { f := hMagEq n, xs := [pT 1, pT 2], rets := [tyI64], ext := false,
     body := mkVDecl 3 tyI64 (mkPrim primIsScalar 0 0 [1]) (mkVDecl 4 tyI64 (mkPrim primIsScalar 0 0 [2])
       (mkVDecl 5 tyI64 (mkPrim primAnd 0 0 [3, 4]) (mkIfW 5 small lists))) }
@@ -1724,9 +1809,9 @@ def declIntOf (n : Nat) (lims : MagLims) : Decl :=
 -- are two integers equal: two small integers by their words, any other two by their signs and their magnitudes
 def declIntEq (n : Nat) : Decl :=
   let small := mkVDecl 6 tyI64 (mkPrim primUnbox 0 0 [1]) (mkVDecl 7 tyI64 (mkPrim primUnbox 0 0 [2]) (mkVDecl 8 tyI64 (mkPrim primEq 0 0 [6, 7]) (mkRet [8])))
-  let both := mkVDecl 14 tyI64 (mkFap (hMagEq n) [12, 13]) (mkVDecl 15 tyI64 (mkPrim primAnd 0 0 [11, 14]) (mkRet [15]))
-  let mags := mkVDecl 12 tyTObj (mkFap (hIntMag n) [1]) (mkVDecl 13 tyTObj (mkFap (hIntMag n) [2]) both)
-  let parts := mkVDecl 9 tyI64 (mkFap (hIntSign n) [1]) (mkVDecl 10 tyI64 (mkFap (hIntSign n) [2]) (mkVDecl 11 tyI64 (mkPrim primEq 0 0 [9, 10]) mags))
+  let both := mkVDecl 14 tyI64 { mkFap (hMagEq n) [12, 13] with d := 1 } (mkVDecl 15 tyI64 (mkPrim primAnd 0 0 [11, 14]) (mkRet [15]))
+  let mags := mkVDecl 12 tyTObj { mkFap (hIntMag n) [1] with d := 1 } (mkVDecl 13 tyTObj { mkFap (hIntMag n) [2] with d := 1 } both)
+  let parts := mkVDecl 9 tyI64 { mkFap (hIntSign n) [1] with d := 1 } (mkVDecl 10 tyI64 { mkFap (hIntSign n) [2] with d := 1 } (mkVDecl 11 tyI64 (mkPrim primEq 0 0 [9, 10]) mags))
   let test := mkVDecl 5 tyI64 (mkPrim primAnd 0 0 [3, 4]) (mkIfW 5 small parts)
   { f := hIntEq n, xs := [pT 1, pT 2], rets := [tyI64], ext := false,
     body := mkVDecl 3 tyI64 (mkPrim primIsScalar 0 0 [1]) (mkVDecl 4 tyI64 (mkPrim primIsScalar 0 0 [2]) test) }
@@ -1886,7 +1971,11 @@ partial def magCallsE (g : Dg) (total pos : Nat) (acc : List Int) (rest0 : List 
   match rest0 with
   | [] => { acc := acc, rest := [], pos := pos }
   | tag :: bs =>
-    if tag == 4 || tag == 14 then
+    if tag == 99 then
+      match bs with
+      | sub :: args => magCallsN g total (pos + 2) acc (stringWireArity sub) args
+      | [] => { acc := acc, rest := [], pos := pos + 1 }
+    else if tag == 4 || tag == 14 then
       let t := magTyD g bs
       magCallsN g total (pos + 1 + t.sp) acc 2 t.rest
     else if tag == 5 || tag == 20 || tag == 48 then magCallsN g total (pos + 1) acc 3 bs
@@ -1921,6 +2010,10 @@ partial def magCallsE (g : Dg) (total pos : Nat) (acc : List Int) (rest0 : List 
       let r := readLeb bs
       let len := if r.ok == profile.cOk then (lebSpan bs).n.toNat else bs.length - r.rest.length
       magCallsArgs g total (pos + 1 + len) (((total - pos - 1) : Int) :: (len : Int) :: r.n :: acc) r.rest
+    else if tag == 56 then magCallsN g total (pos + 1) acc 1 bs
+    else if aTag tag then
+      let t := magTyD g bs
+      magCallsN g total (pos + 1 + t.sp) acc (aArgs tag) t.rest
     else
       let s := skipE g profile.v2Fuel rest0
       { acc := acc, rest := s.rest,
@@ -2237,7 +2330,7 @@ def magWrap (lims : MagLims) (op0 : Int) (d : Decl) (slow : Nat) (mask : Int) : 
   let j := v + 60
   -- the image's function stays a call (lib/lrc/Inline.rsd `ilCallList`): this body is then small and is put
   -- where it is called, after the counting (`inlineDecls`)
-  let call := callItem d.rets (mkFapSame slow (magArgs d.xs)) (v + 40)
+  let call := callItem d.rets { mkFapSame slow (magArgs d.xs) with d := 1 } (v + 40)
   let slowly := assemble [call.item] (mkRet call.vars)
   let rty := intAt 0 d.rets
   let y0 := (intAt 0 (magArgs d.xs)).toNat
@@ -2367,6 +2460,12 @@ partial def arrScan (g : Dg) (seen : VSet) (rest0 : List Int) : ArrR :=
     else if tag == 2 then { hit := false, seen := seen, rest := (skipName bs).rest }
     else if tag == 3 then { hit := false, seen := seen, rest := (readLeb bs).rest }
     else if tag == 22 || tag == 33 || tag == 37 then { hit := false, seen := seen, rest := bs }
+    else if tag == 99 then
+      match bs with
+      | sub :: args =>
+        let arity := stringWireArity sub
+        arrScanN g seen arity args
+      | [] => { hit := false, seen := seen, rest := [] }
     else if tag == 4 || tag == 14 then arrScanN g seen 2 (skipTyD g bs).rest
     else if tag == 5 || tag == 20 || tag == 48 then arrScanN g seen 3 bs
     else if tag == 6 || tag == 7 || tag == 8 || tag == 10 || tag == 11 || tag == 12 || tag == 13 || tag == 15 || tag == 16
@@ -2384,6 +2483,8 @@ partial def arrScan (g : Dg) (seen : VSet) (rest0 : List Int) : ArrR :=
     else if tag == 50 then arrScanN g seen 3 (skipTyD g bs).rest
     else if tag == 51 then arrScanN g seen 4 (skipTyD g bs).rest
     else if tag == 52 then arrScanArgs g seen (readLeb bs).rest
+    else if tag == 56 then arrScanN g seen 1 bs
+    else if aTag tag then arrScanN g seen (aArgs tag) (skipTyD g bs).rest
     else { hit := false, seen := seen, rest := bs }
 partial def arrScanN (g : Dg) (seen : VSet) : Nat → List Int → ArrR
   | 0, rest => { hit := false, seen := seen, rest := rest }
@@ -2399,6 +2500,79 @@ partial def arrScanArgs (g : Dg) (seen : VSet) : List Int → ArrR
 end
 
 def arrE (g : Dg) (rest0 : List Int) : Bool := (arrScan g vsEmpty rest0).hit
+
+mutual
+-- does an expression use an operator of the A row (ARRAY-0: when an image has one, the dynamic
+-- choice of form for lists is off — lists stay cells and only array-kind sequences are arrays)
+partial def aScan (g : Dg) (seen : VSet) (rest0 : List Int) : ArrR :=
+  match rest0 with
+  | [] => { hit := false, seen := seen, rest := [] }
+  | 53 :: bs =>
+    if g.on then
+      let r := readLeb bs
+      if r.ok != profile.cOk || r.n < 0 then { hit := false, seen := seen, rest := r.rest }
+      else if vsContains seen r.n.toNat then { hit := false, seen := seen, rest := r.rest }
+      else
+        match dgAt g r.n.toNat with
+        | 1 :: _ :: c =>
+          let a := aScan g seen c
+          if a.hit then a else { hit := false, seen := vsInsert a.seen r.n.toNat, rest := r.rest }
+        | _ => { hit := false, seen := seen, rest := r.rest }
+    else { hit := false, seen := seen, rest := bs }
+  | tag :: bs =>
+    if aTag tag then { hit := true, seen := seen, rest := [] }
+    else if tag == 0 || tag == 41 then { hit := false, seen := seen, rest := (skipBytes 9 bs).rest }
+    else if tag == 64 then { hit := false, seen := seen, rest := (skipBytes 8 bs).rest }
+    else if tag == 1 then { hit := false, seen := seen, rest := (skipBytes 1 bs).rest }
+    else if tag == 2 then { hit := false, seen := seen, rest := (skipName bs).rest }
+    else if tag == 3 then { hit := false, seen := seen, rest := (readLeb bs).rest }
+    else if tag == 22 || tag == 33 || tag == 37 then { hit := false, seen := seen, rest := bs }
+    else if tag == 99 then
+      match bs with
+      | sub :: args => aScanN g seen (stringWireArity sub) args
+      | [] => { hit := false, seen := seen, rest := [] }
+    else if tag == 4 || tag == 14 then aScanN g seen 2 (skipTyD g bs).rest
+    else if tag == 5 || tag == 20 || tag == 48 then aScanN g seen 3 bs
+    else if tag == 6 || tag == 7 || tag == 8 || tag == 10 || tag == 11 || tag == 12 || tag == 13 || tag == 15 || tag == 16
+        || tag == 19 || tag == 26 || tag == 27 || tag == 28 || tag == 47 || wfBinary tag then aScanN g seen 2 bs
+    else if tag == 9 || tag == 17 || tag == 18 || tag == 21 || tag == 23 || tag == 25 || tag == 36 || tag == 39 || tag == 40
+        || tag == 44 || tag == 45 || tag == 46 || tag == 49 || wfUnary tag then aScanN g seen 1 bs
+    else if tag == 24 || tag == 29 || tag == 30 || tag == 38 || tag == 42 || tag == 43 then aScanN g seen 1 (skipTyD g bs).rest
+    else if tag == 31 then aScanN g seen 1 (readLeb bs).rest
+    else if tag == 32 then
+      let t := skipTyD g bs
+      let a := aScan g seen t.rest
+      if a.hit then a else aScanArgs g a.seen a.rest
+    else if tag == 34 then aScanN g seen 2 (skipName bs).rest
+    else if tag == 35 then aScanN g seen 1 (readLeb (skipTyD g bs).rest).rest
+    else if tag == 50 then aScanN g seen 3 (skipTyD g bs).rest
+    else if tag == 51 then aScanN g seen 4 (skipTyD g bs).rest
+    else if tag == 52 then aScanArgs g seen (readLeb bs).rest
+    else { hit := false, seen := seen, rest := bs }
+partial def aScanN (g : Dg) (seen : VSet) : Nat → List Int → ArrR
+  | 0, rest => { hit := false, seen := seen, rest := rest }
+  | k + 1, rest =>
+    let a := aScan g seen rest
+    if a.hit then a else aScanN g a.seen k a.rest
+partial def aScanArgs (g : Dg) (seen : VSet) : List Int → ArrR
+  | 0 :: rest => { hit := false, seen := seen, rest := rest }
+  | 1 :: rest =>
+    let a := aScan g seen rest
+    if a.hit then a else aScanArgs g a.seen a.rest
+  | rest => { hit := false, seen := seen, rest := rest }
+end
+
+partial def aAny (g : Dg) (intr : List Int) (f n : Nat) (bodies : List Int) (seen : List VTree := []) (started : Bool := false) : Bool :=
+  if f >= n then false
+  else
+    let ks := if started then intr else intr.drop f
+    match bodies with
+    | 1 :: body =>
+      if ks.headD 0 != 0 then aAny g (ks.drop 1) (f + 1) n (skipE g profile.v2Fuel body).rest seen true
+      else
+        let a := aScan g { m := vtKid seen } body
+        a.hit || aAny g (ks.drop 1) (f + 1) n a.rest (vtBox a.seen.m) true
+    | _ => false
 
 /-! ### The front end's loops over an array
 
@@ -2590,7 +2764,7 @@ partial def eqItems (cx : Cx) (ty : List Int) (wa wb : List Int) (next : Nat) : 
         -- (lib/lrc/JoinOnce.rsd `foldKnown`)
         let small := assemble [magI (next + 5) primUnboxS [a], magI (next + 6) primUnboxS [b], magI (next + 7) primEq [((next + 5 : Nat) : Int), ((next + 6 : Nat) : Int)]]
           (mkJmp j [((next + 7 : Nat) : Int)])
-        let other := mkVDecl (next + 8) tyI64 (mkFap (hIntEq cx.n) [a, b]) (mkJmp j [((next + 8 : Nat) : Int)])
+        let other := mkVDecl (next + 8) tyI64 { mkFap (hIntEq cx.n) [a, b] with d := 1 } (mkJmp j [((next + 8 : Nat) : Int)])
         { ok := wa.length == 1 && wb.length == 1, next := next + 9, r := (r : Int),
           items := [magI next primIsScalar [a], magI (next + 1) primIsScalar [b], magI (next + 2) primAnd [(next : Int), ((next + 1 : Nat) : Int)],
                     mkSplit j (paramsOfWords [(r : Int)] [tyI64]) (mkIfW (next + 2) small other)] }
@@ -2911,6 +3085,88 @@ structure ScalarFields where
 def exprAfter (g : Dg) (rest0 : List Int) : List Int :=
   (skipE g profile.v2Fuel rest0).rest
 
+structure ASeqR where
+  ok : Bool
+  -- the element's wire type and its cell types (one word)
+  elemTy : List Int
+  elemTs : List Int
+  -- the cell's shape for the array primitives
+  shape : Nat
+  rest : List Int
+  deriving Inhabited
+
+/-! ### The A row (ARRAY-0)
+
+A sequence of an array kind (10 a ByteArray, 12 an Array) is one array object at every place a
+value stands: a let, an operator's operand and result, a call's argument. Each A operator
+carries the sequence's canonical type, then its operands; a refused read ends the run stuck
+(`mkUnreachable`). An index is a `w64` word or a number's small word unboxed — a larger number
+reads a word outside every array's bound, which the test refuses; `wToN` and `aSize` make a
+number of a word: the small number where it fits, the limb functions' value otherwise. -/
+
+-- the `10 k w T` bytes the type at `bs` stands on, a `54` reference resolved; [] where the type
+-- is no sequence of an array kind
+def aSeqFail (rest : List Int) : ASeqR := { ok := false, elemTy := [], elemTs := [], shape := 0, rest := rest }
+
+-- the canonical sequence type an A operator carries (ARRAY-0 "The canonical form"): kind 10 is
+-- bytes, kind 12 the width of its element, an object element width 0
+def aSeqChk (cx : Cx) (bs : List Int) : ASeqR :=
+  let t := readTyD cx.g bs
+  if t.ok != profile.cOk then aSeqFail t.rest
+  else
+    match aSeqHead cx.g 8 bs with
+    | 10 :: k :: w :: trest =>
+      let e := readTyD cx.g trest
+      let ft := fwFlat cx.g e.acc
+      -- the element's declared width: a `11 w`'s `w`, any other element's 0 (`aTyHd` reads the
+      -- bytes as they stand — `e.acc` has them as the cells they mean)
+      let ew := match aTyHd cx.g 8 trest with | 11 :: w' :: _ => w' | _ => 0
+      if e.ok == profile.cOk && ft.ok && (if k == 10 then w == 8 && ew == 8 else w == ew) then
+        { ok := true, elemTy := e.acc, elemTs := ft.ts,
+          shape := if w > 0 then (w / 8).toNat else if elemKind ft.ts == 0 then 8 else 0, rest := t.rest }
+      else aSeqFail t.rest
+    | _ => aSeqFail t.rest
+
+-- the word an index operand's value holds (`aIdx`): a `w64` as it is, a number's small word
+-- unboxed — a number that is no small word (`!isScalar`) becomes `maxU64` (`-1`), outside every
+-- array's bound and clamped to `size` by `aSlice`
+def aIdxOf (v : Val) (next : Nat) : ItemsR :=
+  if v.kind == 0 && v.ts == [tyI64] && v.ws.length == 1 then { next := next, items := [], ws := [intAt 0 v.ws] }
+  else if v.kind == 0 && v.ts == [tyTObj] && v.ws.length == 1 then
+    let w := intAt 0 v.ws
+    let x := next
+    let j := x + 3
+    { next := x + 5, ws := [((x + 4 : Nat) : Int)],
+      items := [mkVDecl x tyI64 (mkPrim primIsScalar 0 0 [w]) mkUnreachable,
+                mkSplit j [{ x := x + 4, borrow := false, ty := tyI64 }]
+                  (mkIfW x
+                    (mkVDecl (x + 1) tyI64 (mkPrim primUnbox 0 0 [w]) (mkJmp j [((x + 1 : Nat) : Int)]))
+                    (mkVDecl (x + 2) tyI64 (mkLit (-1)) (mkJmp j [((x + 2 : Nat) : Int)])))] }
+  else { next := next, items := [], ws := [] }
+
+-- the number a word is (`wToN`): its small number where it fits, the limb functions' otherwise
+def aWToN (cx : Cx) (w : Int) (next : Nat) : ItemsR :=
+  let lim := (magLimsOf cx.narrow).nat
+  let x := next
+  let j := x + 5
+  { next := x + 7, ws := [((x + 6 : Nat) : Int)],
+    items := [mkVDecl x tyI64 (mkLit lim) mkUnreachable,
+              mkVDecl (x + 1) tyI64 (mkPrim primWLt 0 0 [w, (x : Int)]) mkUnreachable,
+              mkSplit j [{ x := x + 6, borrow := false, ty := tyTObj }]
+                (mkIfW (x + 1)
+                  (mkVDecl (x + 2) tyTObj (mkPrim primBox 0 0 [w]) (mkJmp j [((x + 2 : Nat) : Int)]))
+                  (mkVDecl (x + 3) tyTObj { mkFap (hDigitsGo cx.n) [w] with d := 1 }
+                    (mkVDecl (x + 4) tyTObj { mkFap (hNatOf cx.n) [((x + 3 : Nat) : Int)] with d := 1 } (mkJmp j [((x + 4 : Nat) : Int)]))))] }
+
+-- the bound test of a checked read or write: `i` below the size of the array `a`, unsigned —
+-- refused otherwise ("the run ends stuck")
+def aBoundItems (a iw : Int) (next : Nat) : ItemsR :=
+  { next := next + 2, ws := [((next + 1 : Nat) : Int)],
+    items := [mkVDecl next tyI64 (mkPrim primArrUSize 0 0 [a]) mkUnreachable,
+              mkVDecl (next + 1) tyI64 (mkPrim primWLt 0 0 [iw, (next : Int)]) mkUnreachable] }
+
+def valArr (x : Nat) (lty : List Int) : Val := { (valTyped [(x : Int)] [tyTObj] lty) with arr := true }
+
 mutual
 -- An expression whose value is used: the instructions that compute it, in order, and the value.
 -- `want` is the wire type the place expects, [] where it is not known: the wire writes `none`, `[]`
@@ -2960,7 +3216,7 @@ partial def trValV (cx : Cx) (want : List Int) (env : List Val) (facts : List In
         if !v.ok then v
         else
           -- the binding's annotation is the value's wire type
-          let bound := if v.val.kind == 0 then { v.val with wt := t.acc, w64 := tyRawWidth bs == 64 } else v.val
+          let bound := if v.val.kind == 0 then { v.val with wt := t.acc, w64 := tyRawWidth bs == 64, arr := aSeqArr cx.g bs } else v.val
           let b := trValV cx want (bound :: env) facts v.next v.rest
           if !b.ok then b else { b with items := v.items ++ b.items }
     else if tag == 5 && (fwLenTest cx bs).ok then
@@ -3013,6 +3269,16 @@ partial def trValV (cx : Cx) (want : List Int) (env : List Val) (facts : List In
           { ok := true, err := none, next := x + 1,
             items := a.items ++ b.items ++ [mkVDecl x tyI64 (mkPrim tag.toNat 0 0 (a.val.ws ++ b.val.ws)) mkUnreachable],
             val := valWords [(x : Int)] [tyI64], rest := b.rest }
+    else if tag == 18 || tag == 99 then
+      if tag == 18 then trString cx env facts next primStrLength [[2]] [tyI64] [0] bs
+      else
+        match bs with
+        | 0 :: args => trString cx env facts next primStrPush [[2], [0]] [tyObj] [2] args
+        | 1 :: args => trString cx env facts next primStrAppend [[2], [2]] [tyObj] [2] args
+        | 2 :: args => trString cx env facts next primStrGet [[2], [0]] [tyI64] [0] args
+        | 3 :: args => trString cx env facts next primStrSet [[2], [0], [0]] [tyObj] [2] args
+        | 4 :: args => trString cx env facts next primStrByteSize [[2]] [tyI64] [0] args
+        | _ => tvFail fwWire bs
     else if tag == 9 || tag == 17 || wfUnary tag then
       let a := trVal cx (if tag == 17 then [1] else [0]) env facts next bs
       if !a.ok then a
@@ -3467,6 +3733,7 @@ partial def trValV (cx : Cx) (want : List Int) (env : List Val) (facts : List In
         else if unpacked.form != 0 && (skipE cx.g profile.v2Fuel arg1).rest.headD 1 == 0 then
           trNumRead cx env facts next unpacked f.n ((skipE cx.g profile.v2Fuel arg1).rest.drop 1)
         else trCall cx env facts next f.n.toNat f.rest rest0
+    else if aTag tag then trAOp cx env facts next tag bs
     else tvFail (fwUnsup tag) bs
 
 -- A number or a list of numbers read from the node that holds it ("Numbers in nodes"). `first` is the
@@ -3700,6 +3967,143 @@ partial def trTakeIdiom (cx : Cx) (env : List Val) (facts : List Int) (next : Na
     let i3 := mkVDecl z tyI64 (mkLit 0) mkUnreachable
     let i4 := mkVDecl e tyI64 (mkPrim primEq 0 0 [(n : Int), (z : Int)]) mkUnreachable
     { ok := true, err := none, next := s + 1, items := pre ++ xs.items ++ [i1, i2, i3, i4, split], val := valTyped [(r : Int)] [tyTObj] lty, rest := after }
+
+/-- ### The A row (ARRAY-0) -/
+
+partial def trAOp (cx : Cx) (env : List Val) (facts : List Int) (next : Nat) (tag : Int) (bs : List Int) : TV :=
+  -- the A row's objects live on the stage's own heap: under a layer without one the form is not translated
+  if !cx.aRow then tvFail (fwUnsup tag) bs
+  else if tag == 56 then
+    let a := trVal cx [11, 64] env facts next bs
+    if !a.ok then a
+    else if a.val.kind != 0 || a.val.ts != [tyI64] || a.val.ws.length != 1 then tvFail fwType bs
+    else
+      let w := aWToN cx (intAt 0 a.val.ws) a.next
+      { ok := true, err := none, next := w.next, items := a.items ++ w.items, val := valWords w.ws [tyTObj], rest := a.rest }
+  else
+    let s := aSeqChk cx bs
+    if !s.ok then tvFail fwType bs
+    else
+      let lty := wtListOf s.elemTy
+      let sh := (s.shape : Int)
+      if tag == 57 then
+        -- the capacity asked for is no part of the value
+        let c := trVal cx [] env facts next s.rest
+        if !c.ok then c
+        else
+          let cw := aIdxOf c.val c.next
+          if cw.ws.isEmpty then tvFail fwType bs
+          else { ok := true, err := none, next := cw.next + 1,
+                 items := c.items ++ cw.items ++ [mkVDecl cw.next tyTObj (mkPrim primArrEmpty sh 0 cw.ws) mkUnreachable],
+                 val := valArr cw.next lty, rest := c.rest }
+      else if tag == 58 then
+        let n := trVal cx [] env facts next s.rest
+        if !n.ok then n
+        else
+          let nw := aIdxOf n.val n.next
+          if nw.ws.isEmpty then tvFail fwType bs
+          else
+            let v := trVal cx s.elemTy env facts nw.next n.rest
+            if !v.ok then v
+            else if v.val.kind != 0 || v.val.ts != s.elemTs || v.val.ws.length != s.elemTs.length then tvFail fwType bs
+            else
+              let b := elemWord v.val.ws s.elemTs v.next
+              { ok := true, err := none, next := b.next + 1,
+                items := n.items ++ nw.items ++ v.items ++ b.items ++ [mkVDecl b.next tyTObj (mkPrim primArrMk sh 0 (nw.ws ++ b.ws)) mkUnreachable],
+                val := valArr b.next lty, rest := v.rest }
+      else
+        let a := trVal cx lty env facts next s.rest
+        if !a.ok then a
+        else if a.val.kind != 0 || a.val.ts != [tyTObj] || a.val.ws.length != 1 then tvFail fwType bs
+        else
+          let aw := intAt 0 a.val.ws
+          let x := a.next
+          if tag == 55 then
+            { ok := true, err := none, next := x + 1, items := a.items ++ [mkVDecl x tyI64 (mkPrim primArrUSize 0 0 [aw]) mkUnreachable],
+              val := { (valTyped [(x : Int)] [tyI64] [11, 64]) with w64 := true }, rest := a.rest }
+          else if tag == 59 then
+            { ok := true, err := none, next := x + 1, items := a.items ++ [mkVDecl x tyTObj (mkPrim primArrOfListW sh 0 [aw]) mkUnreachable],
+              val := valArr x lty, rest := a.rest }
+          else if tag == 60 then
+            { ok := true, err := none, next := x + 1, items := a.items ++ [mkVDecl x tyTObj (mkPrim primArrToListW sh 0 [aw]) mkUnreachable],
+              val := valTyped [(x : Int)] [tyTObj] lty, rest := a.rest }
+          else if tag == 61 then
+            let w := aWToN cx (x : Int) (x + 1)
+            { ok := true, err := none, next := w.next,
+              items := a.items ++ [mkVDecl x tyI64 (mkPrim primArrUSize 0 0 [aw]) mkUnreachable] ++ w.items,
+              val := valWords w.ws [tyTObj], rest := a.rest }
+          else if tag == 96 then
+            { ok := true, err := none, next := x + 1, items := a.items ++ [mkVDecl x tyTObj (mkPrim primArrPop sh 0 [aw]) mkUnreachable],
+              val := valArr x lty, rest := a.rest }
+          else if tag == 98 then
+            let b := trVal cx lty env facts x a.rest
+            if !b.ok then b
+            else if b.val.kind != 0 || b.val.ts != [tyTObj] || b.val.ws.length != 1 then tvFail fwType bs
+            else { ok := true, err := none, next := b.next + 1,
+                   items := a.items ++ b.items ++ [mkVDecl b.next tyTObj (mkPrim primArrAppend sh 0 (a.val.ws ++ b.val.ws)) mkUnreachable],
+                   val := valArr b.next lty, rest := b.rest }
+          else if tag == 95 then
+            -- the pushed element follows the array; an index does not
+            let v := trVal cx s.elemTy env facts x a.rest
+            if !v.ok then v
+            else if v.val.kind != 0 || v.val.ts != s.elemTs || v.val.ws.length != s.elemTs.length then tvFail fwType bs
+            else
+              let b := elemWord v.val.ws s.elemTs v.next
+              { ok := true, err := none, next := b.next + 1,
+                items := a.items ++ v.items ++ b.items ++ [mkVDecl b.next tyTObj (mkPrim primArrPushW sh 0 ([aw] ++ b.ws)) mkUnreachable],
+                val := valArr b.next lty, rest := v.rest }
+          else
+            let i := trVal cx [] env facts x a.rest
+            if !i.ok then i
+            else
+              let iw := aIdxOf i.val i.next
+              if iw.ws.isEmpty then tvFail fwType bs
+              else
+                let i0 := intAt 0 iw.ws
+                if tag == 97 then
+                  let j := trVal cx [] env facts iw.next i.rest
+                  if !j.ok then j
+                  else
+                    let jw := aIdxOf j.val j.next
+                    if jw.ws.isEmpty then tvFail fwType bs
+                    else { ok := true, err := none, next := jw.next + 1,
+                           items := a.items ++ i.items ++ iw.items ++ j.items ++ jw.items ++ [mkVDecl jw.next tyTObj (mkPrim primArrSliceW sh 0 ([aw, i0] ++ jw.ws)) mkUnreachable],
+                           val := valArr jw.next lty, rest := j.rest }
+                else
+                  -- aGet (62), aSet (63): the element or the written array behind the bound test. The
+                  -- failing branch is a `primFail` declaration, not `unreachable`: SimpCase drops a
+                  -- case whose only live alternative is `unreachable`, which would erase the test.
+                  let bd := aBoundItems aw i0 iw.next
+                  if bd.ws.isEmpty then tvFail fwType bs
+                  else if tag == 62 then
+                    let j := bd.next
+                    let r := j + 1
+                    -- an element is its one word in the cell; a box's words are read back (`elemReads`)
+                    let ety := if elemKind s.elemTs == 0 then tyI64 else tyTObj
+                    let ub := elemReads s.elemTs r (r + 3)
+                    { ok := true, err := none, next := ub.next,
+                      items := a.items ++ i.items ++ iw.items ++ bd.items ++
+                        [mkSplit j [{ x := r, borrow := false, ty := ety }]
+                          (mkIfW (intAt 0 bd.ws).toNat
+                            (mkVDecl (j + 2) ety (mkPrim primArrGetW sh 0 [aw, i0]) (mkJmp j [((j + 2 : Nat) : Int)]))
+                            (mkVDecl (j + 3) ety (mkPrim primFail stChecked 0 [argIrr]) (mkJmp j [((j + 3 : Nat) : Int)])))]
+                        ++ ub.items,
+                      val := { (valTyped ub.ws s.elemTs s.elemTy) with arr := aSeqArr cx.g s.elemTy }, rest := i.rest }
+                  else
+                    let v := trVal cx s.elemTy env facts bd.next i.rest
+                    if !v.ok then v
+                    else if v.val.kind != 0 || v.val.ts != s.elemTs || v.val.ws.length != s.elemTs.length then tvFail fwType bs
+                    else
+                      let bx := elemWord v.val.ws s.elemTs v.next
+                      let j := bx.next
+                      let r := j + 1
+                      { ok := true, err := none, next := r + 3,
+                        items := a.items ++ i.items ++ iw.items ++ bd.items ++ v.items ++ bx.items ++
+                          [mkSplit j [{ x := r, borrow := false, ty := tyTObj }]
+                            (mkIfW (intAt 0 bd.ws).toNat
+                              (mkVDecl (j + 2) tyTObj (mkPrim primArrSetW sh 0 ([aw, i0] ++ bx.ws)) (mkJmp j [((j + 2 : Nat) : Int)]))
+                              (mkVDecl (j + 3) tyTObj (mkPrim primFail stChecked 0 [argIrr]) (mkJmp j [((j + 3 : Nat) : Int)])))],
+                        val := valArr r lty, rest := v.rest }
 
 -- The two alternatives of a match on a list, `lt` its test: nil, then a cell. In each the list's
 -- constructor is a known fact, as a node's tag is in `trAlts`.
@@ -4050,6 +4454,23 @@ partial def trArms (cx : Cx) (want : List Int) (env : List Val) (facts : List In
         else { ok := true, err := none, next := r.next, alts := mkAltCtor info (assemble rd.items (kidAt 0 b.alts)) :: r.alts, ts := b.ts, rest := r.rest }
   | _, _ => { ok := false, err := some fwWire, next := 0, alts := [], ts := [], rest := brs }
 
+partial def trString (cx : Cx) (env : List Val) (facts : List Int) (next : Nat)
+    (prim : Nat) (args : List (List Int)) (rets wt : List Int) (rest : List Int) : TV :=
+  trStringArgs cx env facts next prim args rets wt [] [] rest
+partial def trStringArgs (cx : Cx) (env : List Val) (facts : List Int) (next : Nat)
+    (prim : Nat) (args : List (List Int)) (rets wt ws : List Int) (items : List N) (rest : List Int) : TV :=
+  match args with
+  | [] =>
+    { ok := true, err := none, next := next + 1,
+      items := items ++ [mkVDecl next (rets.headD tyIrr) (mkPrim prim 0 0 ws) mkUnreachable],
+      val := valTyped [(next : Int)] rets wt, rest := rest }
+  | ty :: more =>
+    let a := trVal cx ty env facts next rest
+    if !a.ok then a
+    else if a.val.kind != 0 || a.val.ts != (if ty == [2] then [tyObj] else [tyI64]) then tvFail fwType rest
+    else if ty == [2] && !a.val.wt.isEmpty && tyView cx.g a.val.wt != [2] then tvFail fwType rest
+    else trStringArgs cx env facts a.next prim more rets wt (ws ++ a.val.ws) (items ++ a.items) a.rest
+
 -- An expression in tail position: the body that computes it and returns it. The result's one
 -- item is that body.
 partial def trTail (cx : Cx) (env : List Val) (facts : List Int) (next : Nat) (rest0 : List Int) : TV :=
@@ -4128,14 +4549,14 @@ structure ParamsR where
 -- A parameter of the wire's type Bool gets the IR type uint8 in the declaration's parameter list
 -- (the value's type inside the body stays the word): lib/lrc/Pack.rsd reads it there. A parameter of a declared
 -- width (`ws`, one for each parameter; none given: no width) gets the type of that width the same way.
-def fwParams (g : Dg) : List (List Int) → List (List Int) → Nat → List Int → ParamsR
-  | ts :: rest, wt :: wts, next, ws =>
+def fwParams (g : Dg) : List (List Int) → List (List Int) → List Int → Nat → List Int → ParamsR
+  | ts :: rest, wt :: wts, a :: aws, next, ws =>
     let f := freshFor ts next
-    let r := fwParams g rest wts f.next (ws.drop 1)
+    let r := fwParams g rest wts aws f.next (ws.drop 1)
     let v := valTyped f.vars ts wt
-    { next := r.next, env := { v with w64 := ws.headD 0 == 64 } :: r.env,
+    { next := r.next, env := { v with w64 := ws.headD 0 == 64, arr := a != 0 } :: r.env,
       ps := paramsOfWords f.vars (tysOfWidth (tyView g wt == [1]) (ws.headD 0) ts) ++ r.ps }
-  | _, _, next, _ => { next := next, env := [], ps := [] }
+  | _, _, _, next, _ => { next := next, env := [], ps := [] }
 
 structure FnR where
   ok : Bool
@@ -4161,7 +4582,7 @@ def fwFn (cx : Cx) (f : Nat) (body : List Int) : FnR :=
     let cx := if fast then { cxOrig with ws := [fi.ws, (if fOrig + 1 < cxOrig.n then (ftLookup cxOrig (fOrig + 1)).ws else [])] } else cxOrig
     let f := if fast then 0 else fOrig
     let ws := sigOf cx.ws f
-    let ps := fwParams cxOrig.g sg.params sg.ptys 1 ws
+    let ps := fwParams cxOrig.g sg.params sg.ptys sg.arrs 1 ws
     -- a function without a live parameter takes one irrelevant parameter (see trCall)
     let xs := if ps.ps.isEmpty then [{ x := ps.next, borrow := false, ty := tyIrr }] else ps.ps
     let next := if ps.ps.isEmpty then ps.next + 1 else ps.next
@@ -4390,6 +4811,11 @@ def unboundAny (g : Dg) : List (List Int) → Bool
   | [] => false
   | wt :: wts => unboundNeeds g wt || unboundAny g wts
 
+-- the same with the signature's array kinds: an array crosses as its object, nothing to convert
+def unboundAnyA (g : Dg) : List (List Int) → List Int → Bool
+  | wt :: wts, a :: aws => (a == 0 && unboundNeeds g wt) || unboundAnyA g wts aws
+  | _, _ => false
+
 -- every parameter of a twin, from the boundary's words to the stage's
 def unboundParams (cx : Cx) : List (List Int) → List Val → Nat → List (List Int) → BoundR
   | wt :: wts, v :: vs, next, loops =>
@@ -4397,6 +4823,15 @@ def unboundParams (cx : Cx) : List (List Int) → List Val → Nat → List (Lis
     let b := unboundParams cx wts vs a.next a.loops
     { ok := a.ok && b.ok, next := b.next, items := a.items ++ b.items, ws := a.ws ++ b.ws, loops := b.loops }
   | _, _, next, loops => { ok := true, next := next, items := [], ws := [], loops := loops }
+
+-- the same with the signature's array kinds beside the types: an array's word is the value
+def unboundParamsA (cx : Cx) : List (List Int) → List Int → List Val → Nat → List (List Int) → BoundR
+  | wt :: wts, a :: aws, v :: vs, next, loops =>
+    let r := if a != 0 then { ok := true, next := next, items := [], ws := v.ws, loops := loops }
+             else unboundItems cx wt v.ws next loops
+    let b := unboundParamsA cx wts aws vs r.next r.loops
+    { ok := r.ok && b.ok, next := b.next, items := r.items ++ b.items, ws := r.ws ++ b.ws, loops := b.loops }
+  | _, _, _, next, loops => { ok := true, next := next, items := [], ws := [], loops := loops }
 
 structure TwinR where
   decls : List Decl
@@ -4415,24 +4850,30 @@ def loopsPlaced (m : List Int) : List (List Int) → List (List Int)
 -- parameters and its result are the boundary's words. Its variables are numbered from `from1`,
 -- past those of f's declaration, so that the numbers of the moment of its loops are not those of f's.
 -- `loops`: the boundary's loops the image has, which the twin calls where it would lift its own.
+def normDecls : List Decl → List Decl
+  | [] => []
+  | d :: ds => declNormalizeIds d :: normDecls ds
+
 def pubTwin (cx : Cx) (f tmp from1 : Nat) (loops : List (List Int)) : TwinR :=
   let fi := ftLookup cx f
   let sg := fi.sg
-  let sgB := fwSigB cx.g fi.sig
-  if !sg.ok || !sgB.ok || (!boundNeeds cx.g cx.arr sg.rty && sg.params == sgB.params && !unboundAny cx.g sgB.ptys) then
+  let sgB := fwSigB cx.g fi.sig fi.raws
+  if !sg.ok || !sgB.ok || (!(sg.rarr == 0 && boundNeeds cx.g cx.arr sg.rty) && sg.params == sgB.params && !unboundAnyA cx.g sgB.ptys sgB.arrs) then
     { decls := [], loops := loops }
   else
-    let ps := fwParams cx.g sgB.params sgB.ptys from1 fi.ws
+    let ps := fwParams cx.g sgB.params sgB.ptys sgB.arrs from1 fi.ws
     let xs := if ps.ps.isEmpty then [{ x := ps.next, borrow := false, ty := tyIrr }] else ps.ps
     let next := if ps.ps.isEmpty then ps.next + 1 else ps.next
-    let inw := unboundParams cx sgB.ptys ps.env next loops
+    let inw := unboundParamsA cx sgB.ptys sgB.arrs ps.env next loops
     let args := liveWords inw.ws (runsFlat sg.params)
     let call := callItem sg.result (mkFapSame f (if args.isEmpty then [argIrr] else args)) inw.next
-    let nr := boundItems cx sg.rty call.vars call.next inw.loops
+    -- an array-kind result crosses as its array object; only the rest is converted
+    let nr := if sg.rarr != 0 then { ok := true, next := call.next, items := [], ws := call.vars, loops := inw.loops }
+              else boundItems cx sg.rty call.vars call.next inw.loops
     if !inw.ok || !nr.ok then { decls := [], loops := loops }
     else
       let lo := liftsOut (assemble (inw.items ++ call.item :: nr.items) (mkRet (liveWords nr.ws sgB.result)))
-      { decls := lo.decls ++ [{ f := tmp, xs := xs, rets := liveTys sgB.result, body := lo.node, ext := false }], loops := nr.loops }
+      { decls := normDecls (lo.decls ++ [{ f := tmp, xs := xs, rets := liveTys sgB.result, body := lo.node, ext := false }]), loops := nr.loops }
 
 structure ImageR where
   ok : Bool
@@ -4803,10 +5244,11 @@ def layInfo (l : Lay) (t : Int) : CtorInfo :=
 -- child, and a child may be any object, a constructor without fields or the box of a number: under either width of
 -- an object field every odd word is the box of some number (`magLimsOf`), so no word without fields will do (the
 -- constructor 255 without fields, which stood here, is the box of the number 255). It is a cell of the literal pool
--- (lib/lrc/Ir.rsd `mkLitObj`: an object that nothing counts and nothing releases) whose tag no object of the
--- program has: lean.h's closure tag, which a lowered program does not use (lib/lrc/Closures.rsd `lwCloTag`).
+-- (lib/lrc/Ir.rsd `mkLitObj`: an object that nothing counts and nothing releases) with lean.h's
+-- closure tag. The word at `8 + fw * other` distinguishes the cell from a closure: the cell
+-- has one zero scalar word, and a closure's packed word contains a positive arity (`lwPack`).
 def padTag : Nat := 245
-def padCell : N := mkLitObj padTag [] []
+def padCell : N := mkLitObj padTag [0, 0, 0, 0, 0, 0, 0, 0] []
 
 structure LayCx where
   -- the image builds arrays: a read of a node's object carries its tag (`layTagged`)
@@ -5051,7 +5493,7 @@ partial def layGo (lx : LayCx) (f : Nat) (known excl : List Int) (next : Nat) (n
     let l := layAt lx (layRoot lx f h) t
     let dead := t == -2 || !l.found
     let i := e.b.toNat
-    let k := layGo lx f known excl (next + 6) (bodyOf n)
+    let k := layGo lx f known excl (next + 9) (bodyOf n)
     if t == -1 && !layMerged lx.m (layRoot lx f h) then { ok := false, next := next, node := n }
     else if dead then { ok := k.ok, next := k.next, node := { n with kids := [layDummy e, k.node] } }
     else if primOp e == primNodeKids && l.kbox then
@@ -5073,13 +5515,25 @@ partial def layGo (lx : LayCx) (f : Nat) (known excl : List Int) (next : Nat) (n
       -- A child some allocation of the class does not have: the refusal on the cell that fills its place. The cell
       -- is the one object of its tag. A child that is no object (a constructor without fields, the box of a number)
       -- has its number where an object has its tag (`primTagOf`), so the tag is counted for an object only: the word
-      -- tested is the tag times "is no scalar", which is the cell's tag for the cell and for nothing else.
+      -- tested is the tag times "is no scalar". The tag is also lean.h's closure tag, which a lowered program's
+      -- closures carry. The cell has no packed word where a closure has one. The word at
+      -- `8 + fw * other` is 0 for the cell and the packed function-arity-fixed triple for a closure.
+      -- Both successful paths use the same continuation, including downstream guarded reads.
       let obj := mkPrim primNot 0 0 [((next + 1 : Nat) : Int)]
       let word := mkPrim primMulW 0 0 [((next + 3 : Nat) : Int), ((next + 2 : Nat) : Int)]
-      let cs := mkCase (next + 4) tyI64 [mkAltCtor (boolInfo padTag) (mkVDecl next tyI64 (mkPrim primFail 0 0 [argIrr]) mkUnreachable), mkAltDefault k.node]
+      let ready := next + 8
+      let padTest :=
+        mkVDecl (next + 5) tyI64 (mkPrim primOther 0 0 [(x : Int)])
+          (mkVDecl (next + 6) tyI64 (mkPrim primLd8At 0 0 [(x : Int), ((next + 5 : Nat) : Int)])
+            (mkVDecl (next + 7) tyI64 (mkPrim primNot 0 0 [((next + 6 : Nat) : Int)])
+              (mkCase (next + 7) tyI64
+                [mkAltCtor (boolInfo 1) (mkVDecl next tyI64 (mkPrim primFail 0 0 [argIrr]) mkUnreachable),
+                 mkAltDefault (mkJmp ready [])])))
+      let cs := mkCase (next + 4) tyI64 [mkAltCtor (boolInfo padTag) padTest, mkAltDefault (mkJmp ready [])]
       let test := mkVDecl (next + 1) tyI64 (mkPrim primIsScalar 0 0 [(x : Int)]) (mkVDecl (next + 2) tyI64 obj
         (mkVDecl (next + 3) tyI64 (mkPrim primTagOf 0 0 [(x : Int)]) (mkVDecl (next + 4) tyI64 word cs)))
-      { ok := k.ok, next := k.next, node := { n with kids := [layTagged lx.arr t (mkProj (layChild l i) h.toNat), test] } }
+      { ok := k.ok, next := k.next,
+        node := { n with kids := [layTagged lx.arr t (mkProj (layChild l i) h.toNat), mkJDecl ready [] k.node test] } }
     else { ok := k.ok, next := k.next, node := { n with kids := [layTagged lx.arr t (layRead l t e h.toNat), k.node] } }
   else if n.op == opJDecl then
     let v := layGo lx f known excl next (jdeclBody n)
@@ -5212,15 +5666,17 @@ def arrUnforce (nImg : Nat) (narrow : Bool) (decls : List Decl) : List Decl :=
 -- `widths`: the declared widths of the signatures (lib/RscBase.rsd `readSigWs`); a parameter and a result of a
 -- declared width get the IR type of that width, which is what lib/lrc/Pack.rsd lays a node's fields out by.
 def fromWireWith (oneClass plain : Bool) (g : Dg) (intr : List Int) (sigs : List (List Int)) (n : Nat) (bodies : List Int) (arrays : Bool := true)
-    (narrow : Bool := false) (widths : List (List Int) := []) : ImageR :=
+    (narrow : Bool := false) (widths : List (List Int) := []) (raws : List (List (List Int)) := []) : ImageR :=
   let tab := fwScan g intr ctEmpty 0 n bodies
   if !tab.ok then { ok := false, err := tab.err, fn := 0, decls := [], tab := tab }
   else
     let reserved := reservedFns intr 0
     let helpers := (calledClosure g bodies reserved reserved).filter (fun f => !reserved.contains f)
-    let cx : Cx := { g := g, intr := intr, sigs := sigs, tab := tab, n := n, ftab := ftGrid g 0 n intr sigs widths bodies,
-                     mag := if plain then [] else magFind g sigs n bodies intr, arr := arrays && arrAny g intr 0 n bodies,
-                     shortNatWord := !plain && !g.on, narrow := narrow, ws := widths }
+    let hasA := arrays && aAny g intr 0 n bodies
+    let cx : Cx := { g := g, intr := intr, sigs := sigs, tab := tab, n := n, ftab := ftGrid g 0 n intr sigs widths raws bodies,
+                     mag := if plain then [] else magFind g sigs n bodies intr, arr := arrays && !hasA && arrAny g intr 0 n bodies,
+                     aRow := arrays,
+                     shortNatWord := !plain && !g.on, narrow := narrow, ws := widths, raws := raws }
     let cx := { cx with num := numFn numUnpackNat cx.mag >= 0 || numFn numUnpackInt cx.mag >= 0 || numFn numHold cx.mag >= 0 }
     let im := fwFns cx helpers 0 n bodies [] [] []
     -- the cases that the path decides, before anything is concluded from an alternative
@@ -5264,6 +5720,9 @@ structure Request where
   narrow : Bool := false
   -- the declared widths of the signatures (lib/RscBase.rsd `readSigWs`)
   widths : List (List Int) := []
+  -- the raw bytes of each signature's types (lib/RscBase.rsd `readSigRaws`): an array kind's head
+  -- stands only in the bytes, and the boundary selects by it
+  raws : List (List (List Int)) := []
 
 structure Class where
   types : Dg
@@ -5276,6 +5735,7 @@ structure Class where
   arrays : Bool
   narrow : Bool
   widths : List (List Int)
+  raws : List (List (List Int))
 
 -- what is admitted: the image's functions as IR declarations, the stage's own list functions after
 -- them; `n` is the number of the image's functions
@@ -5294,10 +5754,10 @@ def pubEntry (pubs : List Int) (f : Nat) : Nat :=
 def q (r : Request) : Class :=
   { types := { r.types with ranges := [], certs := [], nodeUse := [] }, intr := r.intr, sigs := r.sigs, n := r.n,
     bodies := r.bodies, oneClass := r.oneClass, plainInts := r.plainInts, arrays := r.arrays, narrow := r.narrow,
-    widths := r.widths }
+    widths := r.widths, raws := r.raws }
 
 def admit (c : Class) : Except Residue Translated :=
-  let im := fromWireWith c.oneClass c.plainInts c.types c.intr c.sigs c.n c.bodies c.arrays c.narrow c.widths
+  let im := fromWireWith c.oneClass c.plainInts c.types c.intr c.sigs c.n c.bodies c.arrays c.narrow c.widths c.raws
   match im.err with
   | some e => Except.error (residueAt im.fn e)
   | none =>

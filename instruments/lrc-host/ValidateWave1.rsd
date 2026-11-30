@@ -1,0 +1,903 @@
+-- RSX-LRC-W17 Item 3, Wave 1: total translation validators in pure mode.
+-- provenance: ours (searched: lib/lrc/Borrow.rsd, lib/lrc/RC.rsd, lib/lrc/ResetReuse.rsd, lib/lrc/ExpandResetReuse.rsd)
+-- Validators live here (instruments/lrc-host/), outside the compiler's default path.
+-- Covers:
+--   1. stripBorrow          (inferBorrow)
+--   2. stripIncDec          (explicitRC, plDeadResults, sinkInc, plDropSpec)
+--   3. resetReusePure       (plInsertResetReuse, plInsertResetReuseFields)
+--   4. expandResetReusePure (plExpandResetReuseWith)
+-- Every definition is structurally total (zero `partial`, zero axioms).
+-- closure_claim = 0.
+import Lib.Lrc.Ir
+import Lib.Lrc.Prim
+
+namespace Lrc.ValidateWave1
+
+open Lrc
+
+/-! ## Shared total helpers -/
+
+def vMem (x : Nat) : List Nat → Bool
+  | [] => false
+  | y :: ys => y == x || vMem x ys
+
+def vInScope (x : Int) (sc : List Nat) : Bool :=
+  x < 0 || vMem x.toNat sc
+
+def addBinds : List Int → List Nat → List Nat
+  | x :: _ :: rest, sc => addBinds rest (x.toNat :: sc)
+  | _, sc => sc
+
+def addParams : List Param → List Nat → List Nat
+  | [], sc => sc
+  | p :: ps, sc => addParams ps (p.x :: sc)
+
+def listHasVar (x : Nat) : List Int → Bool
+  | [] => false
+  | y :: ys => (y >= 0 && y.toNat == x) || listHasVar x ys
+
+def paramsHaveVar (x : Nat) : List Param → Bool
+  | [] => false
+  | p :: ps => p.x == x || paramsHaveVar x ps
+
+def bindsHaveVar (x : Nat) : List Int → Bool
+  | v :: _ :: rest => (v >= 0 && v.toNat == x) || bindsHaveVar x rest
+  | _ => false
+
+def exprHasVar (x : Nat) (e : N) : Bool :=
+  if x == 0 then true
+  else if e.op == opReuse then
+    (intAt 0 e.ys >= 0 && (intAt 0 e.ys).toNat == x) || listHasVar x (e.ys.drop 2)
+  else if e.op == opAp then
+    (e.a >= 0 && e.a.toNat == x) || listHasVar x e.ys
+  else if e.op == opLit || e.op == opLitStr then false
+  else listHasVar x e.ys
+
+mutual
+/-- True iff variable index `x` (nonzero) does NOT occur (free or bound) anywhere in `n`.
+Requiring `x != 0` rules out malformed nodes whose default `intAt`/`toNat` fallback is `0`. -/
+def noVarInGo (x : Nat) : N → Bool
+  | ⟨op, fa, fb, fc, fd, ys, s, kids⟩ =>
+    let n : N := { op := op, a := fa, b := fb, c := fc, d := fd, ys := ys, s := s, kids := kids }
+    if op == opVDecl then
+      !bindsHaveVar x (vdeclBinds n) &&
+      !exprHasVar x (kidAt 0 kids) &&
+      (match kids with
+       | _ :: b :: _ => noVarInGo x b
+       | _ => true)
+    else if op == opJDecl then
+      !paramsHaveVar x (jdeclParams n) &&
+      (match kids with
+       | [] => true
+       | [v] => noVarInGo x v
+       | v :: b :: _ => noVarInGo x v && noVarInGo x b)
+    else if op == opCase then
+      !(fa >= 0 && fa.toNat == x) && noVarInAlts x kids
+    else if op == opJmp then !listHasVar x ys
+    else if op == opRet then !listHasVar x ys
+    else if op == opUnreachable then true
+    else if op == opMData then
+      match kids with | b :: _ => noVarInGo x b | [] => true
+    else
+      !(fa >= 0 && fa.toNat == x) && !(fc >= 0 && fc.toNat == x) && !listHasVar x ys &&
+      (match kids with | b :: _ => noVarInGo x b | [] => true)
+def noVarInAlts (x : Nat) : List N → Bool
+  | [] => true
+  | ⟨_, _, _, _, _, _, _, kids⟩ :: alts =>
+    (match kids with | b :: _ => noVarInGo x b | [] => true) && noVarInAlts x alts
+end
+
+def noVarIn (x : Nat) (n : N) : Bool :=
+  x != 0 && noVarInGo x n
+
+mutual
+/-- True iff join-point index `j` does NOT occur (bound or jumped to) anywhere in `n`. -/
+def noJpIn (j : Nat) : N → Bool
+  | ⟨op, fa, _, _, _, _, _, kids⟩ =>
+    if op == opVDecl then
+      match kids with | _ :: b :: _ => noJpIn j b | _ => true
+    else if op == opJDecl then
+      !(fa.toNat == j) &&
+      (match kids with
+       | [] => true
+       | [v] => noJpIn j v
+       | v :: b :: _ => noJpIn j v && noJpIn j b)
+    else if op == opCase then noJpInAlts j kids
+    else if op == opJmp then !(fa.toNat == j)
+    else if op == opRet || op == opUnreachable then true
+    else
+      match kids with | b :: _ => noJpIn j b | _ => true
+def noJpInAlts (j : Nat) : List N → Bool
+  | [] => true
+  | ⟨_, _, _, _, _, _, _, kids⟩ :: alts =>
+    (match kids with | b :: _ => noJpIn j b | [] => true) && noJpInAlts j alts
+end
+
+mutual
+/-- Structural equality of `N` nodes (total). -/
+def nEq : N → N → Bool
+  | ⟨op1, a1, b1, c1, d1, ys1, s1, k1⟩, n2 =>
+    match n2 with
+    | ⟨op2, a2, b2, c2, d2, ys2, s2, k2⟩ =>
+      op1 == op2 && a1 == a2 && b1 == b2 && c1 == c2 && d1 == d2 &&
+        ys1 == ys2 && s1 == s2 && nListEq k1 k2
+def nListEq : List N → List N → Bool
+  | [], [] => true
+  | x :: xs, ys =>
+    match ys with
+    | y :: ys => nEq x y && nListEq xs ys
+    | [] => false
+  | [], _ :: _ => false
+end
+
+def paramEq (p1 p2 : Param) : Bool :=
+  p1.x == p2.x && p1.borrow == p2.borrow && p1.ty == p2.ty
+
+def paramsEq : List Param → List Param → Bool
+  | [], [] => true
+  | p1 :: ps1, p2 :: ps2 => paramEq p1 p2 && paramsEq ps1 ps2
+  | _, _ => false
+
+def paramEqNoBorrow (p1 p2 : Param) : Bool :=
+  p1.x == p2.x && p1.ty == p2.ty
+
+def paramsEqNoBorrow : List Param → List Param → Bool
+  | [], [] => true
+  | p1 :: ps1, p2 :: ps2 => paramEqNoBorrow p1 p2 && paramsEqNoBorrow ps1 ps2
+  | _, _ => false
+
+/-! ## Validator 1: `stripBorrow` (covers `inferBorrow`)
+
+Checks that two declaration lists are identical except possibly for `Param.borrow`
+annotations on declaration parameters and `opJDecl` join-point parameters. -/
+
+mutual
+def nEqNoBorrow : N → N → Bool
+  | ⟨op1, a1, b1, c1, d1, ys1, s1, k1⟩, n2 =>
+    match n2 with
+    | ⟨op2, a2, b2, c2, d2, ys2, s2, k2⟩ =>
+      if op1 == opJDecl && op2 == opJDecl then
+        a1 == a2 && b1 == b2 && c1 == c2 && d1 == d2 && s1 == s2 &&
+          paramsEqNoBorrow (paramsOf ys1) (paramsOf ys2) && nListEqNoBorrow k1 k2
+      else if op1 == opVDecl && op2 == opVDecl then
+        a1 == a2 && b1 == b2 && c1 == c2 && d1 == d2 && ys1 == ys2 && s1 == s2 &&
+          (match k1 with
+           | [e1, body1] =>
+             match k2 with
+             | [e2, body2] => nEq e1 e2 && nEqNoBorrow body1 body2
+             | _ => false
+           | _ => nListEq k1 k2)
+      else
+        op1 == op2 && a1 == a2 && b1 == b2 && c1 == c2 && d1 == d2 &&
+          ys1 == ys2 && s1 == s2 && nListEqNoBorrow k1 k2
+def nListEqNoBorrow : List N → List N → Bool
+  | [], [] => true
+  | x :: xs, ys =>
+    match ys with
+    | y :: ys => nEqNoBorrow x y && nListEqNoBorrow xs ys
+    | [] => false
+  | [], _ :: _ => false
+end
+
+def declStripBorrow (d1 d2 : Decl) : Bool :=
+  d1.f == d2.f && d1.ext == d2.ext && d1.rets == d2.rets &&
+    paramsEqNoBorrow d1.xs d2.xs &&
+    (d1.ext || nEqNoBorrow d1.body d2.body) && d1.cloSlot == d2.cloSlot
+
+def validateStripBorrow : List Decl → List Decl → Bool
+  | [], [] => true
+  | d1 :: ds1, d2 :: ds2 => declStripBorrow d1 d2 && validateStripBorrow ds1 ds2
+  | _, _ => false
+
+/-! ## Validator 2: `stripIncDec` (covers `explicitRC`, `plDeadResults`, `sinkInc`, `plDropSpec`)
+
+Normalizes a body in pure mode by erasing:
+- `opInc x` / `opDec x` when `x` is in scope (`vInScope fa sc`),
+- `opDel x`,
+- `plDropSpec` diamonds `jdecl j [] rest (vdecl c tyU8 (isShared y) (case c _ [alt0, alt1]))`
+  where `alt1` (`tag == 1`, the only branch reachable in pure mode) is a pure chain of
+  in-scope `inc`/`dec`/`del` ending in `jmp j []`, and `c`, `j` do not occur in `rest`.
+Two programs validate iff every declaration has the same signature and normalizes to the
+exact same canonical body. -/
+
+def isPureRcToJmp (sc : List Nat) (j : Nat) : N → Bool
+  | ⟨op, fa, _, _, _, ys, _, kids⟩ =>
+    if op == opJmp then fa == (j : Int) && ys.isEmpty
+    else if op == opInc || op == opDec then
+      vInScope fa sc &&
+      match kids with
+      | [b] => isPureRcToJmp sc j b
+      | _ => false
+    else if op == opDel then
+      match kids with
+      | [b] => isPureRcToJmp sc j b
+      | _ => false
+    else false
+
+/-- Extract the body of the first `opAltCtor` with tag `1` (matching `findAlt 1 alts`),
+ensuring no earlier `opAltCtor` has tag `1` and no earlier alt is `opAltDefault`. -/
+def findAlt1Body : List N → Option N
+  | [] => none
+  | alt :: alts =>
+    if alt.op == opAltCtor && alt.a == 1 then
+      match alt.kids with
+      | [b] => some b
+      | _ => none
+    else if alt.op == opAltCtor then
+      findAlt1Body alts
+    else none
+
+/-- Check whether `cont` is `vdecl c _ (isShared _) (case c _ alts)` where `alts`'s tag-1
+branch is a pure RC chain ending in `jmp j []`, returning `some c` when matched. -/
+def matchDropSpecDiamond (sc : List Nat) (j : Nat) (cont : N) : Option Nat :=
+  if cont.op == opVDecl && cont.ys.isEmpty then
+    match cont.kids with
+    | [e, cs] =>
+      if e.op == opIsShared && cs.op == opCase && cs.a == cont.a && cont.a >= 0 then
+        match findAlt1Body cs.kids with
+        | some slow =>
+          if isPureRcToJmp sc j slow then some cont.a.toNat else none
+        | none => none
+      else none
+    | _ => none
+  else none
+
+def projMem (y idx : Nat) : List (Nat × Nat) → Bool
+  | [] => false
+  | (y', idx') :: rest => (y' == y && idx' == idx) || projMem y idx rest
+
+def rmProjVar (x : Nat) : List (Nat × Nat) → List (Nat × Nat)
+  | [] => []
+  | (y, idx) :: rest => if y == x then rmProjVar x rest else (y, idx) :: rmProjVar x rest
+
+def rmProjBinds : List Int → List (Nat × Nat) → List (Nat × Nat)
+  | x :: _ :: rest, ps => rmProjBinds rest (rmProjVar x.toNat ps)
+  | _, ps => ps
+
+def rmProjParams : List Param → List (Nat × Nat) → List (Nat × Nat)
+  | [], ps => ps
+  | p :: rest, ps => rmProjParams rest (rmProjVar p.x ps)
+
+def isMutOp (op : Nat) : Bool :=
+  op == opSet || op == opSetTag || op == opSSet || op == opUSet
+
+-- These primitives can allocate or change the heap. Large NAT-0 results allocate a number cell.
+def statefulPrim (p : Nat) : Bool :=
+  (p >= 121 && p <= 126) || (p >= 57 && p <= 63) || (p >= 95 && p <= 98) || p == 55 ||
+    ((p >= 146 && p <= 164) || (p >= 170 && p <= 186))
+
+def isReadOnlyExpr (e : N) : Bool :=
+  e.op == opProj || e.op == opSProj || e.op == opLit || (e.op == opLitStr && !isLitObj e) || e.op == opIsShared ||
+  e.op == opUnbox || e.op == opUProj ||
+  (e.op == opPrim && !statefulPrim (primOp e))
+
+def jpMem (j : Nat) : List (Nat × N) → Bool
+  | [] => false
+  | (k, _) :: rest => k == j || jpMem j rest
+
+def noVarInJps (x : Nat) : List (Nat × N) → Bool
+  | [] => true
+  | (_, b) :: bs => noVarIn x b && noVarInJps x bs
+
+def noJpInJps (j : Nat) : List (Nat × N) → Bool
+  | [] => true
+  | (_, b) :: bs => noJpIn j b && noJpInJps j bs
+
+mutual
+def peelRCGo : N → List Nat → List (Nat × Nat) → List (Nat × N) → Option N
+  | ⟨op, fa, fb, fc, fd, ys, s, kids⟩, sc, projs, jps =>
+    let n : N := { op := op, a := fa, b := fb, c := fc, d := fd, ys := ys, s := s, kids := kids }
+    if op == opInc || op == opDec then
+      if vInScope fa sc then
+        match kids with
+        | [b] => peelRCGo b sc projs jps
+        | _ => none
+      else none
+    else if op == opDel then
+      match kids with
+      | [b] => peelRCGo b sc projs jps
+      | _ => none
+    else if op == opVDecl then
+      match kids with
+      | [e, b] =>
+        let bs := vdeclBinds n
+        let sc' := addBinds bs sc
+        let projsBase := if isReadOnlyExpr e then rmProjBinds bs projs else []
+        if ys.isEmpty && fa >= 0 && e.op == opProj && intAt 0 e.ys >= 0 then
+          let py := (intAt 0 e.ys).toNat
+          let pi := projIdx e
+          let projs' := if fa.toNat == py then projsBase else (py, pi) :: projsBase
+          Option.bind (peelRCGo b sc' projs' jps) fun b' =>
+            if projMem py pi projs && noVarIn fa.toNat b' && noVarInJps fa.toNat jps then some b'
+            else some { n with kids := [e, b'] }
+        else
+          Option.bind (peelRCGo b sc' projsBase jps) fun b' =>
+            some { n with kids := [e, b'] }
+      | _ => none
+    else if op == opJDecl then
+      match kids with
+      | [v, b] =>
+        if fa >= 0 && !jpMem fa.toNat jps then
+          if ys.isEmpty then
+            match matchDropSpecDiamond sc fa.toNat b with
+            | some c =>
+              Option.bind (peelRCGo v sc (rmProjVar c projs) jps) fun v' =>
+                if noVarIn c v' && noVarInJps c jps && noJpIn fa.toNat v' && noJpInJps fa.toNat jps then
+                  some v'
+                else none
+            | none =>
+              Option.bind (peelRCGo v (addParams (jdeclParams n) sc) [] jps) fun v' =>
+                Option.bind (peelRCGo b sc projs ((fa.toNat, v') :: jps)) fun b' =>
+                  some { n with kids := [v', b'] }
+          else
+            Option.bind (peelRCGo v (addParams (jdeclParams n) sc) [] jps) fun v' =>
+              Option.bind (peelRCGo b sc projs ((fa.toNat, v') :: jps)) fun b' =>
+                some { n with kids := [v', b'] }
+        else none
+      | _ => none
+    else if op == opCase then
+      Option.bind (peelRCAltsGo kids sc projs jps) fun alts' =>
+        some { n with kids := alts' }
+    else if op == opJmp then
+      if fa >= 0 && jpMem fa.toNat jps then some n else none
+    else if op == opRet || op == opUnreachable then
+      some n
+    else
+      let projs' := if isMutOp op then [] else projs
+      match kids with
+      | [b] =>
+        Option.bind (peelRCGo b sc projs' jps) fun b' =>
+          some { n with kids := [b'] }
+      | _ => none
+def peelRCAltsGo : List N → List Nat → List (Nat × Nat) → List (Nat × N) → Option (List N)
+  | [], _, _, _ => some []
+  | ⟨op, fa, fb, fc, fd, ys, s, kids⟩ :: alts, sc, projs, jps =>
+    let alt : N := { op := op, a := fa, b := fb, c := fc, d := fd, ys := ys, s := s, kids := kids }
+    match kids with
+    | [b] =>
+      Option.bind (peelRCGo b sc projs jps) fun b' =>
+        Option.bind (peelRCAltsGo alts sc projs jps) fun alts' =>
+          some (altSetBody alt b' :: alts')
+    | _ => none
+end
+
+def peelRC (sc : List Nat) (projs : List (Nat × Nat)) (jps : List (Nat × N)) (n : N) : Option N :=
+  peelRCGo n sc projs jps
+
+def peelRCAlts (sc : List Nat) (projs : List (Nat × Nat)) (jps : List (Nat × N)) (alts : List N) : Option (List N) :=
+  peelRCAltsGo alts sc projs jps
+
+def declStripIncDec (d1 d2 : Decl) : Bool :=
+  d1.f == d2.f && d1.ext == d2.ext && d1.rets == d2.rets &&
+    paramsEq d1.xs d2.xs &&
+    (d1.ext ||
+      let sc := addParams d1.xs []
+      match peelRC sc [] [] d1.body, peelRC sc [] [] d2.body with
+      | some b1, some b2 => nEq b1 b2
+      | _, _ => false) && d1.cloSlot == d2.cloSlot
+
+def validateStripIncDec : List Decl → List Decl → Bool
+  | [], [] => true
+  | d1 :: ds1, d2 :: ds2 => declStripIncDec d1 d2 && validateStripIncDec ds1 ds2
+  | _, _ => false
+
+/-! ## Validator 3: `resetReusePure` (covers `plInsertResetReuse`, `plInsertResetReuseFields`)
+
+Normalizes `opReset` / `opReuse` in pure mode:
+- `vdecl w ty (reset _ x) b`: checks `x` in scope, peels `b` to `b'`, checks `noVarIn w b'`
+  (token never escapes after `reuse` is converted back to `ctor`), returns `b'`.
+- `vdecl z ty (reuse _ ci _ ys) b`: checks `!ci.isScalar && ctorUsize == 0`, rewrites to
+  `vdecl z ty (mkCtor ci ys) b'`.
+Two programs validate iff every declaration has the same signature and normalizes to the
+exact same canonical body. -/
+
+mutual
+def peelResetReuseGo : N → List Nat → List (Nat × N) → Option N
+  | ⟨op, fa, fb, fc, fd, ys, s, kids⟩, sc, jps =>
+    let n : N := { op := op, a := fa, b := fb, c := fc, d := fd, ys := ys, s := s, kids := kids }
+    if op == opVDecl then
+      match kids with
+      | [e, b] =>
+        if e.op == opReset then
+          if ys.isEmpty && fa >= 0 && intAt 0 e.ys >= 0 && vMem (intAt 0 e.ys).toNat sc then
+            Option.bind (peelResetReuseGo b (fa.toNat :: sc) jps) fun b' =>
+              if noVarIn fa.toNat b' && noVarInJps fa.toNat jps then some b' else none
+          else none
+        else if e.op == opReuse then
+          let ci := infoOf e
+          if !ci.isScalar then
+            Option.bind (peelResetReuseGo b (addBinds (vdeclBinds n) sc) jps) fun b' =>
+              some { n with kids := [mkCtor ci (reuseArgs e), b'] }
+          else none
+        else
+          Option.bind (peelResetReuseGo b (addBinds (vdeclBinds n) sc) jps) fun b' =>
+            some { n with kids := [e, b'] }
+      | _ => none
+    else if op == opJDecl then
+      match kids with
+      | [v, b] =>
+        if fa >= 0 && !jpMem fa.toNat jps then
+          Option.bind (peelResetReuseGo v (addParams (jdeclParams n) sc) jps) fun v' =>
+            Option.bind (peelResetReuseGo b sc ((fa.toNat, v') :: jps)) fun b' =>
+              some { n with kids := [v', b'] }
+        else none
+      | _ => none
+    else if op == opCase then
+      Option.bind (peelResetReuseAltsGo kids sc jps) fun alts' =>
+        some { n with kids := alts' }
+    else if op == opJmp then
+      if fa >= 0 && jpMem fa.toNat jps then some n else none
+    else if op == opRet || op == opUnreachable then
+      some n
+    else
+      match kids with
+      | [b] =>
+        Option.bind (peelResetReuseGo b sc jps) fun b' =>
+          some { n with kids := [b'] }
+      | _ => none
+def peelResetReuseAltsGo : List N → List Nat → List (Nat × N) → Option (List N)
+  | [], _, _ => some []
+  | ⟨op, fa, fb, fc, fd, ys, s, kids⟩ :: alts, sc, jps =>
+    let alt : N := { op := op, a := fa, b := fb, c := fc, d := fd, ys := ys, s := s, kids := kids }
+    match kids with
+    | [b] =>
+      Option.bind (peelResetReuseGo b sc jps) fun b' =>
+        Option.bind (peelResetReuseAltsGo alts sc jps) fun alts' =>
+          some (altSetBody alt b' :: alts')
+    | _ => none
+end
+
+def peelResetReuse (sc : List Nat) (jps : List (Nat × N)) (n : N) : Option N :=
+  peelResetReuseGo n sc jps
+
+def peelResetReuseAlts (sc : List Nat) (jps : List (Nat × N)) (alts : List N) : Option (List N) :=
+  peelResetReuseAltsGo alts sc jps
+
+def declResetReusePure (d1 d2 : Decl) : Bool :=
+  d1.f == d2.f && d1.ext == d2.ext && d1.rets == d2.rets &&
+    paramsEq d1.xs d2.xs &&
+    (d1.ext ||
+      let sc := addParams d1.xs []
+      match peelResetReuse sc [] d1.body, peelResetReuse sc [] d2.body with
+      | some b1, some b2 => nEq b1 b2
+      | _, _ => false) && d1.cloSlot == d2.cloSlot
+
+def validateResetReusePure : List Decl → List Decl → Bool
+  | [], [] => true
+  | d1 :: ds1, d2 :: ds2 => declResetReusePure d1 d2 && validateResetReusePure ds1 ds2
+  | _, _ => false
+
+/-! ## Validator 4: `expandResetReusePure` (covers `plExpandResetReuseWith`)
+
+Handles:
+- `inc`/`dec`/`del` (in-scope),
+- `reset`/`reuse` (pure equivalence to `ctor`),
+- `erExpand`: `vdecl c (isShared _) (case c _ [alt0, alt1])` → takes `alt1` (`tag == 1`, pure slow path),
+- `erExpandShared`: `jdecl j [x] body (vdecl c (isShared _) (case c _ [alt0, alt1]))` where `alt1` is
+  `sp.move` (pure `proj` reads) + RC no-ops + `zw := lit 0; zb := primBox zw; jmp j [zb]`
+  → unwraps to `sp.move` followed by `body` (with `x` marked as a `.box 0` token so `erTokenDec`
+  on `x` is soundly peeled!),
+- `erTokenDec`: `jdecl j' [] r (vdecl t (primIsScalar x) (case t _ [alt0, alt1]))` where `x` is a
+  known `.box 0` token and `alt1` is `jmp j' []` → unwraps to `r`,
+- `declNormalizeIds` at the end of `plExpandResetReuseWith`: compares the normalized bodies up to
+  full alpha-equivalence (both variables AND join points!), plus commuting adjacent dead `proj`s
+  from `erSlowReads` past pure `proj`/`sproj` reads. -/
+
+/-- Check `slow` of `erExpandShared`:
+  zero or more `vdecl z _ (proj i y)` (collected in order as `projs`),
+  followed by zero or more in-scope `inc`/`dec`/`del`,
+  followed by `vdecl zw _ (lit 0) (vdecl zb _ (prim primBox 0 0 [zw]) (jmp j [zb]))`.
+Returns `some (zw, zb, projs)` on match. -/
+def matchExpandSharedSlow (sc : List Nat) (j : Nat) : N → Option (Nat × Nat × List N)
+  | ⟨op, fa, fb, fc, fd, ys, s, kids⟩ =>
+    let n : N := { op := op, a := fa, b := fb, c := fc, d := fd, ys := ys, s := s, kids := kids }
+    if op == opInc || op == opDec then
+      if vInScope fa sc then
+        match kids with
+        | [b] => matchExpandSharedSlow sc j b
+        | _ => none
+      else none
+    else if op == opDel then
+      match kids with
+      | [b] => matchExpandSharedSlow sc j b
+      | _ => none
+    else if op == opVDecl && ys.isEmpty && fa >= 0 then
+      match kids with
+      | [e, b] =>
+        if e.op == opProj && intAt 0 e.ys >= 0 && vMem (intAt 0 e.ys).toNat sc then
+          match matchExpandSharedSlow (fa.toNat :: sc) j b with
+          | some (zw, zb, ps) => some (zw, zb, { n with kids := [e, mkUnreachable] } :: ps)
+          | none => none
+        else if e.op == opLit && e.a == 0 then
+          -- expect `vdecl zb _ (prim primBox 0 0 [zw]) (jmp j [zb])`
+          if b.op == opVDecl && b.ys.isEmpty && b.a >= 0 then
+            match b.kids with
+            | [eb, jb] =>
+              if eb.op == opPrim && primOp eb == primBox && eb.ys == [fa] &&
+                 jb.op == opJmp && jb.a == (j : Int) && jb.ys == [b.a] then
+                some (fa.toNat, b.a.toNat, [])
+              else none
+            | _ => none
+          else none
+        else none
+      | _ => none
+    else none
+
+/-- Wrap a list of single-vdecl `proj` nodes in front of `body`. -/
+def prependProjs : List N → N → N
+  | [], b => b
+  | h :: hs, b => { h with kids := [vdeclExpr h, prependProjs hs b] }
+
+/-- Check `erTokenDec` diamond on a token `x ∈ toks`:
+  `jdecl j [] r (vdecl t _ (prim primIsScalar 0 0 [x]) (case t _ alts))`
+  where `alt1` (`a == 1`) is `jmp j []`, and `t`, `j` do not occur in `r`. -/
+def matchTokenDecDiamond (toks : List Nat) (j : Nat) (cont : N) : Option Nat :=
+  if cont.op == opVDecl && cont.ys.isEmpty && cont.a >= 0 then
+    match cont.kids with
+    | [e, cs] =>
+      if e.op == opPrim && primOp e == primIsScalar && cs.op == opCase && cs.a == cont.a then
+        match e.ys with
+        | [xv] =>
+          if xv >= 0 && vMem xv.toNat toks then
+            match findAlt1Body cs.kids with
+            | some b1 =>
+              if b1.op == opJmp && b1.a == (j : Int) && b1.ys.isEmpty then
+                some cont.a.toNat
+              else none
+            | none => none
+          else none
+        | _ => none
+      else none
+    | _ => none
+  else none
+
+/-- Check `erExpandShared` outer diamond:
+  `cont = vdecl c _ (isShared _) (case c _ alts)` where `alt1` matches `matchExpandSharedSlow`.
+Returns `some (c, zw, zb, projs)`. -/
+def matchExpandSharedDiamond (sc : List Nat) (j : Nat) (cont : N) : Option (Nat × Nat × Nat × List N) :=
+  if cont.op == opVDecl && cont.ys.isEmpty && cont.a >= 0 then
+    match cont.kids with
+    | [e, cs] =>
+      if e.op == opIsShared && cs.op == opCase && cs.a == cont.a then
+        match findAlt1Body cs.kids with
+        | some slow =>
+          match matchExpandSharedSlow sc j slow with
+          | some (zw, zb, ps) =>
+            if noVarIn cont.a.toNat slow then some (cont.a.toNat, zw, zb, ps) else none
+          | none => none
+        | none => none
+      else none
+    | _ => none
+  else none
+
+def projVars : List N → List Nat
+  | [] => []
+  | h :: hs => vdeclVar h :: projVars hs
+
+def noVarsInList : List Nat → N → Bool
+  | [], _ => true
+  | x :: xs, n => noVarIn x n && noVarsInList xs n
+
+def rmVar (x : Nat) : List Nat → List Nat
+  | [] => []
+  | y :: ys => if y == x then rmVar x ys else y :: rmVar x ys
+
+def rmBinds : List Int → List Nat → List Nat
+  | x :: _ :: rest, ts => rmBinds rest (rmVar x.toNat ts)
+  | _, ts => ts
+
+def rmParams : List Param → List Nat → List Nat
+  | [], ts => ts
+  | p :: ps, ts => rmParams ps (rmVar p.x ts)
+
+def rmVars : List Nat → List Nat → List Nat
+  | [], ts => ts
+  | x :: xs, ts => rmVars xs (rmVar x ts)
+
+mutual
+/-- Normalize a body for `expandResetReusePure`: strips RC no-ops, resets/reuses (to ctors),
+`erExpand`, `erExpandShared`, and `erTokenDec` diamonds in pure mode.
+When `alt1Var = some c`, expects `opCase` on `c` and peels its `tag == 1` branch. -/
+def peelExpandGo : N → List Nat → List Nat → List (Nat × N) → Option Nat → Option N
+  | ⟨op, fa, fb, fc, fd, ys, s, kids⟩, sc, toks, jps, alt1Var =>
+    match alt1Var with
+    | some c =>
+      if op == opCase && fa == (c : Int) then
+        Option.bind (peelExpandAltsGo kids sc toks jps true) fun ls =>
+          match ls with
+          | [slow'] => if noVarIn c slow' && noVarInJps c jps then some slow' else none
+          | _ => none
+      else none
+    | none =>
+      let n : N := { op := op, a := fa, b := fb, c := fc, d := fd, ys := ys, s := s, kids := kids }
+      if op == opInc || op == opDec then
+        if vInScope fa sc then
+          match kids with
+          | [b] => peelExpandGo b sc toks jps none
+          | _ => none
+        else none
+      else if op == opDel then
+        match kids with
+        | [b] => peelExpandGo b sc toks jps none
+        | _ => none
+      else if op == opVDecl then
+        match kids with
+        | [e, b] =>
+          if e.op == opReset then
+            if ys.isEmpty && fa >= 0 && intAt 0 e.ys >= 0 && vMem (intAt 0 e.ys).toNat sc then
+              Option.bind (peelExpandGo b (fa.toNat :: sc) (fa.toNat :: toks) jps none) fun b' =>
+                if noVarIn fa.toNat b' && noVarInJps fa.toNat jps then some b' else none
+            else none
+          else if e.op == opReuse then
+            let ci := infoOf e
+            if !ci.isScalar then
+              let bs := vdeclBinds n
+              Option.bind (peelExpandGo b (addBinds bs sc) (rmBinds bs toks) jps none) fun b' =>
+                some { n with kids := [mkCtor ci (reuseArgs e), b'] }
+            else none
+          else if e.op == opIsShared && ys.isEmpty && fa >= 0 && b.op == opCase && b.a == fa then
+            -- `erExpand` diamond: take `alt1` (`tag == 1`, slow path), require `c` unused in peeled body
+            peelExpandGo b sc (rmVar fa.toNat toks) jps (some fa.toNat)
+          else
+            let bs := vdeclBinds n
+            Option.bind (peelExpandGo b (addBinds bs sc) (rmBinds bs toks) jps none) fun b' =>
+              some { n with kids := [e, b'] }
+        | _ => none
+      else if op == opJDecl then
+        match kids with
+        | [v, b] =>
+          if fa >= 0 && !jpMem fa.toNat jps then
+            let ps := jdeclParams n
+            if ps.isEmpty then
+              -- check `erTokenDec` first, then `plDropSpec`, else ordinary `jdecl`
+              match matchTokenDecDiamond toks fa.toNat b with
+              | some t =>
+                Option.bind (peelExpandGo v sc (rmVar t toks) jps none) fun v' =>
+                  if noVarIn t v' && noVarInJps t jps && noJpIn fa.toNat v' && noJpInJps fa.toNat jps then
+                    some v'
+                  else none
+              | none =>
+                match matchDropSpecDiamond sc fa.toNat b with
+                | some c =>
+                  Option.bind (peelExpandGo v sc (rmVar c toks) jps none) fun v' =>
+                    if noVarIn c v' && noVarInJps c jps && noJpIn fa.toNat v' && noJpInJps fa.toNat jps then
+                      some v'
+                    else none
+                | none =>
+                  Option.bind (peelExpandGo v sc [] jps none) fun v' =>
+                    Option.bind (peelExpandGo b sc toks ((fa.toNat, v') :: jps) none) fun b' =>
+                      some { n with kids := [v', b'] }
+            else if ps.length == 1 then
+              match ps with
+              | [px] =>
+                match matchExpandSharedDiamond sc fa.toNat b with
+                | some (c, zw, zb, movedProjs) =>
+                  let pvs := projVars movedProjs
+                  let toks' := px.x :: rmVar c (rmVar zw (rmVar zb (rmVars pvs toks)))
+                  Option.bind (peelExpandGo v (px.x :: pvs ++ sc) toks' jps none) fun v' =>
+                    if noVarIn px.x v' && noVarInJps px.x jps &&
+                       noVarIn c v' && noVarInJps c jps &&
+                       noVarIn zw v' && noVarInJps zw jps &&
+                       noVarIn zb v' && noVarInJps zb jps &&
+                       noJpIn fa.toNat v' && noJpInJps fa.toNat jps &&
+                       noVarsInList pvs v' then
+                      some (prependProjs movedProjs v')
+                    else none
+                | none =>
+                  Option.bind (peelExpandGo v (addParams ps sc) [] jps none) fun v' =>
+                    Option.bind (peelExpandGo b sc toks ((fa.toNat, v') :: jps) none) fun b' =>
+                      some { n with kids := [v', b'] }
+              | _ => none
+            else
+              Option.bind (peelExpandGo v (addParams ps sc) [] jps none) fun v' =>
+                Option.bind (peelExpandGo b sc toks ((fa.toNat, v') :: jps) none) fun b' =>
+                  some { n with kids := [v', b'] }
+          else none
+        | _ => none
+      else if op == opCase then
+        Option.bind (peelExpandAltsGo kids sc toks jps false) fun alts' =>
+          some { n with kids := alts' }
+      else if op == opJmp then
+        if fa >= 0 && jpMem fa.toNat jps then some n else none
+      else if op == opRet || op == opUnreachable then
+        some n
+      else
+        match kids with
+        | [b] =>
+          Option.bind (peelExpandGo b sc toks jps none) fun b' =>
+            some { n with kids := [b'] }
+        | _ => none
+def peelExpandAltsGo : List N → List Nat → List Nat → List (Nat × N) → Bool → Option (List N)
+  | [], _, _, _, pickAlt1 => if pickAlt1 then none else some []
+  | ⟨op, fa, fb, fc, fd, ys, s, kids⟩ :: alts, sc, toks, jps, pickAlt1 =>
+    if pickAlt1 then
+      if op == opAltCtor && fa == 1 then
+        match kids with
+        | [b] =>
+          Option.bind (peelExpandGo b sc toks jps none) fun b' => some [b']
+        | _ => none
+      else if op == opAltCtor then
+        peelExpandAltsGo alts sc toks jps true
+      else none
+    else
+      let alt : N := { op := op, a := fa, b := fb, c := fc, d := fd, ys := ys, s := s, kids := kids }
+      match kids with
+      | [b] =>
+        Option.bind (peelExpandGo b sc toks jps none) fun b' =>
+          Option.bind (peelExpandAltsGo alts sc toks jps false) fun alts' =>
+            some (altSetBody alt b' :: alts')
+      | _ => none
+end
+
+def peelExpand (sc toks : List Nat) (jps : List (Nat × N)) (alt1Var : Option Nat) (n : N) : Option N :=
+  peelExpandGo n sc toks jps alt1Var
+
+def peelExpandAlts (sc toks : List Nat) (jps : List (Nat × N)) (pickAlt1 : Bool) (alts : List N) : Option (List N) :=
+  peelExpandAltsGo alts sc toks jps pickAlt1
+
+/-! ### Total Alpha-Equivalence (variables AND join points) + commuting dead pure reads -/
+
+def rvHas1 (x : Nat) : List (Nat × Nat) → Bool
+  | [] => false
+  | (a, _) :: rest => a == x || rvHas1 x rest
+
+def rvHas2 (x : Nat) : List (Nat × Nat) → Bool
+  | [] => false
+  | (_, b) :: rest => b == x || rvHas2 x rest
+
+def renPairMatch (x1 x2 : Nat) : List (Nat × Nat) → Bool
+  | [] => false
+  | (b1, b2) :: rest =>
+    if b1 == x1 then b2 == x2
+    else if b2 == x2 then false
+    else renPairMatch x1 x2 rest
+
+def aArg (rv : List (Nat × Nat)) (x1 x2 : Int) : Bool :=
+  if x1 < 0 || x2 < 0 then x1 == x2
+  else renPairMatch x1.toNat x2.toNat rv
+
+def aArgs (rv : List (Nat × Nat)) : List Int → List Int → Bool
+  | [], [] => true
+  | a :: as, b :: bs => aArg rv a b && aArgs rv as bs
+  | _, _ => false
+
+def aExpr (rv : List (Nat × Nat)) (e1 e2 : N) : Bool :=
+  e1.op == e2.op &&
+    (if e1.op == opAp then e1.a >= 0 && e2.a >= 0 && aArg rv e1.a e2.a else e1.a == e2.a) &&
+    e1.b == e2.b && e1.c == e2.c && e1.d == e2.d && e1.s == e2.s &&
+    (e1.op != opCtor || ctorUsize e1 == ctorUsize e2) &&
+    (e1.op != opLitStr || litBytes e1 == litBytes e2) &&
+    (!isLitObj e1 || litObjFields e1 == litObjFields e2) &&
+    ((e1.op != opReset && e1.op != opProj && e1.op != opSProj && e1.op != opBox && e1.op != opUnbox && e1.op != opUProj && e1.op != opCInd) ||
+      (!e1.ys.isEmpty && intAt 0 e1.ys >= 0)) &&
+    (if e1.op == opReuse then
+      aArg rv (intAt 0 e1.ys) (intAt 0 e2.ys) && intAt 1 e1.ys == intAt 1 e2.ys && aArgs rv (e1.ys.drop 2) (e2.ys.drop 2)
+     else aArgs rv e1.ys e2.ys)
+
+def aBinds : List Int → List Int → List (Nat × Nat) → Option (List (Nat × Nat))
+  | [], [], rv => some rv
+  | x1 :: t1 :: r1, x2 :: t2 :: r2, rv =>
+    if t1 == t2 && x1 >= 0 && x2 >= 0 && !rvHas1 x1.toNat rv && !rvHas2 x2.toNat rv then
+      aBinds r1 r2 ((x1.toNat, x2.toNat) :: rv)
+    else none
+  | _, _, _ => none
+
+def aParams : List Param → List Param → List (Nat × Nat) → Option (List (Nat × Nat))
+  | [], [], rv => some rv
+  | p1 :: r1, p2 :: r2, rv =>
+    if p1.ty == p2.ty && p1.borrow == p2.borrow && !rvHas1 p1.x rv && !rvHas2 p2.x rv then
+      aParams r1 r2 ((p1.x, p2.x) :: rv)
+    else none
+  | _, _, _ => none
+
+/-- Pull out a single dead `opProj` binding matching `(e1, ty1)` from a prefix of pure
+`opProj`/`opSProj` reads in `n2` (handling `erSlowReads` moving dead projections past other
+pure reads into `slow`), returning the remaining `n2` with that binding removed.
+`bound2` tracks variables bound by skipped prefix reads in `n2`, ensuring the matched `e2`
+does not read any shadowed variable. -/
+def pullMatchingDeadProj (rv : List (Nat × Nat)) (jps2 : List (Nat × N)) (bound2 : List Nat) (ty1 : Int) (e1 : N) : N → Option N
+  | ⟨op, fa, fb, fc, fd, ys, s, kids⟩ =>
+    let n : N := { op := op, a := fa, b := fb, c := fc, d := fd, ys := ys, s := s, kids := kids }
+    if op == opVDecl && ys.isEmpty && fa >= 0 then
+      match kids with
+      | [e2, b2] =>
+        if e2.op == opProj && fb == ty1 && aExpr rv e1 e2 &&
+           !e2.ys.isEmpty && intAt 0 e2.ys >= 0 && !vMem (intAt 0 e2.ys).toNat bound2 &&
+           noVarIn fa.toNat b2 && noVarInJps fa.toNat jps2 then
+          some b2
+        else if e2.op == opProj || e2.op == opSProj then
+          match pullMatchingDeadProj rv jps2 (fa.toNat :: bound2) ty1 e1 b2 with
+          | some b2' => some { n with kids := [e2, b2'] }
+          | none => none
+        else none
+      | _ => none
+    else none
+
+mutual
+/-- Total alpha-equivalence of bodies (renaming BOTH variables `rv` and join points `rj`),
+also allowing a dead `opProj` in `n1` to match a commuted dead `opProj` in `n2`'s pure-read
+prefix (the exact shape produced by `erSlowReads`). -/
+def alphaEqvPure (rv rj : List (Nat × Nat)) (jps1 jps2 : List (Nat × N)) : N → N → Bool
+  | ⟨op1, a1, b1, c1, d1, ys1, s1, k1⟩, n2 =>
+    match n2 with
+    | ⟨op2, a2, b2, c2, d2, ys2, _s2, k2⟩ =>
+      let n1 : N := { op := op1, a := a1, b := b1, c := c1, d := d1, ys := ys1, s := s1, kids := k1 }
+      if op1 == opVDecl && op2 == opVDecl then
+        match k1, k2 with
+        | [e1, body1], [e2, body2] =>
+          let direct :=
+            match aBinds (vdeclBinds n1) (vdeclBinds n2) rv with
+            | some rv' => aExpr rv e1 e2 && alphaEqvPure rv' rj jps1 jps2 body1 body2
+            | none => false
+          if direct then true
+          else if ys1.isEmpty && a1 >= 0 && e1.op == opProj && !e1.ys.isEmpty && intAt 0 e1.ys >= 0 &&
+                  noVarIn a1.toNat body1 && noVarInJps a1.toNat jps1 then
+            match pullMatchingDeadProj rv jps2 [] b1 e1 n2 with
+            | some n2' => alphaEqvPure rv rj jps1 jps2 body1 n2'
+            | none => false
+          else false
+        | _, _ => false
+      else if op1 != op2 then false
+      else if op1 == opJDecl then
+        match k1, k2 with
+        | [v1, body1], [v2, body2] =>
+          if a1 >= 0 && a2 >= 0 then
+            match aParams (jdeclParams n1) (jdeclParams n2) rv with
+            | some rv' =>
+              alphaEqvPure rv' rj jps1 jps2 v1 v2 &&
+              alphaEqvPure rv ((a1.toNat, a2.toNat) :: rj) ((a1.toNat, v1) :: jps1) ((a2.toNat, v2) :: jps2) body1 body2
+            | none => false
+          else false
+        | _, _ => false
+      else if op1 == opCase then
+        aArg rv a1 a2 && alphaEqvPureAlts rv rj jps1 jps2 k1 k2
+      else if op1 == opJmp then
+        a1 >= 0 && a2 >= 0 && aArg rj a1 a2 && aArgs rv ys1 ys2
+      else if op1 == opRet then
+        aArgs rv ys1 ys2
+      else if op1 == opUnreachable then true
+      else if op1 == opMData then
+        a1 == a2 && b1 == b2 &&
+        match k1, k2 with
+        | [body1], [body2] => alphaEqvPure rv rj jps1 jps2 body1 body2
+        | _, _ => false
+      else
+        a1 >= 0 && a2 >= 0 && aArg rv a1 a2 && b1 == b2 && c1 == c2 && d1 == d2 && aArgs rv ys1 ys2 &&
+        ((op1 != opSet && op1 != opSSet && op1 != opUSet) || !ys1.isEmpty) &&
+        ((op1 != opSSet && op1 != opUSet) || intAt 0 ys1 >= 0) &&
+        (op1 != opSet || c1 != 1 || (ys1.length >= 2 && intAt 1 ys1 >= 0)) &&
+        match k1, k2 with
+        | [body1], [body2] => alphaEqvPure rv rj jps1 jps2 body1 body2
+        | _, _ => false
+def alphaEqvPureAlts (rv rj : List (Nat × Nat)) (jps1 jps2 : List (Nat × N)) : List N → List N → Bool
+  | [], [] => true
+  | ⟨op1, a1, b1, c1, d1, _, _, k1⟩ :: r1, alts2 =>
+    match alts2 with
+    | ⟨op2, a2, b2, c2, d2, _, _, k2⟩ :: r2 =>
+      op1 == op2 && a1 == a2 && b1 == b2 && c1 == c2 && d1 == d2 &&
+        (match k1, k2 with
+         | [body1], [body2] => alphaEqvPure rv rj jps1 jps2 body1 body2
+         | _, _ => false) &&
+        alphaEqvPureAlts rv rj jps1 jps2 r1 r2
+    | [] => false
+  | [], _ :: _ => false
+end
+
+def declExpandResetReusePure (d1 d2 : Decl) : Bool :=
+  d1.f == d2.f && d1.ext == d2.ext && d1.rets == d2.rets &&
+    (match aParams d1.xs d2.xs [] with
+    | none => false
+    | some rv0 =>
+      d1.ext ||
+        let sc1 := addParams d1.xs []
+        let sc2 := addParams d2.xs []
+        match peelExpand sc1 [] [] none d1.body, peelExpand sc2 [] [] none d2.body with
+        | some b1, some b2 => alphaEqvPure rv0 [] [] [] b1 b2
+        | _, _ => false) && d1.cloSlot == d2.cloSlot
+
+def validateExpandResetReusePure : List Decl → List Decl → Bool
+  | [], [] => true
+  | d1 :: ds1, d2 :: ds2 => declExpandResetReusePure d1 d2 && validateExpandResetReusePure ds1 ds2
+  | _, _ => false
+
+end Lrc.ValidateWave1

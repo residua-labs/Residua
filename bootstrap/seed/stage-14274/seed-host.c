@@ -1,8 +1,8 @@
 /* Seed executor host on the wasmtime C API — the release recipe's
  * execution host for bootstrap/seed/stage-14274.
  *
- * Same protocol as reports/codex4-assign5-stage-word/Wasm2CHost.c (the
- * wasm2c host this file replaces in the release route): the seed's
+ * Same protocol as the original wasm2c host. The seed uses the
+ * same
  * structural Nat/Int ABI, canonical LE base256 digits, zero=[]. The host
  * reads the input file, writes the object graph into the module's
  * exported linear memory, calls the entry export, prints the same
