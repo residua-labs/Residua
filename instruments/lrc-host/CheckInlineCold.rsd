@@ -59,10 +59,10 @@ def patchOnce (tag path text frm to : String) : IO String := do
 def wrapMutantMod (nsName : String) (text : String) : String :=
   ((strip text).replace "namespace Lrc" s!"namespace {nsName}\nopen Lrc").replace "end Lrc" s!"end {nsName}"
 
-def driver : String := "
+def checkDriver : String := r#"
 namespace InlineColdCheck
 
-open Lrc
+open Lrc Lrc.Host
 
 partial def collectCalls (n : N) : List (Nat × Int) :=
   if n.op == opVDecl then
@@ -85,6 +85,112 @@ def totalCalls (d : Decl) : Nat := (collectCalls d.body).length
 def findD (f : Nat) (ds : List Decl) : Decl :=
   (ds.find? (fun d => d.f == f)).getD (declNone f)
 
+def runVal (ds : List Decl) (nImg f : Nat) (args : List Int) (fuel : Nat) (counted : Bool) : String :=
+  let r := Lrc.Host.runEntry ds f args fuel counted nImg false
+  s!"{r.status}:{r.text}:leaked={r.leaked}"
+
+
+def magRows : List (String × Int × List Int) :=
+  [ ("magWrap_natAdd", 1, [17, 25])
+  , ("magWrap_natSub", 2, [40, 13])
+  , ("magWrap_natCmp", 12, [17, 25])
+  , ("magWrap_intAdd", 6, [17, -5])
+  , ("magWrap_toWord", 30, [42])
+  , ("magWrap_ofWord", 31, [42]) ]
+
+structure Products where
+  raw : List Decl
+  fixed : List Decl
+  droppedMark : List Decl := []
+  ignoredMark : List Decl := []
+
+def Products.encode (p : Products) : Lean.Json :=
+  .arr #[LandingIr.encodeDecls p.raw, LandingIr.encodeDecls p.fixed,
+         LandingIr.encodeDecls p.droppedMark, LandingIr.encodeDecls p.ignoredMark]
+
+def Products.decode (j : Lean.Json) : Except String Products := do
+  let #[raw, fixed, droppedMark, ignoredMark] ← j.getArr? | throw "invalid inline-cold products"
+  return {
+    raw := ← LandingIr.decodeDecls raw
+    fixed := ← LandingIr.decodeDecls fixed
+    droppedMark := ← LandingIr.decodeDecls droppedMark
+    ignoredMark := ← LandingIr.decodeDecls ignoredMark }
+
+def sameValues (p : Products) (nImg entry : Nat) (args : List (List Int)) : Bool :=
+  args.all (fun xs => runVal p.raw nImg entry xs 500 false == runVal p.fixed nImg entry xs 500 true)
+
+def checkMag (args : List Int) (p : Products) : Bool :=
+  let caller := findD 0 p.fixed
+  let raw := runVal p.raw 5 0 args 500 false
+  let pureFixed := runVal p.fixed 5 0 args 500 false
+  callsTo 1 caller == 0 && callsTo 2 caller == 1 && coldCallsTo 2 caller == 1 && totalCalls caller == 1 &&
+    raw == pureFixed && pureFixed == runVal p.fixed 5 0 args 500 true && pureFixed.startsWith "value:"
+
+def checkAdvice (p : Products) : Bool :=
+  callsTo 1 (findD 0 p.raw) == 0 && callsTo 1 (findD 0 p.fixed) == 2 &&
+    [1, 2, 3, 5, 10, 1000].all fun fuel =>
+      [0, 7, 42, -3].all fun arg =>
+        runVal p.raw 3 0 [arg] fuel true == runVal p.fixed 3 0 [arg] fuel true
+
+def checkClean (name : String) (p : Products) : IO Bool := do
+  let u := findD 0 p.fixed
+  let bad := findD 0 p.ignoredMark
+  let ok ← match name with
+    | "declMagEq" => pure (
+      callsTo (hMagEq 2) u == 0 && coldCallsTo (hNatDigits 2) u == 2 && coldCallsTo (hEq 2) u == 1 &&
+      ilSize (findD (hMagEq 2) p.fixed).body < ilSize (findD (hMagEq 2) p.ignoredMark).body &&
+      sameValues p 2 0 [[7, 7], [7, 8]])
+    | "declIntEq" => pure (
+      callsTo (hIntEq 2) u == 0 && callsTo (hIntEq 2) bad == 1 &&
+      ilSize (findD (hIntEq 2) p.fixed).body <= ilLimit &&
+      ilSize (findD (hIntEq 2) p.ignoredMark).body > ilLimit &&
+      sameValues p 2 0 [[-7, -7], [-7, 7]])
+    | "eqItems_int" => pure (
+      callsTo (hIntEq 2) u == 1 && coldCallsTo (hIntEq 2) u == 1 && totalCalls u == 1 &&
+      sameValues p 2 0 [[-9, -9], [-9, 4]])
+    | "aWToN" => pure (
+      coldCallsTo (hNatOf 2) u == 1 && coldCallsTo (hDigitsGo 2) u == 1 &&
+      callsTo (hNatOf 2) bad == 0 && sameValues p 2 0 [[42]])
+    | "sharedSlow_twoCallers" =>
+      let other := findD 6 p.fixed
+      pure (callsTo 1 u == 0 && coldCallsTo 3 u == 1 && totalCalls u == 1 &&
+        callsTo 2 other == 0 && coldCallsTo 3 other == 2 && totalCalls other == 2 &&
+        sameValues p 7 0 [[10, 20]] && sameValues p 7 6 [[50, 7]])
+    | "w19_callerBudget_coldNoBurn" => pure (
+      coldCallsTo 1 u == 1 && callsTo 2 u == 0 && sameValues p 3 0 [[0, 5], [1, 5]])
+    | "plant-hot-marked-cold" => pure (checkAdvice p)
+    | _ =>
+      match magRows.find? (fun (id, _, _) => id == name) with
+      | some (_, _, args) => pure (checkMag args p)
+      | none => throw (IO.userError s!"unknown inline-cold row: {name}")
+  IO.println s!"ROW {name}: ok={ok}"
+  return ok
+
+def caughtMutant (name : String) (dropMark : Bool) (p : Products) : Bool :=
+  let bad := if dropMark then p.droppedMark else p.ignoredMark
+  let u := findD 0 bad
+  if name == "sharedSlow_twoCallers" then callsTo 1 u != 0 && callsTo 2 (findD 6 bad) != 0
+  else if name == "declMagEq" then !dropMark && coldCallsTo (hNatDigits 2) u == 0
+  else if name == "declIntEq" then !dropMark && callsTo (hIntEq 2) u != 0
+  else if name == "aWToN" then !dropMark && callsTo (hNatOf 2) u == 0
+  else if magRows.any (fun (id, _, _) => id == name) then callsTo 1 u != 0 || callsTo 2 u == 0
+  else false
+
+def checkMutant (name : String) (rows : List (String × Products)) : IO Bool := do
+  let dropMark := name == "plant-drop-cold-mark"
+  let caught := (rows.filter (fun (row, p) => caughtMutant row dropMark p)).map Prod.fst
+  IO.println s!"PLANTED_FAULT_INLINE_COLD {name}: caught={!caught.isEmpty} by={caught}"
+  return !caught.isEmpty
+
+def decode (x : Except String α) : IO α :=
+  match x with
+  | .ok result => pure result
+  | .error err => throw (IO.userError err)
+
+end InlineColdCheck
+"#
+
+def emitDriver : String := r#"
 -- Small recursive dummy limb function (`inRecs = true`, returns boxed 999 on base case).
 def mkRecLimb (fid : Nat) : Decl :=
   let base := mkVDecl 3 tyI64 (mkLit 999) (mkVDecl 4 tyTObj (mkPrim primBox 0 0 [3]) (mkRet [4]))
@@ -244,10 +350,6 @@ def mkHotMarkedColdProg (markCold : Bool) : List Decl :=
         (mkVDecl 3 tyI64 (if markCold then { mkFap 1 [2] with d := 1 } else mkFap 1 [2]) (mkRet [3])) }
   [mkU 0, dHelper, mkU 2]
 
-def runVal (ds : List Decl) (nImg f : Nat) (args : List Int) (fuel : Nat) (counted : Bool) : String :=
-  let r := Lrc.Host.runEntry ds f args fuel counted nImg false
-  s!\"{r.status}:{r.text}:leaked={r.leaked}\"
-
 -- Run pipeline up to inlineDecls (including explicitRC so sizes match real pipeline)
 def runWith (inlFn : Nat → List Decl → List Decl) (nImg : Nat) (ds0 : List Decl) : List Decl :=
   let ds := ds0.map fun d => if d.ext || declIsClosed d then d else declNormalizeIds (declElimDeadKeep (declSimpCase (declElimDeadKeep d)))
@@ -255,135 +357,15 @@ def runWith (inlFn : Nat → List Decl → List Decl) (nImg : Nat) (ds0 : List D
   let ds := explicitRC ds
   inlFn nImg ds
 
-def checkMagRow (name : String) (op0 : Int) (args : List Int) : IO (Bool × Bool × Bool) := do
-  let ds0 := mkMagWrapProg op0 Lrc.magWrap
-  let dsFixed := runWith inlineDecls 5 ds0
-  let dsMut1 := runWith inlineDecls 5 (mkMagWrapProg op0 LrcMut1.magWrap)
-  let dsMut2 := runWith LrcMut2.inlineDecls 5 ds0
-  let uFixed := findD 0 dsFixed
-  let uMut1 := findD 0 dsMut1
-  let uMut2 := findD 0 dsMut2
-  let wrapC := callsTo 1 uFixed
-  let slowC := callsTo 2 uFixed
-  let coldC := coldCallsTo 2 uFixed
-  let totC := totalCalls uFixed
-  let okProp := wrapC == 0 && slowC == 1 && coldC == 1 && totC == 1
-  -- Value equality across pure and counted
-  let vRawP := runVal ds0 5 0 args 500 false
-  let vFixP := runVal dsFixed 5 0 args 500 false
-  let vFixC := runVal dsFixed 5 0 args 500 true
-  let okVal := vRawP == vFixP && vFixP == vFixC && vFixP.startsWith \"value:\"
-  let cMut1 : Bool := callsTo 1 uMut1 != 0 || callsTo 2 uMut1 == 0
-  let cMut2 : Bool := callsTo 1 uMut2 != 0 || callsTo 2 uMut2 == 0
-  IO.println s!\"ROW {name}: ok={okProp && okVal} wrapCalls(before={callsTo 1 uMut2},after={wrapC}) slowCalls(before={callsTo 2 uMut2},after={coldC}/{totC}) val={vFixP} caughtMut1={cMut1} caughtMut2={cMut2}\"
-  return (okProp && okVal, cMut1, cMut2)
 
-def main : IO UInt32 := do
-  let mut rowsOk := 0
-  let mut rowsTot := 0
-  let mut mut1Caught : List String := []
-  let mut mut2Caught : List String := []
+def withInlining (nImg : Nat) (prog : List Decl) (droppedMark : List Decl := []) : Products :=
+  {
+    raw := prog
+    fixed := runWith inlineDecls nImg prog
+    droppedMark := droppedMark
+    ignoredMark := runWith LrcMut2.inlineDecls nImg prog }
 
-  for (name, op0, args) in [
-    (\"magWrap_natAdd\", 1, [17, 25]),
-    (\"magWrap_natSub\", 2, [40, 13]),
-    (\"magWrap_natCmp\", 12, [17, 25]),
-    (\"magWrap_intAdd\", 6, [17, -5]),
-    (\"magWrap_toWord\", 30, [42]),
-    (\"magWrap_ofWord\", 31, [42])
-  ] do
-    let (ok, m1, m2) ← checkMagRow name op0 args
-    rowsTot := rowsTot + 1
-    if ok then rowsOk := rowsOk + 1
-    if m1 then mut1Caught := mut1Caught ++ [name]
-    if m2 then mut2Caught := mut2Caught ++ [name]
-
-  -- Row 7: declMagEq
-  let dsMagEq0 := mkMagEqProg
-  let dsMagEqFix := runWith inlineDecls 2 dsMagEq0
-  let dsMagEqMut2 := runWith LrcMut2.inlineDecls 2 dsMagEq0
-  let uMagFix := findD 0 dsMagEqFix
-  let dMagFix := findD (hMagEq 2) dsMagEqFix
-  let dMagMut2 := findD (hMagEq 2) dsMagEqMut2
-  let ok7 := callsTo (hMagEq 2) uMagFix == 0 && coldCallsTo (hNatDigits 2) uMagFix == 2 && coldCallsTo (hEq 2) uMagFix == 1
-    && ilSize dMagFix.body < ilSize dMagMut2.body
-    && runVal dsMagEq0 2 0 [7, 7] 500 false == runVal dsMagEqFix 2 0 [7, 7] 500 true
-    && runVal dsMagEq0 2 0 [7, 8] 500 false == runVal dsMagEqFix 2 0 [7, 8] 500 true
-  let m2_7 := coldCallsTo (hNatDigits 2) (findD 0 dsMagEqMut2) == 0
-  rowsTot := rowsTot + 1
-  if ok7 then rowsOk := rowsOk + 1
-  if m2_7 then mut2Caught := mut2Caught ++ [\"declMagEq\"]
-  IO.println s!\"ROW declMagEq: ok={ok7} wrapCalls(after={callsTo (hMagEq 2) uMagFix}) ilSize(before={ilSize dMagMut2.body},after={ilSize dMagFix.body}) coldDigits={coldCallsTo (hNatDigits 2) uMagFix} caughtMut2={m2_7}\"
-
-  -- Row 8: declIntEq
-  let dsIntEq0 := mkIntEqProg
-  let dsIntEqFix := runWith inlineDecls 2 dsIntEq0
-  let dsIntEqMut2 := runWith LrcMut2.inlineDecls 2 dsIntEq0
-  let uIntFix := findD 0 dsIntEqFix
-  let uIntMut2 := findD 0 dsIntEqMut2
-  let dIntFix := findD (hIntEq 2) dsIntEqFix
-  let dIntMut2 := findD (hIntEq 2) dsIntEqMut2
-  let ok8 := callsTo (hIntEq 2) uIntFix == 0 && callsTo (hIntEq 2) uIntMut2 == 1
-    && ilSize dIntFix.body <= ilLimit && ilSize dIntMut2.body > ilLimit
-    && runVal dsIntEq0 2 0 [-7, -7] 500 false == runVal dsIntEqFix 2 0 [-7, -7] 500 true
-    && runVal dsIntEq0 2 0 [-7, 7] 500 false == runVal dsIntEqFix 2 0 [-7, 7] 500 true
-  let m2_8 : Bool := callsTo (hIntEq 2) uIntMut2 != 0
-  rowsTot := rowsTot + 1
-  if ok8 then rowsOk := rowsOk + 1
-  if m2_8 then mut2Caught := mut2Caught ++ [\"declIntEq\"]
-  IO.println s!\"ROW declIntEq: ok={ok8} wrapCalls(before={callsTo (hIntEq 2) uIntMut2},after={callsTo (hIntEq 2) uIntFix}) ilSize(before={ilSize dIntMut2.body},after={ilSize dIntFix.body}) caughtMut2={m2_8}\"
-
-  -- Row 9: eqItems_int (FromWire.rsd:2758)
-  let dsEqI0 := mkEqItemsIntProg
-  let dsEqIFix := runWith inlineDecls 2 dsEqI0
-  let dsEqIMut2 := runWith LrcMut2.inlineDecls 2 dsEqI0
-  let uEqIFix := findD 0 dsEqIFix
-  let uEqIMut2 := findD 0 dsEqIMut2
-  -- Under fixed: hIntEq is NOT re-inlined into eqItems's slow branch (1 cold call to hIntEq left).
-  -- Under Mut2 (no !fapCold): hIntEq blows up to 92 > 32 so also 1 call, wait: test with hIntEq kept small -> check coldCallsTo (hIntEq 2) == 1 && totalCalls == 1!
-  let ok9 := callsTo (hIntEq 2) uEqIFix == 1 && coldCallsTo (hIntEq 2) uEqIFix == 1 && totalCalls uEqIFix == 1
-    && runVal dsEqI0 2 0 [-9, -9] 500 false == runVal dsEqIFix 2 0 [-9, -9] 500 true
-    && runVal dsEqI0 2 0 [-9, 4] 500 false == runVal dsEqIFix 2 0 [-9, 4] 500 true
-  rowsTot := rowsTot + 1
-  if ok9 then rowsOk := rowsOk + 1
-  IO.println s!\"ROW eqItems_int: ok={ok9} coldIntEqCalls={coldCallsTo (hIntEq 2) uEqIFix}/{totalCalls uEqIFix} mut2Calls={callsTo (hIntEq 2) uEqIMut2}\"
-
-  -- Row 10: aWToN (FromWire.rsd:3149-3150)
-  let dsAW0 := mkAWToNProg
-  let dsAWFix := runWith inlineDecls 2 dsAW0
-  let dsAWMut2 := runWith LrcMut2.inlineDecls 2 dsAW0
-  let uAWFix := findD 0 dsAWFix
-  let uAWMut2 := findD 0 dsAWMut2
-  let ok10 := coldCallsTo (hNatOf 2) uAWFix == 1 && coldCallsTo (hDigitsGo 2) uAWFix == 1
-    && callsTo (hNatOf 2) uAWMut2 == 0
-    && runVal dsAW0 2 0 [42] 500 false == runVal dsAWFix 2 0 [42] 500 true
-  let m2_10 := callsTo (hNatOf 2) uAWMut2 == 0
-  rowsTot := rowsTot + 1
-  if ok10 then rowsOk := rowsOk + 1
-  if m2_10 then mut2Caught := mut2Caught ++ [\"aWToN\"]
-  IO.println s!\"ROW aWToN: ok={ok10} coldNatOfCalls(before={callsTo (hNatOf 2) uAWMut2},after={coldCallsTo (hNatOf 2) uAWFix}) coldDigitsGo={coldCallsTo (hDigitsGo 2) uAWFix} caughtMut2={m2_10}\"
-
-  -- Row 11: shared slow helper called from TWO wrappers (wrapA and wrapB -> same slow f3)
-  let dsSh0 := mkSharedSlowProg Lrc.magWrap
-  let dsShFix := runWith inlineDecls 7 dsSh0
-  let dsShMut1 := runWith inlineDecls 7 (mkSharedSlowProg LrcMut1.magWrap)
-  let dsShMut2 := runWith LrcMut2.inlineDecls 7 dsSh0
-  let uAFix := findD 0 dsShFix
-  let uBFix := findD 6 dsShFix
-  let ok11 := callsTo 1 uAFix == 0 && coldCallsTo 3 uAFix == 1 && totalCalls uAFix == 1
-    && callsTo 2 uBFix == 0 && coldCallsTo 3 uBFix == 2 && totalCalls uBFix == 2
-    && runVal dsSh0 7 0 [10, 20] 500 false == runVal dsShFix 7 0 [10, 20] 500 true
-    && runVal dsSh0 7 6 [50, 7] 500 false == runVal dsShFix 7 6 [50, 7] 500 true
-  let m1_11 : Bool := callsTo 1 (findD 0 dsShMut1) != 0 && callsTo 2 (findD 6 dsShMut1) != 0
-  let m2_11 : Bool := callsTo 1 (findD 0 dsShMut2) != 0 && callsTo 2 (findD 6 dsShMut2) != 0
-  rowsTot := rowsTot + 1
-  if ok11 then rowsOk := rowsOk + 1
-  if m1_11 then mut1Caught := mut1Caught ++ [\"sharedSlow_twoCallers\"]
-  if m2_11 then mut2Caught := mut2Caught ++ [\"sharedSlow_twoCallers\"]
-  IO.println s!\"ROW sharedSlow_twoCallers: ok={ok11} wrapA(after={callsTo 1 uAFix}) wrapB(after={callsTo 2 uBFix}) coldSlow(A={coldCallsTo 3 uAFix},B={coldCallsTo 3 uBFix}) caughtMut1={m1_11} caughtMut2={m2_11}\"
-
-  -- The caller has five nodes and the budget leaves ten. Charging the cold
-  -- edge first would leave too little room to inline the hot edge.
+def budgetProduct : Products :=
   let coldCallee : Decl :=
     { f := 1, xs := [pI 1], rets := [tyI64], ext := false,
       body := mkVDecl 2 tyI64 (mkLit 7) (mkVDecl 3 tyI64 (mkPrim primAddW 0 0 [1, 2]) (mkRet [3])) }
@@ -397,47 +379,105 @@ def main : IO UInt32 := do
         (mkVDecl 3 tyI64 { mkFap 1 [2] with d := 1 } (mkRet [3]))
         (mkVDecl 4 tyI64 (mkFap 2 [2]) (mkRet [4])) }
   let original := [caller, coldCallee, hotCallee]
-  let budgeted := inlineDeclsWith 3 original (some 15)
-  let b := findD 0 budgeted
-  let ok12 := coldCallsTo 1 b == 1 && callsTo 2 b == 0
-    && runVal original 3 0 [0, 5] 500 false == runVal budgeted 3 0 [0, 5] 500 true
-    && runVal original 3 0 [1, 5] 500 false == runVal budgeted 3 0 [1, 5] 500 true
-  rowsTot := rowsTot + 1
-  if ok12 then rowsOk := rowsOk + 1
-  IO.println s!\"ROW w19_callerBudget_coldNoBurn: ok={ok12} coldCalls={coldCallsTo 1 b} hotCalls={callsTo 2 b}\"
+  ⟨original, inlineDeclsWith 3 original (some 15), [], []⟩
 
-  -- Planted Fault 3: HOT call marked cold by mistake must NOT change values or fuel refusals
-  let dsHotNorm := runWith inlineDecls 3 (mkHotMarkedColdProg false)
-  let dsHotCold := runWith inlineDecls 3 (mkHotMarkedColdProg true)
-  let hotStaysCall := callsTo 1 (findD 0 dsHotNorm) == 0 && callsTo 1 (findD 0 dsHotCold) == 2
-  let mut adviceEq := true
-  for fuel in [1, 2, 3, 5, 10, 1000] do
-    for arg in [0, 7, 42, -3] do
-      let vN := runVal dsHotNorm 3 0 [arg] fuel true
-      let vC := runVal dsHotCold 3 0 [arg] fuel true
-      -- Note: at fuel=1, inlined hot call has mkGuard 1 which refuses at fuel<=1, exact same as calling f1 at fuel-1=0!
-      if vN != vC then
-        IO.println s!\"FAULT3_DIFF fuel={fuel} arg={arg} norm={vN} cold={vC}\"
-        adviceEq := false
-  let okFault3 := hotStaysCall && adviceEq
-  IO.println s!\"PLANTED_FAULT3 hotMarkedCold_adviceOnly: ok={okFault3} hotCalls(norm={callsTo 1 (findD 0 dsHotNorm)},cold={callsTo 1 (findD 0 dsHotCold)}) budgetsEq={adviceEq}\"
+def adviceProduct : Products :=
+  ⟨runWith inlineDecls 3 (mkHotMarkedColdProg false), runWith inlineDecls 3 (mkHotMarkedColdProg true), [], []⟩
 
-  let plantedOk := (if !mut1Caught.isEmpty then 1 else 0) + (if !mut2Caught.isEmpty then 1 else 0) + (if okFault3 then 1 else 0)
-  IO.println s!\"PLANTED_FAULT1 dropColdMark_magWrap: caught={!mut1Caught.isEmpty} by={mut1Caught}\"
-  IO.println s!\"PLANTED_FAULT2 dropFapColdCheck_ilGo: caught={!mut2Caught.isEmpty} by={mut2Caught}\"
-  IO.println s!\"SUMMARY rows={rowsOk}/{rowsTot} planted={plantedOk}/3\"
-  return if rowsOk == rowsTot && plantedOk == 3 then 0 else 1
+def products : List (String × Products) :=
+  let mags := magRows.map fun (name, op, _) =>
+    (name, withInlining 5 (mkMagWrapProg op Lrc.magWrap)
+      (runWith inlineDecls 5 (mkMagWrapProg op LrcMut1.magWrap)))
+  mags ++
+    [ ("declMagEq", withInlining 2 mkMagEqProg)
+    , ("declIntEq", withInlining 2 mkIntEqProg)
+    , ("eqItems_int", withInlining 2 mkEqItemsIntProg)
+    , ("aWToN", withInlining 2 mkAWToNProg)
+    , ("sharedSlow_twoCallers", withInlining 7 (mkSharedSlowProg Lrc.magWrap)
+        (runWith inlineDecls 7 (mkSharedSlowProg LrcMut1.magWrap)))
+    , ("w19_callerBudget_coldNoBurn", budgetProduct) ]
+
+def emit (work name : String) (data : Lean.Json) : IO Unit := do
+  let dir := s!"{work}/{name}"
+  IO.FS.createDirAll dir
+  IO.FS.writeFile s!"{dir}/output.json" data.compress
+
+def main (args : List String) : IO UInt32 := do
+  let dropMark := "plant-drop-cold-mark"
+  let ignoreMark := "plant-ignore-cold-mark"
+  let advice := "plant-hot-marked-cold"
+  let marked := products.filter (fun (_, p) => !p.droppedMark.isEmpty)
+  let ignored := products.filter (fun (_, p) => !p.ignoredMark.isEmpty)
+  if let [work] := args then
+    for (name, p) in products do
+      let comparison := if ["declMagEq", "declIntEq", "aWToN"].contains name then p.ignoredMark else []
+      emit work name (Products.encode ⟨p.raw, p.fixed, [], comparison⟩)
+    let plant (drop : Bool) (id : String) (p : Products) : Lean.Json :=
+      let evidence : Products := if drop then ⟨[], [], p.droppedMark, []⟩ else ⟨[], [], [], p.ignoredMark⟩
+      .arr #[.str id, evidence.encode]
+    emit work dropMark (.arr (marked.toArray.map fun (id, p) => plant true id p))
+    emit work ignoreMark (.arr (ignored.toArray.map fun (id, p) => plant false id p))
+    emit work advice adviceProduct.encode
+    return 0
+  let mut rowsOk := 0
+  for (name, p) in products do
+    if ← checkClean name p then rowsOk := rowsOk + 1
+  let caught1 ← checkMutant dropMark marked
+  let caught2 ← checkMutant ignoreMark ignored
+  let caught3 ← checkClean advice adviceProduct
+  let planted := [caught1, caught2, caught3].count true
+  IO.println s!"SUMMARY rows={rowsOk}/{products.length} planted={planted}/3"
+  return if rowsOk == products.length && planted == 3 then 0 else 1
 
 end InlineColdCheck
 
-def main : IO UInt32 := InlineColdCheck.main
-"
+def main (args : List String) : IO UInt32 := InlineColdCheck.main args
+"#
 
-def main : IO UInt32 := do
+def replayDriver : String := r#"
+open InlineColdCheck
+
+def main (args : List String) : IO UInt32 := do
+  let [work] := args | return 2
+  let names := ((← IO.FS.readFile s!"{work}/.check-request").splitOn "\n").filter (· != "")
+  let mut replies := ""
+  for name in names do
+    let data ← decode (Lean.Json.parse (← IO.FS.readFile s!"{work}/{name}/output.json"))
+    let ok ← if name == "plant-drop-cold-mark" || name == "plant-ignore-cold-mark" then do
+      let records ← decode data.getArr?
+      let mut rows := []
+      for record in records do
+        let #[row, product] ← decode record.getArr? | throw (IO.userError "invalid inline-cold plant")
+        rows := (← decode row.getStr?, ← decode (Products.decode product)) :: rows
+      checkMutant name rows.reverse
+    else checkClean name (← decode (Products.decode data))
+    replies := replies ++ name ++ (if ok then "\tpass\n" else "\tfail\n")
+  IO.FS.writeFile s!"{work}/.check-reply" replies
+  return 0
+"#
+
+def compilerOnly : List String :=
+  ["lib/lrc/ElimDead.rsd", "lib/lrc/SimpCase.rsd", "lib/lrc/Borrow.rsd", "lib/lrc/RC.rsd"]
+
+def main (args : List String) : IO UInt32 := do
+  let replay := args.head? == some "landing-check"
+  let work := args[1]?.getD ""
+  let dir := if work.isEmpty then "out/lrc" else work ++ "-lean"
+  let path := s!"{dir}/CheckInlineColdAll.lean"
+  let child := if work.isEmpty then #[] else #[work]
   let mut src := "import Lean\n"
   for f in lrcFilesPreInterp do
+    if replay && compilerOnly.contains f then continue
     src := src ++ s!"-- {f}\n" ++ strip (← IO.FS.readFile f) ++ "\n"
   src := src ++ clRefsStub ++ "\n-- instruments/lrc-host/Interp.rsd\n" ++ strip (← IO.FS.readFile "instruments/lrc-host/Interp.rsd") ++ "\n"
+  src := src ++ strip (← IO.FS.readFile "instruments/lrc-host/LandingIr.rsd") ++ "\n" ++ checkDriver
+  IO.FS.createDirAll dir
+  if replay then
+    IO.FS.writeFile path (src ++ replayDriver)
+    let r ← IO.Process.output { cmd := "lean", args := #["-DmaxRecDepth=100000", "--run", path] ++ child }
+    IO.print r.stdout
+    IO.eprint r.stderr
+    return r.exitCode
   -- Mutant 1: drop cold mark (d := 1) from magWrap in lib/lrc/FromWire.rsd
   let fwText ← IO.FS.readFile "lib/lrc/FromWire.rsd"
   let fwMut1 ← patchOnce "mut1" "lib/lrc/FromWire.rsd" fwText
@@ -483,10 +523,9 @@ end LrcMut1
   let inlMut2 ← patchOnce "mut2" "lib/lrc/Inline.rsd" inlText
     "if e.op == opFap && !fapClosed e && !fapCold e && vsContains cands (fapFn e) then"
     "if e.op == opFap && !fapClosed e && vsContains cands (fapFn e) then"
-  src := src ++ "\n" ++ mut1Def ++ "\n" ++ wrapMutantMod "LrcMut2" inlMut2 ++ "\n" ++ driver ++ "\n"
-  IO.FS.createDirAll "out/lrc"
-  IO.FS.writeFile "out/lrc/CheckInlineColdAll.lean" src
-  let r ← IO.Process.output { cmd := "lean", args := #["-DmaxRecDepth=100000", "--run", "out/lrc/CheckInlineColdAll.lean"] }
+  src := src ++ "\n" ++ mut1Def ++ "\n" ++ wrapMutantMod "LrcMut2" inlMut2 ++ "\n" ++ "\nnamespace InlineColdCheck\nopen Lrc\n" ++ emitDriver
+  IO.FS.writeFile path src
+  let r ← IO.Process.output { cmd := "lean", args := #["-DmaxRecDepth=100000", "--run", path] ++ child }
   IO.print r.stdout
   IO.eprint r.stderr
   return r.exitCode

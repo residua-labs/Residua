@@ -1,3 +1,5 @@
+import Lean
+
 /-! LRC host check: the fuel of a module the stage writes, against the present lowering's (stock Lean only).
 closure_claim = 0.
 
@@ -475,6 +477,15 @@ def compileSaid (native image out : String) (layers : List String) : IO (Bool ×
     env := #[("RSC_LAYERS", some (",".intercalate layers))] }
   return (r.exitCode == 0, r.stdout ++ r.stderr)
 
+-- In the receipt, replace the elapsed milliseconds in compile_ms with <elapsed>.
+def sideCompileObservation (result : Bool × String) : Bool × String :=
+  let (ok, text) := result
+  if !ok then result else (ok, "\n".intercalate ((text.splitOn "\n").map fun line =>
+    match line.splitOn " " with
+    | ["compiled", bytes, "compile_ms", elapsed] =>
+      if bytes.toNat?.isSome && elapsed.toNat?.isSome then s!"compiled {bytes} compile_ms <elapsed>" else line
+    | _ => line))
+
 def moduleWallMs : Nat := 10000
 
 -- One translation per module and one fresh instance per budget. A host
@@ -522,12 +533,52 @@ def statusesOf (host wasm entry : String) (fuels : Array Nat) (args : List Strin
     return Array.mkArray fuels.size ("host_error invalid budget frames", "", "", "")
   return ((frames.take fuels.size).map read).toArray
 
+inductive SidePhase where
+  | full (native : String)
+  | compile (native work : String)
+  | check (work : String)
+
+def sideModule (phase : SidePhase) (r : Row) (flavor : String) : String :=
+  match phase with
+  | .full _ => s!"{outDir}/{r.name}.{flavor}.wasm"
+  | .compile _ work | .check work => s!"{work}/{r.name}/{flavor}.wasm"
+
+def sideProducts (phase : SidePhase) (r : Row) : IO (Array (Bool × String)) := do
+  let stage := ["reg", "facts", "alloc", "ctor"]
+  let layers := #[("old", ["reg", "facts", "alloc"]), ("lrc", stage),
+                  ("narrow", stage ++ ["narrow"]), ("addr64", stage ++ ["addr64"])]
+  let load (work : String) : IO (Array (Bool × String)) := do
+    let text ← IO.FS.readFile s!"{work}/{r.name}/observations.json"
+    match Lean.Json.parse text >>= Lean.fromJson? with
+    | .ok rows => pure rows
+    | .error err => throw (IO.userError err)
+  match phase with
+  | .check work => load work
+  | .full native | .compile native _ =>
+    let image ← imageOf r
+    let mut results := #[]
+    for (flavor, flags) in layers do
+      let result ← if r.value.startsWith "!" && flavor == "old" then pure (false, "")
+                   else compileSaid native image (sideModule phase r flavor) flags
+      results := results.push result
+    if let .compile _ work := phase then
+      IO.FS.writeFile s!"{work}/{r.name}/observations.json" (Lean.toJson (results.map sideCompileObservation)).compress
+    return results
+
 def main (argv : List String) : IO UInt32 := do
   if argv == ["row-host"] then
     IO.println (← rowHost)
     return 0
-  let (native, rest) ← match argv with
-    | native :: rest => pure (native, rest)
+  if let ["landing-compile", native, work] := argv then
+    for r in ← readRows do
+      IO.FS.createDirAll s!"{work}/{r.name}"
+      let _ ← sideProducts (.compile native work) r
+    return 0
+  let (phase, rest) ← match argv with
+    | ["landing-check", work] =>
+      let requests ← IO.FS.readFile s!"{work}/.check-request"
+      pure (SidePhase.check work, (requests.splitOn "\n").filter (· != ""))
+    | native :: rest => pure (SidePhase.full native, rest)
     | [] => throw (IO.userError "lean --run instruments/lrc-host/Sides.rsd NATIVE [FM] [NAME...]")
   let (fm, names) := match rest with
     | n :: more => if n.toNat?.isSome then (n.toNat!, more) else (40, rest)
@@ -540,28 +591,24 @@ def main (argv : List String) : IO UInt32 := do
   for r in ← readRows do
     unless names.isEmpty || names.contains r.name do continue
     seen := seen + 1
-    let image ← imageOf r
-    let old := outDir ++ "/" ++ r.name ++ ".old.wasm"
-    let lrc := outDir ++ "/" ++ r.name ++ ".lrc.wasm"
-    let nar := outDir ++ "/" ++ r.name ++ ".narrow.wasm"
-    let wide := outDir ++ "/" ++ r.name ++ ".addr64.wasm"
-    let stage := ["reg", "facts", "alloc", "ctor"]
+    let old := sideModule phase r "old"
+    let lrc := sideModule phase r "lrc"
+    let nar := sideModule phase r "narrow"
+    let wide := sideModule phase r "addr64"
+    let #[(okOld, saidOld), (okLrc, saidLrc), (okNar, saidNar), (okWide, saidWide)] ← sideProducts phase r
+      | throw (IO.userError s!"lrc_sides_compile_observations: {r.name}")
     if r.value.startsWith "!" then
       -- a named refusal must agree under each of the stage's three width settings
       let want := "[lrc_refused " ++ " ".intercalate ((r.value.splitOn " ").drop 1) ++ "]"
-      let (wrote, said) ← compileSaid native image lrc stage
-      let (wroteN, saidN) ← compileSaid native image nar (stage ++ ["narrow"])
-      let (wroteW, saidW) ← compileSaid native image wide (stage ++ ["addr64"])
+      let (wrote, said) := (okLrc, saidLrc)
+      let (wroteN, saidN) := (okNar, saidNar)
+      let (wroteW, saidW) := (okWide, saidWide)
       let right := !wrote && (said.splitOn want).length == 2 && !wroteN && (saidN.splitOn want).length == 2 &&
         !wroteW && (saidW.splitOn want).length == 2
       if !right then bad := bad + 1
       saw := saw ++ [{ name := r.name, compiled := false, differ := 0, gaveValue := false, valueRead := false, valueRight := false, refusalNamed := true, refusalRight := right }]
       IO.println s!"side {r.name}: the stage's compile {if wrote then "wrote a module" else "failed"}, with narrow fields it {if wroteN then "wrote a module" else "failed"}, addr64 wrote={wroteW}, the row says {want}: {if right then "as the row says" else "OTHERWISE " ++ ((said ++ saidN ++ saidW).replace "\n" " ").take 300}"
       continue
-    let (okOld, saidOld) ← compileSaid native image old ["reg", "facts", "alloc"]
-    let (okLrc, saidLrc) ← compileSaid native image lrc stage
-    let (okNar, saidNar) ← compileSaid native image nar (stage ++ ["narrow"])
-    let (okWide, saidWide) ← compileSaid native image wide (stage ++ ["addr64"])
     let hasPresent := r.presentTag.isNone
     let mut presentWrong := false
     if let some tag := r.presentTag then
@@ -665,6 +712,12 @@ def main (argv : List String) : IO UInt32 := do
                      presentWrong, wallBudgets, endNamed, endRight, heapWrong := countsBad }]
     IO.println s!"side {r.name} entry=f{r.entry} budgets={fm + 1} differ={differ} first_value_at present={valueOld} stage={valueLrc} value={if dead then "none" else if wrong then s!"WRONG present[{texts.1}] stage[{texts.2}] expected[{r.value}]" else if ret == 0 then s!"as expected from the stage's module ({texts.2.length} characters read here)" else "as expected"}{if endNamed then (if endRight then " the row's end [" ++ last ++ "]" else " WRONG end [" ++ last ++ "] for " ++ r.value) else if dead then s!" no value at the largest budget [{last}]" else ""}{first} narrow: differ={differN} value={if dead then "none" else if wrongN then s!"WRONG narrow[{wordsN.take 300}] stage[{stageWordsLast.take 300}]" else "the stage's"}{firstN}{wrongNAt} addr64: differ={differW} value={if !wrongW.isEmpty then "WRONG " ++ wrongW else if dead then "none" else "the stage's"}{firstW}{if countsBad != 0 then s!" counts: WRONG budgets={countsBad}{countsAt}" else ""}"
   IO.println s!"sides rows={seen} mismatch={bad}"
+  if let .check work := phase then
+    let replies := saw.map fun row =>
+      let result := Lrc.SidesVerdict.admit (Lrc.SidesVerdict.q { rows := [row] })
+      row.name ++ (if result.isOk then "\tpass\n" else "\tfail\n")
+    IO.FS.writeFile s!"{work}/.check-reply" (String.join replies)
+    return 0
   match Lrc.SidesVerdict.admit (Lrc.SidesVerdict.q { rows := saw }) with
   | .ok a =>
     IO.println s!"verdict=agreed rows={a.rows}"

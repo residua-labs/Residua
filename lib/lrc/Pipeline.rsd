@@ -128,6 +128,9 @@ def plDeadResults : List Decl → List Decl
 -- 67108864: no unique in-place array write/swap specialization (lib/lrc/Loops.rsd `loopUniq`, Clause O).
 -- 134217728: no bounded-leaf fuel hoisting (lib/lrc/Loops.rsd `loopFuel`, Clause F).
 -- 268435456: the array loop's second form without the index forms c * p + d (lib/lrc/Loops.rsd, Clause A).
+-- 536870912: a loop called with literals stays a loop (lib/lrc/JoinOnce.rsd `unrollLits`). 1073741824: no array
+-- lengths through calls (`sizesKnown`). 2147483648: a store after the function's own store keeps its test
+-- (`storesAfter`). 8589934592: the elements of an array are not taken as values (`arrayElems`).
 -- 4294967296: no projection sinking, at none of its three sites (lib/lrc/SinkProj.rsd). The default word keeps the
 -- pass, as before the bit: the compiler's default path does not change. The switch is for a run that wants only
 -- passes whose validator holds with no premise (the validator of this pass has a separate source read-liveness
@@ -142,9 +145,11 @@ def pipelineSinkProjBit : Nat := 4294967296
 
 def pipelineSinkProjEnabled (opts : Nat) : Bool := opts / pipelineSinkProjBit % 2 == 0
 
--- `callerLimit`: a bound on a function's size after inlining, for a target that limits a function's body
-def pipelineWithLimit (opts : Nat) (nImg : Nat) (decls : List Decl)
-    (callerLimit : Option Nat) : List Decl :=
+-- `callerLimit`: a bound on a function's size after inlining, for a target that limits a function's body.
+-- `roots`: the functions that can be called from outside the declarations, where the declarations are a whole
+-- program (a standalone program has its entries and their boundary functions); empty: the callers are not known.
+def pipelineWithRoots (opts : Nat) (nImg : Nat) (decls : List Decl)
+    (callerLimit : Option Nat) (roots : List Int) : List Decl :=
   let inl := opts % 4
   -- the six r2 forms become r1 forms before anything reads them (lib/lrc/Closures.rsd); an r1 program is unchanged.
   -- Option 2048: the module's object fields are four bytes (rsc's layer `narrow`), which is another box for a
@@ -216,19 +221,51 @@ def pipelineWithLimit (opts : Nat) (nImg : Nat) (decls : List Decl)
   -- the form goes where it is called (lib/lrc/JoinOnce.rsd `literalCalls`; with no form made the declarations
   -- stay as they are). Option 262144 leaves that out.
   let ds := if inl == 2 then inlineDeclsWith nImg ds callerLimit else ds
+  -- Where the declarations are a whole program (`roots` named), the length of an array is a literal wherever every
+  -- array that reaches a variable has the same one (lib/lrc/JoinOnce.rsd `sizesKnown`); before the forms for
+  -- literals, whose tests against a length are then tests of two literals. Option 1073741824 leaves that out.
+  -- What a literal decides is folded first: the count of `mkArray 35` reaches the operator through the test and
+  -- the unboxing of a number (rsdc/DirectLrc.rsd `emitArrIdxK`: a join point with the word of a small number and
+  -- -1 for a large one), and is the literal only once the test of the box is 1 and its arm is the code.
+  let ds := if inl == 2 && opts / 1073741824 % 2 == 0 && !roots.isEmpty then
+      sizesKnown roots (guardElim nImg (joinOnce (foldKnown (joinSmall ds))))
+    else ds
   let lit := if inl == 2 && opts / 262144 % 2 == 0 then literalCalls nImg ilLimit ds else ds
   let ds := if lit.length == ds.length then ds else inlineDeclsWith nImg lit callerLimit
+  -- A loop called with literals that decide its test is the chain of its rounds (lib/lrc/JoinOnce.rsd
+  -- `unrollLits`), and a small round goes where it is called; before the second forms, which then find no loop
+  -- to make a form of. Option 536870912 leaves that out.
+  let unr := if inl == 2 && opts / 536870912 % 2 == 0 then unrollLits nImg ilLimit ds else ds
+  -- a form that one call names goes where it is called whatever its size (the rounds of a chain are one function:
+  -- lib/lrc/Inline.rsd `inlineOnceFromWith`), then the small ones by their size
+  let lo := ds.length
+  let ds := if unr.length == ds.length then ds
+    else inlineDeclsWith nImg (inlineOnceFromWith nImg ds.length unr callerLimit) callerLimit
+  -- and a form that several calls name goes to each of them while its caller stays within the bound of a function
+  -- with forms (lib/lrc/Inline.rsd `inlineFormsWith`): the rounds of a nest of loops are the rounds of one loop
+  let ds := if unr.length == lo then ds else inlineFormsWith nImg lo ulBodyMax ds callerLimit
   let ds := if inl == 2 && opts / 4096 % 2 == 0 then unboxCounters nImg ds else ds
   let ds := if inl == 2 && opts / 524288 % 2 == 0 then loopBounds nImg ds (opts / 268435456 % 2 == 0) else ds
   let ds := if inl == 2 && opts / 1048576 % 2 == 0 then loopNat nImg ds else ds
   let ds := if inl == 2 && opts / 67108864 % 2 == 0 then loopUniq nImg ds else ds
   let ds := if inl == 2 && opts / 134217728 % 2 == 0 then loopFuel nImg ds else ds
+  -- the lengths once more: a second form reads every array's length where it is entered (lib/lrc/Loops.rsd
+  -- `lnEntryReadSizes`), and where the length is known that read is the literal and the entry's test of it against
+  -- the loop's limit is folded below
+  let ds := if inl == 2 && opts / 1073741824 % 2 == 0 && !roots.isEmpty then sizesKnown roots ds else ds
   let ds := if inl == 2 then
       guardElim nImg (joinOnce (foldKnown (joinSmall (joinOnce (foldKnown (joinSmall ds))))))
     else ds
   let ds := if inl == 2 && pipelineSinkProjEnabled opts then sinkProj ds else ds
   let ds := if inl == 2 && opts / 8388608 % 2 == 0 then sinkArrays nImg ds else ds
   let ds := if opts / 8 % 2 == 0 then trmcWith nImg (opts / 256 % 4) ds callerLimit else ds
+  -- a store into an array that a store, `mkArray` or a push of the same function made, with no second reference
+  -- taken in between, is clause O's store (lib/lrc/JoinOnce.rsd `storesAfter`). Option 2147483648 leaves that out.
+  let ds := if inl == 2 && opts / 2147483648 % 2 == 0 then storesAfter ds else ds
+  -- the elements of a scalar array as values: a read after a store is the stored value, and the stores of a run are
+  -- written together where the array is next needed (lib/lrc/JoinOnce.rsd `arrayElems`). Option 8589934592 leaves
+  -- that out.
+  let ds := if inl == 2 && opts / 8589934592 % 2 == 0 then arrayElems ds else ds
   -- last: where the fuel is known to be above 1, a self tail call need not test it; and a test stands
   -- directly before the case that reads it (lib/lrc/JoinOnce.rsd `condDown`)
   let ds := condDown (fuelKnown nImg ds)
@@ -269,6 +306,10 @@ def pipelineOffBits : List Nat :=
   , 67108864  -- no `loopUniq` (Clause O)
   , 134217728 -- no `loopFuel` (Clause F)
   , 268435456 -- `loopBounds` without the index forms c * p + d (Clause A)
+  , 536870912 -- no `unrollLits` (a loop of a literal number of rounds stays a loop)
+  , 1073741824 -- no `sizesKnown` (array lengths of a whole program; it runs only where roots are named)
+  , 2147483648 -- no `storesAfter` (a store into an array the function's own store made keeps its test)
+  , 8589934592 -- no `arrayElems` (every read of an element is a load, every store is written where it stands)
   , 4294967296 -- no projection sinking (`sinkProj`, all three sites)
   ]
 
@@ -279,8 +320,14 @@ def pipelineAddDefault : List Nat → List Nat
 def pipelineVariants : List Nat :=
   0 :: 1 :: pipelineDefault :: pipelineAddDefault pipelineOffBits
 
+-- The callers of declarations outside a whole program are not all known.
+def pipelineWithLimit (opts : Nat) (nImg : Nat) (decls : List Decl)
+    (callerLimit : Option Nat) : List Decl :=
+  pipelineWithRoots opts nImg decls callerLimit []
+
 -- the pipeline with no bound on a function's size
-def pipelineWith (opts : Nat) (nImg : Nat) (decls : List Decl) : List Decl := pipelineWithLimit opts nImg decls none
+def pipelineWith (opts : Nat) (nImg : Nat) (decls : List Decl) : List Decl :=
+  pipelineWithLimit opts nImg decls none
 
 def pipeline (nImg : Nat) (decls : List Decl) : List Decl := pipelineWith pipelineDefault nImg decls
 

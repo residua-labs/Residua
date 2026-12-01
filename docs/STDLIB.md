@@ -8,8 +8,8 @@ source modules used by multi-module CLI programs such as
 ## Builtins (no import needed)
 
 The front end resolves these names against the substrate
-(`rsdc/Compile.rsd`, the `dataKnownBytes` table at ~line 6303,
-sha256 `f9da627e…` at this head):
+(`rsdc/Compile.rsd`, the `dataKnownBytes` table at ~line 6554,
+sha256 `eeb95551…` at this head):
 
 - Types: `Int`, `Nat`, `Bool`, `Float`, `String`, `Char`, `Unit`,
   `UInt8`, `UInt16`, `UInt32`, `UInt64`, `USize`,

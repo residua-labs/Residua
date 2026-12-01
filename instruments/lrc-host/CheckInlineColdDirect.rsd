@@ -24,7 +24,7 @@ def lrcFiles : List String :=
    "lib/lrc/Ir.rsd", "lib/lrc/Set.rsd", "lib/lrc/CallGraph.rsd", "lib/lrc/FreeVars.rsd", "lib/lrc/LiveVars.rsd",
    "lib/lrc/NormIds.rsd", "lib/lrc/AlphaEqv.rsd", "lib/lrc/Prim.rsd", "lib/lrc/Classes.rsd", "lib/lrc/FromWire.rsd",
    "lib/lrc/Emit.rsd", "lib/lrc/ElimDead.rsd", "lib/lrc/SimpCase.rsd", "lib/lrc/Borrow.rsd", "lib/lrc/RC.rsd",
-   "lib/lrc/Inline.rsd"]
+   "lib/lrc/Inline.rsd", "instruments/lrc-host/Interp.rsd", "instruments/lrc-host/LandingIr.rsd"]
 
 def stripImports (text : String) : String :=
   "\n".intercalate ((text.splitOn "\n").filter (fun l => !l.startsWith "import "))
@@ -47,15 +47,10 @@ def sliceDirectHelpers (text : String) : String :=
     |>.replace "open Rsc (Dg Layers)" "open Lrc"
     |>.replace "Rsc.Lrc." "Lrc."
 
-def driver : String := r#"
-end Rsdc.DirectLrc
-
+def checkDriver : String := r#"
 namespace CheckInlineColdDirect
 open Lrc
 open Lrc.Host
-open Rsdc.DirectLrc (directHelperDecls bignumDecls bNatAdd bNatSub bNatCmp bIntAdd bIntCmp bNatAddSlow bNatSubSlow bNatCmpSlow bIntAddSlow bIntCmpSlow bNatToWord
-  bNatMul bNatDiv bNatMod bIntMul bIntDiv bIntMod bIntNeg bIntToNat
-  bNatMulSlow bNatDivSlow bNatModSlow bIntMulSlow bIntDivSlow bIntModSlow bIntNegSlow bNatToWordSlow)
 
 partial def collectCalls (n : N) : List (Nat × Int) :=
   if n.op == opVDecl then
@@ -75,6 +70,60 @@ def coldCallsTo (target : Nat) (d : Decl) : Nat :=
 
 def findD (f : Nat) (ds : List Decl) : Decl :=
   (ds.find? (·.f == f)).getD { f := f, xs := [], rets := [], body := mkUnreachable, ext := true }
+
+structure Expectation where
+  name : String
+  args : List Int := []
+  value : Option String := none
+  absent : List Nat
+  cold : Option Nat := none
+  exactSlow : Bool := true
+  deriving Lean.ToJson, Lean.FromJson
+
+structure Products where
+  expected : Expectation
+  original : List Decl
+  piped : List Decl
+
+def Products.encode (p : Products) : Lean.Json :=
+  .arr #[Lean.toJson p.expected, LandingIr.encodeDecls p.original, LandingIr.encodeDecls p.piped]
+
+def Products.decode (data : Lean.Json) : Except String Products := do
+  let #[expected, original, piped] ← data.getArr? | throw "invalid direct inline-cold products"
+  return {
+    expected := ← Lean.fromJson? expected
+    original := ← LandingIr.decodeDecls original
+    piped := ← LandingIr.decodeDecls piped }
+
+def checkRow (p : Products) : IO Bool := do
+  let row := p.expected
+  let caller := findD 0 p.piped
+  let fast := row.absent.foldl (fun total f => total + callsTo f caller) 0
+  let cold := (row.cold.map (fun f => coldCallsTo f caller)).getD 0
+  let slow := (row.cold.map (fun f => callsTo f caller)).getD 0
+  match row.value with
+  | none =>
+    let caught := fast != 0 || cold == 0
+    IO.println s!"PLANTED_FAULT_DIRECT {row.name}: caught={caught} fastCalls={fast} slowCold={cold}"
+    return caught
+  | some want =>
+    let shape := fast == 0 && (row.cold.isNone || (cold == 1 && (!row.exactSlow || slow == 1)))
+    let o0 := runEntry p.original 0 row.args 1000000 false 2
+    let o1 := runEntry p.piped 0 row.args 1000000 true 2
+    let ok := shape && o0.status == "value" && o1.status == "value"
+      && o0.text == want && o1.text == want && o1.leaked == 0
+    IO.println s!"ROW {row.name}: ok={ok} fastCalls={fast} slowCold={cold}/{slow} val={o1.text} leaked={o1.leaked}"
+    return ok
+
+end CheckInlineColdDirect
+"#
+
+def emitDriver : String := r#"
+namespace CheckInlineColdDirect
+open Lrc
+open Rsdc.DirectLrc (directHelperDecls bignumDecls bNatAdd bNatSub bNatCmp bIntAdd bIntCmp bNatAddSlow bNatSubSlow bNatCmpSlow bIntAddSlow bIntCmpSlow bNatToWord
+  bNatMul bNatDiv bNatMod bIntMul bIntDiv bIntMod bIntNeg bIntToNat
+  bNatMulSlow bNatDivSlow bNatModSlow bIntMulSlow bIntDivSlow bIntModSlow bIntNegSlow bNatToWordSlow)
 
 partial def dropCold (n : N) : N :=
   if n.op == opVDecl then
@@ -162,13 +211,22 @@ def mkBigChainProg (nImg kind : Nat) (bDecls : List Decl) : List Decl :=
       rets := [tyI64], ext := false, body := if kind == 3 then intBody else natBody }
   [d0, { d0 with f := 1 }] ++ directHelperDecls nImg false ++ bDecls
 
-def main : IO UInt32 := do
+def produce : List Products := Id.run do
   let nImg := 2
   let base := nImg + 20
   let bDecls := bignumDecls nImg base false
-  let mut passed := 0
-  let mut total := 0
-
+  let build (row : Expectation) (prog : List Decl) : Products :=
+    ⟨row, prog, runPipe nImg prog⟩
+  let unaryOrBinary (name : String) (args : List Int) (want : String) (fast slow : Nat)
+      (prog : List Decl) (exactSlow : Bool := true) : Products :=
+    build {
+      name := name
+      args := args
+      value := some want
+      absent := [base + fast]
+      cold := some (base + slow)
+      exactSlow := exactSlow } prog
+  let mut output := []
   let rows : List (String × Bool × Bool × Nat × Nat × List Int × String) :=
     [ ("direct_bNatAdd", false, false, bNatAdd, bNatAddSlow, [17, 25], "42")
     , ("direct_bNatSub", false, false, bNatSub, bNatSubSlow, [40, 13], "27")
@@ -186,120 +244,107 @@ def main : IO UInt32 := do
     , ("direct_bIntMod_slow", true, false, bIntMod, bIntModSlow, [-85, 2], "1")
     ]
 
-  for (name, isInt, isCmp, fastOff, slowOff, args, exp) in rows do
-    total := total + 1
-    let prog := mkDirectProg nImg isInt isCmp fastOff bDecls
-    let piped := runPipe nImg prog
-    let u := findD 0 piped
-    let fastC := callsTo (base + fastOff) u
-    let slowC := callsTo (base + slowOff) u
-    let coldC := coldCallsTo (base + slowOff) u
-    let o0 := runEntry prog 0 args 1000000 false nImg
-    let o1 := runEntry piped 0 args 1000000 true nImg
-    let ok := fastC == 0 && slowC == 1 && coldC == 1
-      && o0.status == "value" && o1.status == "value"
-      && o0.text == exp && o1.text == exp && o1.leaked == 0
-    if ok then passed := passed + 1
-    IO.println s!"ROW {name}: ok={ok} fastCalls={fastC} slowCold={coldC}/{slowC} val={o1.text} leaked={o1.leaked}"
+  for (name, isInt, isCmp, fast, slow, args, want) in rows do
+    output := unaryOrBinary name args want fast slow (mkDirectProg nImg isInt isCmp fast bDecls) :: output
 
-  -- Row 6: BigNat overflow slow path (2^55 + 2^55 = 2^56 exercises bNatAddSlow at runtime!)
-  do
-    total := total + 1
-    let prog := mkBigNatAddProg nImg bDecls
-    let piped := runPipe nImg prog
-    let u := findD 0 piped
-    let fastC := callsTo (base + bNatAdd) u
-    let coldC := coldCallsTo (base + bNatAddSlow) u
-    let half : Int := 36028797018963968 -- 2^55
-    let o0 := runEntry prog 0 [half, half] 1000000 false nImg
-    let o1 := runEntry piped 0 [half, half] 1000000 true nImg
-    let ok := fastC == 0 && coldC == 1 && o0.status == "value" && o1.status == "value"
-      && o0.text == "72057594037927936" && o1.text == o0.text && o1.leaked == 0
-    if ok then passed := passed + 1
-    IO.println s!"ROW direct_bNatAdd_slowOverflow: ok={ok} fastCalls={fastC} slowCold={coldC} val={o1.text} leaked={o1.leaked}"
+  let half : Int := 36028797018963968
+  output := unaryOrBinary "direct_bNatAdd_slowOverflow" [half, half] "72057594037927936"
+    bNatAdd bNatAddSlow (mkBigNatAddProg nImg bDecls) false :: output
 
-  -- The wrappers of one argument
-  for (name, isInt, retWord, fastOff, slowOff, arg, exp) in
+  for (name, isInt, retWord, fast, slow, arg, want) in
       ([ ("direct_bIntNeg", true, false, bIntNeg, bIntNegSlow, (17 : Int), "-17")
        , ("direct_bNatToWord", false, true, bNatToWord, bNatToWordSlow, (41 : Int), "41") ] :
         List (String × Bool × Bool × Nat × Nat × Int × String)) do
-    total := total + 1
-    let prog := mkDirectProg1 nImg isInt retWord fastOff bDecls
-    let piped := runPipe nImg prog
-    let u := findD 0 piped
-    let fastC := callsTo (base + fastOff) u
-    let slowC := callsTo (base + slowOff) u
-    let coldC := coldCallsTo (base + slowOff) u
-    let o0 := runEntry prog 0 [arg] 1000000 false nImg
-    let o1 := runEntry piped 0 [arg] 1000000 true nImg
-    let ok := fastC == 0 && slowC == 1 && coldC == 1
-      && o0.status == "value" && o1.status == "value"
-      && o0.text == exp && o1.text == exp && o1.leaked == 0
-    if ok then passed := passed + 1
-    IO.println s!"ROW {name}: ok={ok} fastCalls={fastC} slowCold={coldC}/{slowC} val={o1.text} leaked={o1.leaked}"
+    output := unaryOrBinary name [arg] want fast slow (mkDirectProg1 nImg isInt retWord fast bDecls) :: output
 
-  -- Numbers above the small bound: the new slow declarations at run time. 2^30 * 2^30 = 2^60.
   let p30 : Int := 1073741824
-  for (name, kind, exp) in
+  let wrappers := [bNatMul, bNatDiv, bNatMod, bIntMul, bIntNeg, bNatToWord]
+  for (name, kind, want) in
       ([ ("direct_big_mul", 0, "1152921504606846976"), ("direct_big_div", 1, "1073741824")
        , ("direct_big_mod", 2, "976"), ("direct_big_intchain", 3, "1152921504606846976") ] :
         List (String × Nat × String)) do
-    total := total + 1
-    let prog := mkBigChainProg nImg kind bDecls
-    let piped := runPipe nImg prog
-    let u := findD 0 piped
-    let wrappers := [bNatMul, bNatDiv, bNatMod, bIntMul, bIntNeg, bNatToWord]
-    let fastC := wrappers.foldl (fun acc w => acc + callsTo (base + w) u) 0
-    let o0 := runEntry prog 0 [p30, p30] 1000000 false nImg
-    let o1 := runEntry piped 0 [p30, p30] 1000000 true nImg
-    let ok := fastC == 0 && o0.status == "value" && o1.status == "value"
-      && o0.text == exp && o1.text == exp && o1.leaked == 0
-    if ok then passed := passed + 1
-    IO.println s!"ROW {name}: ok={ok} fastCalls={fastC} val={o1.text} unpiped={o0.text} leaked={o1.leaked}"
+    let row : Expectation := {
+      name := name
+      args := [p30, p30]
+      value := some want
+      absent := wrappers.map (base + ·) }
+    output := build row (mkBigChainProg nImg kind bDecls) :: output
 
-  -- Planted fault: remove `d := 1` from bNatAdd -> bNatAdd bloats or bNatAddSlow gets inlined!
+  for (name, isInt, fast, slow) in
+      ([ ("dropCold_bNatAdd", false, bNatAdd, bNatAddSlow),
+         ("dropCold_bNatMul", false, bNatMul, bNatMulSlow),
+         ("dropCold_bIntDiv", true, bIntDiv, bIntDivSlow) ] : List (String × Bool × Nat × Nat)) do
+    let bMut := bDecls.map (fun d => if d.f == base + fast then { d with body := dropCold d.body } else d)
+    let row : Expectation := { name := name, absent := [base + fast], cold := some (base + slow) }
+    output := build row (mkDirectProg nImg isInt false fast bMut) :: output
+  return output.reverse
+
+def run (args : List String) : IO UInt32 := do
+  let mut passed := 0
+  let mut total := 0
   let mut planted := 0
-  do
-    let dOrig := findD (base + bNatAdd) bDecls
-    let dBad : Decl := { dOrig with body := dropCold dOrig.body }
-    let bMut := bDecls.map (fun d => if d.f == base + bNatAdd then dBad else d)
-    let progMut := mkDirectProg nImg false false bNatAdd bMut
-    let pipedMut := runPipe nImg progMut
-    let uMut := findD 0 pipedMut
-    let caught := callsTo (base + bNatAdd) uMut != 0 || coldCallsTo (base + bNatAddSlow) uMut == 0
-    if caught then planted := planted + 1
-    IO.println s!"PLANTED_FAULT_DIRECT dropCold_bNatAdd: caught={caught} fastCalls={callsTo (base + bNatAdd) uMut} slowCold={coldCallsTo (base + bNatAddSlow) uMut}"
-
-  for (name, isInt, fastOff, slowOff) in
-      ([ ("dropCold_bNatMul", false, bNatMul, bNatMulSlow), ("dropCold_bIntDiv", true, bIntDiv, bIntDivSlow) ] :
-        List (String × Bool × Nat × Nat)) do
-    let dOrig := findD (base + fastOff) bDecls
-    let dBad : Decl := { dOrig with body := dropCold dOrig.body }
-    let bMut := bDecls.map (fun d => if d.f == base + fastOff then dBad else d)
-    let pipedMut := runPipe nImg (mkDirectProg nImg isInt false fastOff bMut)
-    let uMut := findD 0 pipedMut
-    let caught := callsTo (base + fastOff) uMut != 0 || coldCallsTo (base + slowOff) uMut == 0
-    if caught then planted := planted + 1
-    IO.println s!"PLANTED_FAULT_DIRECT {name}: caught={caught} fastCalls={callsTo (base + fastOff) uMut} slowCold={coldCallsTo (base + slowOff) uMut}"
-
+  for p in produce do
+    if let [work] := args then
+      let dir := s!"{work}/{p.expected.name}"
+      IO.FS.createDirAll dir
+      IO.FS.writeFile s!"{dir}/output.json" p.encode.compress
+    else
+      let ok ← checkRow p
+      if p.expected.value.isSome then
+        total := total + 1
+        if ok then passed := passed + 1
+      else if ok then planted := planted + 1
+  if !args.isEmpty then return 0
   IO.println s!"SUMMARY_DIRECT rows={passed}/{total} planted={planted}/3"
   return if passed == total && planted == 3 then 0 else 1
 
 end CheckInlineColdDirect
 
-def main : IO UInt32 := CheckInlineColdDirect.main
+def main (args : List String) : IO UInt32 := CheckInlineColdDirect.run args
 "#
 
-def main : IO UInt32 := do
+def replayDriver : String := r#"
+open CheckInlineColdDirect
+
+def main (args : List String) : IO UInt32 := do
+  let [work] := args | return 2
+  let names := ((← IO.FS.readFile s!"{work}/.check-request").splitOn "\n").filter (· != "")
+  let mut replies := ""
+  for name in names do
+    let text ← IO.FS.readFile s!"{work}/{name}/output.json"
+    let p ← match Lean.Json.parse text >>= Products.decode with
+      | .ok p => pure p
+      | .error err => throw (IO.userError err)
+    unless p.expected.name == name do throw (IO.userError s!"wrong inline-cold row for {name}")
+    let ok ← checkRow p
+    replies := replies ++ name ++ (if ok then "\tpass\n" else "\tfail\n")
+  IO.FS.writeFile s!"{work}/.check-reply" replies
+  return 0
+"#
+
+def compilerOnly : List String :=
+  ["lib/lrc/ElimDead.rsd", "lib/lrc/SimpCase.rsd", "lib/lrc/Borrow.rsd", "lib/lrc/RC.rsd", "lib/lrc/Inline.rsd"]
+
+def main (args : List String) : IO UInt32 := do
+  let replay := args.head? == some "landing-check"
+  let work := args[1]?.getD ""
+  let dir := if work.isEmpty then "out/lrc" else work ++ "-lean"
   let mut src := "import Lean\n"
   for f in lrcFiles do
+    if replay && compilerOnly.contains f then continue
     src := src ++ s!"-- {f}\n" ++ stripImports (← IO.FS.readFile f) ++ "\n"
-  src := src ++ "\n-- instruments/lrc-host/Interp.rsd\n" ++ stripImports (← IO.FS.readFile "instruments/lrc-host/Interp.rsd") ++ "\n"
-  let dlrc ← IO.FS.readFile "rsdc/DirectLrc.rsd"
-  src := src ++ "\n-- rsdc/DirectLrc.rsd (builtin helpers)\n" ++ sliceDirectHelpers dlrc ++ "\n" ++ driver ++ "\n"
-  IO.FS.createDirAll "out/lrc"
-  IO.FS.writeFile "out/lrc/CheckInlineColdDirectAll.lean" src
-  let r ← IO.Process.output { cmd := "lean", args := #["-DmaxRecDepth=100000", "--run", "out/lrc/CheckInlineColdDirectAll.lean"] }
+  src := src ++ checkDriver
+  if replay then
+    src := src ++ replayDriver
+  else
+    let dlrc ← IO.FS.readFile "rsdc/DirectLrc.rsd"
+    src := src ++ "\n-- rsdc/DirectLrc.rsd (builtin helpers)\n" ++ sliceDirectHelpers dlrc
+      ++ "\nend Rsdc.DirectLrc\n" ++ emitDriver
+  IO.FS.createDirAll dir
+  let path := s!"{dir}/CheckInlineColdDirectAll.lean"
+  IO.FS.writeFile path src
+  let child := if work.isEmpty then #[] else #[work]
+  let r ← IO.Process.output { cmd := "lean", args := #["-DmaxRecDepth=100000", "--run", path] ++ child }
   IO.print r.stdout
   IO.eprint r.stderr
   return r.exitCode

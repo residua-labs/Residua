@@ -73,7 +73,7 @@ WebAssembly 并在 C11 `procwt` 宿主上运行——既不信任发布者，也
 - 语法引擎，在其文法类上闭合：文法数据上的函数，与机械验证的参考判定器
   核对一致（`semantics/Syntax/`；轮廓 `rsdc/profiles/*.syn`）。
 - 自举语法检查：编译器自身的源码束去掉 `import` 行后按成员顺序拼成
-  1,447,122 字节的束，OCaml 参考前端解析无错（语料判定见
+  1,512,747 字节的束，OCaml 参考前端解析无错（语料判定见
   `docs/LANGUAGE.md`）。
 - 执行边界语义（`semantics/Effect/`）与 MST-NF 复合包
   （`lean/nf-compose/`，0.4 新增 `HopCompose.lean` 中的多跳编译复合及

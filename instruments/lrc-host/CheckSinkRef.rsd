@@ -33,7 +33,8 @@ def modFiles : List String :=
     "lib/lrc/Pack.rsd", "lib/lrc/SinkProj.rsd", "lib/lrc/SinkInc.rsd", "lib/lrc/Closed.rsd", "lib/lrc/Range.rsd",
     "lib/lrc/JoinOnce.rsd", "lib/lrc/Closures.rsd", "lib/lrc/Loops.rsd", "lib/lrc/Sink.rsd",
     "instruments/lrc-host/SinkRef.rsd", "lib/lrc/Pipeline.rsd",
-    "instruments/lrc-host/Interp.rsd", "instruments/lrc-host/Image.rsd" ]
+    "instruments/lrc-host/Interp.rsd", "instruments/lrc-host/Image.rsd",
+    "instruments/lrc-host/LandingIr.rsd" ]
 
 def driver : String := r#"
 namespace CheckSinkRef
@@ -652,7 +653,7 @@ def corpusOne (name : String) (bytes : List Int) (baseline : Bool) : List String
       else [row]
 
 -- A dynamic caller reads the array of an image entry through its lowered closure slot.
-def loweredClosureRow : IO Bool := do
+def loweredClosureInput : List Decl :=
   let xs := [mkParam 1 false]
   let builder : Decl :=
     { f := 0, xs := xs, rets := [tyObj], ext := false,
@@ -662,19 +663,53 @@ def loweredClosureRow : IO Bool := do
       body := mkVDecl 2 tyObj (mkPap 0 [])
         (mkVDecl 3 tyObj (mkAp 2 [1])
           (mkVDecl 4 tyI64 (mkPrim primArrUSize 0 0 [3]) (mkRet [4]))) }
-  let lowered := lowerR2N false [builder, reader, { builder with f := 2 }]
+  [builder, reader, { builder with f := 2 }]
+
+def closureProducts : Bool × List Decl × List Decl :=
+  let lowered := lowerR2N false loweredClosureInput
   let slot := lowered.any fun d => d.f == 0 && d.cloSlot.isSome
-  let fast := sinkArrays 3 lowered
-  let ref := SinkRef.sinkArrays 3 lowered
-  let count (ds : List Decl) (f : Nat) := cntSinkDecls (ds.filter (fun d => d.f == f))
-  let closure := count fast 0
-  let root := count fast 2
+  (slot, sinkArrays 3 lowered, SinkRef.sinkArrays 3 lowered)
+
+def closureCounts (ds : List Decl) : Nat × Nat :=
+  let count (f : Nat) := cntSinkDecls (ds.filter (fun d => d.f == f))
+  (count 0, count 2)
+
+def loweredClosureRow : IO Bool := do
+  let (slot, fast, ref) := closureProducts
+  let (closure, root) := closureCounts fast
   let equal := declsEq fast ref
   let ok := slot && equal && closure == 0 && root == 1
   IO.println s!"ROW lowered_closure_target: ok={ok} slot={slot} closure_sinks={closure} root_sinks={root} equal={equal}"
   return ok
 
+def corpusProducts (bytes : List Int) : List (String × Lean.Json) :=
+  match imageAdmit bytes "-" with
+  | .error e => [("refused", .arr #[.str "unread", .str e])]
+  | .ok (.error r) => [("refused", .arr #[.str "refused", .str (refusalText r)])]
+  | .ok (.ok t) => corpusWords.map fun word =>
+    (s!"w{word}", LandingIr.encodeDecls (pipelineWith word t.n t.decls))
+
+def corpusNames : IO (List String) := do
+  let entries ← System.FilePath.readDir "instruments/lrc-host/img"
+  let names := (entries.toList.map (·.fileName)).filter (·.endsWith ".rscm")
+  return (names.toArray.qsort (· < ·)).toList
+
 def main (args : List String) : IO UInt32 := do
+  if let ["landing-closure-products", work] := args then
+    let (slot, fast, ref) := closureProducts
+    let (closure, root) := closureCounts fast
+    IO.FS.writeFile s!"{work}/actual.json" (LandingIr.encodeDecls fast).compress
+    IO.FS.writeFile s!"{work}/reference.json" (LandingIr.encodeDecls ref).compress
+    IO.FS.writeFile s!"{work}/closure.status" s!"{slot} {closure} {root}\n"
+    return 0
+  if let ["landing-emit", work, output] := args then
+    for name in ← corpusNames do
+      let bytes := (← IO.FS.readBinFile s!"instruments/lrc-host/img/{name}").data.toList.map (fun b => (b.toNat : Int))
+      for (variant, product) in corpusProducts bytes do
+        let row := s!"{work}/{name}.{variant}"
+        IO.FS.createDirAll row
+        IO.FS.writeFile s!"{row}/{output}" product.compress
+    return 0
   let all := args.isEmpty
   let mut passed := 0
   let mut total := 0
@@ -758,9 +793,7 @@ def main (args : List String) : IO UInt32 := do
     IO.println s!"ROW chain_grows_as_its_length: ok={okTime} ms={times} sinks_ok={sinksOk}"
   if all || args.contains "corpus" then
     let dir := "instruments/lrc-host/img"
-    let entries ← System.FilePath.readDir dir
-    let names := ((entries.toList.map (fun e => e.fileName)).filter (fun n => n.endsWith ".rscm")).toArray.qsort (fun a b => a < b)
-    for name in names.toList do
+    for name in ← corpusNames do
       let bytes := (← IO.FS.readBinFile s!"{dir}/{name}").data.toList.map (fun b => (b.toNat : Int))
       for line in corpusOne name bytes (!(args.contains "no-baseline")) do
         IO.println line
@@ -834,7 +867,7 @@ def countOcc (haystack needle : String) : Nat :=
 
 -- `plant`: a file, a text of it and the text in its place
 def assemble (plant : Option (String × String × String)) : IO String := do
-  let mut out := "import Std\n"
+  let mut out := "import Lean\nimport Std\n"
   for f in modFiles do
     let txt0 ← IO.FS.readFile f
     let txt := match plant with
@@ -844,15 +877,39 @@ def assemble (plant : Option (String × String × String)) : IO String := do
     out := out ++ s!"\n-- === {f} ===\n" ++ "\n".intercalate lines ++ "\n"
   pure (out ++ driver ++ "\n")
 
-def runOne (tag : String) (plant : Option (String × String × String)) (args : List String) : IO IO.Process.Output := do
-  IO.FS.createDirAll "out/lrc"
-  let path := s!"out/lrc/CheckSinkRef-{tag}.lean"
+def runOne (tag : String) (plant : Option (String × String × String)) (args : List String)
+    (buildDir : String := "out/lrc") : IO IO.Process.Output := do
+  IO.FS.createDirAll buildDir
+  let path := s!"{buildDir}/CheckSinkRef-{tag}.lean"
   IO.FS.writeFile path (← assemble plant)
   IO.Process.output { cmd := "lean", args := #["-DmaxRecDepth=100000", "-DmaxHeartbeats=8000000", "--run", path] ++ args.toArray }
 
 def corpusLines (out : String) : List String := (out.splitOn "\n").filter fun l => l.startsWith "CORPUS "
 
 def main (args : List String) : IO UInt32 := do
+  if let ["landing-closure-compile", work] := args then
+    let result ← runOne "closure" none ["landing-closure-products", work] (work ++ "-lean")
+    if result.exitCode != 0 then
+      IO.eprint (result.stdout ++ result.stderr)
+      return 2
+    return 0
+  if let ["landing-compile", work] := args then
+    let anchor := "sinkArrays nImg ds else ds"
+    let text ← IO.FS.readFile pipeFile
+    if countOcc text anchor != 1 then
+      IO.eprintln "sink reference pipeline anchor is ambiguous"
+      return 2
+    let buildDir := work ++ "-lean"
+    let actual ← runOne "clean" none ["landing-emit", work, "actual.json"] buildDir
+    if actual.exitCode != 0 then
+      IO.eprint (actual.stdout ++ actual.stderr)
+      return 2
+    let reference ← runOne "reference" (some (pipeFile, anchor, "SinkRef.sinkArrays nImg ds else ds"))
+      ["landing-emit", work, "reference.json"] buildDir
+    if reference.exitCode != 0 then
+      IO.eprint (reference.stdout ++ reference.stderr)
+      return 2
+    return 0
   -- `plants-list`: the names of the planted faults; `plant NAME`: that fault alone on the generated programs and
   -- the chain (so that a job can run several at once), its line and the rows of its run
   if args == ["plants-list"] then

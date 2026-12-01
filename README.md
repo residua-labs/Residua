@@ -10,7 +10,7 @@ The longer-term design is a language where a program and a proof are terms of a 
 
 ## Status
 
-Research release **0.41**. [Release notes](release/notes/0.41.md) cover the process entry point audit and changes since 0.4. Working today: rebuilding the compiler byte-for-byte from the committed seed on Linux x86-64 and macOS arm64; compiling multi-module `.rsd` programs with `Float` (`binary64`), `String`, `Proc` `do`-notation and `glue/std/` to WebAssembly and running them on `glue/host/procwt.c`; the `rsd` build tool's verbs (`docs/BUILD.md`); the typed content-address format; the syntax engine; the formal semantics of the execution boundary and MST-NF composition (`lean/nf-compose/`, proved over the pinned model from [residua-labs/MST-NF](https://github.com/residua-labs/MST-NF), commit `4432a34`).
+Research release **0.41**. [Release notes](https://github.com/residua-labs/Residua/blob/rsd-0.41/release/notes/0.41.md) cover the process entry point audit and changes since 0.4. Working today: rebuilding the compiler byte-for-byte from the committed seed on Linux x86-64 and macOS arm64; compiling multi-module `.rsd` programs with `Float` (`binary64`), `String`, `Proc` `do`-notation and `glue/std/` to WebAssembly and running them on `glue/host/procwt.c`; the `rsd` build tool's verbs (`docs/BUILD.md`); the typed content-address format; the syntax engine; the formal semantics of the execution boundary and MST-NF composition (`lean/nf-compose/`, proved over the pinned model from [residua-labs/MST-NF](https://github.com/residua-labs/MST-NF), commit `4432a34`).
 
 Not yet: proof checking (the R-CIC kernel), separate `.rmod` compilation for `Float` and `Proc` (`release/GAPS.tsv`), networking/subprocess host services, 64-bit WebAssembly addressing, and a publish/query entry for results. See [docs/OVERVIEW.md](docs/OVERVIEW.md) for the full picture and its limits.
 
@@ -205,8 +205,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md). Development happens in the project's pri
 | [0.1.2](https://github.com/residua-labs/Residua/releases/tag/rsd-0.1.2) | 2026-11-19 | `a3185221…` | patch: benchmark and differential test suites shipped |
 | [0.2](https://github.com/residua-labs/Residua/releases/tag/rsd-0.2) | 2026-11-20 | `151bfd4f…` | q format v1, syntax engine, effect semantics |
 | [0.3](https://github.com/residua-labs/Residua/releases/tag/rsd-0.3) | 2026-11-24 | `b07ae731…` | rsd build tool, UInt64, recut seed, restored suites, open-source docs |
-| [0.4](https://github.com/residua-labs/Residua/releases/tag/rsd-0.4) | 2026-11-25 | `d25d1c17…` | modules, Proc file/CLI I/O, Float (binary64), app04 example, smaller/faster seed, Apache-2.0 map |
-| [0.41](https://github.com/residua-labs/Residua/releases/tag/rsd-0.41) | 2026-11-30 | `10cacce4…` | process entry point closed, numeric command-line arguments by declared type, Linux and macOS suite measurements |
+| [0.4](https://github.com/residua-labs/Residua/releases/tag/rsd-0.4) | 2026-11-25 | see the release page | modules, Proc file/CLI I/O, Float (binary64), app04 example, smaller/faster seed, Apache-2.0 map |
 
 Full history: [CHANGELOG.md](CHANGELOG.md).
 

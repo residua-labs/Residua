@@ -14,7 +14,7 @@ elaborator and theorem checking are not part of 0.4.
 ## Pinned inputs
 
 - head `3577ca92e9ad3ced8871ea304a1bc58127ee6129`
-- `rsdc/Compile.rsd` sha256 `f9da627e47a0e9ccdfa17cf1e0b61541e742f3848069bbb1165056e22fe1e66f`
+- `rsdc/Compile.rsd` sha256 `eeb95551100edbef8b83d039b09b4137369dc2192dd000d1702b6e8e5fbfc518`
 - `rsdc-ml` reference front end source sha256 `f592877c7e769bbcb22b50eb9d940701e45440c10d716fbf0eae41aed4a13838` (instrument binary sha256 `d4348eb450a802ead2101db632fdf8052acf74a26f214c35893d08a926958cdf`; evidence not shipped in 0.4)
 - `bootstrap/sources.json` sha256 `d18201d45a0b5aaeb91a868f7c941d460701f3569a645b8f88f7c15594e2b1bd`
 - `bootstrap/seed/manifest.json` sha256 `81de792e8cd82dd9529075df64db8891797b86df5b809f62e3632e18a0cf77e6`
@@ -28,13 +28,13 @@ lines, the `BuildAssembly.stripImports` rule):
 | file | body bytes | reference `parse` |
 |---|---|---|
 | `lib/Tarjan.rsd` | 5206 | err=0 |
-| `rsdc/Compile.rsd` | 973259 | err=0 |
-| `lib/RscBase.rsd` | 96164 | err=0 |
+| `rsdc/Compile.rsd` | 1022256 | err=0 |
+| `lib/RscBase.rsd` | 100398 | err=0 |
 | `lib/ShortCutFusion.rsd` | 8521 | err=0 |
 | `lib/TypeFacts.rsd` | 5494 | err=0 |
-| `rsc/rsc.rsd` | 358473 | err=0 |
+| `rsc/rsc.rsd` | 370867 | err=0 |
 
-Concatenated bundle (1447122 bytes): `parse` err=0.
+Concatenated bundle (1512747 bytes): `parse` err=0.
 
 Refuse corpus — the `form=rsdc-emit` rows of the pinned corpus table, run
 against the `rsdc-ml` reference check (59 checked).

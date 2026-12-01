@@ -13,7 +13,7 @@ are outside the release source archive and listed at the end for completeness.
 
 commit: `410fab7284703f41660ca2454218dcca9b2ec896, v4.36.0`
 licence: Apache-2.0
-shipped prefixes: lib/lrc/, lib/AvlMap.rsd, benchmarks/langs/src/lean4, release/licenses/lean4-LICENSE, lib/rt/LeanNumber.rsd, lib/rt/Reuse.rsd, bootstrap/seed/stage-14274/sources/rsc.rsd, bootstrap/seed/stage-14274/sources/rsdc.rsd, rsdc/Compile.rsd, lib/lrc/SimpCase.rsd, lib/lrc/ResetReuse.rsd, lib/lrc/RC.rsd, lib/lrc/PushProj.rsd, lib/lrc/Pipeline.rsd, lib/lrc/NormIds.rsd, lib/lrc/LiveVars.rsd, lib/lrc/Ir.rsd, lib/lrc/FreeVars.rsd, lib/lrc/ExpandResetReuse.rsd, lib/lrc/Emit.rsd, lib/lrc/ElimDeadBranches.rsd, lib/lrc/ElimDead.rsd, lib/lrc/Cse.rsd, lib/lrc/Borrow.rsd, lib/lrc/AlphaEqv.rsd
+shipped prefixes: lib/lrc/, lib/AvlMap.rsd, benchmarks/langs/src/lean4, release/licenses/lean4-LICENSE, lib/rt/LeanNumber.rsd, lib/rt/Reuse.rsd, bootstrap/seed/stage-14274/sources/rsc.rsd, bootstrap/seed/stage-14274/sources/rsdc.rsd, rsdc/Compile.rsd, lib/lrc/SimpCase.rsd, lib/lrc/ResetReuse.rsd, lib/lrc/RC.rsd, lib/lrc/PushProj.rsd, lib/lrc/Pipeline.rsd, lib/lrc/NormIds.rsd, lib/lrc/LiveVars.rsd, lib/lrc/Ir.rsd, lib/lrc/FreeVars.rsd, lib/lrc/ExpandResetReuse.rsd, lib/lrc/Emit.rsd, lib/lrc/ElimDeadBranches.rsd, lib/lrc/ElimDead.rsd, lib/lrc/Cse.rsd, lib/lrc/Borrow.rsd, lib/lrc/AlphaEqv.rsd, lib/rt/Mpn.rsd
 usage: ported-code, vendored
 
 Shipped ported files — each a modified port of the named upstream

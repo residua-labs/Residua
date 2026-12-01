@@ -1,0 +1,1163 @@
+-- provenance: ours (searched: lib/rsd, lean/incr, docs/RSD.md).
+-- Stock Lean execution adapter for the Rsd landing rows. closure_claim = 0.
+import Lean
+
+namespace RsdLanding
+
+open Lean System
+
+def refused (residue detail : String) : IO α :=
+  throw (IO.userError s!"error[{residue}]: {detail}")
+
+def digestHex (s : String) : Bool :=
+  s.length == 64 && s.toList.all (fun c => c.isDigit || ('a' ≤ c && c ≤ 'f'))
+
+def commitHex (s : String) : Bool :=
+  s.length == 40 && s.toList.all (fun c => c.isDigit || ('a' ≤ c && c ≤ 'f'))
+
+def suiteName (s : String) : Bool :=
+  match s.toList with
+  | c :: cs =>
+    'a' ≤ c && c ≤ 'z' && cs.length < 63 &&
+      cs.all (fun d => ('a' ≤ d && d ≤ 'z') || d.isDigit || d == '-')
+  | [] => false
+
+def capture (cmd : String) (argv : Array String) (cwd : Option FilePath := none) :
+    IO IO.Process.Output :=
+  IO.Process.output { cmd := cmd, args := argv, cwd := cwd }
+
+def checked (cmd : String) (argv : Array String) (cwd : Option FilePath := none) : IO String := do
+  let run ← capture cmd argv cwd
+  if run.exitCode != 0 then
+    refused "device_failure" (if run.stderr.isEmpty then run.stdout.trim else run.stderr.trim)
+  return run.stdout.trim
+
+def scratch (parent : Option FilePath) (run : FilePath → IO α) : IO α := do
+  let args := match parent with
+    | none => #["-d"]
+    | some p => #["-d", (p / ".landing-XXXXXXXX").toString]
+  let work := FilePath.mk (← checked "mktemp" args)
+  try run work finally IO.FS.removeDirAll work
+
+def hashFile (p : FilePath) : IO String := do
+  let args := #[p.toString]
+  let raw ← if Platform.isOSX then
+    checked "shasum" (#["-a", "256", "--"] ++ args)
+  else
+    checked "sha256sum" (#["--"] ++ args)
+  let q := raw.take 64
+  if !digestHex q then refused "device_failure" s!"invalid SHA-256 for {p}"
+  return q
+
+def hashBytes (work : FilePath) (data : ByteArray) : IO String := do
+  let path := work / "hash-input"
+  IO.FS.writeBinFile path data
+  hashFile path
+
+def hashJson (work : FilePath) (value : Json) : IO String :=
+  hashBytes work value.compress.toUTF8
+
+def leaf (root : FilePath) (path : String) : IO FilePath := do
+  let target := root / path
+  if path.isEmpty || path.startsWith "/" || path.startsWith "~" ||
+      (path.splitOn "/").contains ".." then
+    refused "input_invalid" s!"invalid landing file path {path}"
+  if !(← target.pathExists) then refused "input_missing" path
+  let actual ← IO.FS.realPath target
+  let base ← IO.FS.realPath root
+  if !actual.toString.startsWith (base.toString ++ "/") then
+    refused "input_invalid" s!"landing file outside the tree {path}"
+  return target
+
+def revision (root : FilePath) (ref : String) : IO String := do
+  let proc ← capture "git" #["rev-parse", "--verify", "--end-of-options", ref ++ "^{commit}"] root
+  let rev := proc.stdout.trim
+  if proc.exitCode == 0 && commitHex rev then return rev
+  if commitHex ref && ((← IO.getEnv "RSD_GIT_SHA").getD "" |> commitHex) then return ref
+  refused "input_invalid" s!"landing revision {ref} must resolve to a commit"
+
+def subject (root : FilePath) : IO String := do
+  let exported := (← IO.getEnv "RSD_GIT_SHA").getD ""
+  let status ← capture "git" #["status", "--porcelain", "--untracked-files=no"] root
+  if status.exitCode == 0 then
+    if !status.stdout.isEmpty then refused "input_invalid" "commit tracked changes before recording a landing"
+    let head ← revision root "HEAD"
+    if !exported.isEmpty && exported != head then
+      refused "input_invalid" "runner SHA and git HEAD disagree"
+    return head
+  if commitHex exported then return exported
+  refused "input_invalid" "no landing revision for this source tree"
+
+def json (path : FilePath) : IO Json := do
+  match Json.parse (← IO.FS.readFile path) with
+  | .ok value => return value
+  | .error msg => refused "encoding_invalid" s!"{path}: {msg}"
+
+def decode (residue subject : String) (v : Except String α) : IO α :=
+  match v with
+  | .ok a => pure a
+  | .error msg => refused residue s!"{subject}: {msg}"
+
+structure Receipt where
+  inputs : Array String
+  key : String
+  ok : Bool
+  observation : Option String := none
+  verdict : String
+  deriving Inhabited, BEq, ToJson, FromJson
+
+abbrev Rows := RBMap String Receipt compare
+
+def rowsJson (rows : Rows) : Json :=
+  Json.mkObj (rows.toList.map fun (name, receipt) => (name, toJson receipt))
+
+def verdictQ (work : FilePath) (ok : Bool) (observation : Option String) : IO String :=
+  hashJson work (.arr (#[toJson "landing-verdict/1", toJson ok] ++ observation.toArray.map toJson))
+
+def snapshotQ (work : FilePath) (head suite : String) (rows : Rows) : IO String :=
+  hashJson work (.arr #[toJson "landing-snapshot/1", toJson head, toJson suite, rowsJson rows])
+
+def readRows (store work : FilePath) (head suite : String) : IO Rows := do
+  if !commitHex head || !suiteName suite then refused "input_invalid" s!"{head} {suite}"
+  let path := store / suite / (head ++ ".json")
+  if !(← path.pathExists) then refused "input_missing" s!"no landing snapshot for {head} {suite}"
+  if (← path.metadata).type != .file then refused "hash_mismatch" s!"snapshot is not a file: {path}"
+  let fail {α : Type} (value : Except String α) := decode "hash_mismatch" path.toString value
+  let record ← fail (Json.parse (← IO.FS.readFile path))
+  let foundHead ← fail (record.getObjValAs? String "head")
+  let foundSuite ← fail (record.getObjValAs? String "suite")
+  let value ← fail (record.getObjVal? "rows")
+  let fields := (← fail value.getObj?).fold (fun xs k v => (k, v) :: xs) []
+  if head != foundHead || suite != foundSuite || fields.isEmpty then
+    refused "hash_mismatch" s!"invalid snapshot identity for {head} {suite}"
+  let mut rows : Rows := mkRBMap String Receipt compare
+  for (name, value) in fields do
+    let row ← fail (fromJson? value : Except String Receipt)
+    if row.inputs.size != 3 || !row.inputs.all digestHex || !digestHex row.key ||
+        row.verdict != (← verdictQ work row.ok row.observation) then
+      refused "hash_mismatch" s!"invalid receipt for {name}"
+    rows := rows.insert name row
+  let foundQ ← fail (record.getObjValAs? String "root")
+  if foundQ != (← snapshotQ work head suite rows) then
+    refused "hash_mismatch" s!"invalid snapshot root for {head} {suite}"
+  return rows
+
+def writeRows (store work : FilePath) (head suite : String) (rows : Rows) : IO Unit := do
+  if !commitHex head || !suiteName suite || rows.isEmpty then
+    refused "input_invalid" s!"invalid snapshot identity for {head} {suite}"
+  let folder := store / suite
+  let path := folder / (head ++ ".json")
+  let record := Json.mkObj [("head", toJson head), ("suite", toJson suite),
+    ("rows", rowsJson rows), ("root", toJson (← snapshotQ work head suite rows))]
+  IO.FS.createDirAll folder
+  let checkPublished := do
+    let current ← readRows store work head suite
+    if current.toList != rows.toList then
+      refused "hash_mismatch" s!"snapshot disagrees with the existing record for {head} {suite}"
+  if ← path.pathExists then return ← checkPublished
+  scratch (some folder) fun temp => do
+    let staged := temp / "snapshot.json"
+    IO.FS.writeFile staged (record.compress ++ "\n")
+    let publish ← capture "ln" #[if Platform.isOSX then "-h" else "-T", staged.toString, path.toString]
+    if publish.exitCode != 0 || (← path.metadata).type != .file then checkPublished
+
+def diff (root store work : FilePath) (suite before after : String) : IO (Json × String) := do
+  let a ← revision root before
+  let b ← revision root after
+  let old ← readRows store work a suite
+  let new ← readRows store work b suite
+  let names := (old.toList.map Prod.fst ++ new.toList.map Prod.fst).mergeSort.eraseDups
+  let mut changes := []
+  let mut lines := []
+  for name in names do
+    let before := (old.find? name).map (·.key)
+    let after := (new.find? name).map (·.key)
+    if before != after then
+      changes := (name, toJson #[before, after]) :: changes
+      lines := s!"{name}\t{before.getD "-"}\t{after.getD "-"}" :: lines
+  return (Json.mkObj [("from", toJson a), ("to", toJson b), ("rows", Json.mkObj changes)],
+    String.intercalate "\n" lines.reverse)
+
+def copyModules (root work : FilePath) (target : String) (modules : Array String)
+    (oracle : Bool := false) : IO FilePath := do
+  let path := work / target
+  IO.FS.withFile path .write fun out => do
+    if !oracle then out.putStr "set_option linter.unusedVariables false\n"
+    for name in modules do
+      let text ← IO.FS.readFile (root / name)
+      let source := if oracle then
+        String.intercalate "\n" ((text.splitOn "\n").filter (! ·.startsWith "import Residua."))
+      else text
+      out.putStr source
+      out.putStr "\n"
+  return path
+
+def landingCore := #["lib/Word32.rsd", "lib/Word64.rsd", "lib/Sha256.rsd",
+  "lib/rsd/codec.rsd", "lib/Gpu.rsd", "lib/rsd/keys.rsd",
+  "lib/rsd/schedule.rsd", "lib/rsd/LandingRows.rsd", "lib/rsd/LandingRowsRun.rsd"]
+
+def oracleCore := #["IR", "EvalBootSeparators", "Semantics", "SCM", "SCMAuditCached",
+    "BundleRed", "Bundle", "BootTypeWire", "SCMSourceWire"].map
+  (fun name => "lean/rsd-cert/Residua/Bootstrap/" ++ name ++ ".lean")
+
+def leanRun (root source : FilePath) (args : Array String) : IO IO.Process.Output := do
+  let path ← IO.appPath
+  IO.Process.output {
+    cmd := path.toString
+    cwd := some root
+    args := #["--run", source.toString] ++ args
+    env := #[("LEAN_PATH", none)] }
+
+def runDevice (root source : FilePath) (args : Array String) : IO String := do
+  let result ← leanRun root source args
+  if result.exitCode == 0 then return result.stdout.trim
+  let msg := (if result.stderr.isEmpty then result.stdout else result.stderr).trim
+  if msg.startsWith "RSD_Q_REFUSED " then
+    refused "encoding_invalid" (msg.drop "RSD_Q_REFUSED ".length)
+  refused "device_failure" msg
+
+partial def stdinBytes (stream : IO.FS.Stream) (prior : ByteArray) : IO ByteArray := do
+  let next ← stream.read 65536
+  if next.isEmpty then return prior
+  stdinBytes stream (prior ++ next)
+
+def inputBytes (path : String) : IO ByteArray := do
+  if path == "-" then stdinBytes (← IO.getStdin) ByteArray.empty
+  else
+    let p := FilePath.mk path
+    if !(← p.pathExists) then refused "input_missing" path
+    IO.FS.readBinFile p
+
+def blobQ (work : FilePath) (bytes : ByteArray) : IO String :=
+  hashBytes work ((s!"blob {bytes.size}".toUTF8.push 0) ++ bytes)
+
+def q (root work : FilePath) (kind path : String) (typeFile : Option String) :
+    IO (Json × String) := do
+  if kind == "node" then refused "profile_mismatch" "no graph profile decoder is installed"
+  if (kind == "value") != typeFile.isSome || (path == "-" && typeFile == some "-") then
+    refused "bad_argument" "value q requires one --type TYPEFILE"
+  let bytes ← inputBytes path
+  let (recipe, digest) ← match kind with
+    | "bytes" => pure ("q-format/1:blob", ← blobQ work bytes)
+    | "rscm" => do
+      let source ← copyModules root work "RscmQ.lean"
+        (#["lean/rsd-cert/Residua/SHA256.lean"] ++ oracleCore ++
+          #["emitter/port/evallean/RscmDecode.rsd", "lib/rsd/RscmQRun.rsd"]) true
+      let subject := work / "value"
+      IO.FS.writeBinFile subject bytes
+      let _ ← runDevice root source #[subject.toString]
+      pure ("q-format/1:blob", ← blobQ work bytes)
+    | "value" => do
+      let source ← copyModules root work "LandingRows.lean" landingCore
+      let subject := work / "value"
+      let ty := work / "type"
+      IO.FS.writeBinFile subject bytes
+      IO.FS.writeBinFile ty (← inputBytes (typeFile.getD ""))
+      pure ("q-format/1:rval", ← runDevice root source #["value-q", subject.toString, ty.toString])
+    | _ => refused "bad_argument" s!"unknown q kind {kind}"
+  if !digestHex digest then refused "device_failure" "q encoder did not return a digest"
+  let value := "sha256:" ++ digest
+  return (Json.mkObj [("recipe", toJson recipe), ("q", toJson value), ("bytes", toJson bytes.size)],
+    value)
+
+abbrev Names := RBMap String Unit compare
+
+def names (entries : List String) : Names :=
+  entries.foldl (fun acc item => acc.insert item ()) (mkRBMap String Unit compare)
+
+def rowName (s : String) : Bool :=
+  !s.isEmpty && s != "." && s != ".." &&
+  s.toList.all (fun c => c.isAlphanum || c == '_' || c == '-' || c == '.')
+
+def dataLines (root : FilePath) (path : String) : IO (List String) := do
+  let data ← IO.FS.readFile (← leaf root path)
+  return (data.splitOn "\n").filter (fun line => !line.trim.isEmpty && !line.startsWith "#")
+
+def fields (j : Json) : Except String (List (String × Json)) := do
+  return (← j.getObj?).fold (fun es k v => (k, v) :: es) []
+
+def overlay (base added : Json) : Except String Json := do
+  return Json.mkObj ((← fields base) ++ (← fields added))
+
+def fieldOr [FromJson α] (j : Json) (key : String) (fallback : α) : Except String α :=
+  match j.getObjVal? key with
+  | .ok value => fromJson? value
+  | .error _ => .ok fallback
+
+def wordList (j : Json) (key : String) (required : Bool) : Except String (Array String) := do
+  let ws ← fieldOr j key (#[] : Array String)
+  if ws.any String.isEmpty || (required && ws.isEmpty) then throw s!"invalid {key}"
+  return ws
+
+def relative (path : String) : Bool :=
+  !path.isEmpty && !path.startsWith "/" && !path.startsWith "~" &&
+    !(path.splitOn "/").contains ".."
+
+def glob (root : FilePath) (pattern : String) : IO (List String) := do
+  let fail {α : Type} : IO α := refused "input_invalid" s!"invalid manifest glob {pattern}"
+  if !relative pattern then fail
+  let path := FilePath.mk pattern
+  let file := path.fileName.getD ""
+  let folder := path.parent.getD (FilePath.mk ".")
+  if folder.toString.contains '*' then fail
+  let matched ← match file.splitOn "*" with
+    | [exact] => pure (fun s : String => s == exact)
+    | [start, tail] => pure (fun s : String =>
+        s.length ≥ start.length + tail.length && s.startsWith start && s.endsWith tail)
+    | _ => fail
+  let dir ← leaf root folder.toString
+  let entries ← dir.readDir
+  let mut selected := []
+  for e in entries do
+    if matched e.fileName && !(← e.path.isDir) then
+      selected := (folder / e.fileName).toString :: selected
+  return selected.mergeSort
+
+def imageRows (root : FilePath) (spec : Json) : IO (Array Json × String) := do
+  let parse {α : Type} (x : Except String α) := decode "input_invalid" "image_table" x
+  let path ← parse (spec.getObjValAs? String "path")
+  let skip ← parse (fieldOr spec "skip_chained" false)
+  let group ← parse (fieldOr spec "group_by_image_kinds" false)
+  let mut groups := mkRBMap (String × String) (Nat × Option String)
+    (fun (a, b) (c, d) => (compare a c).then (compare b d))
+  let mut inventory : Array Json := #[]
+  for line in ← dataLines root path do
+    let name :: source :: kinds :: entry :: _args :: expected :: _ := line.splitOn "\t" |
+      refused "input_invalid" s!"invalid image row in {path}"
+    if skip && entry.contains '>' then continue
+    if !source.startsWith "file:" then refused "input_invalid" s!"invalid image source {source}"
+    let expectedRefusal := if expected.startsWith "!" then some expected else none
+    if group then
+      if let some (i, prior) := groups.find? (source, kinds) then
+        if prior != expectedRefusal then refused "input_invalid" s!"conflicting image admission for {name}"
+        let data ← parse (wordList inventory[i]! "table_rows" true)
+        let row ← parse (overlay inventory[i]! (Json.mkObj [("table_rows", toJson (data.push line))]))
+        inventory := inventory.set! i row
+        continue
+      groups := groups.insert (source, kinds) (inventory.size, expectedRefusal)
+    inventory := inventory.push (Json.mkObj [("id", toJson name), ("image", toJson (source.drop 5)),
+      ("table_rows", toJson #[line]), ("table_path", toJson path)])
+  let more ← parse (fieldOr spec "additional" (#[] : Array Json))
+  return (inventory ++ more, path)
+
+def corpusRows (root : FilePath) (path : String) : IO (Array Json) := do
+  let mut rows := #[]
+  for line in ← dataLines root path do
+    let [name, _, source, _, entry, args, ret, hint] := line.splitOn "\t" |
+      refused "input_invalid" s!"invalid corpus row in {path}"
+    rows := rows.push (Json.mkObj [("id", toJson name), ("program", toJson #[source]),
+      ("table_rows", toJson #[entry, args, ret, hint]), ("table_path", toJson path)])
+  return rows
+
+def plantRows (root : FilePath) (globs : Array String) : IO (Array Json × List String) := do
+  let tables ← globs.foldlM (fun found pat => return found ++ (← glob root pat)) []
+  let tables := (names tables).toList.map Prod.fst
+  let mut rows := #[]
+  for path in tables do
+    let stem := (FilePath.mk path).fileName.getD ""
+    let mut index := 0
+    for line in ← dataLines root path do
+      index := index + 1
+      let image ← match line.splitOn "\t" with
+        | [image, _, _] => do
+          if relative image && (← (root / image).pathExists) then pure [("image", toJson image)]
+          else pure []
+        | _ => pure []
+      rows := rows.push (Json.mkObj <| [("id", toJson s!"{stem}.{index}"),
+        ("table_rows", toJson #[line])] ++ image)
+  return (rows, tables)
+
+def mutationRows (root : FilePath) (spec : Json) (direct : Bool) : IO (Array Json × List String) := do
+  let parse {α : Type} (x : Except String α) := decode "input_invalid" "mutation inventory" x
+  let path ← parse (spec.getObjValAs? String "path")
+  let mut cases := mkRBMap String (Array String × String) compare
+  let mut paths := [path]
+  if direct then
+    let entries ← parse (fields (← parse (spec.getObjVal? "cases")))
+    for (name, value) in entries do
+      cases := cases.insert name (← parse (fromJson? value), name)
+  else
+    let images ← parse (spec.getObjValAs? String "images")
+    paths := images :: paths
+    for line in ← dataLines root images do
+      let name :: source :: _ := line.splitOn "\t" |
+        refused "input_invalid" s!"invalid mutation image row in {images}"
+      if !source.startsWith "file:" then refused "input_invalid" s!"invalid mutation image source {source}"
+      if (cases.find? name).isSome then refused "input_invalid" s!"duplicate mutation case {name}"
+      cases := cases.insert name (#[source.drop 5], line)
+    let entries ← parse (fields (← parse (spec.getObjVal? "extra")))
+    for (name, value) in entries do
+      let image ← parse value.getStr?
+      if (cases.find? name).isSome then refused "input_invalid" s!"duplicate mutation case {name}"
+      cases := cases.insert name ((if image.isEmpty then #[] else #[image]), name)
+  let text ← IO.FS.readFile (← leaf root path)
+  let stem := (FilePath.mk path).fileName.getD ""
+  let mut rows := #[]
+  let mut catcher := ""
+  let mut index := 0
+  for line in text.splitOn "\n" do
+    if line.startsWith "# catch=" then
+      catcher := ((line.drop 8).splitOn " | ").head!.trim
+    else if !line.trim.isEmpty && !line.startsWith "#" then
+      let [source, anchor, _] := line.splitOn "\t" |
+        refused "input_invalid" s!"invalid mutation row in {path}"
+      if anchor.isEmpty then refused "input_invalid" s!"empty mutation anchor in {path}"
+      let some (inputs, caseLine) := cases.find? catcher |
+        refused "input_invalid" s!"unknown mutation catcher {catcher}"
+      index := index + 1
+      let kinds := if direct then [
+        (s!"{stem}.{index}.clean", "clean"), (s!"{stem}.{index}.mutant", "mutant")]
+      else [(s!"{stem}.{index}", "mutant")]
+      for (id, kind) in kinds do
+        rows := rows.push (Json.mkObj [("id", toJson id), ("program", toJson #[source]),
+          ("compile_inputs", toJson inputs), ("anchor", toJson anchor),
+          ("table_paths", toJson paths), ("table_rows", toJson #[caseLine, kind, line])])
+  return (rows, paths)
+
+structure Recipe where
+  id : String
+  program : Array String
+  checker : Array String
+  emitted : Array String
+  optional : Array String
+  compile : Array String
+  check : Array String
+  tools : Array String
+  tablePaths : Array String
+  tableRows : Option (Array String)
+  programRows : Option (Array String)
+  compileInputs : Array String
+  anchor : Option String
+  batchVariant : Bool := false
+  variant : Option String := none
+  deriving Inhabited
+
+def recipe (j : Json) (batch batchCheck batchVariant : Bool) : Except String Recipe := do
+  let id ← j.getObjValAs? String "id"
+  if !rowName id then throw s!"invalid row name {id}"
+  let ws := fun field required => (wordList j field required).map (·.map (·.replace "{id}" id))
+  let image ← fieldOr j "image" ""
+  let program ← ws "program" image.isEmpty
+  let _ ← j.getObjVal? "checker"
+  return {
+    id := id
+    program := program ++ (if image.isEmpty then #[] else #[image]) ++ (← ws "imports" false)
+    checker := (← ws "checker" false) ++ (← ws "fixtures" false)
+    emitted := ← ws "emitted" true
+    optional := ← ws "emitted_optional" false
+    compile := ← ws "compile" (!batch)
+    check := ← ws "check" (!batchCheck)
+    tools := ← ws "tools" true
+    tablePaths := ((← fieldOr j "table_path" (none : Option String)).toArray ++ (← ws "table_paths" false))
+    tableRows := ← fieldOr j "table_rows" none
+    programRows := ← fieldOr j "program_rows" none
+    compileInputs := ← ws "compile_inputs" false
+    anchor := ← fieldOr j "anchor" none
+    batchVariant := batchVariant }
+
+structure Suite where
+  rows : Array Recipe
+  batch : Array String
+  batchCheck : Array String
+  variants : Array String
+  report : Array String
+  compileInputs : Array String
+  wallSeconds : Option Nat
+
+def tracked (root : FilePath) (files : List String) : IO Unit := do
+  let git ← capture "git" #["ls-tree", "-rz", "--name-only", "HEAD"] root
+  if git.exitCode != 0 then
+    if commitHex ((← IO.getEnv "RSD_GIT_SHA").getD "") then return
+    refused "input_invalid" "cannot read the landing tree inventory"
+  let tracked := names (git.stdout.splitOn (String.singleton (Char.ofNat 0)))
+  let canonical ← IO.FS.realPath root
+  for (name, _) in (names files).toList do
+    let actual ← IO.FS.realPath (← leaf root name)
+    let target := actual.toString.drop (canonical.toString.length + 1)
+    if (tracked.find? name).isNone || (tracked.find? target).isNone then
+      refused "input_invalid" s!"landing file outside the committed tree {name}"
+
+def suiteFile (root : FilePath) (suite : String) : IO (String × Json) := do
+  if !suiteName suite then refused "bad_argument" s!"invalid landing suite name {suite}"
+  let path := s!"gates/landing/{suite}.json"
+  return (path, ← json (← leaf root path))
+
+def suiteChildren (root : FilePath) (suite : String) : IO (List String) := do
+  let (path, manifest) ← suiteFile root suite
+  tracked root [path]
+  let children ← decode "input_invalid" path (fieldOr manifest "suites" (none : Option (List String)))
+  let some children := children | return [suite]
+  if children.isEmpty || children.any (fun child => !suiteName child || child == suite) ||
+      (names children).size != children.length then
+    refused "input_invalid" s!"invalid suite inventory {suite}"
+  return children
+
+def readSuite (root : FilePath) (suite : String) : IO Suite := do
+  let (path, manifest) ← suiteFile root suite
+  let parse {α : Type} (x : Except String α) := decode "input_invalid" path x
+  let common ← parse (fieldOr manifest "common" (Json.mkObj []))
+  let batch ← parse (wordList manifest "batch" false)
+  let batchCheck ← parse (wordList manifest "batch_check" false)
+  let variants ← parse (wordList manifest "batch_variants" false)
+  let report ← parse (wordList manifest "report" false)
+  let compileInputs ← parse (wordList manifest "compile_inputs" false)
+  let wallSeconds ← parse (fieldOr manifest "wall_s" (none : Option Nat))
+  if wallSeconds == some 0 then
+    refused "input_invalid" s!"zero class wall in {path}"
+  if !report.isEmpty && batch.isEmpty then
+    refused "input_invalid" s!"batch output required for report in {path}"
+  let roots := ["image_table", "direct_corpus", "plant_tables", "c_mutations", "direct_mutations",
+    "program_glob", "rows"].filterMap fun kind => (manifest.getObjVal? kind).toOption.map (kind, ·)
+  let [(kind, value)] := roots | refused "input_invalid" s!"select one row inventory in {path}"
+  let mutations := kind == "c_mutations" || kind == "direct_mutations"
+  if mutations != !compileInputs.isEmpty || (mutations && (batch.isEmpty || batchCheck.isEmpty)) then
+    refused "input_invalid" s!"invalid mutation compile inputs in {path}"
+  if variants.any (fun v => !v.startsWith "w" || (v.drop 1).toNat?.isNone) ||
+      (names variants.toList).size != variants.size ||
+      (!variants.isEmpty && (batch.isEmpty || (kind != "program_glob" && kind != "image_table"))) then
+    refused "input_invalid" s!"invalid batch variants in {path}"
+  let (items, sources) ← match kind with
+    | "image_table" => do
+      let (items, table) ← imageRows root value
+      pure (items, [table])
+    | "direct_corpus" => do
+      let table ← parse value.getStr?
+      pure (← corpusRows root table, [table])
+    | "plant_tables" => plantRows root (← parse (fromJson? value))
+    | "c_mutations" => mutationRows root value false
+    | "direct_mutations" => mutationRows root value true
+    | "program_glob" => do
+      let inputs ← glob root (← parse value.getStr?)
+      pure (inputs.toArray.map (fun p => Json.mkObj [("id", toJson ((FilePath.mk p).fileName.getD ""))]),
+        inputs)
+    | _ => pure (← parse (fromJson? value), [])
+  let rows ← items.mapM fun item => do
+    let merged ← parse (overlay common item)
+    let varies := !variants.isEmpty && (kind == "program_glob" || (item.getObjVal? "image").isOk)
+    parse (recipe merged (!batch.isEmpty) (!batchCheck.isEmpty) varies)
+  if rows.isEmpty || (names (rows.toList.map (·.id))).size != rows.size then
+    refused "input_invalid" s!"empty suite or duplicate row in {path}"
+  if rows.any (fun row => row.anchor.isSome != mutations) then
+    refused "input_invalid" s!"unexpected mutation anchor in {path}"
+  tracked root (path :: sources ++ (rows.toList.flatMap fun r =>
+    r.program.toList ++ r.checker.toList ++ r.compileInputs.toList))
+  return { rows, batch, batchCheck, variants, report, compileInputs, wallSeconds }
+
+abbrev Inventory := Array (String × String)
+
+def hashFiles (root : FilePath) (files : Array String) : IO Inventory := do
+  let mut found := #[]
+  let (cmd, flags) := if Platform.isOSX then ("shasum", #["-a", "256", "-b", "--"])
+    else ("sha256sum", #["-b", "--"])
+  for i in [:files.size:64] do
+    let batch := files.extract i (i + 64)
+    let output ← checked cmd (flags ++ batch) root
+    let lines := output.splitOn "\n"
+    if lines.length != batch.size then refused "device_failure" "invalid SHA-256 inventory"
+    for (name, line) in batch.toList.zip lines do
+      let row := if line.startsWith "\\" then line.drop 1 else line
+      let q := row.take 64
+      if !digestHex q then refused "device_failure" s!"invalid SHA-256 for {name}"
+      found := found.push (name, q)
+  return found
+
+def inventory (root : FilePath) (files : Array String) : IO Inventory := do
+  for name in files do
+    let _ ← leaf root name
+  hashFiles root files
+
+def inventoryJson (inv : Inventory) : Json :=
+  toJson (inv.map fun (p, q) => #[p, q])
+
+def products (area : FilePath) (row : Recipe) : IO Inventory := do
+  let required ← inventory area row.emitted
+  let mut all := required
+  for name in row.optional do
+    if !relative name then refused "input_invalid" s!"invalid optional output {name}"
+    let q ← if ← (area / name).pathExists then hashFile (← leaf area name) else pure "absent"
+    all := all.push (name, q)
+  return all
+
+def checkView (root work : FilePath) (files : Array String) : IO FilePath := do
+  let view := work / "checker"
+  IO.FS.createDirAll view
+  for (name, _) in (names files.toList).toList do
+    let src ← leaf root name
+    let dst := view / name
+    IO.FS.createDirAll (dst.parent.getD view)
+    let _ ← checked "cp" #["-p", src.toString, dst.toString]
+  return view
+
+structure Tools where
+  lean : FilePath
+  directory : FilePath
+  hostPath : String
+  platform : String
+  arch : String
+  toolchainQ : IO.Ref (Option String)
+  built : IO.Ref Bool
+  native : IO.Ref Bool
+
+def toolEnv (tools : Tools) (usesLean : Bool) : Array String :=
+  let path := if usesLean then
+    (tools.lean.parent.getD tools.directory).toString ++ ":" ++ tools.hostPath
+    else tools.hostPath
+  #[s!"PATH={path}", "LANG=C", "LC_ALL=C", "TZ=UTC"]
+
+def newTools (work : FilePath) : IO Tools := do
+  let lean ← IO.appPath
+  let directory := work / "tools"
+  IO.FS.createDirAll directory
+  return {
+    lean
+    directory
+    hostPath := "/usr/local/bin:" ++ (← checked "getconf" #["PATH"])
+    platform := ← checked "uname" #["-srm"]
+    arch := ← checked "uname" #["-m"]
+    toolchainQ := ← IO.mkRef none
+    built := ← IO.mkRef false
+    native := ← IO.mkRef false }
+
+def leanToolchain (root work : FilePath) (tools : Tools) : IO String := do
+  if let some key ← tools.toolchainQ.get then return key
+  let expected := ((← IO.FS.readFile (root / "lean-toolchain")).trim.splitOn ":").getLast!.drop 1
+  let version ← checked tools.lean.toString #["--short-version"] root
+  if version != expected then refused "toolchain_missing" s!"Lean {expected} required, found {version}"
+  let prefixPath := FilePath.mk (← checked tools.lean.toString #["--print-prefix"] root)
+  let listing ← checked "find" #[".", "(", "-type", "f", "-o", "-type", "l", ")", "-print0"] prefixPath
+  let files := ((listing.splitOn (String.singleton (Char.ofNat 0))).filter (! ·.isEmpty)).mergeSort
+  let content ← hashFiles prefixPath files.toArray
+  let key ← hashJson work (.arr #[toJson "landing-lean-toolchain/1", toJson version, inventoryJson content])
+  tools.toolchainQ.set (some key)
+  return key
+
+def inEnv (root : FilePath) (env argv : Array String) : IO IO.Process.Output :=
+  capture "env" (#["-i"] ++ env ++ argv) root
+
+def resultText (r : IO.Process.Output) : String := (r.stdout ++ r.stderr).trim
+
+def requirePassed (phase subject : String) (result : IO.Process.Output) : IO Unit := do
+  if result.exitCode != 0 then
+    refused "device_failure" s!"{subject} {phase} exit {result.exitCode}: {(resultText result).take 1200}"
+
+structure ClassWall where
+  suite : String
+  deadline : Option Nat
+
+def ClassWall.remaining (wall : ClassWall) : IO Nat := do
+  let some deadline := wall.deadline | return 0
+  let now ← IO.monoNanosNow
+  if now ≥ deadline then refused "device_failure" s!"class wall expired for {wall.suite}"
+  return (deadline - now + 999999999) / 1000000000
+
+def ClassWall.run (wall : ClassWall) (args : IO.Process.SpawnArgs) : IO IO.Process.Output := do
+  let seconds ← wall.remaining
+  if seconds == 0 then return ← IO.Process.output args
+  let result ← IO.Process.output { args with
+    cmd := "timeout"
+    args := #["-k", "5", toString seconds, args.cmd] ++ args.args }
+  if result.exitCode == 124 || result.exitCode == 137 then
+    refused "device_failure" s!"class wall expired for {wall.suite}: {(resultText result).take 1200}"
+  return result
+
+def prepare (root work cache : FilePath) (tools : Tools) (wall : ClassWall)
+    (commands : Array String) : IO (Option String × Array String) := do
+  let uses (token : String) := commands.any (fun arg => (arg.splitOn token).length > 1)
+  let native := uses "{rsc-native}"
+  let build := native || uses "{rsdc}"
+  let useLean := build || uses "{lean}"
+  let q ← if useLean then some <$> leanToolchain root work tools else pure none
+  let env := toolEnv tools useLean
+  if build && !(← tools.built.get) then
+    let result ← wall.run {
+      cmd := tools.lean.toString
+      cwd := some root
+      args := #["--run", "rsd/RsdBuild.rsd", "--", cache.toString, tools.directory.toString, "shared"]
+      stdin := .null
+      env := #[("LEAN_PATH", none)] }
+    IO.eprint (result.stdout ++ result.stderr)
+    requirePassed "build rsdc" wall.suite result
+    tools.built.set true
+  if native && !(← tools.native.get) then
+    let src := tools.directory / "native-bootstrap.rsd"
+    IO.FS.writeFile src "def main : Int := 42\n"
+    let store := tools.directory / "native-store"
+    let binary := store / "build/rsc-native"
+    let nativeEnv := env.push "RSD_FORCE_RSC_SUBPROC=1"
+    let nativeEnv := if Platform.isOSX then nativeEnv else nativeEnv.push "RSD_NO_APPLE_LD=1"
+    let result ← wall.run {
+      cmd := "env"
+      cwd := some root
+      args := #["-i"] ++ nativeEnv ++ #[(tools.directory / "rsdc").toString,
+        "--store", store.toString, "--home", root.toString, src.toString] }
+    if result.exitCode != 42 || result.stdout.trim != "42" || !(← binary.pathExists) then
+      refused "device_failure" s!"native 42 bootstrap exit {result.exitCode}: {resultText result}"
+    let _ ← checked "cp" #["-p", binary.toString, (tools.directory / "rsc-native").toString]
+    tools.native.set true
+  return (q, env)
+
+def runAction (root work : FilePath) (tools : Tools) (wall : ClassWall)
+    (env command : Array String) :
+    IO IO.Process.Output := do
+  let argv := command.map fun arg => arg.replace "{work}" work.toString
+    |>.replace "{rsdc}" (tools.directory / "rsdc").toString
+    |>.replace "{lean}" tools.lean.toString
+    |>.replace "{rsc-native}" (tools.directory / "rsc-native").toString
+    |>.replace "{arch}" tools.arch
+  if argv.isEmpty then refused "input_invalid" "empty landing action"
+  wall.run { cmd := "env", cwd := some root, args := #["-i"] ++ env ++ argv }
+
+def toolInventory (root : FilePath) (env : Array String) (tools : Array String) : IO Inventory := do
+  let mut inv := #[]
+  for (tool, _) in (names tools.toList).toList do
+    let executable ← inEnv root env #["which", tool]
+    if executable.exitCode != 0 then refused "toolchain_missing" tool
+    let q ← hashFile (FilePath.mk executable.stdout.trim)
+    inv := inv.push (tool, q)
+  return inv
+
+def variantsOf (row : Recipe) (variants : Array String) (outputs : Names) : Array Recipe :=
+  if !row.batchVariant then #[row]
+  else
+    let choices := if (outputs.find? (row.id ++ ".refused")).isSome then #["refused"] else variants
+    choices.map fun v => { row with id := row.id ++ "." ++ v, variant := some v }
+
+def verdictOf (suite : String) (command : Array String) (checks : Array String)
+    (checkRoot batch : FilePath) (tools : Tools) (wall : ClassWall) (env : Array String) :
+    IO (RBMap String (Bool × Option String) compare) := do
+  let requested := names checks.toList
+  IO.FS.writeFile (batch / ".check-request") (String.intercalate "\n" checks.toList ++ "\n")
+  let result ← runAction checkRoot batch tools wall env command
+  requirePassed "batch checker" suite result
+  let mut found := mkRBMap String (Bool × Option String) compare
+  for line in ← dataLines batch ".check-reply" do
+    let (id, tag, sample) ← match line.splitOn "\t" with
+      | [id, tag] => pure (id, tag, none)
+      | [id, tag, sample] => pure (id, tag, some sample)
+      | _ => refused "device_failure" s!"invalid batch checker verdict for {suite}"
+    if (requested.find? id).isNone || (found.find? id).isSome ||
+        (tag != "pass" && tag != "fail") || sample == some "" then
+      refused "device_failure" s!"invalid batch checker verdict for {id}"
+    found := found.insert id (tag == "pass", sample)
+  if found.size != checks.size then refused "device_failure" s!"incomplete batch checker for {suite}"
+  if found.toList.any (fun (_, ok, _) => !ok) then IO.eprintln (resultText result)
+  return found
+
+def lookupInventory (inv : Inventory) (files : Array String) : IO Inventory :=
+  let map := inv.foldl (fun m (k, v) => m.insert k v) (mkRBMap String String compare)
+  files.mapM fun file => do
+    let some q := map.find? file | refused "input_missing" file
+    return (file, q)
+
+structure Observed where
+  row : Recipe
+  area : FilePath
+  checkRoot : FilePath
+  checker : Inventory
+  emitted : Option Inventory
+  inputs : Array String
+  prior : Option Receipt
+
+def Observed.request (s : Observed) : String :=
+  let prior := s.prior.map (fun r => r.inputs.push r.verdict) |>.getD #[]
+  String.intercalate "\t" (s.inputs ++ prior).toList
+
+def LandingSummary (head suite : String) (rows compiled reused failures nanos : Nat) : String :=
+  s!"LANDING head={head} suite={suite} compiled={compiled} reused={reused} " ++
+    s!"rerun={rows - reused} failed={failures} wall_s={nanos / 1000000000} rows={rows}"
+
+def failedRows (rows : Rows) : Nat :=
+  rows.fold (fun total _ r => total + if r.ok then 0 else 1) 0
+
+def plan (root work : FilePath) (tools : Tools) (wall : ClassWall) (states : Array Observed) :
+    IO (Array (String × Bool)) := do
+  let classify ← copyModules root work "LandingRows.lean" landingCore
+  let requests := work / "requests.tsv"
+  IO.FS.writeFile requests (String.intercalate "\n" (states.toList.map Observed.request) ++ "\n")
+  let result ← wall.run {
+    cmd := tools.lean.toString
+    cwd := some root
+    args := #["--run", classify.toString, "classify", requests.toString]
+    env := #[("LEAN_PATH", none)] }
+  requirePassed "classify" wall.suite result
+  let answers := (result.stdout.trim.splitOn "\n").toArray
+  if answers.size != states.size then refused "device_failure" "landing cutoff denominator mismatch"
+  answers.mapM fun answer => do
+    let [q, decision] := answer.splitOn "\t" | refused "device_failure" s!"invalid cutoff {answer}"
+    if !digestHex q || (decision != "reuse" && decision != "check") then
+      refused "device_failure" s!"invalid cutoff {answer}"
+    return (q, decision == "reuse")
+
+def identify (root work batch checkRoot : FilePath) (tools : Tools) (context : Suite)
+    (env : Array String) (pin : Option String) (sharedChecks executables buildInputs : Inventory)
+    (baseline : Rows) (row : Recipe) : IO Observed := do
+  let area := batch / row.id
+  if context.batch.isEmpty then IO.FS.createDirAll area
+  let program ← inventory root row.program
+  let (checkRoot, checker) ← if context.batchCheck.isEmpty then do
+    let view ← checkView root area row.checker
+    pure (view, ← inventory view row.checker)
+  else
+    pure (checkRoot, ← lookupInventory sharedChecks row.checker)
+  let exec ← lookupInventory executables row.tools
+  let checkerInputs := checker.filter (fun p => !row.tablePaths.contains p.1)
+  let commands := if context.batchCheck.isEmpty then row.check else context.batchCheck
+  let checkerParts := #[toJson "landing-checker/2", toJson commands,
+    inventoryJson checkerInputs, toJson row.tableRows, inventoryJson exec, toJson pin,
+    toJson tools.platform, toJson env]
+  let checkerParts ← if row.anchor.isSome then do
+    let otherInputs ← inventory root row.compileInputs
+    let inputs := (buildInputs ++ otherInputs).filter (fun p => !row.program.contains p.1)
+    pure (checkerParts ++ #[toJson context.batch, inventoryJson inputs])
+  else pure checkerParts
+  let checkerQ ← hashJson work (.arr checkerParts)
+  let source := #[toJson "landing-program/2", inventoryJson program] ++
+    row.programRows.toArray.map toJson ++ row.variant.toArray.map toJson
+  let sourceQ ← hashJson work (.arr source)
+  return {
+    row, area, checkRoot, checker, emitted := none, inputs := #[sourceQ, "", checkerQ],
+    prior := baseline.find? row.id }
+
+def mutationHit (state : Observed) : Bool :=
+  state.row.anchor.isSome && state.prior.any fun prior =>
+    state.inputs[0]! == prior.inputs[0]! && state.inputs[2]! == prior.inputs[2]!
+
+def observe (root work : FilePath) (head : String) (tools : Tools) (wall : ClassWall) (context : Suite)
+    (env : Array String) (state : Observed) : IO Observed := do
+  if mutationHit state then
+    if let some prior := state.prior then
+      return { state with inputs := state.inputs.set! 1 prior.inputs[1]! }
+  if context.batch.isEmpty then
+    let result ← runAction root state.area tools wall (env.push s!"RSD_GIT_SHA={head}") state.row.compile
+    requirePassed "compile" state.row.id result
+  let emitted ← products state.area state.row
+  let emittedQ ← hashJson work (.arr #[toJson "landing-emitted/2", inventoryJson emitted])
+  let prior := if state.row.anchor.isSome then none else state.prior
+  return { state with emitted := some emitted, inputs := state.inputs.set! 1 emittedQ, prior }
+
+def finishRow (work : FilePath) (suite : String) (tools : Tools) (wall : ClassWall) (env : Array String)
+    (shared : Bool) (verdicts : RBMap String (Bool × Option String) compare)
+    (state : Observed) (key : String) (reused : Bool) : IO Receipt := do
+  let name := state.row.id
+  let (ok, observation) ← if reused then do
+    let some prior := state.prior | refused "hash_mismatch" s!"missing baseline receipt for {name}"
+    if prior.inputs.extract 1 3 != state.inputs.extract 1 3 then
+      refused "hash_mismatch" s!"baseline cutoff identity for {name}"
+    pure (prior.ok, prior.observation)
+  else if shared then
+    let some result := verdicts.find? name | refused "device_failure" s!"no checker result for {name}"
+    pure result
+  else
+    let result ← runAction state.checkRoot state.area tools wall env state.row.check
+    if result.exitCode > 1 then
+      refused "device_failure" s!"checker exit {result.exitCode} for {name}: {resultText result}"
+    let out := resultText result
+    if !out.isEmpty then IO.eprintln out
+    pure (result.exitCode == 0, none)
+  if let some emitted := state.emitted then
+    if emitted != (← products state.area state.row) then
+      refused "hash_mismatch" s!"compiled output changed during checking {name}"
+  if !shared && state.checker != (← inventory state.checkRoot state.row.checker) then
+    refused "hash_mismatch" s!"checker input changed during checking {name}"
+  if !ok then IO.eprintln s!"LANDING_FAIL suite={suite} row={name} key={key}"
+  if let some witness := observation then IO.eprintln witness
+  let verdict ← verdictQ work ok observation
+  return { inputs := state.inputs, key, ok, observation, verdict }
+
+def anchorAudit (root : FilePath) (rows : Array Recipe) : IO Unit := do
+  let mut sources := mkRBMap String String compare
+  for row in rows do
+    let some anchor := row.anchor | continue
+    let #[path] := row.program | refused "input_invalid" s!"expected one FILE for {row.id}"
+    let text ← match sources.find? path with
+      | some value => pure value
+      | none => IO.FS.readFile (← leaf root path)
+    sources := sources.insert path text
+    let occurrences := (text.splitOn anchor).length - 1
+    if occurrences != 1 then
+      refused "input_invalid" s!"mutation anchor {row.id} in {path} occurs {occurrences} times"
+
+def batchInventory (batch : FilePath) : IO Names :=
+  return names ((← batch.readDir).toList.map (·.fileName))
+
+def reportBatch (root batch : FilePath) (tools : Tools) (env command : Array String) (suite : String) :
+    IO Unit := do
+  if command.isEmpty then return
+  try
+    let start ← IO.monoNanosNow
+    let result ← runAction root batch tools ⟨suite, some (start + 600000000000)⟩ env command
+    if !result.stdout.isEmpty then IO.eprint result.stdout
+    requirePassed "report" suite result
+  catch error =>
+    IO.eprintln s!"LANDING_REPORT_UNAVAILABLE suite={suite} {error.toString.take 180}"
+
+def compileInputInventory (root work : FilePath) (tools : Tools) (wall : ClassWall) (env : Array String)
+    (context : Suite) : IO Inventory := do
+  if context.compileInputs.isEmpty then return #[]
+  let listed ← runAction root work tools wall env context.compileInputs
+  requirePassed "compile input inventory" "mutations" listed
+  let paths := (names ((listed.stdout.splitOn "\n").filter (!·.isEmpty))).toList.map Prod.fst
+  if paths.isEmpty then refused "input_invalid" "empty mutation compile input inventory"
+  tracked root paths
+  let inputs ← inventory root paths.toArray
+  if !context.batch.contains "{rsc-native}" then return inputs
+  return inputs.push ("rsc-native", ← hashFile (tools.directory / "rsc-native"))
+
+def runSuite (root cache : FilePath) (tools : Tools) (head suite : String) (prior : Rows) :
+    IO (Rows × Nat × Nat × String) := scratch none fun work => do
+  let start ← IO.monoNanosNow
+  let context ← readSuite root suite
+  let wall := ClassWall.mk suite (context.wallSeconds.map fun s => start + s * 1000000000)
+  anchorAudit root context.rows
+  let commands := context.rows.foldl (fun commands row => commands ++ row.compile ++ row.check)
+    (context.batch ++ context.batchCheck ++ context.compileInputs)
+  let (pin, env) ← prepare root work cache tools wall commands
+  let batch := work / "batch"
+  IO.FS.createDirAll batch
+  let selective := !context.compileInputs.isEmpty
+  let rows ← if context.batch.isEmpty || selective then pure context.rows else do
+    let compiled ← runAction root batch tools wall (env.push s!"RSD_GIT_SHA={head}") context.batch
+    requirePassed "batch compile" suite compiled
+    let output ← batchInventory batch
+    let expanded := context.rows.flatMap (variantsOf · context.variants output)
+    if (names (expanded.toList.map (·.id))).toList != output.toList then
+      refused "device_failure" s!"batch output inventory differs from row inventory for {suite}"
+    pure expanded
+  let shared := !context.batchCheck.isEmpty
+  let checkFiles := if shared then
+    ((rows.foldl (fun m row => row.checker.foldl (fun m name => m.insert name ()) m) (names [])).toList.map
+      Prod.fst).toArray else #[]
+  let checkRoot ← if shared then checkView root work checkFiles else pure work
+  let sharedChecks ← inventory checkRoot checkFiles
+  let toolNames := rows.foldl (fun inv row => inv ++ row.tools) #[]
+  let executables ← toolInventory root env toolNames
+  let buildInputs ← compileInputInventory root work tools wall env context
+  let inputs ← rows.mapM
+    (identify root work batch checkRoot tools context env pin sharedChecks executables buildInputs prior)
+  if selective then
+    let selected := inputs.filterMap fun state =>
+      if mutationHit state then none else some state.row.id
+    if !selected.isEmpty then
+      let request := work / "compile-request"
+      IO.FS.writeFile request (String.intercalate "\n" selected.toList ++ "\n")
+      let compiled ← runAction root batch tools wall (env.push s!"RSD_GIT_SHA={head}")
+        (context.batch.push request.toString)
+      requirePassed "batch compile" suite compiled
+      let outputs ← batchInventory batch
+      if outputs.toList != (names selected.toList).toList then
+        refused "device_failure" s!"batch output inventory differs from selected rows for {suite}"
+  let states ← inputs.mapM (observe root work head tools wall context env)
+  let plans ← plan root work tools wall states
+  let checks := (states.zip plans).filterMap fun (state, _, reused) =>
+    if reused then none else some state.row.id
+  let verdicts ← if shared && !checks.isEmpty then
+    verdictOf suite context.batchCheck checks checkRoot batch tools wall env
+    else pure (mkRBMap String (Bool × Option String) compare)
+  if shared && (← inventory checkRoot checkFiles) != sharedChecks then
+    refused "hash_mismatch" s!"checker input changed during batch check {suite}"
+  let mut receipts : Rows := mkRBMap String Receipt compare
+  for (state, key, reused) in states.zip plans do
+    let row ← finishRow work suite tools wall env shared verdicts state key reused
+    receipts := receipts.insert state.row.id row
+  if head != (← subject root) then refused "hash_mismatch" "tree changed during verification"
+  let _ ← wall.remaining
+  let compiled := (states.filter (·.emitted.isSome)).size
+  let reused := rows.size - checks.size
+  let elapsed := (← IO.monoNanosNow) - start
+  reportBatch root batch tools env context.report suite
+  return (receipts, compiled, reused,
+    LandingSummary head suite rows.size compiled reused (failedRows receipts) elapsed)
+
+def requireSameDirectEmission (baseline current : Rows) : IO Unit := do
+  let before := baseline.toList.map fun (id, row) => (id, row.inputs[1]!)
+  let after := current.toList.map fun (id, row) => (id, row.inputs[1]!)
+  if before.length != 10 || before.map Prod.fst != after.map Prod.fst then
+    refused "hash_mismatch" "direct-crust emitted-code inventory differs"
+  let changed := (before.zip after).filterMap fun ((id, a), (_, b)) =>
+    if a == b then none else some id
+  unless changed.isEmpty do
+    refused "hash_mismatch" s!"direct-crust emitted code changed: {String.intercalate ", " changed}"
+
+def test (root cache store work : FilePath) (suite : String) (since : Option String)
+    (expectSameEmission : Bool := false) :
+    IO (Json × String) := do
+  let head ← subject root
+  let children ← suiteChildren root suite
+  if expectSameEmission && (since.isNone || !children.contains "direct-crust") then
+    refused "bad_argument" "--expect-same-emission requires --since and the direct-crust class"
+  let baseline ← if let some rev := since then do
+    let base ← revision root rev
+    let rows ← readRows store work base suite
+    if failedRows rows != 0 then refused "input_invalid" s!"baseline {base} contains a failed check"
+    pure rows
+  else
+    pure (mkRBMap String Receipt compare)
+  let start ← IO.monoNanosNow
+  let tools ← newTools work
+  let mut receipts : Rows := mkRBMap String Receipt compare
+  let mut compiled := 0
+  let mut reused := 0
+  for child in children do
+    let prefixPath := if child == suite then "" else child ++ "/"
+    let prior := baseline.fold (fun m name r =>
+      if name.startsWith prefixPath then m.insert (name.drop prefixPath.length) r else m)
+      (mkRBMap String Receipt compare)
+    let childStart ← IO.monoNanosNow
+    let (rows, childCompiled, childReused, report) ← try
+      let result ← runSuite root cache tools head child prior
+      if expectSameEmission && child == "direct-crust" then
+        requireSameDirectEmission prior result.1
+      pure result
+    catch error =>
+      let wall := ((← IO.monoNanosNow) - childStart) / 1000000000
+      IO.eprintln s!"LANDING_SUITE_FAIL suite={child} wall_s={wall}"
+      throw error
+    if !prefixPath.isEmpty then IO.eprintln report
+    receipts := rows.fold (fun m name row => m.insert (prefixPath ++ name) row) receipts
+    compiled := compiled + childCompiled
+    reused := reused + childReused
+  writeRows store work head suite receipts
+  let failed := failedRows receipts
+  let elapsed := (← IO.monoNanosNow) - start
+  let summary := LandingSummary head suite receipts.size compiled reused failed elapsed
+  if failed > 0 then
+    IO.eprintln summary
+    refused "device_failure" s!"{failed} landing row checks failed"
+  return (Json.mkObj [("head", toJson head), ("suite", toJson suite), ("rows", rowsJson receipts),
+    ("compiled", toJson compiled), ("reused", toJson reused), ("wall_s", toJson (elapsed / 1000000000))], summary)
+
+structure Options where
+  values : RBMap String String compare := mkRBMap String String compare
+  files : List String := []
+
+def Options.get (o : Options) (name fallback : String) : String :=
+  (o.values.find? name).getD fallback
+
+def Options.has (o : Options) (name : String) : Bool := (o.values.find? name).isSome
+
+partial def options (valued boolean : List String) (args : List String) (o : Options := {}) :
+    IO Options := do
+  match args with
+  | [] => return { o with files := o.files.reverse }
+  | "--" :: rest => return { o with files := o.files.reverse ++ rest }
+  | arg :: rest =>
+    if !arg.startsWith "--" then
+      if arg.startsWith "-" && arg != "-" then refused "bad_argument" arg
+      return ← options valued boolean rest { o with files := arg :: o.files }
+    let flag :: parts := (arg.drop 2).splitOn "=" | refused "bad_argument" arg
+    if o.has flag then refused "bad_argument" s!"repeated {arg}"
+    if boolean.contains flag && parts.isEmpty then
+      return ← options valued boolean rest { o with values := o.values.insert flag "" }
+    if !valued.contains flag then refused "bad_argument" arg
+    let (value, rest) ← if !parts.isEmpty then pure (String.intercalate "=" parts, rest)
+      else match rest with
+      | value :: tail => pure (value, tail)
+      | [] => refused "bad_argument" s!"missing value for {arg}"
+    if value.isEmpty || value.startsWith "--" then refused "bad_argument" s!"missing value for {arg}"
+    options valued boolean rest { o with values := o.values.insert flag value }
+
+def resolveCommit (root : FilePath) (ref : String) : IO Bool := do
+  let result ← capture "git" #["rev-parse", "--verify", "--end-of-options", ref ++ "^{commit}"] root
+  return result.exitCode == 0 && commitHex result.stdout.trim
+
+def landingOptions := ["store", "store-dir", "agent", "repo"]
+
+def landingDiff (root : FilePath) (args : List String) : IO Bool := do
+  if args.any (fun arg => arg == "--landing" || arg == "--suite" || arg.startsWith "--suite=") then
+    return true
+  let parsed ← try some <$> options landingOptions ["json"] args catch _ => pure none
+  let some opts := parsed | return false
+  let [a, b] := opts.files | return false
+  if a.startsWith "-" || b.startsWith "-" then return false
+  if commitHex a && commitHex b && commitHex ((← IO.getEnv "RSD_GIT_SHA").getD "") then
+    return true
+  return (← resolveCommit root a) && (← resolveCommit root b)
+
+def seamDiff (root : FilePath) (explicitStore jsonMode : String) (args : List String) : IO UInt32 := do
+  let seam := root / "out/relinc/bin/rsd-seam"
+  if !(← seam.pathExists) then refused "input_missing" s!"{seam}; build lib/rsd/SeamRun.rsd"
+  let argv := #["diff"] ++ (if jsonMode == "json" && !args.contains "--json" then #["--json"] else #[]) ++
+    (if !explicitStore.isEmpty && !args.contains "--store" && !args.contains "--store-dir" then
+       #["--store-dir", explicitStore] else #[]) ++ args.toArray
+  let child ← IO.Process.spawn { cmd := seam.toString, args := argv }
+  child.wait
+
+def replyFields (verb toolQ catalogQ : String) (boot : Json) (ok : Bool) : List (String × Json) :=
+  [("schema", toJson "rsd.cli/1"), ("ok", toJson ok), ("verb", toJson verb),
+    ("tool_q", toJson toolQ), ("catalog_q", toJson catalogQ), ("bootstrap", boot)]
+
+def printOutcome (verb isJson toolQ catalogQ : String) (boot : Json) (result : Json × String) : IO Unit := do
+  if isJson == "json" then
+    IO.println (Json.mkObj (replyFields verb toolQ catalogQ boot true ++ [("data", result.1)])).compress
+  else
+    IO.println result.2
+
+def handle (verb repo store explicitStore jsonMode toolQ catalogQ : String) (boot : Json)
+    (rest : List String) : IO UInt32 := do
+  let root := FilePath.mk repo
+  if verb == "diff" && !(← landingDiff root rest) then
+    return ← seamDiff root explicitStore jsonMode rest
+  let (valued, boolean) := match verb with
+    | "q" => (["kind", "type"], [])
+    | "test" => (["suite", "since"], ["rebuild", "landing", "expect-same-emission"])
+    | _ => (["suite"], ["landing"])
+  let opts ← options (valued ++ landingOptions) (boolean ++ ["json"]) rest
+  let isJson := if opts.has "json" then "json" else jsonMode
+  let cache := FilePath.mk (opts.get "store" (opts.get "store-dir" store))
+  let cache ← if cache.isAbsolute then pure cache else pure ((← IO.currentDir) / cache)
+  let store := cache / "landing-v2"
+  scratch none fun work => do
+    let result ← match verb, opts.files with
+      | "q", [path] => q root work (opts.get "kind" "bytes") path (opts.values.find? "type")
+      | "diff", [a, b] => diff root store work (opts.get "suite" "landing") a b
+      | "test", [] => do
+        let since := opts.values.find? "since"
+        if opts.has "rebuild" && since.isSome then refused "bad_argument" "--since --rebuild"
+        test root cache store work (opts.get "suite" "landing") since
+          (opts.has "expect-same-emission")
+      | _, _ => refused "bad_argument" s!"invalid {verb} arguments"
+    printOutcome verb isJson toolQ catalogQ boot result
+    return 0
+
+def diagnostic (catalog : FilePath) (detail : String) : IO (String × String × Json) := do
+  let rows ← decode "input_invalid" catalog.toString
+    ((← json catalog).getObjValAs? (Array Json) "residues")
+  let parse := (detail.drop "error[".length).splitOn "]: "
+  let (name, actual) := match parse with
+    | name :: a :: tail => if detail.startsWith "error[" then
+        (name, String.intercalate "]: " (a :: tail)) else ("device_failure", detail)
+    | _ => ("device_failure", detail)
+  let lookup := fun key => rows.find? (fun row => (row.getObjValAs? String "name").toOption == some key)
+  if let some spec := lookup name then return (name, actual, spec)
+  let some spec := lookup "device_failure" |
+    refused "input_invalid" s!"device_failure absent from {catalog}"
+  return ("device_failure", detail, spec)
+
+def cli (args : List String) : IO UInt32 := do
+  let verb :: repo :: store :: explicitStore :: jsonMode :: codec :: catalogQ :: boot :: catalog :: rest := args |
+    return 2
+  let structured := jsonMode == "json" || ((rest.takeWhile (· != "--")).contains "--json")
+  let toolQ ← if !structured || !(← (FilePath.mk codec).pathExists) then pure "" else do
+    let result ← capture codec #["tool-q"]
+    pure (if result.exitCode == 0 then result.stdout.trim else "")
+  if structured && !digestHex toolQ then
+    IO.eprintln s!"error[toolchain_missing]: codec tool q unavailable at {codec}"
+    return 1
+  let boot ← decode "input_invalid" "bootstrap catalog" (Json.parse boot)
+  try handle verb repo store explicitStore jsonMode toolQ catalogQ boot rest catch err =>
+    let (name, actual, spec) ← diagnostic (FilePath.mk catalog) err.toString
+    let rule := (spec.getObjValAs? String "rule").toOption.getD ""
+    let expected := (spec.getObjValAs? String "expected").toOption.getD ""
+    let fix := (spec.getObjValAs? String "fix").toOption.getD ""
+    if structured then
+      let context := Json.mkObj (["path", "handle", "action_q", "upstream_code"].map (·, Json.null))
+      let error := [("residue", toJson name), ("rule", toJson rule), ("expected", toJson expected),
+        ("actual", toJson actual), ("fix", toJson fix), ("context", context)]
+      IO.println (Json.mkObj (replyFields verb toolQ catalogQ boot false ++ error)).compress
+    else
+      IO.eprintln s!"error[{name}]: {actual}\n  rule: {rule}   expected: {expected}   actual: {actual}   fix: {fix}\n  explain: rsd explain {name}"
+    return (if name == "bad_argument" then 2 else 1 : UInt32)
+
+end RsdLanding
+
+def main := RsdLanding.cli

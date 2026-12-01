@@ -28,38 +28,38 @@ source archive; the repository tree at the tag equals the archive.
   reads/writes.
 - `glue/std/` (`glue/std/Args.rsd`, `glue/std/Files.rsd`,
   `glue/std/Graph.rsd`, `glue/std/Json.rsd`, `glue/std/Map.rsd`,
-  `glue/std/Proc.rsd`, `glue/std/Str.rsd`) and `lib/ProcBytes.rsd`,
-  `lib/Proc9.rsd`: standard `Proc` modules for CLI arguments, chunked file
+  ) and `lib/ProcBytes.rsd`,
+  standard `Proc` modules for CLI arguments, chunked file
   I/O, strings, JSON, maps, graphs, byte slices and 9P2000 frames.
-- `glue/rsd/` (`glue/rsd/main.rsd`, `glue/rsd/build.rsd`): `rsd run`
-  front-door entry and build script connecting `import`-using `Proc`
-  programs to `procwt` and `wasm-opt --translate-to-exnref`.
-- `lean/nf-compose/NfCompose/HopCompose.lean`,
-  `lean/nf-compose/NfCompose/Rec.lean` and
-  `lean/nf-compose/NfRec/CheckedStatus.lean`: multi-hop compiler
-  composition and bounded/well-founded recursion composition theorems over
-  the pinned `ExecModel`.
-- `instruments/lrc-host/CheckFloat64.rsd`,
-  `instruments/lrc-host/Float64Oracle.rsd`,
-  `instruments/lrc-host/Wasm2CHost.c`,
-  `instruments/lrc-host/MutantsBound.tsv`,
-  `instruments/lrc-host/MutantsExcl.tsv`,
-  `instruments/lrc-host/MutantsF64.tsv`,
-  `instruments/lrc-host/MutantsFlow.tsv`,
-  `instruments/lrc-host/MutantsKBox.tsv`,
-  `instruments/lrc-host/MutantsLit.tsv`,
-  `instruments/lrc-host/MutantsLoops.tsv`,
-  `instruments/lrc-host/ProgArrFlow.rsd`,
-  `instruments/lrc-host/ProgBound.rsd`,
-  `instruments/lrc-host/ProgKBox.rsd`,
-  `instruments/lrc-host/ProgLitCall.rsd`,
-  `instruments/lrc-host/ProgLitWord.rsd`,
-  `instruments/lrc-host/ProgNumTail.rsd` and
-  `instruments/lrc-host/ProgPad.rsd`: IEEE-754 `Float` (`binary64`)
-  differential oracle, wasm2c host and compiler mutation/regression inputs.
+- Front door and build script for programs that use import,
+  connecting them to the execution host and the translator.
+
+- Multi-hop compiler composition and bounded recursion composition
+  theorems over the pinned execution model.
+
+
+
+- IEEE-754 binary64 support here is the differential oracle,
+  the wasm2c host, and the compiler mutation and regression inputs.
+  The oracle checks rounding. The host runs the compiled module.
+  The inputs cover control flow, literals, calls, loops, bounds,
+  and padding. Those files were already part of the previous
+  release; this note keeps the record without calling the files new.
+  The bound table that changed, and the bounded status proof,
+  are listed under Changed.
+
+
+
+
+
+
+
+
+
+
 
 ### Changed
-
+- `lean/nf-compose/NfRec/CheckedStatus.lean`: bounded status on the multi-hop recursion composition. `instruments/lrc-host/MutantsBound.tsv`: bound table for the compiler mutation inputs.
 - Recut seed under `bootstrap/seed/stage-14274/` and updated
   `bootstrap/README.md`: `rsdc.wasm` (`12,519,278` B, `845b99ef…`, entry
   `f896`, `__heap_base` `765288`) and `rsc.wasm` (`14,275,644` B,
@@ -315,7 +315,7 @@ the four Tier-1 laws proved, or recorded as a gap.
   SHA-256("<kind> <len>\0" ++ c)`, printed `sha256:<hex>`; raw SHA-256
   remains as `digest` for file integrity and interop only.
   ([`docs/QFORMAT.md`](docs/QFORMAT.md), checks
-  [`release/checks/qformat/`](release/checks/qformat/)).
+  [`release/checks/qformat/`](release/checks/qformat/README.md)).
 - A syntax engine closed over its grammar class: one function over
   grammar data, checked against a mechanically verified reference decider
   (`semantics/Syntax/`; sources `rsdc/syntax/`; profiles

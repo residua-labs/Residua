@@ -173,7 +173,7 @@ def post : List String :=
 
 def host : List String :=
   ["instruments/lrc-host/Oracle.rsd", "instruments/lrc-host/Image.rsd", "instruments/lrc-host/Interp.rsd", "instruments/lrc-host/Cases.rsd",
-   "instruments/lrc-host/Verdict.rsd", "instruments/lrc-host/CheckBase.rsd", "instruments/lrc-host/CheckImage.rsd", "instruments/lrc-host/Multi.rsd", "instruments/lrc-host/IrOut.rsd",
+   "instruments/lrc-host/Verdict.rsd", "instruments/lrc-host/CheckBase.rsd", "instruments/lrc-host/CheckImage.rsd", "instruments/lrc-host/BuildImage.rsd", "instruments/lrc-host/Multi.rsd", "instruments/lrc-host/IrOut.rsd",
    "instruments/lrc-host/Float64Oracle.rsd", "instruments/lrc-host/CheckFloat64.rsd",
    "instruments/lrc-host/CheckNat0.rsd"]
 
@@ -273,6 +273,54 @@ def main (args : List String) : IO UInt32 := do
     return 1
 "
   return src
+
+def imageCheckerFiles : List String :=
+  [ "instruments/lrc-host/Oracle.rsd", "instruments/lrc-host/Interp.rsd",
+    "instruments/lrc-host/CheckImage.rsd", "instruments/lrc-host/LandingIr.rsd",
+    "instruments/lrc-host/LandingImage.rsd" ]
+
+def imageLandingMain (compile : Bool) : String :=
+  r##"
+open Lrc.Host
+
+def main (args : List String) : IO UInt32 := do
+  let [mode, work] := args | return 2
+  let list := work ++ "-images.tsv"
+  LandingImage.rowList "instruments/lrc-host/Images.tsv" list
+  let rows ← readImageRows list
+"## ++ (if compile then r##"
+  for row in rows do
+    IO.FS.createDirAll s!"{work}/{row.name}"
+    let output ← buildImage row mode
+    IO.FS.writeFile s!"{work}/{row.name}/output.json" (LandingImage.encode output).compress
+"## else r##"
+  LandingImage.replayRows work rows
+"##) ++ "  return 0\n"
+
+def imageLanding (compile : Bool) (mode work : String) : IO UInt32 := do
+  let files := if compile then base ++ (passes.map fun p => s!"lib/lrc/{p}.rsd") ++ post ++
+    ["instruments/lrc-host/Image.rsd"] ++ imageCheckerFiles ++
+    ["instruments/lrc-host/BuildImage.rsd"] else base ++ imageCheckerFiles
+  let mut src := "import Lean\n"
+  for f in files do src := src ++ (← readSource none f) ++ "\n"
+  let stem := work ++ "-images"
+  let source := stem ++ ".lean"
+  IO.FS.writeFile source (src ++ imageLandingMain compile)
+  let flags := #["-DmaxRecDepth=100000", "-DmaxHeartbeats=8000000"]
+  let run ← if System.Platform.isOSX then
+      IO.Process.output { cmd := "lean", args := flags ++ #["--run", source, mode, work] }
+    else do
+      let c := stem ++ ".c"
+      let root := (FilePath.mk source).parent.getD "."
+      let gen ← IO.Process.output { cmd := "lean", args := flags ++ #[s!"--root={root}", "-c", c, source] }
+      unless gen.exitCode == 0 do throw (IO.userError (gen.stdout ++ gen.stderr))
+      -- Export Lean's runtime symbols for the checker's interpreter.
+      let link ← IO.Process.output { cmd := "leanc", args := #["-O2", "-rdynamic", c, "-o", stem] }
+      unless link.exitCode == 0 do throw (IO.userError link.stderr)
+      IO.Process.output { cmd := stem, args := #[mode, work] }
+  IO.print run.stdout
+  IO.eprint run.stderr
+  return run.exitCode
 
 -- the frontend's twin, built into out/lrc (the chain's own build command for it) and built again
 -- when the tree's source of it is no longer the one the kept binary was built from
@@ -427,32 +475,48 @@ def emit (tag dir : String) : IO UInt32 := do
 -- Does every row of every planted-row table plant: FROM exactly once in FILE (`readSource`). The tables are
 -- instruments/lrc-host/Mutants.tsv, every Mutants<TAG>.tsv, SidesMutants.tsv and FeKeepMutants.tsv.
 -- Sides and front-end replays apply their own plants. A row that does not plant is printed with its table and row number.
-def plants : IO UInt32 := do
+def plants (work : Option String := none) : IO UInt32 := do
+  let dir := "instruments/lrc-host"
   let tags ← tagged "Mutants" ".tsv"
-  let tables := ["instruments/lrc-host/Mutants.tsv"] ++ tags.map (fun t => s!"instruments/lrc-host/Mutants{t}.tsv")
-    ++ ["instruments/lrc-host/SidesMutants.tsv", "instruments/lrc-host/FeKeepMutants.tsv"]
+  let names := ["Mutants.tsv"] ++ tags.map (fun t => s!"Mutants{t}.tsv")
+    ++ ["SidesMutants.tsv", "FeKeepMutants.tsv"]
   let mut bad := 0
   let mut total := 0
-  for table in tables do
+  for name in names do
+    let table := s!"{dir}/{name}"
     unless ← (FilePath.mk table).pathExists do continue
     let rows := ((← IO.FS.readFile table).splitOn "\n").filter (fun l => l != "" && !l.startsWith "#")
     let mut k := 0
     for row in rows do
       k := k + 1
       total := total + 1
-      match row.splitOn "\t" with
-      | [file, frm, _] =>
-        let mut n := 0
-        if ← (FilePath.mk file).pathExists then
-          n := ((← IO.FS.readFile file).splitOn frm).length - 1
-        if n != 1 then
-          bad := bad + 1
-          IO.println s!"plant table={table} row={k} occurrences={n} file={file} from={frm}"
-      | _ =>
-        bad := bad + 1
-        IO.println s!"plant table={table} row={k}: not FILE, FROM, TO"
+      let n ← match row.splitOn "\t" with
+        | [file, frm, _] => do
+          let n ← if ← (FilePath.mk file).pathExists then
+            pure (((← IO.FS.readFile file).splitOn frm).length - 1)
+          else pure 0
+          if n != 1 then
+            IO.println s!"plant table={table} row={k} occurrences={n} file={file} from={frm}"
+          pure n
+        | _ => do
+          IO.println s!"plant table={table} row={k}: not FILE, FROM, TO"
+          pure 0
+      if n != 1 then bad := bad + 1
+      if let some work := work then
+        let out := s!"{work}/{name}.{k}"
+        IO.FS.createDirAll out
+        IO.FS.writeFile s!"{out}/occurrences" s!"{n}\n"
   IO.println s!"plants rows={total} not_planting={bad}"
-  return (if bad == 0 then 0 else 1)
+  return (if work.isSome || bad == 0 then 0 else 1)
+
+def checkPlants (work : String) : IO UInt32 := do
+  let names := ((← IO.FS.readFile s!"{work}/.check-request").splitOn "\n").filter (· != "")
+  let mut replies := ""
+  for name in names do
+    let n ← IO.FS.readFile s!"{work}/{name}/occurrences"
+    replies := replies ++ name ++ (if n == "1\n" then "\tpass\n" else "\tfail\n")
+  IO.FS.writeFile s!"{work}/.check-reply" replies
+  return 0
 
 -- The modules as rsdc must accept them: one source, in dependency order, with an entry.
 def rsdc : IO UInt32 := do
@@ -605,6 +669,8 @@ def main (args : List String) : IO UInt32 := do
   | ["mutants", tag] => Lrc.Diff.mutants (some tag)
   | ["emit", tag, dir] => Lrc.Diff.emit tag dir
   | ["plants"] => Lrc.Diff.plants
+  | ["landing-plant-compile", work] => Lrc.Diff.plants (some work)
+  | ["landing-plant-check", work] => Lrc.Diff.checkPlants work
   | ["rsdc"] => Lrc.Diff.rsdc
   | ["array"] => Lrc.Diff.array false
   | ["array", "write"] => Lrc.Diff.array true
@@ -614,6 +680,8 @@ def main (args : List String) : IO UInt32 := do
   | ["mag", "write"] => Lrc.Diff.mag true
   | ["ir"] => Lrc.Diff.run #["ir"]
   | ["quick"] => Lrc.Diff.run #["quick"]
+  | ["landing-compile", mode, work] => Lrc.Diff.imageLanding true mode work
+  | ["landing-check", mode, work] => Lrc.Diff.imageLanding false mode work
   | "rows" :: names => Lrc.Diff.run (("rows" :: names).toArray)
   | ["cite"] => Lrc.Diff.cite
   | _ => throw (IO.userError "lean --run instruments/lrc-host/Diff.rsd [quick | mutants [TAG] | emit TAG DIR | plants | rsdc | mag [write] | ir | cite | rows NAME...]")

@@ -10,7 +10,7 @@ Residua 是一个可以逐字节核对自身构建的编译器：提交的 WebAs
 
 ## 状态
 
-研究性版本 **0.41**。[发布说明](release/notes/0.41.zh-CN.md) 记录了进程入口的审计及相对 0.4 的变化。当前可用：在 Linux x86-64 和 macOS arm64 上从提交的 seed 逐字节重建编译器；把使用 `Float`（`binary64`）、`String`、`Proc` `do` 记法与 `glue/std/` 的多模块 `.rsd` 程序编译为 WebAssembly 并在 `glue/host/procwt.c` 上运行；`rsd` 构建工具各动词（[docs/BUILD.zh-CN.md](docs/BUILD.zh-CN.md)）；带类型的内容地址格式；语法引擎；执行边界形式语义与 MST-NF 复合包（`lean/nf-compose/`，基于独立仓库 [residua-labs/MST-NF](https://github.com/residua-labs/MST-NF) 提交 `4432a34` 的钉住模型）。
+研究性版本 **0.41**。[发布说明](https://github.com/residua-labs/Residua/blob/rsd-0.41/release/notes/0.41.zh-CN.md) 记录了进程入口的审计及相对 0.4 的变化。当前可用：在 Linux x86-64 和 macOS arm64 上从提交的 seed 逐字节重建编译器；把使用 `Float`（`binary64`）、`String`、`Proc` `do` 记法与 `glue/std/` 的多模块 `.rsd` 程序编译为 WebAssembly 并在 `glue/host/procwt.c` 上运行；`rsd` 构建工具各动词（[docs/BUILD.zh-CN.md](docs/BUILD.zh-CN.md)）；带类型的内容地址格式；语法引擎；执行边界形式语义与 MST-NF 复合包（`lean/nf-compose/`，基于独立仓库 [residua-labs/MST-NF](https://github.com/residua-labs/MST-NF) 提交 `4432a34` 的钉住模型）。
 
 尚不可用：证明检查（R-CIC 内核）、面向 `Float` 与 `Proc` 的独立 `.rmod` 编译（`release/GAPS.tsv`）、网络/子进程宿主服务、64 位 WebAssembly 寻址、结果发布/查询入口。完整图景与限制见 [docs/OVERVIEW.zh-CN.md](docs/OVERVIEW.zh-CN.md)。
 
@@ -203,8 +203,7 @@ def main : Proc := do {
 | [0.1.2](https://github.com/residua-labs/Residua/releases/tag/rsd-0.1.2) | 2026-11-19 | `a3185221…` | 补丁：基准与差分测试套件随附 |
 | [0.2](https://github.com/residua-labs/Residua/releases/tag/rsd-0.2) | 2026-11-20 | `151bfd4f…` | q 格式 v1、语法引擎、效应语义 |
 | [0.3](https://github.com/residua-labs/Residua/releases/tag/rsd-0.3) | 2026-11-24 | `b07ae731…` | rsd 构建工具、UInt64、重切 seed、恢复套件、开源文档 |
-| [0.4](https://github.com/residua-labs/Residua/releases/tag/rsd-0.4) | 2026-11-25 | `d25d1c17…` | 模块、Proc 文件/命令行 I/O、Float（binary64）、app04 示例、更小更快的 seed、Apache-2.0 映射表 |
-| [0.41](https://github.com/residua-labs/Residua/releases/tag/rsd-0.41) | 2026-11-30 | `10cacce4…` | 进程入口闭合、数值命令行参数按声明类型传递、Linux 与 macOS 测试套件测量 |
+| [0.4](https://github.com/residua-labs/Residua/releases/tag/rsd-0.4) | 2026-11-25 | 见发布页 | 模块、Proc 文件/命令行 I/O、Float（binary64）、app04 示例、更小更快的 seed、Apache-2.0 映射表 |
 
 完整历史：[CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md)。
 

@@ -98,7 +98,7 @@ Carried by this release:
   grammar data, checked against a mechanically verified reference
   decider (`semantics/Syntax/`; profiles `rsdc/profiles/*.syn`).
 - The bootstrap surface check: the compiler's source bundle (`import`
-  lines stripped and joined in member order into a 1,447,122-byte bundle)
+  lines stripped and joined in member order into a 1,512,747-byte bundle)
   parses cleanly under the OCaml reference front end (corpus verdicts in
   `docs/LANGUAGE.md`).
 - The execution-boundary semantics (`semantics/Effect/`) and the

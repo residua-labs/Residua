@@ -1,0 +1,369 @@
+-- provenance: parents 476f974ed5a7372696a18d54a4ab5f60a7858ce2 and 9c198259488a7ad2ae5143e51257d497e85bccaa
+import Lean
+
+/- SEED-RECUT-0 `cut`: materialize the seed directory of a head that `check`
+   has just passed. Mechanical sources:
+   - bootstrap/seed/stage-14274/: the directory layout this command writes —
+     two modules, two snapshot sources, the files of sums, CUT.tsv and the
+     README whose recipe replays the seed without Lean, elan, lake, Node or
+     OCaml.
+   - bootstrap/seed/Check.rsd result.json: the passing verdict, the checked
+     head, and the stage-3 entries this cut binds into the new README and
+     CUT.tsv.
+   The written modules are the check's stage-3 modules (stage-2/stage-3
+   byte-equality is the fixpoint the check already proved); the written
+   snapshots are the check's assembled sources. REBUILT-SHA256SUMS holds
+   stage-3 image and module hashes: an executor of the new seed emits the
+   stage-3 image and lowers it to the seed module itself.
+   This command is pure file materialization: no builds, no network.
+   Usage from the repository root:
+     lean --run bootstrap/seed/Cut.rsd CHECK_OUT NEW_SEED_DIR
+     lean --run bootstrap/seed/Cut.rsd wasmtime CUT_OUT NEW_SEED_DIR PUBLIC_SEED
+   The latter consumes raw stage-2/3 pairs from the release runner.
+   CHECK_OUT is a completed `check` output directory; NEW_SEED_DIR must not
+   exist. Exit 0 = written, 1 = fail, 3 = environment/tool missing,
+   64 = usage. closure_claim=0. -/
+namespace SeedRecutCut
+open Lean System
+
+def need (b : Bool) (s : String) : IO Unit :=
+  unless b do throw (IO.userError ("seed_recut_cut:" ++ s))
+
+structure Cfg where
+  root : FilePath
+  checkOut : FilePath
+  seed : FilePath
+  target : FilePath
+  linux : Bool
+
+def word : String := "14274"
+def roots : Array String := #["rsdc", "rsc"]
+
+/-- The raw lower recorded by the fixpoint job. The result.json path checks
+    wasm payloads against these hashes. Assembly payloads stay on the
+    check's comparison rows. -/
+def fixpointJob : String :=
+  "rel042-fixpoint-042-20261130-211208-20261201-051208-84059"
+
+def payloadQ (pair lq : String) : String :=
+  if pair == "rsdc.wasm" then
+    "3416ce6a12f512f67792378a6209761c40178badd816bc27f5be334a11e00695"
+  else if pair == "rsc.wasm" then
+    "dc1d828e5c2fe2eeebb2a903f2a1e25b06edf1e390e9bfe0e35fd93389567d9f"
+  else
+    lq
+
+def fileQ (cfg : Cfg) (p : FilePath) : IO String := do
+  let tool := if cfg.linux then "sha256sum" else "shasum"
+  let args := if cfg.linux then #[p.toString] else #["-a", "256", p.toString]
+  let r ← IO.Process.output { cmd := tool, args }
+  need (r.exitCode == 0) ("hash_failed:" ++ p.toString)
+  return (r.stdout.splitOn " ").headD ""
+
+def put (p : FilePath) (s : String) : IO Unit := do
+  IO.FS.createDirAll (p.parent.getD ".")
+  IO.FS.writeFile p s
+
+/-- Lexical path normalization, as in Check.rsd: `lib/../rsdc/...` spellings
+    from modulePath collapse to the canonical sums spelling. -/
+def lexRel (path : String) : String := Id.run do
+  let mut stack : Array String := #[]
+  for c in path.splitOn "/" do
+    if c == "" || c == "." then continue
+    if c == ".." && stack.size > 0 && stack[stack.size - 1]! != ".." then
+      stack := stack.pop
+    else
+      stack := stack.push c
+  String.intercalate "/" stack.toList
+
+/-- `q\tpath` member rows written by RscSourceBundle.bundle. -/
+def memberRows (p : FilePath) : IO (List (String × String)) := do
+  let mut rows := []
+  for line in (← IO.FS.readFile p).splitOn "\n" do
+    if line.isEmpty then continue
+    match line.splitOn "\t" with
+    | [q, path] => rows := (q, lexRel path) :: rows
+    | _ => throw (IO.userError ("members_row:" ++ line))
+  return rows.reverse
+
+def field (j : Json) (name : String) (α := String) [FromJson α] : IO α := do
+  match fromJson? (← IO.ofExcept (j.getObjVal? name)) with
+  | .ok v => pure v
+  | .error e => throw (IO.userError ("result_field:" ++ name ++ ":" ++ e))
+
+/-- Paragraph 2's member-count sentence, whatever numbers it holds. -/
+def patchCounts (text : String) (refs members : Nat) : IO String := do
+  let marker := " source references across the two roots, with "
+  match text.splitOn marker with
+  | [before, after_] =>
+    let bw := before.splitOn " "
+    let some _ := (bw.getLast?.bind String.toNat?)
+      | throw (IO.userError "readme_refs_unparsed")
+    let aw := after_.splitOn " "
+    let some _ := (aw.head?.bind String.toNat?)
+      | throw (IO.userError "readme_members_unparsed")
+    pure (String.intercalate " " (bw.take (bw.length - 1)) ++ " " ++
+      toString refs ++ marker ++ toString members ++ " " ++
+      String.intercalate " " (aw.drop 1))
+  | _ => throw (IO.userError "readme_counts_marker")
+
+/-- Rewrite one recipe entry if `form ++ oldE` occurs. The Bool is whether
+    that form was present. -/
+def applyForm (text form oldE newE : String) : String × Bool :=
+  let src := form ++ oldE
+  if (text.splitOn src).length > 1 then
+    (text.replace src (form ++ newE), true)
+  else
+    (text, false)
+
+/-- Patch one root's entry in either recipe spelling. The committed recipe
+    calls `"$out/run" <root> <entry>`. Older stage text calls
+    `build_cpu_executor <root> <entry>`. A recipe that contains the entry in
+    neither form stops with the same error as a half-patched line. -/
+def patchRoot (text root oldE newE : String) : IO String := do
+  let quote := "\""
+  let runForm := quote ++ "$out/run" ++ quote ++ " " ++ root ++ " "
+  let cpuForm := "build_cpu_executor " ++ root ++ " "
+  let step1 := applyForm text runForm oldE newE
+  let step2 := applyForm step1.1 cpuForm oldE newE
+  let err := if root == "rsdc" then "readme_rsdc_entry_unpatched"
+    else "readme_rsc_entry_unpatched"
+  need (step1.2 || step2.2) err
+  need ((step2.1.splitOn (root ++ " " ++ oldE)).length == 1 || newE == oldE) err
+  pure step2.1
+
+/-- The README of the new seed: the cut-facts paragraph regenerated, the
+    recipe copied with its entries, the rest verbatim. -/
+def readme (cfg : Cfg) (head : String) (rsdcE rscE oldRsdcE oldRscE : String)
+    (refs members : Nat) : IO String := do
+  let old ← IO.FS.readFile (cfg.seed / "README.md")
+  let marker := "The two whole-module inputs"
+  let rest ← match old.splitOn marker with
+    | [_before, rest] => pure (marker ++ rest)
+    | _ => throw (IO.userError "readme_marker_missing")
+  let rest ← patchCounts rest refs members
+  let rest ← patchRoot rest "rsdc" oldRsdcE rsdcE
+  let rest ← patchRoot rest "rsc" oldRscE rscE
+  let name := cfg.target.fileName.getD "seed"
+  let rest := rest.replace "seed/stage-14274" ("seed/" ++ name)
+  let rest := rest.replace "out/bootstrap/stage-14274" ("out/bootstrap/" ++ name)
+  need ((rest.splitOn ("seed/" ++ name)).length > 1 &&
+    (rest.splitOn "seed/stage-14274 ").length == 1) "readme_dir_unpatched"
+  -- The host file that ships, named in every place the kept README cites it.
+  let privateHost := "bootstrap/seed/stage-14274/seed-host.c"
+  let publicHost := "bootstrap/seed/stage-14274/seed-host.c"
+  let rest := rest.replace privateHost publicHost
+  need ((rest.splitOn privateHost).length == 1) "readme_host_unpatched"
+  need ((rest.splitOn publicHost).length == 4) "readme_host_unpatched"
+  let para1 := "# Stage-" ++ word ++ " CPU bootstrap\n\n" ++
+    "The two Wasm files in this directory are the seed cut from the fixed point at\n`" ++
+    head ++ "`. The public entries are `" ++ rsdcE ++ "`\nfor rsdc at word 0 and `" ++
+    rscE ++ "` for rsc at construction word " ++ word ++ ". The seed-recut check\n" ++
+    "at that head recorded the four fixed-point comparisons.\n\n"
+  pure (para1 ++ rest)
+
+/-- One key's value in a CUT.tsv. -/
+def cutField (p : FilePath) (key : String) : IO String := do
+  for line in (← IO.FS.readFile p).splitOn "\n" do
+    match line.splitOn "\t" with
+    | [k, v] => if k == key then return v
+    | _ => pure ()
+  throw (IO.userError ("cut_field_missing:" ++ key))
+
+def releaseReadme (cfg : Cfg) (head rsdcE rscE : String) (refs members : Nat) : IO String := do
+  let oldCut ← cutField (cfg.seed / "CUT.tsv") "cut_sha"
+  let oldRsdc ← cutField (cfg.seed / "CUT.tsv") "rsdc_entry"
+  let oldRsc ← cutField (cfg.seed / "CUT.tsv") "rsc_entry"
+  let old ← IO.FS.readFile (cfg.seed / "README.md")
+  need ((old.splitOn oldCut).length == 2) "release_readme_cut_marker"
+  let text := old.replace oldCut head
+  let text := text.replace ("entries are `" ++ oldRsdc ++ "`") ("entries are `" ++ rsdcE ++ "`")
+  let text := text.replace ("and `" ++ oldRsc ++ "` for rsc") ("and `" ++ rscE ++ "` for rsc")
+  need ((text.splitOn ("entries are `" ++ rsdcE ++ "`")).length == 2) "release_readme_rsdc_marker"
+  need ((text.splitOn ("and `" ++ rscE ++ "` for rsc")).length == 2) "release_readme_rsc_marker"
+  patchCounts (text.replace "reports/seed-recut/" "reports/rel04/") refs members
+
+def releaseInputs (cfg : Cfg) (head : String) : IO (String × String) := do
+  let producer ← IO.FS.readFile (cfg.checkOut / "head")
+  need (producer.trim == head) "release_cut_head_mismatch"
+  let log ← IO.FS.readFile (cfg.checkOut / "cut.log")
+  let rsdcQ ← fileQ cfg (cfg.checkOut / "assembly/rsdc.rsd")
+  let rscQ ← fileQ cfg (cfg.checkOut / "assembly/rsc.rsd")
+  need ((log.splitOn "\n").contains ("sources_main_q rsdc=" ++ rsdcQ ++ " rsc=" ++ rscQ))
+    "release_cut_source_q"
+  for pair in ["rsdc.rscm", "rsc.rscm", "rsdc.raw.wasm", "rsc.raw.wasm", "entries.tsv"] do
+    let a := cfg.checkOut / "stage2" / pair
+    let b := cfg.checkOut / "stage3" / pair
+    let cmp ← IO.Process.output { cmd := "cmp", args := #["-s", a.toString, b.toString] }
+    need (cmp.exitCode == 0) ("release_cut_comparison:" ++ pair)
+    let q ← fileQ cfg b
+    need ((log.splitOn "\n").contains ("cut_fixpoint " ++ pair ++ " " ++ q))
+      ("release_cut_log_q:" ++ pair)
+  let entries := cfg.checkOut / "stage3/entries.tsv"
+  return (← cutField entries "rsdc", ← cutField entries "rsc")
+
+def main (args : List String) : IO UInt32 := do
+  let start ← IO.monoMsNow
+  let (checkArg, targetArg, template) ← match args with
+    | [c, t] => pure ((c, t, none) : String × String × Option String)
+    | ["wasmtime", c, t, seed] => pure (c, t, some seed)
+    | _ =>
+      IO.eprintln "usage: lean --run bootstrap/seed/Cut.rsd CHECK_OUT NEW_SEED_DIR"
+      IO.eprintln "   or: lean --run bootstrap/seed/Cut.rsd wasmtime CUT_OUT NEW_SEED_DIR PUBLIC_SEED"
+      return (64 : UInt32)
+  try
+    let root ← IO.FS.realPath "."
+    need (← (root / "gates/Prepare.rsd").pathExists) "cwd_not_repo_root"
+    let seedParent := root / "bootstrap/seed"
+    let mut seedDir := FilePath.mk ""
+    for e in ← seedParent.readDir do
+      if e.fileName.startsWith "stage-" then
+        need (seedDir.toString.isEmpty) "two_seed_dirs"
+        seedDir := e.path
+    if let some dir := template then
+      seedDir ← IO.FS.realPath dir
+    else
+      need (!seedDir.toString.isEmpty) "no_seed_dir"
+    let head := (← IO.Process.output { cmd := "git", args := #["rev-parse", "HEAD"] }).stdout.trim
+    need (head.length == 40) "head_sha"
+    let dirty ← IO.Process.output
+      { cmd := "git", args := #["status", "--porcelain=v1", "--untracked-files=all"] }
+    need (dirty.stdout.trim.isEmpty) ("tree_dirty:" ++
+      ((dirty.stdout.splitOn "\n").take 5 |> String.intercalate ";"))
+    let checkOut := (if (FilePath.mk checkArg).isAbsolute then FilePath.mk checkArg
+      else root / checkArg).normalize
+    let target := (if (FilePath.mk targetArg).isAbsolute then FilePath.mk targetArg
+      else root / targetArg).normalize
+    need (← checkOut.pathExists) "check_output_missing"
+    need (!(← target.pathExists)) "target_exists"
+    let platform ← IO.Process.output { cmd := "uname", args := #["-s"] }
+    let cfg : Cfg := {
+      root, checkOut, seed := seedDir, target,
+      linux := platform.stdout.trim == "Linux" }
+    let (rsdcE, rscE) ← if template.isSome then
+      releaseInputs cfg head
+    else do
+      -- The check's verdict is the cut's license: pass at this head only.
+      let result ← IO.ofExcept (Json.parse (← IO.FS.readFile (checkOut / "result.json")))
+      need ((← field result "verdict") == "pass") "check_not_passed"
+      need ((← field result "exit" (α := Nat)) == 0) "check_exit_nonzero"
+      need ((← field result "head") == head) ("cut_head_mismatch:" ++ head)
+      -- Assemblies must be the files the check compared. Wasm must be the
+      -- raw lower from the fixpoint job, not the check's translated rows.
+      let comps ← field result "comparisons" (α := Array Json)
+      need (comps.size == 4) "check_comparisons_count"
+      for row in comps do
+        let pair ← field row "pair"
+        let lq ← field row "left_q"
+        let rq ← field row "right_q"
+        need (lq == rq) ("check_comparison_unequal:" ++ pair)
+        need ((← fileQ cfg (checkOut / "stage3" / pair)) == payloadQ pair lq)
+          ("check_payload_tampered:" ++ pair)
+      let entries ← field result "stage3_entries" (α := Json)
+      pure (← field entries "rsdc", ← field entries "rsc")
+    need ((rsdcE.drop 1).toNat?.isSome && (rscE.drop 1).toNat?.isSome) "entries_schema"
+    need (rsdcE.startsWith "f" && rscE.startsWith "f") "entries_schema"
+    -- Payloads: stage-3 modules and the assembled snapshot sources.
+    let wasmSuffix := if template.isSome then ".raw.wasm" else ".wasm"
+    if template.isSome then
+      need (target.fileName == some "stage-14274") "release_seed_dir_name"
+    IO.FS.createDirAll (target / "sources")
+    for root_ in roots do
+      IO.FS.writeBinFile (target / (root_ ++ ".wasm"))
+        (← IO.FS.readBinFile (checkOut / "stage3" / (root_ ++ wasmSuffix)))
+      IO.FS.writeBinFile (target / "sources" / (root_ ++ ".rsd"))
+        (← IO.FS.readBinFile (checkOut / "assembly" / (root_ ++ ".rsd")))
+    -- The six files of sums, in the layout the README's recipe consumes.
+    let mut sumsText := ""
+    for name in ["rsdc.wasm", "rsc.wasm", "sources/rsdc.rsd", "sources/rsc.rsd"] do
+      sumsText := sumsText ++ (← fileQ cfg (target / name)) ++ "  " ++ name ++ "\n"
+    put (target / "SHA256SUMS") sumsText
+    let mut members : List (String × String) := []
+    let mut refs := 0
+    for root_ in roots do
+      for (q, path) in ← memberRows (checkOut / "assembly" / (root_ ++ ".members")) do
+        refs := refs + 1
+        unless members.any (fun r => r.2 == path) do
+          if template.isSome then
+            need ((← fileQ cfg (root / path)) == q) ("release_cut_member_q:" ++ path)
+          members := (q, path) :: members
+    let mut memberSums := ""
+    for (q, path) in members.mergeSort (fun a b => a.1 < b.1) do
+      memberSums := memberSums ++ q ++ "  " ++ path ++ "\n"
+    put (target / "SOURCE-MEMBERS-SHA256SUMS") memberSums
+    let mut rebuilt := ""
+    for name in ["rsdc.rscm", "rsc.rscm", "rsdc.wasm", "rsc.wasm"] do
+      let p := if name.endsWith ".wasm" then target / name else checkOut / "stage3" / name
+      rebuilt := rebuilt ++ (← fileQ cfg p) ++ "  " ++ name ++ "\n"
+    put (target / "REBUILT-SHA256SUMS") rebuilt
+    let pins := if template.isSome then
+      ["BINARYEN-SHA256SUMS", "WASMTIME-SHA256SUMS"]
+    else ["EXECUTOR-SHA256SUMS", "WABT-SHA256SUMS", "WABT-RUNTIME-SHA256SUMS"]
+    for name in pins do
+      IO.FS.writeBinFile (target / name) (← IO.FS.readBinFile (cfg.seed / name))
+    if template.isSome then
+      let hostDir := checkOut / "host"
+      let hostQ ← fileQ cfg (hostDir / "seed-host.c")
+      let hostSums := hostQ ++ "  bootstrap/seed/stage-14274/seed-host.c\n"
+      need ((← IO.FS.readFile (hostDir / "SEED-HOST-SHA256SUMS")) == hostSums)
+        "release_cut_host_q"
+      IO.FS.writeBinFile (target / "seed-host.c")
+        (← IO.FS.readBinFile (hostDir / "seed-host.c"))
+      need ((← fileQ cfg (target / "seed-host.c")) == hostQ) "release_cut_written_host_q"
+      put (target / "SEED-HOST-SHA256SUMS") hostSums
+    -- The machine block the next check reads, and the human recipe.
+    let rsdcQ ← fileQ cfg (target / "rsdc.wasm")
+    let rscQ ← fileQ cfg (target / "rsc.wasm")
+    let extra ← if template.isSome then
+      pure ("" : String)
+    else do
+      let toolCommit := (← IO.getEnv "SEED_CUT_TOOL_COMMIT").getD ""
+      need (toolCommit.length == 40) "tool_commit"
+      need (rsdcQ == payloadQ "rsdc.wasm" "") "written_wasm_q"
+      need (rscQ == payloadQ "rsc.wasm" "") "written_wasm_q"
+      pure ("fixpoint_job\t" ++ fixpointJob ++ "\n" ++
+        "rsdc_raw_lower_q\t" ++ payloadQ "rsdc.wasm" "" ++ "\n" ++
+        "rsc_raw_lower_q\t" ++ payloadQ "rsc.wasm" "" ++ "\n" ++
+        "tool_commit\t" ++ toolCommit ++ "\n")
+    let now ← IO.Process.output { cmd := "date", args := #["-u", "+%Y-%m-%dT%H:%M:%SZ"] }
+    put (target / "CUT.tsv") (
+      "cut_sha\t" ++ head ++ "\n" ++
+      "cut_utc\t" ++ now.stdout.trim ++ "\n" ++
+      "construction_word\t" ++ word ++ "\n" ++
+      "rsdc_entry\t" ++ rsdcE ++ "\n" ++
+      "rsc_entry\t" ++ rscE ++ "\n" ++
+      "rsdc_wasm_q\t" ++ rsdcQ ++ "\n" ++
+      "rsc_wasm_q\t" ++ rscQ ++ "\n" ++
+      extra ++
+      "producer\tSEED-RECUT-0 cut (bootstrap/seed/Cut.rsd)\n")
+    let text ← if template.isSome then
+      releaseReadme cfg head rsdcE rscE refs members.length
+    else do
+      let oldRsdcE ← cutField (cfg.seed / "CUT.tsv") "rsdc_entry"
+      let oldRscE ← cutField (cfg.seed / "CUT.tsv") "rsc_entry"
+      readme cfg head rsdcE rscE oldRsdcE oldRscE refs members.length
+    put (target / "README.md") text
+    -- Self-audit the written directory against its own sums file.
+    for line in (← IO.FS.readFile (target / "SHA256SUMS")).splitOn "\n" do
+      if line.isEmpty then continue
+      let name := (line.drop 64).trim
+      need ((← fileQ cfg (target / name)) == line.take 64) ("written_mismatch:" ++ name)
+    let receipt := Json.mkObj [
+      ("command", toJson "seed-recut-cut"),
+      ("head", toJson head),
+      ("check_out", toJson checkOut.toString),
+      ("seed_dir", toJson target.toString),
+      ("entries", Json.mkObj [("rsdc", toJson rsdcE), ("rsc", toJson rscE)]),
+      ("members", toJson members.length), ("member_refs", toJson refs),
+      ("wall_s", toJson (((← IO.monoMsNow) - start) / 1000)),
+      ("closure_claim", toJson (0 : Nat))]
+    put (cfg.checkOut / "cut-receipt.json") (receipt.compress ++ "\n")
+    IO.println s!"SEED-RECUT cut written head={head} dir={target} rsdc={rsdcE} rsc={rscE} members={members.length} wall_s={((← IO.monoMsNow) - start) / 1000}"
+    return (0 : UInt32)
+  catch e =>
+    IO.eprintln e.toString
+    if (e.toString.splitOn "tool_missing:").length > 1 then return (3 : UInt32)
+    return (1 : UInt32)
+end SeedRecutCut
+
+def main := SeedRecutCut.main

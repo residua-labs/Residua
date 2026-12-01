@@ -23,37 +23,37 @@
   宿主文件读写。
 - `glue/std/`（`glue/std/Args.rsd`、`glue/std/Files.rsd`、
   `glue/std/Graph.rsd`、`glue/std/Json.rsd`、`glue/std/Map.rsd`、
-  `glue/std/Proc.rsd`、`glue/std/Str.rsd`）及 `lib/ProcBytes.rsd`、
-  `lib/Proc9.rsd`：命令行参数、分块文件 I/O、字符串、JSON、映射表、图、
+  ）及 `lib/ProcBytes.rsd`、
+  标准 `Proc` 模块，覆盖命令行参数、分块文件
   字节切片与 9P2000 帧的标准 `Proc` 模块。
-- `glue/rsd/`（`glue/rsd/main.rsd`、`glue/rsd/build.rsd`）：`rsd run`
-  入口与构建脚本，将含 `import` 的 `Proc` 程序接入 `procwt` 与
-  `wasm-opt --translate-to-exnref`。
-- `lean/nf-compose/NfCompose/HopCompose.lean`、
-  `lean/nf-compose/NfCompose/Rec.lean` 与
-  `lean/nf-compose/NfRec/CheckedStatus.lean`：钉住 `ExecModel` 上的多跳
-  编译复合与有界/良基递归复合定理。
-- `instruments/lrc-host/CheckFloat64.rsd`、
-  `instruments/lrc-host/Float64Oracle.rsd`、
-  `instruments/lrc-host/Wasm2CHost.c`、
-  `instruments/lrc-host/MutantsBound.tsv`、
-  `instruments/lrc-host/MutantsExcl.tsv`、
-  `instruments/lrc-host/MutantsF64.tsv`、
-  `instruments/lrc-host/MutantsFlow.tsv`、
-  `instruments/lrc-host/MutantsKBox.tsv`、
-  `instruments/lrc-host/MutantsLit.tsv`、
-  `instruments/lrc-host/MutantsLoops.tsv`、
-  `instruments/lrc-host/ProgArrFlow.rsd`、
-  `instruments/lrc-host/ProgBound.rsd`、
-  `instruments/lrc-host/ProgKBox.rsd`、
-  `instruments/lrc-host/ProgLitCall.rsd`、
-  `instruments/lrc-host/ProgLitWord.rsd`、
-  `instruments/lrc-host/ProgNumTail.rsd` 与
-  `instruments/lrc-host/ProgPad.rsd`：IEEE-754 `Float`（`binary64`）差分
-  预言机、wasm2c 宿主及编译器变异与回归测试输入。
+- 使用 import 的程序的入口与构建脚本，
+  接到执行宿主和翻译器。
+
+- 多跳编译复合与有界递归复合定理，
+  钉在既有的执行模型上。
+
+
+- 这里的 IEEE-754 binary64 工作是差分预言机、
+  wasm2c 宿主，以及编译器变异和回归输入。
+  预言机核对舍入。宿主运行编出的模块。
+  输入覆盖控制流、字面量、调用、循环、界限和填充。
+  这些文件已在上一版中，这条说明保留记录，
+  而不把它们写成新文件。
+  发生变化的界限表和有界状态证明写在变更一节。
+
+
+
+
+
+
+
+
+
+
+
 
 ### 变更
-
+- `lean/nf-compose/NfRec/CheckedStatus.lean`：多跳递归复合的有界状态。`instruments/lrc-host/MutantsBound.tsv`：编译器变异输入的界限表。
 - 在 `bootstrap/seed/stage-14274/` 重切 seed 并更新 `bootstrap/README.md`：
   以 `rsdc.wasm`（`12,519,278` B，`845b99ef…`，入口 `f896`，`__heap_base`
   `765288`）与 `rsc.wasm`（`14,275,644` B，`b52b07d1…`，入口 `f2615`，构造字
@@ -289,7 +289,7 @@
 - 带类型的内容地址（q 格式 v1）：`q(kind, c) =
   SHA-256("<kind> <len>\0" ++ c)`，打印为 `sha256:<hex>`；裸 SHA-256 保留为
   `digest`，仅用于文件完整性与互操作。（[`docs/QFORMAT.zh-CN.md`](docs/QFORMAT.zh-CN.md)，
-  检查 [`release/checks/qformat/`](release/checks/qformat/)）。
+  检查 [`release/checks/qformat/`](release/checks/qformat/README.md)）。
 - 在其文法类上闭合的语法引擎：文法数据上的一个函数，与机械验证的参考判定器
   核对一致（`semantics/Syntax/`；源码 `rsdc/syntax/`；轮廓 `rsdc/profiles/*.syn`）。
 - 执行边界语义：线格式、准入与封签判断、一致性分类器与录制的传输会话，

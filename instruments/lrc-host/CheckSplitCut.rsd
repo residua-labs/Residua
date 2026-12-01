@@ -11,9 +11,15 @@ def modFiles : List String :=
     "lib/lrc/ResetReuse.rsd", "lib/lrc/ExpandResetReuse.rsd", "lib/lrc/DropSpec.rsd", "lib/lrc/Trmc.rsd",
     "lib/lrc/Pack.rsd", "lib/lrc/SinkProj.rsd", "lib/lrc/SinkInc.rsd", "lib/lrc/Closed.rsd", "lib/lrc/Range.rsd",
     "lib/lrc/JoinOnce.rsd", "lib/lrc/Closures.rsd", "lib/lrc/Loops.rsd", "lib/lrc/Sink.rsd", "lib/lrc/Pipeline.rsd",
-    "instruments/lrc-host/Interp.rsd", "instruments/lrc-host/Image.rsd" ]
+    "instruments/lrc-host/Interp.rsd", "instruments/lrc-host/Image.rsd",
+    "instruments/lrc-host/LandingIr.rsd" ]
 
-def driver : String := r##"
+def checkFiles : List String :=
+  ["lib/AvlMap.rsd", "lib/Tarjan.rsd", "lib/lrc/Ir.rsd", "lib/lrc/Set.rsd",
+   "lib/lrc/CallGraph.rsd", "lib/lrc/FreeVars.rsd", "lib/lrc/NormIds.rsd",
+   "lib/lrc/AlphaEqv.rsd", "lib/lrc/Inline.rsd", "instruments/lrc-host/LandingIr.rsd"]
+
+def checkDriver : String := r##"
 namespace CheckSplitCut
 open Lrc
 open Lrc.Host
@@ -296,6 +302,9 @@ structure ImageCase where
   kinds : String
   refusal : Option String
 
+def plantImagePrefixes : List String :=
+  ["numnats", "numtail", "fold", "treebitonic", "splitwalk", "splitshape", "splitbig"]
+
 def imageCases : IO (List ImageCase) := do
   let text ← IO.FS.readFile "instruments/lrc-host/Images.tsv"
   let mut cases : List ImageCase := []
@@ -315,6 +324,16 @@ def imageCases : IO (List ImageCase) := do
     | _ => throw (IO.userError s!"invalid image table row: {line}")
   return cases
 
+def splitReplanFailure (name : String) (opts : Nat) : String :=
+  s!"SPLIT_CUT_REPLAN image={name} word={opts}: pipeline output is not split of pre-split output"
+
+def checkSplitWord (name : String) (opts : Nat) (p0 p1 : List Decl) : IO CutAcc := do
+  let a ← checkProgram name opts p0 p1
+  IO.println s!"IMAGE_SPLIT_CUT image={name} word={opts} pre_decls={p0.length} post_decls={p1.length} heads={a.heads} parts={a.parts} failures={a.failures} regions={a.regions1}/{a.regions2}/{a.regions3}/{a.regions4plus} max_depth={a.maxDepth}"
+  return a
+"##
+
+def driver : String := checkDriver ++ r##"
 def splitWords (defaultOnly : Bool) : List Nat :=
   if defaultOnly then [pipelineDefault]
   else pipelineVariants.filter (fun w => w % 4 == 2 && w / 131072 % 2 == 0)
@@ -322,12 +341,57 @@ def splitWords (defaultOnly : Bool) : List Nat :=
 def checkImageWord (name : String) (opts : Nat) (im : Translated) : IO CutAcc := do
   let p0 := pipelineWith (opts + 131072) im.n im.decls
   let p1 := pipelineWith opts im.n im.decls
-  let expect := split p0
-  if !declsExact p1 expect then
-    throw (IO.userError s!"SPLIT_CUT_REPLAN image={name} word={opts}: pipeline output is not split of pre-split output")
-  let a ← checkProgram name opts p0 p1
-  IO.println s!"IMAGE_SPLIT_CUT image={name} word={opts} pre_decls={p0.length} post_decls={p1.length} heads={a.heads} parts={a.parts} failures={a.failures} regions={a.regions1}/{a.regions2}/{a.regions3}/{a.regions4plus} max_depth={a.maxDepth}"
-  return a
+  if !declsExact p1 (split p0) then throw (IO.userError (splitReplanFailure name opts))
+  checkSplitWord name opts p0 p1
+
+def writeLanding (work row : String) (data : Lean.Json) : IO Unit := do
+  let out := s!"{work}/{row}"
+  IO.FS.createDirAll out
+  IO.FS.writeFile s!"{out}/output.json" data.compress
+
+def emitLanding (work : String) : IO UInt32 := do
+  let mut admitted := 0
+  let mut heads := 0
+  for c in ← imageCases do
+    let name := c.names.headD c.path
+    let bytes := (← IO.FS.readBinFile c.path).toList.map (fun b => (b.toNat : Int))
+    match imageAdmit bytes c.kinds with
+    | .error e => writeLanding work s!"{name}.refused" (.arr #[.str "unread", .str e])
+    | .ok (.error r) =>
+      writeLanding work s!"{name}.refused" (.arr #[.str "refused", .str (refusalText r)])
+    | .ok (.ok im) =>
+      admitted := admitted + 1
+      for word in splitWords false do
+        let before := pipelineWith (word + 131072) im.n im.decls
+        let after := pipelineWith word im.n im.decls
+        heads := heads + ((before.zip after).filter fun (p, q) => !declExact p q).length
+        let record := Lean.Json.arr #[Lean.toJson word, LandingIr.encodeDecls before, LandingIr.encodeDecls after]
+        writeLanding work s!"{name}.w{word}" (.arr #[.str "admitted", record])
+  let cover := Lean.Json.arr #[Lean.toJson admitted, Lean.toJson heads]
+  writeLanding work "split-coverage" cover
+  return 0
+
+def emitPlant (work name : String) : IO UInt32 := do
+  let word := pipelineDefault
+  let mut rows : Array Lean.Json := #[]
+  for c in ← imageCases do
+    if !c.names.any (fun n => plantImagePrefixes.any n.startsWith) then continue
+    let image := c.names.headD c.path
+    let bytes := (← IO.FS.readBinFile c.path).toList.map (fun b => (b.toNat : Int))
+    match imageAdmit bytes c.kinds, c.refusal with
+    | .ok (.ok im), none =>
+      let before := pipelineWith (word + 131072) im.n im.decls
+      let after := pipelineWith word im.n im.decls
+      rows := rows.push (.arr #[.str image, Lean.toJson word, LandingIr.encodeDecls before,
+        LandingIr.encodeDecls after, LandingIr.encodeDecls (split before)])
+    | .ok (.error reason), some want =>
+      unless refusalText reason == want do
+        throw (IO.userError s!"{image}: refused {refusalText reason}, expected {want}")
+    | _, _ => throw (IO.userError s!"{image}: unexpected admission in split-cut plant {name}")
+  if rows.isEmpty then throw (IO.userError "no split-cut plant images")
+  IO.FS.createDirAll s!"{work}/plant-{name}"
+  IO.FS.writeFile s!"{work}/plant-{name}/output.json" (.arr rows : Lean.Json).compress
+  return 0
 
 def addAcc (x y : CutAcc) : CutAcc :=
   { heads := x.heads + y.heads, parts := x.parts + y.parts, failures := x.failures + y.failures, called := [],
@@ -366,6 +430,8 @@ def runImages (prefixes : List String) (words : List Nat) (exact : Bool := false
 
 def main (prefixes : List String) : IO UInt32 := do
   match prefixes with
+  | ["landing-emit", work] => emitLanding work
+  | ["landing-emit-plant", work, name] => emitPlant work name
   | "images" :: rest => return ← runImages rest (splitWords false)
   | "images-exact" :: rest => return ← runImages rest (splitWords false) true
   | "images-default" :: rest => return ← runImages rest [pipelineDefault]
@@ -377,6 +443,79 @@ def main (prefixes : List String) : IO UInt32 := do
 end CheckSplitCut
 
 def main (args : List String) : IO UInt32 := CheckSplitCut.main args
+"##
+
+def replayDriver : String := checkDriver ++ r##"
+def decode (result : Except String α) : IO α :=
+  match result with
+  | .ok a => pure a
+  | .error err => throw (IO.userError err)
+
+def replayLand (work name : String) (expect : Option String) : IO Bool := do
+  let data ← decode (Lean.Json.parse (← IO.FS.readFile s!"{work}/{name}/output.json"))
+  let #[kind, records] ← decode data.getArr? | throw (IO.userError "invalid split-cut snapshot")
+  if name == "split-coverage" then
+    let admitted : Nat ← decode (Lean.fromJson? kind)
+    let heads : Nat ← decode (Lean.fromJson? records)
+    return admitted > 0 && heads > 0
+  if let some want := expect then
+    if kind == .str "refused" && records == .str want then return true
+    IO.println s!"SPLIT_CUT_REFUSAL image={name} want={want} got={data.compress}"
+    return false
+  if kind != .str "admitted" then
+    IO.println s!"SPLIT_CUT_ADMISSION image={name} got={data.compress}"
+    return false
+  let #[word, before, after] ← decode records.getArr? | throw (IO.userError "invalid split-cut word")
+  let opts : Nat ← decode (Lean.fromJson? word)
+  unless name.endsWith s!".w{opts}" do throw (IO.userError s!"split-cut word does not match {name}")
+  let p0 ← decode (LandingIr.decodeDecls before)
+  let p1 ← decode (LandingIr.decodeDecls after)
+  if !(declsExact p1 (split p0)) then
+    IO.println (splitReplanFailure name opts)
+    return false
+  return (← checkSplitWord name opts p0 p1).failures == 0
+
+def replayPlant (work name : String) : IO Bool := do
+  let data ← decode (Lean.Json.parse (← IO.FS.readFile s!"{work}/{name}/output.json"))
+  let rows ← decode data.getArr?
+  if rows.isEmpty then throw (IO.userError "no split-cut plant images")
+  for row in rows do
+    let #[imageJson, word, before, after, planned] ← decode row.getArr?
+      | throw (IO.userError "invalid split-cut plant snapshot")
+    let image : String ← decode (Lean.fromJson? imageJson)
+    let opts : Nat ← decode (Lean.fromJson? word)
+    let p0 ← decode (LandingIr.decodeDecls before)
+    let p1 ← decode (LandingIr.decodeDecls after)
+    let plan ← decode (LandingIr.decodeDecls planned)
+    if !(declsExact p1 plan) then
+      IO.println (splitReplanFailure image opts)
+      return true
+    let checked ← checkSplitWord image opts p0 p1
+    if checked.failures != 0 then return true
+  return false
+
+def replay (work : String) : IO UInt32 := do
+  let cases ← imageCases
+  let requests := ((← IO.FS.readFile s!"{work}/.check-request").splitOn "\n").filter (· != "")
+  let mut replies := ""
+  for name in requests do
+    let ok ← if name.startsWith "plant-" then replayPlant work name else do
+      let expected ← if name == "split-coverage" then pure none else
+        let image := ".".intercalate ((name.splitOn ".").dropLast)
+        match cases.find? (fun c => c.names.head? == some image) with
+        | some c => pure c.refusal
+        | none => throw (IO.userError s!"unknown split-cut check: {name}")
+      replayLand work name expected
+    if name.startsWith "plant-" then IO.println s!"PLANT_SPLIT_CUT {name.drop 6} caught={ok}"
+    replies := replies ++ name ++ (if ok then "\tpass\n" else "\tfail\n")
+  IO.FS.writeFile s!"{work}/.check-reply" replies
+  return 0
+
+end CheckSplitCut
+
+def main (args : List String) : IO UInt32 := do
+  let [work] := args | return 2
+  CheckSplitCut.replay work
 "##
 
 structure Plant where
@@ -404,9 +543,9 @@ def plants : List Plant :=
     , frm := "let g : Decl := declNormalizeIds { f := st.next, xs := ps.ps, rets := cx.rets, body := n, ext := false }"
     , to := "let rec scBreakJumps (fuel : Nat) (x : N) : N :=\n        match fuel with\n        | 0 => x\n        | fd + 1 =>\n          if x.op == opJmp then { x with a := x.a + (1000000 : Int) }\n          else if x.op == opVDecl then { x with kids := [vdeclExpr x, scBreakJumps fd (bodyOf x)] }\n          else if x.op == opJDecl then { x with kids := [scBreakJumps fd (jdeclBody x), scBreakJumps fd (bodyOf x)] }\n          else if x.op == opCase then { x with kids := (caseAlts x).map fun a => altSetBody a (scBreakJumps fd (altBody a)) }\n          else if isTerminal x then x\n          else setBody x (scBreakJumps fd (bodyOf x))\n      let nb := scBreakJumps 100000 n\n      let nps := (vsToList (freeIndices nb)).map fun x => ({ x := x, borrow := false, ty := 0 } : Param)\n      let g : Decl := declNormalizeIds { f := st.next, xs := nps, rets := cx.rets, body := nb, ext := false }" } ]
 
-def assemble (plant : Option Plant) : IO String := do
+def assemble (plant : Option Plant) (replay : Bool := false) : IO String := do
   let mut out := "import Lean\n"
-  for f in modFiles do
+  for f in (if replay then checkFiles else modFiles) do
     let txt0 ← IO.FS.readFile f
     let txt ← match plant with
       | some p => do
@@ -418,12 +557,13 @@ def assemble (plant : Option Plant) : IO String := do
       | none => pure txt0
     let lines := (txt.splitOn "\n").filter fun l => !(l.startsWith "import ")
     out := out ++ s!"\n-- === {f} ===\n" ++ "\n".intercalate lines ++ "\n"
-  pure (out ++ driver ++ "\n")
+  pure (out ++ (if replay then replayDriver else driver) ++ "\n")
 
-def runOne (args : List String) (tag : String) (plant : Option Plant) : IO IO.Process.Output := do
-  IO.FS.createDirAll "out/lrc"
-  let path := s!"out/lrc/CheckSplitCut-{tag}.lean"
-  IO.FS.writeFile path (← assemble plant)
+def runOne (args : List String) (tag : String) (plant : Option Plant)
+    (buildDir : String := "out/lrc") (replay : Bool := false) : IO IO.Process.Output := do
+  IO.FS.createDirAll buildDir
+  let path := s!"{buildDir}/CheckSplitCut-{tag}.lean"
+  IO.FS.writeFile path (← assemble plant replay)
   IO.Process.output { cmd := "lean", args := #["-DmaxRecDepth=100000", "-DmaxHeartbeats=8000000", "--run", path] ++ args.toArray }
 
 
@@ -454,6 +594,19 @@ def runPlants : IO Nat := do
   return caught
 
 def main (args : List String) : IO UInt32 := do
+  if let [phase, work] := args then
+    if phase == "landing-compile" || phase == "landing-check" then
+      let replay := phase == "landing-check"
+      let r ← runOne (if replay then [work] else ["landing-emit", work]) phase none (work ++ "-lean") replay
+      IO.print r.stdout
+      IO.eprint r.stderr
+      if r.exitCode != 0 || replay then return r.exitCode
+      for plant in plants do
+        let p ← runOne ["landing-emit-plant", work, plant.name] ("landing-" ++ plant.name) (some plant) (work ++ "-lean")
+        IO.print p.stdout
+        IO.eprint p.stderr
+        if p.exitCode != 0 then return p.exitCode
+      return 0
   if let ["emit", dest] := args then
     IO.FS.writeFile dest (← assemble none)
     return 0

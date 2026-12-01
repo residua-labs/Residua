@@ -1,14 +1,9 @@
-# Stage-14274 bootstrap on a wasm runtime
+# Stage-14274 CPU bootstrap
 
-The seed cut at `818400ff01d93d5a31dbf29cf9c0b616826b3b15` produced
-matching entry tables, RSCM images and raw Wasm modules in two successive
-compiler stages. The recipe reads the public entries from `CUT.tsv`.
-They are `f933` for rsdc at word 0 and `f3271` for rsc at construction
-word 14274. The Wasm route uses the `narrow` layer by default. The
-native route uses 64-bit words.
-
-The [release verification](../../../docs/VERIFY-RELEASE.md) checks the
-shipped source members and rebuilds both seed images.
+The two Wasm files in this directory are the seed cut from the fixed point at
+`d5e26cfefb4f1c9e6c408dd146622c33428cd72e`. The public entries are `f933`
+for rsdc at word 0 and `f3395` for rsc at construction word 14274. The seed-recut check
+at that head recorded the four fixed-point comparisons.
 
 The two whole-module inputs in `sources/` are the exact RSD byte streams
 from that run. They include generated runtime definitions from the original
@@ -20,17 +15,16 @@ during the run.
 ## The execution route
 
 All four compiler calls run **in the seed's own Wasm form** on a pinned
-wasmtime release through a small C host (`seed-host.c`, in this directory,
-pinned by `SEED-HOST-SHA256SUMS`). There is no wasm-to-C translation and no C
+wasmtime release through a small C host (`bootstrap/seed/stage-14274/seed-host.c`, pinned by
+`SEED-HOST-SHA256SUMS`). There is no wasm-to-C translation and no C
 compiler optimization of the seed anywhere in this recipe; the only host
 compile is the import bridge itself.
 
-Two fetched tools are pinned byte-exact, downloaded by the user rather than
-shipped:
+Two fetched tools are pinned byte-exact like the former WABT inputs:
 
 - **wasmtime v50.0.1 C API** (`WASMTIME-SHA256SUMS`): the release's
   `*-c-api` archives for Linux x86-64 and macOS arm64. The host compiles
-  against the fetched headers and static `libwasmtime.a`.
+  against the shipped headers and static `libwasmtime.a`.
 - **binaryen version_133** (`BINARYEN-SHA256SUMS`): the release archives
   for the same two platforms. `wasm-opt` is used for exactly one
   encoding change: the seed modules carry *legacy* exception-handling
@@ -49,15 +43,15 @@ shipped:
 On a clean Linux x86-64 host with GCC, GNU binutils and coreutils, Bash,
 curl and tar — or on macOS arm64 with clang, Bash, curl and tar — enter a
 shell using `env -i PATH=/usr/bin:/bin bash --noprofile --norc` and run
-the following commands at the archive root (the repository root in a
-checkout). The commands fetch the two pinned releases and check them
-against the sum files. Use a fresh output directory for each run.
+the following commands at the repository root. The commands fetch the
+two pinned releases and check them against the sum files. Use a fresh
+output directory for each run.
 
 ```bash
 set -euo pipefail
 export LC_ALL=C
 seed=$PWD/bootstrap/seed/stage-14274
-host=$seed/seed-host.c
+host=$PWD/bootstrap/seed/stage-14274/seed-host.c
 out=$PWD/out/bootstrap/stage-14274
 platform=$(uname -s)-$(uname -m)
 case "$platform" in
@@ -90,9 +84,6 @@ printf 'bootstrap start %s\n' "$(date -u +%FT%TZ)"
 ( cd "$seed" && $SHASUM -c SHA256SUMS )
 $SHASUM -c "$seed/SOURCE-MEMBERS-SHA256SUMS"
 $SHASUM -c "$seed/SEED-HOST-SHA256SUMS"
-rsdc_entry=$(awk -F'\t' '$1=="rsdc_entry"{print $2}' "$seed/CUT.tsv")
-rsc_entry=$(awk -F'\t' '$1=="rsc_entry"{print $2}' "$seed/CUT.tsv")
-test -n "$rsdc_entry" && test -n "$rsc_entry"
 tools=$out/tools
 curl -fsSL --retry 3 -o "$tools/$binaryen_tar" \
     "https://github.com/WebAssembly/binaryen/releases/download/version_133/$binaryen_tar"
@@ -128,11 +119,11 @@ printf 'runtime executor built %s\n' "$(date -u +%FT%TZ)"
 rebuild_root() (
     root=$1
     printf 'emit %s %s\n' "$root" "$(date -u +%FT%TZ)"
-    "$out/run" rsdc "$rsdc_entry" "$out/translated/rsdc.wasm" \
+    "$out/run" rsdc f933 "$out/translated/rsdc.wasm" \
         "$seed/sources/$root.rsd" "$out/rebuilt/$root.rscm" 0 cons |
         tee "$out/evidence/emit-$root.json"
     printf 'lower %s %s\n' "$root" "$(date -u +%FT%TZ)"
-    "$out/run" rsc "$rsc_entry" "$out/translated/rsc.wasm" \
+    "$out/run" rsc f3395 "$out/translated/rsc.wasm" \
         "$out/rebuilt/$root.rscm" "$out/rebuilt/$root.wasm" 14274 cons |
         tee "$out/evidence/lower-$root.json"
     grep -qF '"tag":"0","status":"0","detail":"0"' "$out/evidence/emit-$root.json"
@@ -168,10 +159,10 @@ printf 'bootstrap complete %s seed_roundtrip=2/2 images=2/2 mutant_digest_exit=%
 Expect exit 0, two zero-status emissions, two zero-status lowerings, four
 rebuilt hashes and two seed byte comparisons. The mutant control must
 produce a nonzero digest-check exit while the scratch directory holds
-only the copied seed files — refusal before any compiler call.
+only the three copied seed files — refusal before any compiler call.
 Byte comparisons and hashing are linear in
 the files they read. The wasmtime C host keeps the import protocol of
-the former executor host unchanged.
+ASSIGN-5's S2 executor unchanged (`bootstrap/seed/stage-14274/seed-host.c`).
 
 Per-call costs on the acceptance hosts: translating one module is a few
 minutes of `wasm-opt`; the host's first call per module pays one wasmtime
@@ -179,13 +170,11 @@ module compile (~1 min) and caches the result as `<module>.cwasm`; the
 compiler calls themselves dominate the wall and are recorded as
 `wall_ns` in the evidence JSON.
 
-Between cuts, `check` (`lean --run bootstrap/seed/Check.rsd FRESH_OUT`, stock
-Lean as the tool host) says whether this seed still builds the head's source
-members to a compiler that reproduces itself, and `cut`
+Between cuts, `check` says whether this seed still builds the head's source
+members to a compiler that reproduces itself. It runs under stock Lean as
+the tool host and reads the fresh check output. `cut`
 (`lean --run bootstrap/seed/Cut.rsd CHECK_OUT NEW_SEED_DIR`) writes the seed
 of a head that check passed. A landing that changes a source member does not
 cut the seed; the seed is cut again at each version's candidate. The `check`
-tool is a chain-internal instrument and keeps its own wasm2c executor route
-(the `WABT-*-SHA256SUMS` and `EXECUTOR-SHA256SUMS` manifests in this
-directory pin that route, which is repository-side and not the release's
-route).
+tool is a chain-internal instrument and keeps its own wasm2c executor route;
+it is not the release's route.
