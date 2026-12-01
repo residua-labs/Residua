@@ -6,13 +6,13 @@ Residua 是一个可以逐字节核对自身构建的编译器：提交的 WebAs
 
 它存在的原因：可验证软件真正昂贵的部分不是检查，而是信任工具链。署着生产者名或编译器版本号的结果，在互不信任的各方之间无法安全地比较与复用。内容寻址加上经 seed 验证的工具链，把这些假设去掉。
 
-更长远的设计是一门语言：程序与证明是同一依赖类型论中的项；本版本交付的是该设计的编译与命令行/文件执行部分。
+更长远的设计是一门语言：程序与证明是同一依赖类型论中的项；本版本交付的是该设计的编译与命令行/文件执行部分，以及由同一条链编译出的证明检查内核（R-CIC）。
 
 ## 状态
 
-研究性版本 **0.41**。[发布说明](https://github.com/residua-labs/Residua/blob/rsd-0.41/release/notes/0.41.zh-CN.md) 记录了进程入口的审计及相对 0.4 的变化。当前可用：在 Linux x86-64 和 macOS arm64 上从提交的 seed 逐字节重建编译器；把使用 `Float`（`binary64`）、`String`、`Proc` `do` 记法与 `glue/std/` 的多模块 `.rsd` 程序编译为 WebAssembly 并在 `glue/host/procwt.c` 上运行；`rsd` 构建工具各动词（[docs/BUILD.zh-CN.md](docs/BUILD.zh-CN.md)）；带类型的内容地址格式；语法引擎；执行边界形式语义与 MST-NF 复合包（`lean/nf-compose/`，基于独立仓库 [residua-labs/MST-NF](https://github.com/residua-labs/MST-NF) 提交 `4432a34` 的钉住模型）。
+研究性版本 **0.42**。[发布说明](https://github.com/residua-labs/Residua/blob/rsd-0.42/release/notes/0.42.zh-CN.md) 记录了 R-CIC 内核前提的闭合及相对 0.41 的变化。当前可用：在 Linux x86-64 和 macOS arm64 上从提交的 seed 逐字节重建编译器；把使用 `Float`（`binary64`）、`String`、`Proc` `do` 记法与 `glue/std/` 的多模块 `.rsd` 程序编译为 WebAssembly 并在 `glue/host/procwt.c` 上运行；`rsd` 构建工具各动词（[docs/BUILD.zh-CN.md](docs/BUILD.zh-CN.md)）；带类型的内容地址格式；语法引擎；执行边界形式语义与 MST-NF 复合包（`lean/nf-compose/`，基于独立仓库 [residua-labs/MST-NF](https://github.com/residua-labs/MST-NF) 提交 `4432a34` 的钉住模型）；由本链编译出的 R-CIC 内核，它接受本链自身源码中的每个定义与每个显式项证明（两个编译出的检查器各返回 1,132/1,132 个判定，错误接受为 0）。
 
-尚不可用：证明检查（R-CIC 内核）、面向 `Float` 与 `Proc` 的独立 `.rmod` 编译（`release/GAPS.tsv`）、网络/子进程宿主服务、64 位 WebAssembly 寻址、结果发布/查询入口。完整图景与限制见 [docs/OVERVIEW.zh-CN.md](docs/OVERVIEW.zh-CN.md)。
+尚不可用：检查 RSD 程序中写出的显式证明项、R-CIC 在外部语料上与参照检查器一致、前端自举、编译器 IR 语义、不依赖 Lean 的自举与链验收、面向 `Float` 与 `Proc` 的独立 `.rmod` 编译（`release/GAPS.tsv`）、网络/子进程宿主服务、64 位 WebAssembly 寻址、结果发布/查询入口。完整图景与限制见 [docs/OVERVIEW.zh-CN.md](docs/OVERVIEW.zh-CN.md)。
 
 ## 评测
 
