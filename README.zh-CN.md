@@ -39,3 +39,19 @@ raisin gpu run par benchmarks/bend/gameoflife.rsd gameoflife 0,1
 ## 状态
 
 rsd 0.43 对应前提 `rcic_corpora` 的闭合。 [发布说明](release/notes/0.43.zh-CN.md).
+
+## 版本
+
+| 版本 | 日期 | 归档 SHA-256 | 说明 |
+|---|---|---|---|
+| [0.1](https://github.com/residua-labs/Residua/releases/tag/rsd-0.1) | 2026-11-19 | `59d0956e…` | 首个公开版本：最小自举闭包 |
+| [0.1.1](https://github.com/residua-labs/Residua/releases/tag/rsd-0.1.1) | 2026-11-19 | `165690af…` | 补丁：性能记录随附，署名补全 |
+| [0.1.2](https://github.com/residua-labs/Residua/releases/tag/rsd-0.1.2) | 2026-11-19 | `a3185221…` | 补丁：基准与差分测试套件随附 |
+| [0.2](https://github.com/residua-labs/Residua/releases/tag/rsd-0.2) | 2026-11-20 | `151bfd4f…` | q 格式 v1、语法引擎、效应语义 |
+| [0.3](https://github.com/residua-labs/Residua/releases/tag/rsd-0.3) | 2026-11-24 | `b07ae731…` | rsd 构建工具、UInt64、重切 seed、恢复套件、开源文档 |
+| [0.4](https://github.com/residua-labs/Residua/releases/tag/rsd-0.4) | 2026-11-25 | `d25d1c17…` | 模块、Proc 文件/命令行 I/O、Float（binary64）、app04 示例、更小更快的 seed、Apache-2.0 映射表 |
+| [0.41](https://github.com/residua-labs/Residua/releases/tag/rsd-0.41) | 2026-11-30 | `10cacce4…` | 进程入口闭合、数值命令行参数按声明类型传递、Linux 与 macOS 测试套件测量 |
+| [0.42](https://github.com/residua-labs/Residua/releases/tag/rsd-0.42) | 2026-12-01 | `6e053e4d…` | R-CIC 内核前提闭合：本链编译出的内核接受本链全部源码的每个定义与显式项证明 |
+| [0.43](https://github.com/residua-labs/Residua/tree/rsd-0.43) | 2026-12-07 | [`d4f3086f5a110da01bc9e6ae14cc614e10f2e933a5a019fa38a1859d5ab0fdd3`](release/artifacts/0.43/rsd-src.tar) | [发布说明](release/notes/0.43.zh-CN.md) |
+
+完整历史：[CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md)。
