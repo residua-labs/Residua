@@ -32,6 +32,8 @@ structure Obj where
   tag : Nat
   objs : Array V
   scalars : List (Nat × Int)
+  -- Typed usize boxes use a separate lane, as in the source semantics.
+  usize : Array Int := #[]
   -- the bytes each scalar was written with (lib/lrc/Ir.rsd `tyWidth` of the `sset`'s type): a read of another
   -- width at the same place is an error of the stage, since the module would read other bytes
   widths : List (Nat × Nat) := []
@@ -119,6 +121,17 @@ def alloc (info : Lrc.CtorInfo) (objs : Array V) : IM V := do
                live := live, peak := max s.peak live, liveBytes := s.liveBytes + bytes,
                peakBytes := max s.peakBytes (s.liveBytes + bytes) }
   return .ptr a
+
+-- lean.h typed boxes allocate a tag-0 cell with one word of scalar space.
+-- The I64 and Float payload is written at byte 0; a usize uses its own lane.
+def allocScalar (us : Array Int) (sc : List (Nat × Int)) : IM V := do
+  let v ← alloc { cidx := 0, size := 0, ssize := 8, tid := 0 } #[]
+  match v with
+  | .ptr a =>
+    let o ← objAt a
+    setObj a { o with usize := us, scalars := sc, widths := sc.map (fun p => (p.1, 8)) }
+    return v
+  | _ => throw "scalar allocation did not return an object"
 
 def incV (v : V) (n : Nat) : IM Unit :=
   match v with
@@ -877,6 +890,8 @@ def prim (op : Nat) (args : List V) : IM V := do
   | 107, [.box _] => return .int 1
   | 107, [.ptr _] => return .int 0
   | 107, [.int n] => return .int (wordNat n % 2)
+  | 107, [.str _] => return .int 0
+  | 107, [.irr] => return .int 1
   | 108, [.int n] =>
     if n < 0 then throw s!"a negative number was boxed: {n}"
     else if (← get).narrow && n >= 2147483648 then throw s!"a number that no narrow box holds was boxed: {n}"
@@ -1136,7 +1151,7 @@ partial def evalExpr (ds : List Lrc.Decl) (fuel : Nat) (fr : Frame) (e : Lrc.N) 
       match o.widths.lookup (Lrc.sprojOff e) with
       | some w =>
         if w != Lrc.sprojWidth e then throw s!"sproj of {Lrc.sprojWidth e} bytes at byte {Lrc.sprojOff e} of object {a}, written with {w}"
-      | none => pure ()
+      | none => throw s!"sproj of {Lrc.sprojWidth e} bytes at byte {Lrc.sprojOff e} of object {a}, never written"
       return [.int ((o.scalars.lookup (Lrc.sprojOff e)).getD 0)]
     | v => throw s!"sproj of {repr v}"
   else if e.op == Lrc.opFap then
@@ -1178,6 +1193,36 @@ partial def evalExpr (ds : List Lrc.Decl) (fuel : Nat) (fr : Frame) (e : Lrc.N) 
     match ← fr.get (Lrc.isSharedVar e) with
     | .ptr a => return [.int (if (← objAt a).rc == 1 then 0 else 1)]
     | _ => return [.int 1]
+  else if e.op == Lrc.opBox then
+    let n ← asInt (← fr.get (Lrc.boxVar e))
+    let ty := Lrc.boxTy e
+    if ty == Lrc.tyUSizeC then return [← allocScalar #[n] []]
+    if ty == Lrc.tyI64 || ty == Lrc.tyFloatC then return [← allocScalar #[] [(0, n)]]
+    if n < 0 then throw s!"a negative number was boxed: {n}"
+    return [.box n.toNat]
+  else if e.op == Lrc.opUnbox then
+    let ty := Lrc.unboxTy e
+    match ← fr.get (Lrc.unboxVar e) with
+    | .box t =>
+      if ty == Lrc.tyUSizeC || ty == Lrc.tyI64 || ty == Lrc.tyFloatC then
+        throw s!"unbox of a tagged scalar {t} as a boxed {ty}"
+      return [.int t]
+    | .int n =>
+      if ty == Lrc.tyUSizeC || ty == Lrc.tyI64 || ty == Lrc.tyFloatC then
+        throw s!"unbox of a tagged scalar {n} as a boxed {ty}"
+      return [.int ((n - 1) / 2)]
+    | .ptr a =>
+      let o ← objAt a
+      if ty == Lrc.tyUSizeC then
+        match o.usize[0]? with
+        | some n => return [.int n]
+        | none => throw s!"unbox of object {a} with no usize lane"
+      else if ty == Lrc.tyI64 || ty == Lrc.tyFloatC then
+        match o.scalars.lookup 0 with
+        | some n => return [.int n]
+        | none => throw s!"unbox of object {a} with no 8-byte scalar at byte 0"
+      else throw s!"unbox of object {a} as the tagged-word type {ty}"
+    | _ => throw "unbox of a value that is no scalar or object"
   else throw s!"expression op {e.op}"
 
 partial def bindAll (fr : Frame) : List Int → List V → IM Frame
@@ -1430,7 +1475,7 @@ def runEntry (ds : List Lrc.Decl) (f : Nat) (args : List Int) (fuel : Nat) (coun
     let (vs, _) := d.xs.foldl (fun (acc : List V × List Int) p =>
       if Lrc.tyIsIrr p.ty then (acc.1 ++ [V.irr], acc.2)
       else match acc.2 with
-        | a :: rest => (acc.1 ++ [V.int a], rest)
+        | a :: rest => (acc.1 ++ [if Lrc.tyIsObj p.ty then V.box a.toNat else V.int a], rest)
         | [] => (acc.1 ++ [V.irr], [])) ([], args)
     let rs0 ← callFn ds fuel f vs
     let rs ← match next with

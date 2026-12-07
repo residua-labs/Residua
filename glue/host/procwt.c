@@ -1,5 +1,5 @@
 /* provenance: ours; wasmtime engine/linking pattern adapted from
- * bootstrap/seed/stage-14274/seed-host.c (bootstrap/seed/stage-14274, wasmtime v50.0.1 C API),
+ * rsd/seed-host.c (bootstrap/seed/stage-14274, wasmtime v50.0.1 C API),
  * device and marshalling code shared via glue/host/proc9core.h
  *
  * glue/host/procwt.c — resident-memory Proc execution host on the wasmtime
@@ -727,7 +727,7 @@ int main(int argc, char **argv) {
   pthread_t thread;
   /* The wasm runs on this thread's native stack under wasmtime; the
    * reservation covers the module's max_wasm_stack bound plus runtime
-   * overhead (bootstrap/seed/stage-14274/seed-host.c). */
+   * overhead (rsd/seed-host.c). */
   if (pthread_attr_init(&attr) ||
       pthread_attr_setstacksize(&attr, (size_t)1536 * 1024 * 1024) ||
       pthread_create(&thread, &attr, run, NULL)) {

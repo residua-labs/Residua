@@ -1,0 +1,388 @@
+import Lean
+-- provenance: ours (searched: instruments/lrc-host/CheckLoopsO.rsd instruments/lrc-host/CheckLoopsF.rsd lib/lrc/Trmc.rsd lib/lrc/Emit.rsd)
+-- closure_claim = 0.
+
+/- Fuel-free structural observer (`Decl.fuelFree` / `sfObserverOk`) acceptance and negative-control gate:
+   1. Unmutated candidate (merged with main):
+      - `rsc/rows/tailfuel.rscm` (entry 1, arg 1000): succeeds at fuel 2000, refuses on fuel (status=2) at fuel 500.
+      - `rsc/rows/fibfuel.rscm`  (entry 0, arg 10):   succeeds (55) at fuel 100, refuses on fuel (status=2) at fuel 5.
+      - `infSelf` (`f x = f x` on borrowed object): `sfObserverOk = false`, refuses on fuel (status=2) at fuel 25.
+      - `nonDecGrow` (`f x n = f x (n + 1)`):       `sfObserverOk = false`, refuses on fuel (status=2) at fuel 25.
+      - `nonDecObj` (`f x n = if n==0 then 0 else 1 + f x (n-1)`): succeeds (200) at fuel 500, refuses on fuel at fuel 20.
+      - `structObs` (positive control, `itemCheck` on depth-10 tree): `sfObserverOk = true`, succeeds (2047) at fuel 3.
+   2. Plant 1 (`fuelfree-nonstructural-root`): seed `root` into `strict` in `sfObserverOk` (`lib/lrc/Trmc.rsd`) so
+      `f x = f x` and non-decreasing recursions are marked `fuelFree`; must be caught (`infSelf` and `nonDecGrow`
+      hit wall-cap/stack-trap instead of fuel refusal; `nonDecObj` returns 200 at fuel 20 instead of refusing).
+   3. Plant 2 (`fuelfree-unconditional`): bypass `sfObserverOk` in `plStructuralFuel` (`lib/lrc/Pipeline.rsd`);
+      must be caught on `tailfuel.rscm`, `fibfuel.rscm`, `infSelf`, `nonDecGrow`, and `nonDecObj`.
+
+   Run from repository root:
+     lean -M 6144 --run instruments/lrc-host/CheckFuelFree.rsd -/
+
+open System
+
+private def outDir : String := "out/check-fuelfree"
+
+private def runCmd (cmd : String) (args : Array String) (env : Array (String × Option String) := #[])
+    : IO (UInt32 × String) := do
+  let r ← IO.Process.output { cmd := cmd, args := args, env := env }
+  return (r.exitCode, r.stdout ++ r.stderr)
+
+private def mustCmd (label cmd : String) (args : Array String) (env : Array (String × Option String) := #[]) : IO String := do
+  let (rc, out) ← runCmd cmd args env
+  if rc != 0 then
+    throw (IO.userError s!"{label} failed (rc={rc}):\n{out}")
+  return out
+
+private def findWabt : IO (String × String × String) := do
+  let home := (← IO.getEnv "HOME").getD ""
+  let cands :=
+    [ s!"{home}/.cache/perftable/wabt-1.0.42"
+    , s!"{home}/.cache/koka-table/wabt-1.0.42"
+    , "/usr"
+    , "/usr/local" ]
+  for c in cands do
+    let b := s!"{c}/bin/wasm2c"
+    let s := s!"{c}/share/wabt/wasm2c"
+    let inc := s!"{c}/include"
+    if (← FilePath.pathExists ⟨b⟩) && (← FilePath.pathExists ⟨s!"{s}/wasm-rt-impl.c"⟩) then
+      return (b, s, inc)
+  throw (IO.userError "wasm2c runtime sources not found in standard WABT locations")
+
+private def hostCSrc : String :=
+"#include <inttypes.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include \"wasm-rt-impl.h\"
+#include \"wasm-rt-exceptions.h\"
+
+static wasm_rt_memory_t *memory;
+static uint64_t rd(uint64_t p) { uint64_t x; memcpy(&x, memory->data + p, 8); return x; }
+static void wr(uint64_t p, uint64_t x) { memcpy(memory->data + p, &x, 8); }
+static void wr32(uint64_t p, uint32_t x) { memcpy(memory->data + p, &x, 4); }
+
+static void ensure_mem(uint64_t need) {
+  if (need > memory->size) {
+    uint64_t pages = (need - memory->size + 65535ull) / 65536ull;
+    if (wasm_rt_grow_memory(memory, pages) == UINT64_MAX) exit(71);
+  }
+  wr(32, memory->size < 4294967296ull ? memory->size : 4294967296ull);
+}
+
+static uint64_t build_tree(uint64_t base, uint64_t depth) {
+  uint64_t nodes = (1ull << (depth + 1)) - 1ull;
+  ensure_mem(base + nodes * 16ull + 4096ull);
+  for (uint64_t i = 0; i < nodes; i++) {
+    uint64_t p = base + i * 16ull;
+    /* header: rc=0 (persistent) at +0, cs_sz=16 at +4, other=2 at +6, tag=1 (Node) at +7 */
+    wr32(p, 0u);
+    wr32(p + 4, 16u | (2u << 16) | (1u << 24));
+  }
+  uint64_t leaf = 1;
+  for (uint64_t i = nodes; i-- > 0;) {
+    uint64_t p = base + i * 16ull;
+    uint64_t l = (2 * i + 1 < nodes) ? (base + (2 * i + 1) * 16ull) : leaf;
+    uint64_t r = (2 * i + 2 < nodes) ? (base + (2 * i + 2) * 16ull) : leaf;
+    wr32(p + 8, (uint32_t)l);
+    wr32(p + 12, (uint32_t)r);
+  }
+  return base;
+}
+
+int main(int argc, char **argv) {
+  if (argc < 3) return 64;
+  const char *mode = argv[1];
+  uint64_t fuel = strtoull(argv[2], 0, 10);
+  uint64_t a0 = argc > 3 ? strtoull(argv[3], 0, 10) : 0;
+  uint64_t a1 = argc > 4 ? strtoull(argv[4], 0, 10) : 0;
+  wasm_rt_init();
+  wasm_rt_trap_t trap = wasm_rt_impl_try();
+  if (trap) {
+    printf(\"RESULT trap=%s\\n\", wasm_rt_strerror(trap));
+    return 70;
+  }
+  w2c_seed inst;
+  wasm2c_seed_instantiate(&inst);
+  memory = w2c_seed_memory(&inst);
+  uint64_t heap_base = memory->size < 65536ull ? 65536ull : memory->size;
+  ensure_mem(heap_base + (4ull << 20));
+  wr(24, heap_base);
+  wr(40, 0); wr(48, 0); wr(56, 0); wr(64, 4294967296ull);
+  if (strcmp(mode, \"tree\") == 0) {
+    uint64_t tbase = (heap_base + (1ull << 20) + 7ull) & ~7ull;
+    a0 = build_tree(tbase, a0);
+  }
+#if CF_NARGS == 1
+  uint64_t tag = CF_ENTRY(&inst, 24, fuel, a0);
+#elif CF_NARGS == 2
+  uint64_t tag = CF_ENTRY(&inst, 24, fuel, a0, a1);
+#else
+#error unsupported CF_NARGS
+#endif
+  printf(\"RESULT tag=%llu status=%llu detail=%llu val=%llu\\n\",
+         (unsigned long long)tag, (unsigned long long)rd(40),
+         (unsigned long long)rd(48), (unsigned long long)rd(120));
+  wasm2c_seed_free(&inst);
+  wasm_rt_free();
+  return 0;
+}
+"
+
+private def emitDriverSrc : String :=
+"
+namespace CheckFuelFreeEmit
+open Lrc
+
+def pObjBor (x : Nat) : Param := { x := x, borrow := true, ty := tyTObj }
+def pI64 (x : Nat) : Param := { x := x, borrow := false, ty := tyI64 }
+
+def padHelpers (ds : List Decl) : List Decl :=
+  ds ++ (List.range nHelpers).map (fun i =>
+    { f := ds.length + i, xs := [], rets := [], body := mkUnreachable, ext := false })
+
+def leafI : CtorInfo := { cidx := 0, size := 0, ssize := 0, tid := 1 }
+def nodeI : CtorInfo := { cidx := 1, size := 2, ssize := 0, tid := 1 }
+
+-- 1. f x = f x (non-structural recursion on borrowed object)
+def progInfSelf : List Decl :=
+  padHelpers [{
+    f := 0, xs := [pObjBor 1], rets := [tyI64], ext := false,
+    body := mkVDecl 2 tyI64 (mkFap 0 [1]) (mkRet [2])
+  }]
+
+-- 2. f x n = f x (n + 1) (non-decreasing scalar arg alongside borrowed object)
+def progNonDecGrow : List Decl :=
+  padHelpers [{
+    f := 0, xs := [pObjBor 1, pI64 2], rets := [tyI64], ext := false,
+    body := mkVDecl 3 tyI64 (mkLit 1)
+      (mkVDecl 4 tyI64 (mkPrim primWAdd 0 0 [2, 3])
+        (mkVDecl 5 tyI64 (mkFap 0 [1, 4]) (mkRet [5])))
+  }]
+
+-- 3. f x n = if n == 0 then 0 else 1 + f x (n - 1) (non-decreasing object arg, bounded non-tail recursion)
+def progNonDecObj : List Decl :=
+  padHelpers [{
+    f := 0, xs := [pObjBor 1, pI64 2], rets := [tyI64], ext := false,
+    body := mkVDecl 3 tyI64 (mkLit 0)
+      (mkVDecl 4 tyI64 (mkPrim primEq 0 0 [2, 3])
+        (mkIfW 4
+          (mkRet [3])
+          (mkVDecl 5 tyI64 (mkLit 1)
+            (mkVDecl 6 tyI64 (mkPrim primWSub 0 0 [2, 5])
+              (mkVDecl 7 tyI64 (mkFap 0 [1, 6])
+                (mkVDecl 8 tyI64 (mkPrim primWAdd 0 0 [7, 5]) (mkRet [8])))))))
+  }]
+
+-- 4. Positive control: structural tree observer `itemCheck`
+def progStructObs : List Decl :=
+  padHelpers [{
+    f := 0, xs := [pObjBor 1], rets := [tyI64], ext := false,
+    body := mkCase 1 tyTObj [
+      mkAltCtor leafI (mkVDecl 2 tyI64 (mkLit 0) (mkRet [2])),
+      mkAltCtor nodeI
+        (mkVDecl 3 tyTObj (mkProj 0 1)
+          (mkVDecl 4 tyTObj (mkProj 1 1)
+            (mkVDecl 5 tyI64 (mkFap 0 [3])
+              (mkVDecl 6 tyI64 (mkFap 0 [4])
+                (mkVDecl 7 tyI64 (mkLit 1)
+                  (mkVDecl 8 tyI64 (mkPrim primWAdd 0 0 [7, 5])
+                    (mkVDecl 9 tyI64 (mkPrim primWAdd 0 0 [8, 6]) (mkRet [9]))))))))
+    ]
+  }]
+
+def writeOut (path : String) (o : Out) : IO Unit := do
+  if o.ok != profile.cOk then
+    throw (IO.userError s!\"emit failed for {path}: ok={o.ok}\")
+  let ba : ByteArray := ⟨o.bytes.toArray.map (fun b => b.toNat.toUInt8)⟩
+  IO.FS.writeBinFile path ba
+
+def emitRscm (lay : Layers) (srcPath dstPath : String) : IO Unit := do
+  let raw ← IO.FS.readBinFile srcPath
+  let bs := raw.toList.map (fun b => Int.ofNat b.toNat)
+  writeOut dstPath (compileWithLayers lay [] bs)
+
+def emitSynth (lay : Layers) (name dstPath : String) (sigs : List (List Int)) (ds0 : List Decl) : IO Unit := do
+  let opts := lrcPipelineOptions lay
+  let piped := Lrc.pipelineWith opts 1 ds0
+  let ff := match declAt 0 piped with | some d => d.fuelFree | none => false
+  IO.println s!\"SYNTH_MARK {name} fuelFree={ff}\"
+  writeOut dstPath (lrcModule lay dgNone sigs 1 [] piped)
+
+def main (args : List String) : IO Unit := do
+  let dir := args.headD \"out/check-fuelfree/cand\"
+  IO.FS.createDirAll dir
+  let lay := match parseLayers \"reg,facts,rc,borrow,drop,reuse,alloc,ctor,narrow,scoped\" with
+    | some l => l
+    | none => layersOff
+  emitRscm lay \"rsc/rows/tailfuel.rscm\" s!\"{dir}/tailfuel.wasm\"
+  emitRscm lay \"rsc/rows/fibfuel.rscm\"  s!\"{dir}/fibfuel.wasm\"
+  emitSynth lay \"infSelf\"    s!\"{dir}/infSelf.wasm\"    [[1, 4, 0, 0]]    progInfSelf
+  emitSynth lay \"nonDecGrow\" s!\"{dir}/nonDecGrow.wasm\" [[2, 4, 0, 0, 0]] progNonDecGrow
+  emitSynth lay \"nonDecObj\"  s!\"{dir}/nonDecObj.wasm\"  [[2, 4, 0, 0, 0]] progNonDecObj
+  emitSynth lay \"structObs\"  s!\"{dir}/structObs.wasm\"  [[1, 4, 0, 0]]    progStructObs
+end CheckFuelFreeEmit
+
+def main (args : List String) : IO Unit := CheckFuelFreeEmit.main args
+"
+
+private def buildRuntimeObjs (w2cSrc wabtInc : String) : IO (Array String) := do
+  let rtDir := s!"{outDir}/rt"
+  IO.FS.createDirAll rtDir
+  let files := #["wasm-rt-impl.c", "wasm-rt-exceptions-impl.c", "wasm-rt-mem-impl.c"]
+  let mut objs : Array String := #[]
+  for f in files do
+    let src := s!"{w2cSrc}/{f}"
+    if ← FilePath.pathExists ⟨src⟩ then
+      let obj := s!"{rtDir}/{f}.o"
+      let _ ← mustCmd s!"cc {f}" "cc"
+        #["-std=c11", "-O2", "-I", w2cSrc, "-I", wabtInc,
+          "-D_GNU_SOURCE", "-D_POSIX_C_SOURCE=200809L",
+          "-DWASM_RT_MAX_CALL_STACK_DEPTH=200000",
+          "-c", src, "-o", obj]
+      objs := objs.push obj
+  return objs
+
+private def buildExe (w2cBin w2cSrc wabtInc : String) (rtObjs : Array String)
+    (wasmPath workDir entryFn : String) (nargs : Nat) : IO String := do
+  IO.FS.createDirAll workDir
+  let _ ← mustCmd s!"wasm-validate {wasmPath}" "wasm-validate" #["--enable-all", wasmPath]
+  let cPath := s!"{workDir}/mod.c"
+  let hPath := s!"{workDir}/mod.h"
+  let _ ← mustCmd s!"wasm2c {wasmPath}" w2cBin #[wasmPath, "-n", "seed", "-o", cPath]
+  let modO := s!"{workDir}/mod.o"
+  let hostO := s!"{workDir}/host.o"
+  let exe := s!"{workDir}/run"
+  let commonFlags := #[
+    "-std=c11", "-O1", "-ffp-contract=off",
+    "-I", workDir, "-I", w2cSrc, "-I", wabtInc,
+    "-D_GNU_SOURCE", "-D_POSIX_C_SOURCE=200809L",
+    "-DWASM_RT_MAX_CALL_STACK_DEPTH=200000"
+  ]
+  let _ ← mustCmd s!"cc mod {wasmPath}" "cc" (commonFlags ++ #["-c", cPath, "-o", modO])
+  let _ ← mustCmd s!"cc host {wasmPath}" "cc"
+    (commonFlags ++ #["-include", hPath, s!"-DCF_ENTRY={entryFn}", s!"-DCF_NARGS={nargs}",
+      "-c", s!"{outDir}/host.c", "-o", hostO])
+  let _ ← mustCmd s!"link {wasmPath}" "cc" (#[hostO, modO] ++ rtObjs ++ #["-lpthread", "-lm", "-o", exe])
+  return exe
+
+private def runBounded (exe : String) (args : Array String) : IO (UInt32 × String) := do
+  let shArgs := #["-c", "ulimit -s 16384 2>/dev/null || true; exec timeout --kill-after=1s 3s \"$@\"", "cf-run", exe] ++ args
+  runCmd "/bin/sh" shArgs
+
+private def isFuelRefusal (rc : UInt32) (out : String) : Bool :=
+  rc == 0 && (out.splitOn "status=2 ").length > 1 && (out.splitOn "tag=2 ").length > 1
+
+private def isOkVal (rc : UInt32) (out : String) (wantVal : String) : Bool :=
+  rc == 0 && (out.splitOn "tag=0 status=0 ").length > 1 && (out.splitOn s!"val={wantVal}").length > 1
+
+private def isOk (rc : UInt32) (out : String) : Bool :=
+  rc == 0 && (out.splitOn "tag=0 status=0 ").length > 1
+
+structure SuiteRes where
+  tailAmpleOk : Bool
+  tailFuelRefused : Bool
+  fibAmpleOk : Bool
+  fibFuelRefused : Bool
+  infSelfRefused : Bool
+  nonDecGrowRefused : Bool
+  nonDecObjAmpleOk : Bool
+  nonDecObjRefused : Bool
+  structObsLowFuelOk : Bool
+
+private def runVariant (label : String) (bundleSrc : String) (w2cBin w2cSrc wabtInc : String)
+    (rtObjs : Array String) : IO SuiteRes := do
+  let vDir := s!"{outDir}/{label}"
+  IO.FS.createDirAll vDir
+  let leanPath := s!"{vDir}/EmitDriver.lean"
+  IO.FS.writeFile leanPath ("import Lean\n" ++ bundleSrc ++ "\n" ++ emitDriverSrc)
+  let emitOut ← mustCmd s!"emit {label}" "lean"
+    #["-M", "6144", "-DmaxRecDepth=100000", "--run", leanPath, vDir]
+  IO.print emitOut
+
+  let tailExe ← buildExe w2cBin w2cSrc wabtInc rtObjs s!"{vDir}/tailfuel.wasm" s!"{vDir}/b-tail" "w2c_seed_f1" 1
+  let fibExe  ← buildExe w2cBin w2cSrc wabtInc rtObjs s!"{vDir}/fibfuel.wasm"  s!"{vDir}/b-fib"  "w2c_seed_f0" 1
+  let infExe  ← buildExe w2cBin w2cSrc wabtInc rtObjs s!"{vDir}/infSelf.wasm"  s!"{vDir}/b-inf"  "w2c_seed_f0" 1
+  let growExe ← buildExe w2cBin w2cSrc wabtInc rtObjs s!"{vDir}/nonDecGrow.wasm" s!"{vDir}/b-grow" "w2c_seed_f0" 2
+  let objExe  ← buildExe w2cBin w2cSrc wabtInc rtObjs s!"{vDir}/nonDecObj.wasm" s!"{vDir}/b-obj"  "w2c_seed_f0" 2
+  let obsExe  ← buildExe w2cBin w2cSrc wabtInc rtObjs s!"{vDir}/structObs.wasm" s!"{vDir}/b-obs"  "w2c_seed_f0" 1
+
+  let (rcTA, outTA) ← runBounded tailExe #["raw", "2000", "1000"]
+  let (rcTF, outTF) ← runBounded tailExe #["raw", "500", "1000"]
+  let (rcFA, outFA) ← runBounded fibExe  #["raw", "100", "10"]
+  let (rcFF, outFF) ← runBounded fibExe  #["raw", "5", "10"]
+  let (rcInf, outInf) ← runBounded infExe #["raw", "25", "1"]
+  let (rcGr, outGr) ← runBounded growExe #["raw", "25", "1", "0"]
+  let (rcOA, outOA) ← runBounded objExe  #["raw", "500", "1", "200"]
+  let (rcOF, outOF) ← runBounded objExe  #["raw", "20", "1", "200"]
+  let (rcSO, outSO) ← runBounded obsExe  #["tree", "3", "10"]
+
+  IO.println s!"CASE {label} tailfuel_ample rc={rcTA} {outTA.trim}"
+  IO.println s!"CASE {label} tailfuel_500   rc={rcTF} {outTF.trim}"
+  IO.println s!"CASE {label} fibfuel_ample  rc={rcFA} {outFA.trim}"
+  IO.println s!"CASE {label} fibfuel_5      rc={rcFF} {outFF.trim}"
+  IO.println s!"CASE {label} infSelf_25     rc={rcInf} {outInf.trim}"
+  IO.println s!"CASE {label} nonDecGrow_25  rc={rcGr} {outGr.trim}"
+  IO.println s!"CASE {label} nonDecObj_500  rc={rcOA} {outOA.trim}"
+  IO.println s!"CASE {label} nonDecObj_20   rc={rcOF} {outOF.trim}"
+  IO.println s!"CASE {label} structObs_3    rc={rcSO} {outSO.trim}"
+
+  return {
+    tailAmpleOk := isOk rcTA outTA,
+    tailFuelRefused := isFuelRefusal rcTF outTF,
+    fibAmpleOk := isOkVal rcFA outFA "55",
+    fibFuelRefused := isFuelRefusal rcFF outFF,
+    infSelfRefused := isFuelRefusal rcInf outInf,
+    nonDecGrowRefused := isFuelRefusal rcGr outGr,
+    nonDecObjAmpleOk := isOkVal rcOA outOA "200",
+    nonDecObjRefused := isFuelRefusal rcOF outOF,
+    structObsLowFuelOk := isOkVal rcSO outSO "2047"
+  }
+
+def main : IO Unit := do
+  IO.FS.createDirAll outDir
+  IO.FS.writeFile s!"{outDir}/host.c" hostCSrc
+  let (w2cBin, w2cSrc, wabtInc) ← findWabt
+  let rtObjs ← buildRuntimeObjs w2cSrc wabtInc
+
+  -- Assemble pure rsc/rsc.rsd bundle once
+  let leanBin := (← mustCmd "lean prefix" "lean" #["--print-prefix"]).trim ++ "/bin/lean"
+  let _ ← mustCmd "SourceBundleBuild" "lean" #["--run", "ci/SourceBundleBuild.lean", ".", s!"{outDir}/sb", leanBin]
+  let mkB := s!"{outDir}/make_bundle.lean"
+  IO.FS.writeFile mkB
+    "import CI.SourceBundle\ndef main : IO Unit := do\n  let (_, p) ← RscSourceBundle.bundle \"rsc/rsc.rsd\" \"lib\" \"out/check-fuelfree/bundle\"\n  IO.println s!\"{p}\"\n"
+  let bundleRaw ← mustCmd "make_bundle" "lean" #["--run", mkB] #[("LEAN_PATH", some s!"{outDir}/sb")]
+  let bundlePath := ((bundleRaw.trim.splitOn "\n").filter (fun s => !s.trim.isEmpty)).getLastD "" |>.trim
+  let bundleSrc ← IO.FS.readFile bundlePath
+
+  -- 1. Unmutated candidate
+  let cand ← runVariant "cand" bundleSrc w2cBin w2cSrc wabtInc rtObjs
+  unless cand.tailAmpleOk && cand.tailFuelRefused && cand.fibAmpleOk && cand.fibFuelRefused
+      && cand.infSelfRefused && cand.nonDecGrowRefused && cand.nonDecObjAmpleOk
+      && cand.nonDecObjRefused && cand.structObsLowFuelOk do
+    throw (IO.userError s!"CheckFuelFree candidate failed: tailAmple={cand.tailAmpleOk} tailRef={cand.tailFuelRefused} fibAmple={cand.fibAmpleOk} fibRef={cand.fibFuelRefused} infRef={cand.infSelfRefused} growRef={cand.nonDecGrowRefused} objAmple={cand.nonDecObjAmpleOk} objRef={cand.nonDecObjRefused} structObs={cand.structObsLowFuelOk}")
+  IO.println "CHECK_FUELFREE_CANDIDATE_OK rows=9/9"
+
+  -- 2. Plant 1: seed root into strict in sfObserverOk (marks f x = f x and non-decreasing arg fuelFree)
+  let pat1 := "sfObserverGo d.f p.x pos.toNat d.xs d.body (scParamTypes d.xs) vsEmpty"
+  let rep1 := "sfObserverGo d.f p.x pos.toNat d.xs d.body (scParamTypes d.xs) (vsInsert vsEmpty p.x)"
+  unless (bundleSrc.splitOn pat1).length == 2 do
+    throw (IO.userError s!"expected unique occurrence of `{pat1}` in assembled bundle")
+  let p1 ← runVariant "plant1" (bundleSrc.replace pat1 rep1) w2cBin w2cSrc wabtInc rtObjs
+  let p1Caught := !p1.infSelfRefused && !p1.nonDecGrowRefused && !p1.nonDecObjRefused
+  unless p1Caught do
+    throw (IO.userError s!"Plant 1 not caught on all non-structural rows: infRef={p1.infSelfRefused} growRef={p1.nonDecGrowRefused} objRef={p1.nonDecObjRefused}")
+  IO.println "PLANT_CAUGHT name=fuelfree-nonstructural-root caught=infSelf,nonDecGrow,nonDecObj plant=1"
+
+  -- 3. Plant 2: unconditionally mark non-ext functions fuelFree in plStructuralFuel
+  let pat2 := "if !d.ext && sfObserverOk d then { d with fuelFree := true } else d"
+  let rep2 := "if !d.ext then { d with fuelFree := true } else d"
+  unless (bundleSrc.splitOn pat2).length == 2 do
+    throw (IO.userError s!"expected unique occurrence of `{pat2}` in assembled bundle")
+  let p2 ← runVariant "plant2" (bundleSrc.replace pat2 rep2) w2cBin w2cSrc wabtInc rtObjs
+  let p2Caught := !p2.tailFuelRefused && !p2.fibFuelRefused && !p2.infSelfRefused && !p2.nonDecGrowRefused && !p2.nonDecObjRefused
+  unless p2Caught do
+    throw (IO.userError s!"Plant 2 not caught on all rows: tailRef={p2.tailFuelRefused} fibRef={p2.fibFuelRefused} infRef={p2.infSelfRefused} growRef={p2.nonDecGrowRefused} objRef={p2.nonDecObjRefused}")
+  IO.println "PLANT_CAUGHT name=fuelfree-unconditional caught=tailfuel,fibfuel,infSelf,nonDecGrow,nonDecObj plant=1"
+
+  IO.println "CHECK_FUELFREE_ALL_OK cand=9/9 plants=2/2"

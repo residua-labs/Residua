@@ -1,0 +1,116 @@
+-- provenance: oracle/rsc/SourceBundle.lean@749287959977dadaf163a0e420ac49e7f1dd9f37 via import
+import LandingFacts
+import CI.SourceBundle
+
+namespace LandingSeedAssembly
+
+open LandingFacts System
+open Lean (toJson)
+open Rhizome.Store (bytesToHex)
+
+structure Config where
+  recipeQ : String
+  scratch : FilePath
+
+structure SourceClosure where
+  root : String
+  files : Array String
+
+def roots : Array (String × String) :=
+  #[("rsdc", "rsdc/Compile.rsd"), ("rsc", "rsc/rsc.rsd")]
+
+def ruleName (namePrefix unit : String) : String :=
+  s!"{namePrefix}-{unit}"
+
+private def materialize (scope : Scope) (work : FilePath) : IO Unit := do
+  let mut seen : Std.HashSet String := {}
+  for resolved in scope.inputs do
+    for entry in resolved.files do
+      if seen.contains entry.path then continue
+      seen := seen.insert entry.path
+      if entry.mode != "100644" && entry.mode != "100755" then
+        throw (IO.userError s!"seed_assembly_mode path={entry.path}")
+      let dest := work / entry.path
+      if ← dest.pathExists then
+        throw (IO.userError s!"seed_assembly_path_alias path={entry.path}")
+      IO.FS.createDirAll (dest.parent.getD work)
+      IO.FS.writeBinFile dest (← scope.readObject { kind := "blob", q := bytesToHex entry.blobQ })
+
+private def memberPath (scope : Scope) (repo : FilePath) (path : String) : IO String := do
+  let path := (← IO.FS.realPath ⟨path⟩).toString
+  let directoryPrefix := repo.toString ++ "/"
+  unless path.startsWith directoryPrefix do throw (IO.userError "seed_assembly_member_scope")
+  let relative := path.drop directoryPrefix.length
+  unless scope.inputs.any (fun input => input.files.any (·.path == relative)) do
+    throw (IO.userError s!"seed_assembly_member_undeclared path={relative}")
+  return relative
+
+private def discover (config : Config) (unit root : String) (scope : Scope) : IO Attempt := do
+  let repo := config.scratch / s!"seed-discovery-{unit}-{← IO.monoNanosNow}"
+  IO.FS.createDirAll repo
+  try
+    let repo ← IO.FS.realPath repo
+    materialize scope repo
+    let members ← RscSourceBundle.load (repo / "lib") [repo / root] #[]
+    let paths ← members.mapM fun member => memberPath scope repo member.path.toString
+    let paths := paths.toList.eraseDups.toArray.qsort (· < ·)
+    let output ← scope.putOutput "paths" "blob" (toJson paths).compress.toUTF8
+    return .verdict { passed := true, outputs := #[output] }
+  finally
+    IO.FS.removeDirAll repo
+
+private def assemble (config : Config) (unit : String) (root : String) (scope : Scope) : IO Attempt := do
+  let parent := config.scratch / s!"seed-assembly-{unit}-{← IO.monoNanosNow}"
+  let repo := parent / "repo"
+  IO.FS.createDirAll repo
+  try
+    let repo ← IO.FS.realPath repo
+    let outputs := repo.parent.get! / "outputs"
+    materialize scope repo
+    let (q, source) ← RscSourceBundle.bundle (repo / root) (repo / "lib") outputs
+    let manifests := outputs / s!"rsc-closure-{q}.members"
+    let members ← if source == repo / root then
+      pure (q ++ "\t" ++ source.toString ++ "\n")
+    else IO.FS.readFile manifests
+    let mut memberRows := ""
+    for row in members.splitOn "\n" do
+      if !row.isEmpty then
+        let [digest, path] := row.splitOn "\t" | throw (IO.userError "seed_assembly_member_row")
+        let relative ← memberPath scope repo path
+        memberRows := memberRows ++ digest ++ "\t" ++ relative ++ "\n"
+    let result ← scope.putOutput unit "blob" (← IO.FS.readBinFile source)
+    let manifest ← scope.putOutput (unit ++ ".members") "blob" memberRows.toUTF8
+    return .verdict { passed := true, outputs := #[result, manifest] }
+  finally
+    IO.FS.removeDirAll parent
+
+/-- Run the canonical source assembler with only the declared members visible.
+    The closure query must supply the root's transitive inputs and resolution
+    alternatives. Missing alternate paths are declared as typed absences. -/
+def rule (config : Config) (namePrefix unit : String) (closure : SourceClosure) : Rule :=
+  let files := ((#[closure.root] ++ closure.files).toList.eraseDups).toArray
+  { name := ruleName namePrefix unit, recipeQ := config.recipeQ, provenance := .toolMeasured
+    inputs := files.map fun path => { slot := path, source := .file path }
+    run := assemble config unit closure.root }
+
+/-- Canonical resolution reads library sources recursively and the compiler
+    aliases immediately under the two compiler directories. Assembly consumes
+    the selected files and cuts off changes outside the import closure. -/
+def discoveredRules (config : Config) (namePrefix unit root : String) : Array Rule :=
+  let name := ruleName namePrefix unit
+  let selector := name ++ "-discovery"
+  #[{ name := selector, recipeQ := config.recipeQ, provenance := .toolMeasured
+      inputs := #[
+        { slot := "root", source := .file root },
+        { slot := "lib", source := .suffixFiles "lib" ".rsd" true },
+        { slot := "rsc", source := .suffixFiles "rsc" ".rsd" false },
+        { slot := "rsdc", source := .suffixFiles "rsdc" ".rsd" false }]
+      run := discover config unit root },
+    { name, recipeQ := config.recipeQ, provenance := .toolMeasured
+      inputs := #[{ slot := "members", source := .selectedFiles selector "paths" }]
+      run := assemble config unit root }]
+
+def compilerRules (config : Config) (namePrefix : String) : Array Rule :=
+  roots.flatMap fun (unit, root) => discoveredRules config namePrefix unit root
+
+end LandingSeedAssembly

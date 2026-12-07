@@ -216,12 +216,14 @@ structure Layers where
   narrow : Bool := false
   -- i64 linear-memory addresses in modules of the stage.
   addr64 : Bool := false
+  scopedAlloc : Bool := false
   deriving BEq
 
 def lrcOn (lay : Layers) : Bool := lay.ctor && lay.rc && lay.reuse && !lay.arr
 
 def layerConflict (lay : Layers) : String :=
-  if lay.addr64 && lay.narrow then "addr64+narrow"
+  if lay.scopedAlloc && !(lrcOn lay && lay.alloc && lay.facts) then "scoped_requires_stage_heap_and_unwind"
+  else if lay.addr64 && lay.narrow then "addr64+narrow"
   else if lay.addr64 && !lrcOn lay then "addr64_requires_stage"
   else ""
 
@@ -249,13 +251,13 @@ def layersOn : Layers := { arr := true, reg := true, tail := true, qbe := true, 
 -- bit 11 persistent ground objects, bit 12 the batched allocator fast path,
 -- bit 13 constructor-object access (BACKEND-OPT-0 T2; opt-in),
 -- bit 14 narrow object fields (docs/OBJECT-ABI.md "Narrow fields"; opt-in),
--- bit 15 i64 linear-memory addresses (docs/OBJECT-ABI.md "Address width"; opt-in).
+-- bit 15 i64 linear-memory addresses; bit 16 inferred constructor regions (opt-in).
 -- The allocator bit is opt-in until its whole-program gates pass. Existing
 -- configuration words, including the default and `all`, keep their meaning.
 -- Reject unknown bits
 -- before reading input. The environment stays in the native wrapper only.
 def layersFromBits (bits : Int) : Option Layers :=
-  if bits < 0 || bits >= 65536 then none
+  if bits < 0 || bits >= 131072 then none
   else
     let lay : Layers := {
       arr := bits % 2 == 1
@@ -273,7 +275,8 @@ def layersFromBits (bits : Int) : Option Layers :=
       alloc := (bits / 4096) % 2 == 1
       ctor := (bits / 8192) % 2 == 1
       narrow := (bits / 16384) % 2 == 1
-      addr64 := (bits / 32768) % 2 == 1 }
+      addr64 := (bits / 32768) % 2 == 1
+      scopedAlloc := (bits / 65536) % 2 == 1 }
     if (layerConflict lay).isEmpty then some lay else none
 
 def addLayer (lay : Layers) (n : String) : Option Layers :=
@@ -293,6 +296,7 @@ def addLayer (lay : Layers) (n : String) : Option Layers :=
   else if n == "alloc" then some { lay with alloc := true }
   else if n == "ctor" then some { lay with ctor := true }
   else if n == "narrow" then some { lay with narrow := true }
+  else if n == "scoped" then some { lay with scopedAlloc := true }
   else if n == "addr64" then some { lay with addr64 := true }
   else if n == "all" then some layersOn
   else if n == "off" then some layersOff
@@ -470,6 +474,8 @@ structure WMod where
   -- in the type section after the functions' own (index `fns.length` on), before the tag type
   -- when `tags != 0`. []: the bytes as before.
   indTys : List Nat := []
+  sinkTable : Bool := false
+  ioTable : Bool := false
 
 def typeOf (f : WFn) : List Int :=
   96 :: lebU f.params.length ++ f.params ++ lebU f.results.length ++ f.results
@@ -604,6 +610,19 @@ def groundExports (p : GroundPool) (es : List WEx) : List Int :=
   else lebU (es.length + 2) ++ exportsOf es ++ exportMem
     ++ lebU groundHeapName.length ++ groundHeapName ++ [3, 0]
 
+def sinkTableSec (kept : List Nat) (sink io : Bool) : List Int :=
+  if io then wsec 4 ([3, 112, 0] ++ lebU kept.length ++ [112, 1, 1, 1, 112, 1, 4, 4])
+  else if sink then wsec 4 ([2, 112, 0] ++ lebU kept.length ++ [112, 1, 1, 1])
+  else if kept.isEmpty then [] else wsec 4 ([1, 112, 0] ++ lebU kept.length)
+
+def sinkExports (p : GroundPool) (es : List WEx) (sink io : Bool) : List Int :=
+  if !sink && !io then groundExports p es else
+    lebU (es.length + (if p.chunks.isEmpty then 1 else 2) + (if sink then 1 else 0) + (if io then 1 else 0))
+      ++ exportsOf es ++ exportMem
+      ++ (if p.chunks.isEmpty then [] else lebU groundHeapName.length ++ groundHeapName ++ [3, 0])
+      ++ (if sink then [8, 114, 115, 100, 95, 115, 105, 110, 107, 1, 1] else [])
+      ++ (if io then [6, 114, 115, 100, 95, 105, 111, 1, 2] else [])
+
 def groundData (p : GroundPool) (addr64 : Bool) : List Int :=
   if p.chunks.isEmpty then objectInitialData addr64
   else
@@ -640,7 +659,7 @@ def encode (m : WMod) : List Int :=
   let lowData := m.lowData
   -- the table section (id 4): one table, funcref (112), limits with a minimum only; the element section (id 9):
   -- one active segment of table 0 at `i32.const 0`, the functions by number
-  let tableSec := if m.kept.isEmpty then [] else wsec 4 ([1, 112, 0] ++ lebU m.kept.length)
+  let tableSec := sinkTableSec m.kept m.sinkTable m.ioTable
   let elemSec := if m.kept.isEmpty then [] else wsec 9 ([1, 0, 65, 0, 11] ++ lebU m.kept.length ++ lebUs m.kept)
   let fns := m.fns
   let nFns := fns.length
@@ -661,7 +680,7 @@ def encode (m : WMod) : List Int :=
     ++ (groundMemory p addr64
     ++ (tagSec
     ++ (groundGlobals p addr64
-    ++ (wsec 7 (groundExports p exps)
+    ++ (wsec 7 (sinkExports p exps m.sinkTable m.ioTable)
     ++ (elemSec
     ++ codeSecAndData))))))))
 
@@ -683,6 +702,8 @@ structure WModP where
   addr64 : Bool := false
   kept : List Nat := []
   indTys : List Nat := []
+  sinkTable : Bool := false
+  ioTable : Bool := false
 
 structure CodePackR where
   bytes : Int
@@ -775,7 +796,7 @@ def encodePacked (m : WModP) : List UInt32 :=
   let tags := m.tags
   let lowData := m.lowData
   let kept := m.kept
-  let tableSec := if kept.isEmpty then [] else wsec 4 ([1, 112, 0] ++ lebU kept.length)
+  let tableSec := sinkTableSec m.kept m.sinkTable m.ioTable
   let elemSec := if kept.isEmpty then [] else wsec 9 ([1, 0, 65, 0, 11] ++ lebU kept.length ++ lebUs kept)
   let fns := m.fns
   let nFns := fns.length
@@ -793,7 +814,7 @@ def encodePacked (m : WModP) : List UInt32 :=
       ++ (groundMemory p addr64
       ++ (tagSec
       ++ (groundGlobals p addr64
-      ++ (wsec 7 (groundExports p exps)
+      ++ (wsec 7 (sinkExports p exps m.sinkTable m.ioTable)
       ++ elemSec)))))))
   let cntBytes := lebU nFns
   let tail0 := packChunkU32 dataSec []

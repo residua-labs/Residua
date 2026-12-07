@@ -2,7 +2,7 @@
 -- dispatcher on a cache miss (or directly for debugging); does the full
 -- pipeline and always writes mod/<modQ>:
 --   .rsd → REF-Q import closure (computeModuleDecls / buildManifest /
---   resolveClosureVia over the q-dir store) → rsdc stages → RSCM → rsc → wasm
+--   resolveClosureVia over the q-dir store) → checked rsdc → lambda-RC → wasm
 --   (patched to export memory) → store objects by q → write the record → run
 --   under the shared host protocol. The record's file manifest is what the
 --   small dispatcher revalidates on the warm path.
@@ -122,6 +122,43 @@ structure ScriptDeclCache where
   namesKey : Option (String × List (String × List String) × List (List String)) := none
   slices : StrMap DeclSliceEntry := StrMap.empty
 
+structure DeclDepsScan where
+  depsArr : Array String := #[]
+  depsSet : StrMap Bool := StrMap.empty
+  bindings : StrMap (Option String) := StrMap.empty
+  depBindings : List (String × Option String) := []
+  selfCount : Nat := 0
+
+-- Keep the recursive call in tail position. `while` lowers through forIn
+-- continuations here and retains one C frame for every literal token.
+partial def scanDeclDeps (toks : Array String) (names : List String)
+    (knownQ : StrMap String) (nameOwner : StrMap String) (primary : String)
+    (i : Nat) (st : DeclDepsScan) : DeclDepsScan :=
+  if i >= toks.size then st
+  else
+    let t := toks.get! i
+    let selfCount := if names.contains t then st.selfCount + 1 else st.selfCount
+    let st' := if isIdentTok t then Id.run do
+      let base := (t.splitOn ".").headD t
+      let mut bindings := st.bindings
+      let mut depBindings := st.depBindings
+      let mut depsSet := st.depsSet
+      let mut depsArr := st.depsArr
+      for cand in [t, base] do
+        if !(StrMap.contains bindings cand) then
+          let q := StrMap.find knownQ cand
+          bindings := StrMap.insert bindings cand q
+          depBindings := (cand, q) :: depBindings
+        match StrMap.find nameOwner cand with
+        | some target =>
+          if target != primary && !(StrMap.contains depsSet target) then
+            depsSet := StrMap.insert depsSet target true
+            depsArr := depsArr.push target
+        | none => pure ()
+      return { depsArr, depsSet, bindings, depBindings, selfCount }
+    else { st with selfCount := selfCount }
+    scanDeclDeps toks names knownQ nameOwner primary (i + 1) st'
+
 def computeModuleDeclsCached (cacheRef : IO.Ref ScriptDeclCache) (modName : String) (src : String)
     (importedDecls : List DeclMeta) : IO (List String × List DeclMeta) := do
   let prevCache ← cacheRef.get
@@ -157,31 +194,11 @@ def computeModuleDeclsCached (cacheRef : IO.Ref ScriptDeclCache) (modName : Stri
     | none =>
       let (toks, sQ) := match cachedOpt with
         | some entry => (entry.toks, entry.sQ)
-        | none => ((tokenizeDecl d.slice).toArray, sha256HexString d.slice)
-      let mut depsArr : Array String := #[]
-      let mut depsSet : StrMap Bool := StrMap.empty
-      let mut bindings : StrMap (Option String) := StrMap.empty
-      let mut depBindings := []
-      let mut selfCount : Nat := 0
-      for t in toks do
-        if d.names.contains t then
-          selfCount := selfCount + 1
-        if isIdentTok t then
-          let base := (t.splitOn ".").headD t
-          for cand in [t, base] do
-            if !(StrMap.contains bindings cand) then
-              let q := StrMap.find knownQ cand
-              bindings := StrMap.insert bindings cand q
-              depBindings := (cand, q) :: depBindings
-            match StrMap.find nameOwner cand with
-            | some target =>
-              if target != primary && !(StrMap.contains depsSet target) then
-                depsSet := StrMap.insert depsSet target true
-                depsArr := depsArr.push target
-            | none => pure ()
-      let depsInScope := depsArr.toList
+        | none => (tokenizeDeclArray d.slice, sha256HexString d.slice)
+      let depScan := scanDeclDeps toks d.names knownQ nameOwner primary 0 {}
+      let depsInScope := depScan.depsArr.toList
       let sccNames := Lib.Rsd.Graph.sortS d.names
-      let isSelfCyclic : Bool := decide (sccNames.length > 1) || decide (selfCount > sccNames.length)
+      let isSelfCyclic : Bool := decide (sccNames.length > 1) || decide (depScan.selfCount > sccNames.length)
       let (canonAst, depQs) := normalizeUnisonAstToks d toks sccNames isSelfCyclic knownQ
       let uQ := sha256HexString canonAst
       let meta : DeclMeta := {
@@ -199,7 +216,7 @@ def computeModuleDeclsCached (cacheRef : IO.Ref ScriptDeclCache) (modName : Stri
       for nm in d.names do
         nameOwner := StrMap.insert nameOwner nm primary
         knownQ := StrMap.insert knownQ nm uQ
-      let entry : DeclSliceEntry := { toks := toks, sQ := sQ, meta := meta, depBindings := depBindings }
+      let entry : DeclSliceEntry := { toks := toks, sQ := sQ, meta := meta, depBindings := depScan.depBindings }
       newSlices := StrMap.insert newSlices d.slice entry
       out := out.push meta
   cacheRef.set { namesKey := namesKey, slices := newSlices }
@@ -355,7 +372,7 @@ def emitStages (clk : Clock) (entry : String) (s : String) : IO EmitOut := do
   clk.mark "r_types"
   if e2.err != 0 then
     return { err := e2.err, stage := "types", pos := walkPos st2 2 top e1, rscm := [], mainWire := -1, mainPs := [], mainRet := 0 }
-  let st3 := RsdcNF.qExCFast st2 sigMap top [] [] [] []
+  let st3 := RsdcNF.qExCFast st2 e2 sigMap top [] [] [] []
   let st := desugar st3 (indexStructDefaults st3 top e2) top top [] 0
   let cf := ckFile st e2 top
   clk.mark "r_check"
@@ -434,7 +451,7 @@ def emitStagesDirect (clk : Clock) (entry : String) (s : String) : IO EmitOut :=
   clk.mark "r_types"
   if e2.err != 0 then
     return { err := e2.err, stage := "types", pos := walkPos st2 2 top e1, rscm := [], mainWire := -1, mainPs := [], mainRet := 0 }
-  let st3 := RsdcNF.qExCFast st2 sigMap top [] [] [] []
+  let st3 := RsdcNF.qExCFast st2 e2 sigMap top [] [] [] []
   let st := desugar st3 (indexStructDefaults st3 top e2) top top [] 0
   let cf := ckFile st e2 top
   clk.mark "r_check"
@@ -675,7 +692,7 @@ def tryEmitStagesNFInc (clk : Clock) (entry : String) (src : Array Int)
         if fd 0 stD topD0 0 != 19 || fd 0 stD topD0 2 >= 0 || spineHasDo stD topD0 then
           return none
         let stD1 := if cellLen prev.e2.heads == 0 && prev.e2.abs.isEmpty then stD else qExB stD prev.e2 topD0 [] [] []
-        let stD2 := RsdcNF.qExCFast stD1 prev.sigMap topD0 [] [] [] []
+        let stD2 := RsdcNF.qExCFast stD1 prev.e2 prev.sigMap topD0 [] [] [] []
         let stD := if cellLen prev.e2.heads == 0 then stD2 else desugar stD2 prev.e2 topD0 topD0 [] 0
         let topD := fd 0 stD stD.root 1
         let dNode := fd 0 stD topD 1
@@ -813,7 +830,7 @@ def emitStagesNFFull (clk : Clock) (entry : String) (bs : List Int)
   clk.mark "r_types"
   if e2.err != 0 then
     return nf0 e2.err "types" store0 (walkPos st2 2 top e1)
-  let st3 := RsdcNF.qExCFast st2 sigMap top [] [] [] []
+  let st3 := RsdcNF.qExCFast st2 e2 sigMap top [] [] [] []
   let st := desugar st3 (indexStructDefaults st3 top e2) top top [] 0
   let cf := RsdcNF.ckSpineFast st top
   clk.mark "r_check"
@@ -1736,141 +1753,6 @@ def rscReason (c : Int) : String :=
   else if c ≥ Rsc.profile.cUnsup then s!"[unsupported_{c - Rsc.profile.cUnsup}]"
   else s!"[rscm_{c}]"
 
--- In-process `Rsc` lowering for `layersDefault` / `layersOff` that also populates
--- `IncWasmState` in the same pass so the next edit can patch Section 10 in place.
-def compileRscInProcess (lay : Rsc.Layers) (tqRsdc tqRsc : String) (emN : EmitNFOut)
-    : Except String (ByteArray × Option IncWasmState) := Id.run do
-  let tbl := Rsc.tableWithLayers lay
-  let fallbackFull (_dummy : Unit) : Except String (ByteArray × Option IncWasmState) :=
-    let rscmList := if !emN.out.rscm.isEmpty then emN.out.rscm
-      else match emN.rscmBytesOpt with
-        | some ba => ba.data.toList.map (fun b => Int.ofNat b.toNat)
-        | none => match emN.out.wire with
-          | some w => [82, 83, 67, 77, 1] ++ leb (Int.ofNat w.nTotal) ++ w.sigs ++ w.bodies
-          | none => []
-    let o := Rsc.compileWithLayers lay tbl rscmList
-    if o.ok != Rsc.profile.cOk then .error (rscReason o.ok)
-    else .ok (ByteArray.mk (intListToU8Arr o.bytes), none)
-  if emN.bodySlices.isEmpty || lay.arr || lay.tail || lay.qbe || lay.cte || lay.reg || lay.fuse || lay.facts then
-    return fallbackFull ()
-  if (if lay.rc then Rsc.runtimeRcError else Rsc.runtimeOffError) != 0 then
-    return .error (rscReason Rsc.profile.cBody)
-  let n := emN.bodySlices.size
-  if Int.ofNat n < Rsc.profile.fnMin || Int.ofNat n > Rsc.profile.fnMax then
-    return .error (rscReason Rsc.profile.cArity)
-  let ssRd := Rsc.readSigs Rsc.dgNone n [] emN.sigBytes
-  if ssRd.ok != Rsc.profile.cOk then
-    return .error (rscReason ssRd.ok)
-  if !ssRd.rest.isEmpty || ssRd.ss.length != n then
-    return fallbackFull ()
-  let ssList := ssRd.ss
-  let ssArr := ssList.toArray
-  let mut biBeta : Array (List Int) := #[]
-  let mut biLoops : List Int := []
-  let mut biEdges : Array (List Int) := #[]
-  let mut betaMap : Map := map0 0
-  if Rsc.biOnWithLayers lay then
-    let mut flowFns : Array Lib.Beans.FlowFn := Array.mkEmpty n
-    for i in [0:n] do
-      let s := ssArr.get! i
-      let sl := emN.bodySlices.get! i
-      match scanOneBiFn lay i s sl with
-      | none => return fallbackFull ()
-      | some fn => flowFns := flowFns.push fn
-    let flow := Lib.Beans.flowInfer flowFns.toList
-    if flow.err != 0 then
-      return .error (rscReason (600 + flow.err))
-    betaMap := flow.beta
-    biLoops := flow.loops
-    biBeta := Array.mkEmpty n
-    biEdges := Array.mkEmpty n
-    for i in [0:n] do
-      biBeta := biBeta.push (get betaMap (Int.ofNat i)).xs
-      let fni := flowFns.getD i { params := [], facts := [] }
-      biEdges := biEdges.push (Lib.Beans.flowCalls fni.facts {} [])
-  let bi0 : Rsc.BiPlan :=
-    if Rsc.biOnWithLayers lay then
-      { flow := { beta := betaMap, loops := biLoops }, base := 0, free := map0 0 }
-    else {}
-  let mut cen1 : Array (List (List Int)) := Array.mkEmpty n
-  for i in [0:n] do
-    let s := ssArr.get! i
-    let sl := emN.bodySlices.get! i
-    let fs1i := Rsc.lowerFnsWithLayers lay Rsc.dgNone bi0 tbl (Rsc.runtimeCountWithLayers lay) [] ssList [] [] [] [] 0 n i [s] (1 :: sl ++ [0]) Rsc.cenEmpty
-    if fs1i.ok != Rsc.profile.cOk then
-      return .error (rscReason fs1i.ok)
-    cen1 := cen1.push (Rsc.revW fs1i.cen.es [])
-  let fullCen1 := combineCens cen1
-  let closed := Rsc.memW fullCen1 [6, 0]
-  let eqt := Rsc.eqTysOf Rsc.dgNone fullCen1 fullCen1
-  let hasEq := Rsc.hasEqOf fullCen1
-  let hasArena := Rsc.hasArenaMark fullCen1
-  let mut cen2 : Array (List (List Int)) := cen1
-  if closed || hasEq || hasArena || !eqt.isEmpty then
-    cen2 := Array.mkEmpty n
-    let eqb1 := Rsc.runtimeCountWithLayers lay + n
-    let bi1 := { bi0 with base := eqb1 + eqt.length }
-    for i in [0:n] do
-      let s := ssArr.get! i
-      let sl := emN.bodySlices.get! i
-      let fs2i := Rsc.lowerFnsWithLayers lay Rsc.dgNone bi1 tbl (Rsc.runtimeCountWithLayers lay) [] ssList [] [] [] eqt eqb1 n i [s] (1 :: sl ++ [0]) Rsc.cenEmpty
-      if fs2i.ok != Rsc.profile.cOk then
-        return .error (rscReason fs2i.ok)
-      cen2 := cen2.push (Rsc.revW fs2i.cen.es [])
-  let rts := rtIndexSpace lay
-  let rtBase := rts.length
-  let tbl2 := Rsc.bindRt (Rsc.rtMapOf rts) tbl
-  let eqb := rtBase + n
-  let bi3 := { bi0 with base := eqb + eqt.length }
-  let mut fnArr : Array Rsc.WFn := Array.mkEmpty n
-  for i in [0:n] do
-    let s := ssArr.get! i
-    let sl := emN.bodySlices.get! i
-    let fsi := Rsc.lowerFnsWithLayers lay Rsc.dgNone bi3 tbl2 rtBase [] ssList [] [] [] eqt eqb n i [s] (1 :: sl ++ [0]) Rsc.cenEmpty
-    if fsi.ok != Rsc.profile.cOk then
-      return .error (rscReason fsi.ok)
-    match fsi.fns with
-    | [wfn] => fnArr := fnArr.push wfn
-    | _ => return fallbackFull ()
-  let fsFns := fnArr.toList
-  let public := Rsc.arenaPublicFnsWithLayers Rsc.dgNone lay [] ssList
-    (if Rsc.biOnWithLayers lay then Rsc.biWrappersWithLayers Rsc.dgNone lay bi3 [] ssList 0 else fsFns)
-  let internal := if Rsc.biOnWithLayers lay then fsFns else []
-  let fns := Rsc.rtFnsOfWithLayers lay rts ++ public ++ Rsc.eqFnsWithLayers Rsc.dgNone lay [] eqt eqb eqt ++ internal
-  let wasmList := Rsc.encode { fns := fns, exps := Rsc.shiftExps rtBase (Rsc.expsFor fsFns.length) }
-  let rawBytes := ByteArray.mk (intListToU8Arr wasmList)
-  let state : IncWasmState := {
-    tqRsdc := tqRsdc
-    tqRsc := tqRsc
-    layBits := layBitsOf lay
-    n := n
-    rtBase := rtBase
-    rts := rts
-    eqt := eqt
-    hasEq := hasEq
-    hasArena := hasArena
-    closed := closed
-    sigBytes := emN.sigBytes
-    ss := ssArr
-    slices := emN.bodySlices
-    cen1 := cen1
-    cen2 := cen2
-    biBeta := biBeta
-    biLoops := biLoops
-    biEdges := biEdges
-    biBetaMap := if Rsc.biOnWithLayers lay then some betaMap else none
-    rawQ := ""
-    wasmQ := ""
-    rawWasm := rawBytes
-  }
-  return .ok (rawBytes, some state)
-
--- ============================================================================
--- The mod record (v3; parser in common.rsd). Written before the run so a
--- residue/refusal outcome still leaves a warm cache.
--- File observations include failed lookups before the selected import.
--- ============================================================================
-
 def writeMod (store modQ : String) (tq : String × String × String)
     (closureQ wasmQ rawQ rscmQ : String) (entry ret arity : Int) (procStep : Option Int)
     (files : List (String × String)) (nfLines : String) (paramTys : List Int) (wireArena : Bool) : IO Unit := do
@@ -1987,128 +1869,46 @@ def rsdcRun (o : Opts) (nf : NfRefs) : IO UInt32 := do
         return ← refuseO o s!"closure_{clos.residue}" clos.failedDecl 65
       let closureQ := qHexKind "text" (String.intercalate "\n" clos.orderedUnisonQs).toUTF8
       clk.mark "c_closure"
-      -- 4. toolchain parts: this binary + rsc tool (only if not in-process direct LRC) + host.
+      -- 4. The production compiler admits checked source directly to lambda-RC.
       let layersEnv := (← IO.getEnv "RSC_LAYERS").getD ""
-      let layOpt := Rsc.parseLayers layersEnv
-      let layInProc := layOpt.getD Rsc.layersDefault
-      let forceSubproc := (← IO.getEnv "RSD_FORCE_RSC_SUBPROC").isSome
-      let rscNf ← do pure ((← IO.getEnv "RSD_NF_RSC") == some "1")
-      let wantDirectLrc := !rscNf && !forceSubproc && (layOpt.isSome || layersEnv == "") && Rsc.lrcOn layInProc
-      let tcm ← IO.mkRef ""
-      let rscOpt ←
-        if wantDirectLrc then
-          pure (some ("", false, []))
-        else
-          let rscNfOpt ← if rscNf then findRscnf store else pure none
-          match rscNfOpt with
-          | some p => pure (some (p, true, []))
-          | none => pure ((← ensureRscNativeChecked home store tcm).map (fun (p, fs) => (p, false, fs)))
-      let some (rscBin, rscIsNf, backendFiles) := rscOpt | do
-        let m ← tcm.get
-        if m != "" then return ← refuseO o "toolchain_mismatch" m 70
-        return ← refuseO o "host_unavailable" "rsc build failed or rsc.rsd absent" 70
+      let some layInProc := (if layersEnv == "" then some Rsc.layersDefault else Rsc.parseLayers layersEnv)
+        | return ← refuseO o "layer_invalid" layersEnv 40
+      unless Rsc.lrcOn layInProc do
+        return ← refuseO o "layer_not_direct" layersEnv 40
+      if (← IO.getEnv "RSD_FORCE_RSC_SUBPROC").isSome ||
+          (← IO.getEnv "RSD_NF_RSC") == some "1" then
+        return ← refuseO o "legacy_wire_route_retired" "use the direct compiler" 40
       let some host ← findHost store home
         | return ← refuseO o "host_unavailable" "no wasm host (build rsd-host or keep runhost.cjs)" 70
       let rq ← binIdentity store (← IO.appPath).toString
-      let rscBinQ ← if wantDirectLrc then pure rq else binIdentity store rscBin
       let hq ← executionHostIdentity home store (some host)
-      let tq := (rq, rscBinQ, hq)
+      let tq := (rq, rq, hq)
+      let backendFiles : List (String × String) := []
       clk.mark "c_toolchain"
-      -- 5. rsdc stages → direct LRC (or rscm → store); rsc → wasm → store (raw + patched).
-      let cfg : Lib.FnNF.Cfg :=
-        { compilerQ := qListOf rq, profileQ := Lib.FnNF.qOf "nf-profile" (Lib.FnNF.encList [20000]), dropSigs := false }
-      let st0 ← nf.rsdc.get
-      let emN ← if wantDirectLrc then do
-          let em ← emitStagesDirect clk "main" clos.assembledSource
-          pure { out := em, store := st0, ran := [], keys := [], refused := [] : EmitNFOut }
-        else if nf.on then emitStagesNF clk "main" clos.assembledSource cfg (some (nfPath store "rsdc")) st0 (some nf.incRsdc)
-        else do
-          let em ← emitStages clk "main" clos.assembledSource
-          pure { out := em, store := st0, ran := [], keys := [], refused := [] : EmitNFOut }
-      let em := emN.out
-      let mut nfLines := ""
-      if nf.on && !wantDirectLrc then
-        nf.rsdc.set emN.store
-        nfLines := s!"nf_rsdc_ran {emN.ran.length}\nnf_rsdc_keys {emN.keys.length}\nnf_rsdc_refused {emN.refused.length}\nnf_rsdc_dep_edges {emN.depEdges}\n"
+      -- 5. rsdc checked program → direct lambda-RC → Wasm.
+      let em ← emitStagesDirect clk "main" clos.assembledSource
+      let nfLines := ""
       if em.err != 0 then
         return ← refuseRsdc o em.stage em.err em.pos clos.assembledSource
       if em.mainWire < 0 then
         return ← refuseO o "main_absent" "script defines no `main`" 62
       if em.procStep.isSome && (driverRoots.isEmpty || em.procStep == some (-1)) then
         return ← refuseO o "proc_driver_missing" "expected Lib.Proc.drive9" 63
-      let directLrc := wantDirectLrc && em.checked.isSome
-      let rscmQ ← if directLrc then pure "direct-lrc" else storePut store (emitNFBytes emN)
+      let rscmQ := "direct-lrc"
       clk.mark "c_rsdc"
-      let canInProcRsc := !rscIsNf && layOpt.isSome &&
-        !(layInProc.arr || layInProc.tail || layInProc.qbe || layInProc.cte || layInProc.reg || layInProc.fuse || layInProc.facts) &&
-        !forceSubproc
-      let mut wasmBytes : ByteArray := ByteArray.empty
-      let mut wasmPatchedCount : Nat := 0
-      if directLrc then
-        let t0 ← IO.monoMsNow
-        match em.checked with
-        | none => return ← refuseO o "rsc_[checked_missing]" "" 40
-        | some cp =>
-          match Rsdc.LrcEmit.compileCheckedToWasm layInProc cp with
-          | Except.error ref =>
-            return ← refuseO o s!"rsc_[{Rsdc.LrcEmit.refusalText ref}]" "" 40
-          | Except.ok oOut =>
-            if oOut.ok != Rsc.profile.cOk then
-              return ← refuseO o s!"rsc_{rscReason oOut.ok}" "" 40
-            let t1 ← IO.monoMsNow
-            if clk.on then
-              IO.eprintln s!"[rsd_time] rsc_compile_ms_self {t1 - t0}"
-            wasmBytes := ByteArray.mk (intListToU8Arr oOut.bytes)
-      else if canInProcRsc && nf.on then
-        match ← tryPatchIncWasm layInProc store rq rscBinQ emN nf.incWasm with
-        | some (patchedRaw, changedCnt, newState) =>
-          if (← IO.getEnv "RSD_VERIFY_PATCH") == some "1" then
-            match compileRscInProcess layInProc rq rscBinQ emN with
-            | .ok (fullRaw, _) =>
-              let same := patchedRaw.data == fullRaw.data
-              IO.eprintln s!"[rsd_patch] ok={same} changed={changedCnt}/{emN.bodySlices.size}"
-              if !same then
-                nf.incWasm.set none
-                return ← refuseO o "rsd_patch_mismatch" "wasm differs from full compile" 66
-            | .error e =>
-              IO.eprintln s!"[rsd_patch] ok=false full_error={e}"
-              nf.incWasm.set none
-              return ← refuseO o "rsd_patch_mismatch" e 66
-          wasmBytes := patchedRaw
-          wasmPatchedCount := changedCnt
-          nf.incWasm.set (some newState)
-        | none => pure ()
-      if wasmBytes.isEmpty then
-        if canInProcRsc then
-          let t0 ← IO.monoMsNow
-          match compileRscInProcess layInProc rq rscBinQ emN with
-          | .error refReason =>
-            return ← refuseO o s!"rsc_{refReason}" "" 40
-          | .ok (rawB, stateOpt) =>
-            let t1 ← IO.monoMsNow
-            if clk.on then
-              IO.eprintln s!"[rsd_time] rsc_compile_ms_self {t1 - t0}"
-            wasmBytes := rawB
-            nf.incWasm.set stateOpt
-        else
-          let wasmTmp := s!"{store}/tmp-{srcQ.take 16}-{← IO.monoNanosNow}.wasm"
-          let args := if rscIsNf
-            then #["compile-nf", s!"{store}/q/{rscmQ}", wasmTmp, nfPath store "rsc"]
-            else if layersEnv == "" then #["compile", s!"{store}/q/{rscmQ}", wasmTmp]
-            else #["compile", s!"{store}/q/{rscmQ}", wasmTmp, layersEnv]
-          let comp ← IO.Process.output
-            { cmd := rscBin, args := args, cwd := some store }
-          if comp.exitCode != 0 then
-            return ← refuseO o s!"rsc_{comp.stdout.trim}" "" 40
-          if clk.on then
-            let cl := (comp.stdout.splitOn "\n").find? (·.startsWith "compiled ")
-            IO.eprintln s!"[rsd_time] rsc_compile_ms_self {((cl.getD "").splitOn "compile_ms ").getLastD "?"}"
-          wasmBytes ← IO.FS.readBinFile wasmTmp
-          try IO.FS.removeFile wasmTmp catch _ => pure ()
-      if wasmPatchedCount > 0 then
-        nfLines := nfLines ++ s!"wasm_patched 1\nwasm_changed {wasmPatchedCount}\n"
-        if clk.on then
-          IO.eprintln s!"[rsd_time] rsc_compile_ms_self 0 (patched {wasmPatchedCount} fn)"
+      let some cp := em.checked
+        | return ← refuseO o "rsc_[checked_missing]" "" 40
+      let t0 ← IO.monoMsNow
+      let wasmBytes ← match Rsdc.LrcEmit.compileCheckedToWasm layInProc cp with
+        | Except.error ref => return ← refuseO o s!"rsc_[{Rsdc.LrcEmit.refusalText ref}]" "" 40
+        | Except.ok oOut =>
+          if oOut.ok != Rsc.profile.cOk then
+            return ← refuseO o s!"rsc_{rscReason oOut.ok}" "" 40
+          pure (ByteArray.mk (intListToU8Arr oOut.bytes))
+      let t1 ← IO.monoMsNow
+      if clk.on then
+        IO.eprintln s!"[rsd_time] rsc_compile_ms_self {t1 - t0}"
+      nf.incWasm.set none
       clk.mark "c_rsc"
       let rawQ ← storePut store wasmBytes
       let patched := patchWasmMemory wasmBytes
@@ -2559,8 +2359,8 @@ def emitCRefusalProducts (corpusPath work : String) : IO UInt32 := do
 def emitCRefusalsMain (argv : List String) : IO UInt32 := do
   let corpusPath := match argv with
     | p :: _ => p
-    | [] => ""
-  let txt ← if corpusPath.isEmpty then throw (IO.userError "emit-c-refusals requires a corpus path") else IO.FS.readFile corpusPath
+    | [] => "reports/rsx-lrc/W10-CORPUS.tsv"
+  let txt ← IO.FS.readFile corpusPath
   let mut tot := 0
   let mut refWasm := 0
   let mut refEq := 0

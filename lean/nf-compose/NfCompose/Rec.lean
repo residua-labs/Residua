@@ -2,7 +2,7 @@
 import NfCompose.HopCompose
 
 /-!
-RecCompose: the recursive composition law of MST-NF.
+NF-REC-COMPOSE-0: the recursive composition law of MST-NF.
 
 Encoding. A tree is any type `T` with a *tree view* `TreeSig T`: the children
 of a node (`kids : T → List T`) and a size that every child is below. The
@@ -33,7 +33,7 @@ built per instance; the per-instance work is the view and the local lemmas.
 * C. `TreeSig.step_induction`, `clockHopCorrect_of_stepRel` — the
   step-indexed form (Appel–McAllester): the local law may use the relation at
   every smaller clock for any node (calls, jumps, loops) and at the same
-  clock for the children; stated with HopCompose's `Fam` and
+  clock for the children; stated with NF-HOP-COMPOSE-0's `Fam` and
   `clockHopCorrect` (no second clock family).
 * D. `Necessity` — one witness per hypothesis of A, B and C: every other
   hypothesis holds, the dropped one fails at one constructor, and the

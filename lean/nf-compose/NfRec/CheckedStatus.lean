@@ -1,4 +1,4 @@
--- provenance: ours (searched: the normal-form sources with git grep for collectAxioms /
+-- provenance: ours (searched: lean/nf-compose, lean/nf-rec with git grep for collectAxioms /
 -- isDefEq matching / statement printer over lean/ at main c86b44eb2f — no checker of
 -- obligations-table rows against the environment exists; NfRec/Table.lean only prints
 -- statements, NfRec/LrcWasm0Check.lean runs the executable sanity twin).

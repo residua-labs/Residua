@@ -1,0 +1,477 @@
+-- provenance: ours (searched: rsd/RsdLanding.rsd, hyper/rhizome/RelInc.rsd, lib/rsd/Seam.rsd for a shared stage and release fact rule interface)
+import Lean
+import GraphStore
+import Seam
+
+namespace LandingFacts
+
+open Lean Rhizome.Store
+open Lib.Rsd.Seam (SeamHandle TreeEntry seamGet seamPut seamReadTree seamDiff entryJsonBytes)
+
+inductive Provenance where
+  | kernelChecked | compilerResolved | toolMeasured
+  | parserExtracted | documentExtracted | modelInferred
+  deriving BEq, Inhabited
+
+def Provenance.tag : Provenance → String
+  | .kernelChecked => "kernel-checked"
+  | .compilerResolved => "compiler-resolved"
+  | .toolMeasured => "tool-measured"
+  | .parserExtracted => "parser-extracted"
+  | .documentExtracted => "document-extracted"
+  | .modelInferred => "model-inferred"
+
+def Provenance.eligible (p : Provenance) : Bool :=
+  #[.kernelChecked, .compilerResolved, .toolMeasured].contains p
+
+structure ObjectRef where
+  kind : String
+  q : String
+  deriving BEq, ToJson, FromJson
+
+inductive InputSource where
+  | file (path : String)
+  | prefix (path : String)
+  | suffixFiles (directory suffix : String) (recursive : Bool)
+  | object (value : ObjectRef)
+  | prior (rule output : String)
+  | product (rule output : String)
+  | selectedFiles (rule output : String)
+  deriving ToJson
+
+structure Declaration where
+  slot : String
+  source : InputSource
+  deriving ToJson
+
+structure Output where
+  name : String
+  value : ObjectRef
+  deriving BEq, ToJson, FromJson
+
+structure Result where
+  passed : Bool
+  outputs : Array Output := #[]
+  diagnostic : String := ""
+  deriving BEq, ToJson, FromJson
+
+private structure StoredResult where
+  factQ : String
+  provenance : String
+  result : Result
+  deriving ToJson, FromJson
+
+inductive Attempt where
+  | verdict (result : Result)
+  | unresolved (diagnostic : String)
+
+structure Resolved where
+  slot : String
+  q : String
+  canonical : ByteArray
+  files : Array TreeEntry := #[]
+  object : Option ObjectRef := none
+  priorFact : Option String := none
+
+structure Scope where
+  inputs : Array Resolved
+  readObject : ObjectRef → IO ByteArray
+  putOutput : String → String → ByteArray → IO Output
+  sampled : Bool := false
+
+structure Rule where
+  name : String
+  recipeQ : String
+  provenance : Provenance
+  inputs : Array Declaration
+  run : Scope → IO Attempt
+
+structure Evidence where
+  rule : String
+  ruleQ : String
+  factQ : String
+  resultQ : String
+  inputQs : Array (String × String)
+  result : Result
+  reused : Bool
+  sampled : Bool := false
+
+structure Evaluation where
+  facts : Array Evidence
+  unresolved : Array (String × String)
+
+structure SelectedOutput where
+  rule : String
+  output : String
+  deriving ToJson, FromJson
+
+structure ViewPolicy where
+  required : Array String
+  outputs : Array SelectedOutput := #[]
+  deriving ToJson, FromJson
+
+structure View where
+  q : String
+  treeQ : String
+  policyQ : String
+  facts : Array Evidence
+  outputs : Array (SelectedOutput × ObjectRef)
+
+private def profile : String := "landing-facts/1"
+
+private def fail (reason : String) : IO α := throw (IO.userError reason)
+
+private def qBytes (q : String) : IO ByteArray := do
+  unless isHex64 q do fail s!"bad_q {q}"
+  let some bytes := hexToBytes? q | fail s!"bad_q {q}"
+  return bytes
+
+private def payload (kind : String) (fields : Array Json) : ByteArray :=
+  (Json.arr (#[toJson profile, toJson kind] ++ fields)).compress.toUTF8
+
+private def decode (label : String) (raw : ByteArray) [FromJson α] : IO α := do
+  let some text := String.fromUTF8? raw | fail s!"bad_form {label}"
+  match Json.parse text >>= fromJson? with
+  | .ok value => return value
+  | .error e => fail s!"bad_form {label}: {e}"
+
+private def distinct (names : Array String) : Bool :=
+  !(names.any String.isEmpty) && names.toList.eraseDups.length == names.size
+
+private def relative (path : String) : Bool :=
+  (path.splitOn "/").all (fun part => part != "" && part != "." && part != "..") &&
+    !(path.toList.any (fun c => c < ' ' || c == '\\'))
+
+private def orderedInputs (rule : Rule) : Array Declaration :=
+  rule.inputs.qsort (fun a b => a.slot < b.slot)
+
+private def rulePayload (rule : Rule) : IO ByteArray := do
+  let _ ← qBytes rule.recipeQ
+  unless !rule.name.isEmpty && distinct (rule.inputs.map (·.slot)) do
+    fail s!"bad_rule {rule.name}: invalid or duplicate input slot"
+  for input in rule.inputs do
+    match input.source with
+    | .file path | .prefix path =>
+      unless relative path do fail s!"bad_rule {rule.name}: invalid path {path}"
+    | .suffixFiles directory suffix _ =>
+      unless relative directory && suffix.length > 1 && suffix.startsWith "." &&
+          (suffix.toList.drop 1).all Char.isAlphanum do
+        fail s!"bad_rule {rule.name}: invalid file selector {directory} {suffix}"
+    | .object value =>
+      let _ ← qBytes value.q
+    | .prior name output | .product name output | .selectedFiles name output =>
+      unless !name.isEmpty && !output.isEmpty do fail s!"bad_rule {rule.name}: empty producer reference"
+  return payload "rule" #[
+    toJson rule.name, toJson rule.recipeQ, toJson rule.provenance.tag, toJson (orderedInputs rule)]
+
+def ruleQ (rule : Rule) : IO String :=
+  return qOfHex "recipe" (← rulePayload rule)
+
+def putRecipe (store : SeamHandle) (bytes : ByteArray) : IO String :=
+  return bytesToHex (← seamPut store "recipe" bytes)
+
+private def readRef (store : SeamHandle) (ref : ObjectRef) : IO ByteArray := do
+  seamGet store ref.kind (← qBytes ref.q)
+
+private def catalog (rules : Array Rule) : IO (Array (Rule × String)) := do
+  unless distinct (rules.map (·.name)) do fail "bad_rule_catalog duplicate or empty rule name"
+  rules.mapM fun rule => return (rule, ← ruleQ rule)
+
+private def readTree (store : SeamHandle) (treeQ : String) : IO (Array TreeEntry) := do
+  let root ← qBytes treeQ
+  let contents ← seamReadTree store root
+  let entries := contents.map fun e =>
+    (sha256BA e.path.toUTF8, qOf "statement" (entryJsonBytes e.path e.mode e.blobQ))
+  let (computed, _, _) ← buildGmapInMem entries
+  unless root == computed do fail s!"bad_q tree={treeQ}"
+  return contents.toArray.qsort (fun a b => a.path < b.path)
+
+private def dependencies (rule : Rule) : Array String :=
+  rule.inputs.filterMap fun input => match input.source with
+    | .prior name _ | .product name _ | .selectedFiles name _ => some name
+    | _ => none
+
+private def fileJson (entry : TreeEntry) : Json :=
+  toJson (entry.path, entry.mode, bytesToHex entry.blobQ)
+
+private def bind (decl : Declaration) (contents : Array Json) : Resolved :=
+  let canonical := payload "input" (#[toJson decl] ++ contents)
+  { slot := decl.slot, q := qOfHex "request" canonical, canonical }
+
+private def producerOutput (prior : Array Evidence) (name output : String) : IO (Evidence × ObjectRef) := do
+  let some fact := prior.find? (fun p => p.rule == name) | fail s!"unresolved_dependency {name}"
+  unless fact.result.passed do fail s!"refused_dependency {name} fact={fact.factQ}"
+  let some value := fact.result.outputs.find? (fun item => item.name == output)
+    | fail s!"missing_output {name}/{output} fact={fact.factQ}"
+  return (fact, value.value)
+
+private def resolve (store : SeamHandle) (files : Array TreeEntry) (prior : Array Evidence)
+    (decl : Declaration) : IO Resolved := do
+  match decl.source with
+  | .file path =>
+    let selected := (files.find? (fun f => f.path == path)).toArray
+    return { bind decl (selected.map fileJson) with files := selected }
+  | .prefix path =>
+    let selected := files.filter (fun f => f.path.startsWith (path ++ "/"))
+    return { bind decl (selected.map fileJson) with files := selected }
+  | .suffixFiles directory suffix recursive =>
+    let directoryPrefix := directory ++ "/"
+    let selected := files.filter fun f => Id.run do
+      if !f.path.startsWith directoryPrefix then return false
+      let parts := (f.path.drop directoryPrefix.length).splitOn "/"
+      let candidates := if recursive then parts else parts.take 1
+      return candidates.any (·.endsWith suffix)
+    return { bind decl (selected.map fileJson) with files := selected }
+  | .object ref =>
+    let _ ← readRef store ref
+    return { bind decl #[] with object := some ref }
+  | .prior name output =>
+    let (fact, value) ← producerOutput prior name output
+    return { bind decl #[toJson fact.factQ, toJson value] with
+      object := some value
+      priorFact := some fact.factQ }
+  | .product name output =>
+    let (_, value) ← producerOutput prior name output
+    return { bind decl #[toJson value] with object := some value }
+  | .selectedFiles name output =>
+    let (_, value) ← producerOutput prior name output
+    unless value.kind == "blob" do fail s!"bad_file_selection {name}/{output}: expected blob"
+    let paths : Array String ← decode "file selection" (← readRef store value)
+    unless distinct paths && paths.all relative do fail s!"bad_file_selection {name}/{output}: invalid paths"
+    let selected ← paths.mapM fun path => do
+      let some entry := files.find? (·.path == path) | fail s!"selected_file_missing {path}"
+      return entry
+    return { bind decl (#[toJson value] ++ selected.map fileJson) with files := selected }
+
+private def inputPairs (rs : Array Resolved) : Array (String × String) :=
+  rs.map fun r => (r.slot, r.q)
+
+private def factPayload (ruleKey : String) (rs : Array Resolved) : ByteArray :=
+  payload "fact" #[toJson ruleKey, toJson (inputPairs rs)]
+
+private def checkOutputs (store : SeamHandle) (outputs : Array Output) : IO Unit := do
+  unless distinct (outputs.map (·.name)) do fail "bad_result duplicate or empty output name"
+  for output in outputs do
+    let _ ← readRef store output.value
+
+private def readGraph (store : SeamHandle) (kind key : String) : IO ByteArray := do
+  let some (_, bytes) ← getObjectByQ? store.gs kind (← qBytes key)
+    | fail s!"missing_payload {kind} q={key}"
+  return bytes
+
+private def lookup (store : SeamHandle) (rule : Rule) (ruleKey : String)
+    (rs : Array Resolved) : IO (Option Evidence) := do
+  let factQ := qOfHex "statement" (factPayload ruleKey rs)
+  let rows ← sqlLines store.gs.dbPath
+    s!"SELECT check_name, outcome, detail FROM fact_verdict WHERE q={sqlStrLit factQ} AND provenance={sqlStrLit rule.provenance.tag};"
+  let some row := rows.head? | return none
+  let [kind, outcome, resultQ] := row.splitOn "\t" | fail s!"bad_form fact={factQ}"
+  unless kind == profile do fail s!"bad_form fact={factQ}"
+  if outcome == "divergence" then
+    fail s!"receipt_recompute_divergence rule={rule.name} fact={factQ} inputs={(toJson (inputPairs rs)).compress}"
+  let _ ← readGraph store "statement" factQ
+  let _ ← readGraph store "recipe" ruleKey
+  for input in rs do
+    let _ ← readGraph store "request" input.q
+  let saved : StoredResult ← decode resultQ (← readGraph store "outcome" resultQ)
+  unless saved.factQ == factQ && saved.provenance == rule.provenance.tag do
+    fail s!"context_mismatch fact={factQ} result={resultQ}"
+  let result := saved.result
+  unless outcome == (if result.passed then "pass" else "refuse") do fail s!"bad_result fact={factQ}"
+  checkOutputs store result.outputs
+  return some {
+    rule := rule.name
+    ruleQ := ruleKey
+    factQ := factQ
+    resultQ := resultQ
+    inputQs := inputPairs rs
+    result := result
+    reused := true }
+
+private def graphEdge (relation fromQ toQ : String) (provenance : Provenance) : String :=
+  s!"INSERT OR IGNORE INTO fact_edge(cut,relation,from_q,to_q,provenance) VALUES ({sqlStrLit profile},{sqlStrLit relation},{sqlStrLit fromQ},{sqlStrLit toQ},{sqlStrLit provenance.tag});"
+
+private def graphNode (q kind label : String) (provenance : Provenance) : String :=
+  s!"INSERT OR IGNORE INTO fact_node(cut,id_q,provenance,kind,role,label) VALUES ({sqlStrLit profile},{sqlStrLit q},{sqlStrLit provenance.tag},{sqlStrLit kind},'',{sqlStrLit label});"
+
+private def rememberDivergence (store : SeamHandle) (rule : Rule) (cached : Evidence) : IO α := do
+  let _ ← sqlExec store.gs.dbPath
+    s!"UPDATE fact_verdict SET outcome='divergence' WHERE q={sqlStrLit cached.factQ} AND provenance={sqlStrLit rule.provenance.tag} AND check_name={sqlStrLit profile};"
+  fail s!"receipt_recompute_divergence rule={rule.name} fact={cached.factQ} inputs={(toJson cached.inputQs).compress}"
+
+private def publish (store : SeamHandle) (rule : Rule) (ruleKey : String)
+    (rs : Array Resolved) (result : Result) : IO Evidence := do
+  checkOutputs store result.outputs
+  let canonical := factPayload ruleKey rs
+  let factQ := qOfHex "statement" canonical
+  let saved : StoredResult := { factQ, provenance := rule.provenance.tag, result }
+  let outcomeBytes := (toJson saved).compress.toUTF8
+  let resultQ := qOfHex "outcome" outcomeBytes
+  let _ ← putObjectsBatch store.gs
+    ([("statement", canonical), ("outcome", outcomeBytes), ("recipe", ← rulePayload rule)] ++
+     rs.toList.map (fun r => ("request", r.canonical)))
+  let tag := if result.passed then "pass" else "refuse"
+  let inputEdges := (rs.toList.map fun r => graphEdge "input" factQ r.q rule.provenance) ++
+    (rs.toList.filterMap fun r => r.priorFact.map fun q => graphEdge "prior" factQ q rule.provenance) ++
+    (rs.toList.filterMap fun r => r.object.map fun value => graphEdge "input-object" r.q value.q rule.provenance)
+  let insert := s!"INSERT OR IGNORE INTO fact_verdict(q,provenance,check_name,outcome,detail) VALUES ({sqlStrLit factQ},{sqlStrLit rule.provenance.tag},{sqlStrLit profile},{sqlStrLit tag},{sqlStrLit resultQ});"
+  let _ ← sqlExec store.gs.dbPath <| String.intercalate "\n"
+    ([".bail on", "BEGIN IMMEDIATE;", insert,
+      graphNode factQ "fact" rule.name rule.provenance,
+      graphEdge "rule" factQ ruleKey rule.provenance] ++ inputEdges ++
+     [s!"INSERT OR IGNORE INTO fact_edge(cut,relation,from_q,to_q,provenance) SELECT {sqlStrLit profile},'result',q,detail,provenance FROM fact_verdict WHERE q={sqlStrLit factQ} AND provenance={sqlStrLit rule.provenance.tag} AND check_name={sqlStrLit profile};",
+      "COMMIT;"])
+  let some stored ← lookup store rule ruleKey rs | fail s!"missing_verdict fact={factQ}"
+  unless stored.resultQ == resultQ do rememberDivergence store rule stored
+  return { stored with reused := false }
+
+private def sampledReuse (cached : Evidence) (rate : Nat) : IO Bool := do
+  let bytes ← qBytes cached.factQ
+  return bytes[0]!.toNat * 100 < rate * 256
+
+private def evaluateOne (store : SeamHandle) (files : Array TreeEntry) (prior : Array Evidence)
+    (rule : Rule) (ruleKey : String) (readOnly : Bool) (sampleRate : Nat) : IO (Except String Evidence) := do
+  try
+    let rs ← (orderedInputs rule).mapM (resolve store files prior)
+    let cached ← lookup store rule ruleKey rs
+    if let some receipt := cached then
+      if readOnly || !(← sampledReuse receipt sampleRate) then return .ok receipt
+    if readOnly then
+      return .error s!"missing_verdict fact={qOfHex "statement" (factPayload ruleKey rs)}"
+    let _ ← readRef store { kind := "recipe", q := rule.recipeQ }
+    let allowed := rs.filterMap (·.object) ++ rs.flatMap fun resolved =>
+      resolved.files.map fun f => { kind := "blob", q := bytesToHex f.blobQ }
+    let scope : Scope := {
+      inputs := rs
+      sampled := cached.isSome
+      readObject := fun ref => do
+        unless allowed.contains ref do fail s!"undeclared_read kind={ref.kind} q={ref.q}"
+        readRef store ref
+      putOutput := fun name kind bytes => do
+        let q ← seamPut store kind bytes
+        return { name, value := { kind, q := bytesToHex q } } }
+    match ← rule.run scope with
+    | .verdict result =>
+      let evidence ← publish store rule ruleKey rs result
+      return .ok { evidence with sampled := cached.isSome }
+    | .unresolved detail => return .error detail
+  catch e => return .error e.toString
+
+private def evaluateCatalog (store : SeamHandle) (files : Array TreeEntry)
+    (rules : Array (Rule × String)) (readOnly : Bool) (sampleRate : Nat := 0) : IO Evaluation := do
+  let mut waiting := rules
+  let mut established : Array Evidence := #[]
+  let mut settled : Array String := #[]
+  let mut unresolved : Array (String × String) := #[]
+  while !waiting.isEmpty do
+    let ready := waiting.filter fun (rule, _) => (dependencies rule).all settled.contains
+    if ready.isEmpty then
+      unresolved := unresolved ++ waiting.map (fun (r, _) => (r.name, "unresolved_dependency cycle or missing rule"))
+      break
+    let prior := established
+    let tasks ← ready.mapM fun (rule, key) => IO.asTask
+      (evaluateOne store files prior rule key readOnly sampleRate) Task.Priority.dedicated
+    for ((rule, _), task) in ready.zip tasks do
+      match task.get with
+      | .ok (.ok evidence) => established := established.push evidence
+      | .ok (.error diagnostic) => unresolved := unresolved.push (rule.name, diagnostic)
+      | .error e => unresolved := unresolved.push (rule.name, e.toString)
+      settled := settled.push rule.name
+    waiting := waiting.filter fun (rule, _) => !settled.contains rule.name
+  return { facts := established, unresolved }
+
+def recordChange (store : SeamHandle) (before after : String) : IO String := do
+  let delta ← seamDiff store (some (← qBytes before)) (← qBytes after)
+  let bytes := payload "change-transition" #[toJson before, toJson after,
+    toJson delta.added, toJson delta.changed, toJson delta.removed]
+  let (_, key) ← putObject store.gs "statement" bytes
+  let changeQ := bytesToHex key
+  let _ ← sqlExec store.gs.dbPath <| String.intercalate "\n"
+    [".bail on", "BEGIN IMMEDIATE;", graphNode changeQ "change" "blob delta" .toolMeasured,
+     graphEdge "change-before" changeQ before .toolMeasured,
+     graphEdge "change-after" changeQ after .toolMeasured, "COMMIT;"]
+  return changeQ
+
+private def beforeTree (store : SeamHandle) (key after : String) : IO String := do
+  let fields : Array Json ← decode key (← readGraph store "statement" key)
+  let [.str version, .str kind, .str before, .str recordedAfter, _, _, _] := fields.toList |
+    fail s!"bad_change change={key}"
+  unless version == profile && kind == "change-transition" do fail s!"bad_change change={key}"
+  unless recordedAfter == after do fail s!"change_tree_mismatch change={key} tree={after}"
+  let rows ← sqlLines store.gs.dbPath
+    s!"SELECT relation,to_q FROM fact_edge WHERE cut={sqlStrLit profile} AND from_q={sqlStrLit key} AND relation IN ('change-after','change-before') AND provenance='tool-measured' ORDER BY relation,to_q;"
+  unless rows == [s!"change-after\t{after}", s!"change-before\t{before}"] do
+    fail s!"unrecorded_change change={key}"
+  return before
+
+private def changedInputs (store : SeamHandle) (files : Array TreeEntry) (prior : Array Evidence)
+    (rule : Rule) (evidence : Evidence) : IO Bool := do
+  for decl in rule.inputs do
+    let previous ← try some <$> resolve store files prior decl catch _ => pure none
+    if let some resolved := previous then
+      unless evidence.inputQs.contains (resolved.slot, resolved.q) do return true
+    else
+      match decl.source with
+      | .prior name output | .product name output | .selectedFiles name output =>
+        if let some oldProducer := prior.find? (·.rule == name) then
+          if !oldProducer.result.passed || !(oldProducer.result.outputs.any (·.name == output)) then
+            return true
+      | _ => pure ()
+  return false
+
+def evaluate (store : SeamHandle) (treeQ : String) (rules : Array Rule)
+    (changeQ : Option String := none) (sampleRate : Nat := 10) : IO Evaluation := do
+  let before ← changeQ.mapM fun key => beforeTree store key treeQ
+  let available ← catalog rules
+  let result ← evaluateCatalog store (← readTree store treeQ) available false sampleRate
+  if let (some key, some oldTree) := (changeQ, before) then
+    let files ← readTree store oldTree
+    let previous ← evaluateCatalog store files available true
+    let mut edges := []
+    for evidence in result.facts do
+      let some rule := rules.find? (·.name == evidence.rule) | fail s!"missing_rule {evidence.rule}"
+      let changed ← if let some established := previous.facts.find? (·.rule == evidence.rule) then
+        pure (established.factQ != evidence.factQ)
+      else changedInputs store files previous.facts rule evidence
+      if changed then
+        edges := graphEdge "change-result" key evidence.factQ rule.provenance :: edges
+    let _ ← sqlExec store.gs.dbPath <| String.intercalate "\n"
+      ([".bail on", "BEGIN IMMEDIATE;"] ++ edges ++ ["COMMIT;"])
+  return result
+
+def putPolicy (store : SeamHandle) (policy : ViewPolicy) : IO String := do
+  unless !policy.required.isEmpty && distinct policy.required do fail "bad_policy required rule names"
+  let (_, q) ← putObject store.gs "selection" (toJson policy).compress.toUTF8
+  return bytesToHex q
+
+def closedView (store : SeamHandle) (treeQ policyQ : String) (rules : Array Rule) : IO View := do
+  let policy : ViewPolicy ← decode policyQ (← readGraph store "selection" policyQ)
+  unless !policy.required.isEmpty && distinct policy.required do fail "bad_policy required rule names"
+  let available ← catalog rules
+  let mut names := policy.required
+  let mut cursor := 0
+  while cursor < names.size do
+    let name := names[cursor]!
+    let some (rule, _) := available.find? (fun (r, _) => r.name == name) | fail s!"missing_rule {name}"
+    unless rule.provenance.eligible do fail s!"not_in_trust_set {name}:{rule.provenance.tag}"
+    for dependency in dependencies rule do
+      unless names.contains dependency do names := names.push dependency
+    cursor := cursor + 1
+  let selected := available.filter fun (rule, _) => names.contains rule.name
+  let settled ← evaluateCatalog store (← readTree store treeQ) selected true
+  unless settled.unresolved.isEmpty do
+    fail s!"incomplete {(toJson settled.unresolved).compress}"
+  for evidence in settled.facts do
+    unless evidence.result.passed do fail s!"refused rule={evidence.rule} fact={evidence.factQ} inputs={(toJson evidence.inputQs).compress}"
+  let outputs ← policy.outputs.mapM fun output => do
+    let some fact := settled.facts.find? (·.rule == output.rule) | fail s!"bad_policy output rule={output.rule}"
+    let some item := fact.result.outputs.find? (·.name == output.output)
+      | fail s!"missing_output {output.rule}/{output.output}"
+    return (output, item.value)
+  let facts := settled.facts.qsort (fun a b => a.rule < b.rule)
+  let bytes := payload "closed-view" #[toJson treeQ, toJson policyQ,
+    toJson (facts.map fun e => (e.factQ, e.resultQ)), toJson outputs]
+  let (_, key) ← putObject store.gs "view" bytes
+  return { q := bytesToHex key, treeQ, policyQ, facts, outputs }
+
+end LandingFacts

@@ -5,11 +5,12 @@ import algorithms.ResiduaRCCStepExecModel
 Bridge between `Residua.RCC.StepExecModel` and the pinned `ExecModel`.
 
 `StepExecModel.Model.active` is a `Bool` field. The pinned `activeClass` is
-`∃ r, q r = c`. `ActiveAgrees` is that these two predicates are the same.
-`profile_to_pinned` and `profile_of_pinned` are the two directions.
+`∃ r, q r = c`. `ImageActive` is the one-way inclusion `activeClass → active = true`
+used by `profile_to_pinned`; `ActiveAgrees` is the two-way equivalence kept by
+the reverse transport `profile_of_pinned`.
 `badStep` is a `Profile` whose `active` flag is false on the one class in the
-image of `q`, so the pinned residue law fails. No `Classical.choice`: the
-`Bool` decider is an argument of `ofPinned`.
+image of `q`, so `ImageActive` and the pinned residue law both fail. No
+`Classical.choice`: the `Bool` decider is an argument of `ofPinned`.
 -/
 
 namespace NfCompose
@@ -32,8 +33,14 @@ def toPinned (M : Step0) : ExecModel where
   rho := M.rho
   sigma := M.sigma
 
+def ImageActive (M : Step0) : Prop :=
+  ∀ c : M.Class, activeClass (toPinned M) c → M.active c = true
+
 def ActiveAgrees (M : Step0) : Prop :=
   ∀ c : M.Class, M.active c = true ↔ activeClass (toPinned M) c
+
+theorem ActiveAgrees.imageActive {M : Step0} (h : ActiveAgrees M) : ImageActive M :=
+  fun c hc => (h c).mpr hc
 
 def ofPinned (M : ExecModel) (active : M.Class → Bool)
     (_agree : ∀ c, active c = true ↔ activeClass M c) : Step0 where
@@ -50,7 +57,7 @@ def ofPinned (M : ExecModel) (active : M.Class → Bool)
   rho := M.rho
   sigma := M.sigma
 
-theorem profile_to_pinned {M : Step0} (p : Profile M) (h : ActiveAgrees M) :
+theorem profile_to_pinned {M : Step0} (p : Profile M) (h : ImageActive M) :
     hasMSTNFProfile (toPinned M) := by
   refine ⟨?_, ?_, ?_, ?_⟩
   · intro r
@@ -58,12 +65,12 @@ theorem profile_to_pinned {M : Step0} (p : Profile M) (h : ActiveAgrees M) :
   · intro c rep hs
     exact p.representative_implies_admissible c rep hs
   · intro c hc hadm
-    have ha : M.active c = true := (h c).mpr hc
+    have ha : M.active c = true := h c hc
     rcases p.residue_totality c ha hadm with ⟨_, hres⟩
     intro hnone
     cases hres.symm.trans hnone
   · intro c hc hadm
-    have ha : M.active c = true := (h c).mpr hc
+    have ha : M.active c = true := h c hc
     rcases p.representative_precision c ha hadm with ⟨_, hrep⟩
     intro hnone
     cases hrep.symm.trans hnone
@@ -135,6 +142,11 @@ theorem badStep_profile : Profile badStep where
 
 theorem badStep_active_class : activeClass (toPinned badStep) .c :=
   ⟨.only, rfl⟩
+
+theorem badStep_not_imageActive : ¬ ImageActive badStep := by
+  intro h
+  have ha : badStep.active .c = true := h .c badStep_active_class
+  cases ha
 
 theorem badStep_not_pinned : ¬ hasMSTNFProfile (toPinned badStep) := by
   intro h

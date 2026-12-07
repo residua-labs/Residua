@@ -553,7 +553,7 @@ theorem pin_boot_nested_nocall_fuel1 :
     outEq (ev (.add (.add (.litI 1) (.litI 2)) (.add (.litI 3) (.litI 4)))) (.int 10) = true := by
   native_decide
 
-/-! ### call / Programs pins (C0 is a call graph — the
+/-! ### call / Programs pins (grok #3562 F1: C0 is a call graph — the
     call path must be load-bearing in the pins, not only in the
     interpreter definition). -/
 

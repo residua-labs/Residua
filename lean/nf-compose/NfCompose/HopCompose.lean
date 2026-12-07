@@ -3,7 +3,7 @@ import NfCompose.Hop
 import NfCompose.Sum
 import NfCompose.Prod
 /-!
-HopCompose: hop correctness composes, proved once.
+NF-HOP-COMPOSE-0: hop correctness composes, proved once.
 
 A hop is `hopModel` (Hop.lean); its correctness is `hopCorrect`. This file
 proves that correctness composes, so a chain's correctness is an instance

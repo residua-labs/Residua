@@ -3,7 +3,7 @@
 Scope: how an ordinary first-order program written in Lean 4.14 (the P1′ source language) becomes a
 `Residua.Bootstrap.SCM.SCMPrograms S S` of the chain, and whether the emitted R-CIC certificate checker lies
 inside the chain's source domain. Pins: chain `17586d3d4c` (`IR.lean`, `SCM.lean`, `LowerSCM.lean`, wire
-`docs/BOOTSTRAP_SCM_SOURCE_WIRE.md`);
+`docs/BOOTSTRAP_SCM_SOURCE_WIRE.md`); consumer contract `26147cfc16`; owner's domain review `e74a63bf9b`;
 untyped emitter `lean/algorithms/ResiduaRCCLeanToScm.lean` (blob `254bd184`, sha256 `27e19c49…`) at
 `8820fe64d8`, not on main. Every number below was measured by the prototype unless marked READ or INFERRED.
 The prototype is a 440-line change to that emitter (sha256 `04775a89…`); it is the emitter's new identity and
@@ -82,8 +82,8 @@ untyped emitter turns the let into a `let` head and refuses (`application of non
 prototype binds the variable as a local instead and the refusal disappears (§9).
 
 Not in the 53, named: string concatenation (`String.append`/`++`), number to string, code point at an index
-(`str-code-at`), `String.toNat?`: refused as `[typed_gap_<op>]`. Concatenation is confirmed as a gap
-and the final position is to exclude it from the core; text building is library code over `list i64`.
+(`str-code-at`), `String.toNat?`: refused as `[typed_gap_<op>]`. The owner confirmed concatenation as a gap
+(review R1) and the final position is to exclude it from the core; text building is library code over `list i64`.
 Stock `%` on `Int` is refused as `[typed_refused_int_mod]`; write `Int.fmod`.
 
 ## 5. Numbers and fuel
@@ -106,7 +106,7 @@ Stock `%` on `Int` is refused as `[typed_refused_int_mod]`; write `Int.fmod`.
 Revision 4 ships the **plain-allocation form**: an arena-allocated constructor
 lowers to `alloc` (append without search, same `Node`, same sequential
 handles), and `intern` (find-or-add) is the later revision for compared types.
-The emitter selects per type by one rule: `alloc` unless the
+The emitter selects per type by one rule, S0.2 rule 4: `alloc` unless the
 program compares the type with `=`/`≠` — comparison needs canonical handles,
 so only the intern form can carry it. On an alloc'd type structural `=` is
 **refused by name** (`[typed_arena_eq_unsupported]`), never emitted as handle
@@ -128,7 +128,7 @@ threading, representation and closure rules are shared by both forms.
 Which type goes to the arena: exactly what `bootTy` used to refuse as
 `recursive_or_indexed` — a Lean inductive that is recursive (`isRec`) or
 indexed. It lowers to the interned-arena representation this tree already
-adopted from the earlier bridge design (§ withdrawn paragraph below): an `i64`
+adopted from the Fu1Bridge line (§ withdrawn paragraph below): an `i64`
 handle into `Arena = List Node`, canonical find-or-add interning, sequential
 handles, structural `=` collapsed to handle `=`. Indexed inductives ride the
 same lowering with flat (i64-class) indices as leading scalar slots; a
@@ -136,21 +136,21 @@ non-flat index is the named refusal `[typed_arena_index_nonflat]`. Every
 other type is unchanged: first-order programs keep records and sums, and
 their RSCM bytes do not move (EMITTER-1 hashes are an acceptance row).
 
-Representation differences from the earlier design, each with its reason (its
+Representation differences from Fu1Bridge, each with its reason (its
 choices are otherwise adopted: `{r, a}` record threading, trailing arena
 parameter on every signature that mentions a recursive type, alloc'ing
 functions return `{r, a}`):
 
 * The universal node is `Node := { tag : Int, kids : List Int, i0..i2 : Int,
   b0 b1 : Bool, t0 : Str }` — an explicit `kids` list of child handles plus
-  class slots — instead of the earlier design's dense per-class union schema built by
+  class slots — instead of Fu1Bridge's dense per-class union schema built by
   fam inference. Reason: the library's walks must address child slots
   uniformly for any type with no inference in the emitter; the type map
   Lean→slot is computed from Lean's own constructor types. Cost: one list
   per node. `tag` is the constructor's index; a field is a kid when its type
   lowers to the arena, else it fills the next slot of its class (i64-class:
   Int/Nat/Char/UIntN/Fin; Bool; Str).
-* The library arena is the flat v1 list, not the earlier design's v3 digit trie.
+* The library arena is the flat v1 list, not Fu1Bridge's v3 digit trie.
   Semantics are the same (find-or-add, sequential handles); the trie is a
   certified replacement for later (OPT line), measured in the report.
 
@@ -165,7 +165,7 @@ type is arena-typed — neither benchmark does, so packets stay small (the
 
 Sharing and interning (the intern form, later revision): every construction path
 goes through `intern` (find-or-add), so structurally equal nodes share a handle and `=` on
-handles is exact structural equality — the earlier design's canonicality invariant,
+handles is exact structural equality — Fu1Bridge's canonicality invariant,
 now by construction (no construction path exists outside the library). For
 programs whose source relies on node identity (no sharing), interning is
 still observationally equal for check-style folds: the observable counts do
@@ -194,8 +194,8 @@ two benchmark programs elaborate in minutes on stock Lean 4.14 (measured in
 the report).
 
 History (superseded by this section): an interned arena exists and carries
-the checker through the chain's candidate compiler (the arena-generator
-line, repository-side; the withdrawn text below kept for the record).
+the checker through the chain's candidate compiler (Fu1Bridge line,
+DESIGN.md §"One route"; the withdrawn text below kept for the record).
 
 Lean's own types do not map: of the 211 modules of the typed closure, 200 have a recursive or indexed type in
 their signature (first offender: `Expr` 102, `Level` 56, derivations `TyConvT` 18, `HasTyT` 12, `ConvT` 12).
@@ -250,7 +250,7 @@ A refusal never writes a stand-in.
 * Operators of the 210 modules: 21 heads, all with a form in §4; 995 sum-tag reads become `matchE`, 1164 record
   constructions with a leading tag become `inj`.
 
-## 10. Open
+## 10. Open, for cc
 
 1. Literal tokens (tag 7) and `Nat` const refs in the flat codec. Correction: conversion on the interned arena runs, and a memo exists; both on a branch.
 2. `sortPiConv?` refusal on main: cause not found (the let-capture fix does not remove it).
@@ -272,7 +272,7 @@ always been the list of its elements; no operator is added and `evalLF` is untou
 canonical type identity, digests and sizes are those of `list(T)` (lib/RscBase.rsd `readTyIter`, `tyNeedGo`,
 `tyNode`, `typeDigest`, `sizeGoWithLayers`, `listTysGo`; rsc/fuse.rsd `readTyGo`; the Lean decoders
 `RscmDecode*.bootTyD`), so an old image (no tag 10) reads as before and a new image reads as the old image of
-the same program. The stage may later keep the kind and width (a later stage); nothing reads them yet.
+the same program. The stage may later keep the kind and width (Fable's P3); nothing reads them yet.
 Written by rsdc/Compile.rsd `tyW` and instruments/rsdc-ml/rsdc.ml `tyW` (Array of a non-Char element, ByteArray).
 
 ### WIRE-SEQ-0 revision 2: a fixed-width scalar says its width; who reads what
@@ -285,7 +285,7 @@ Written by `tyW` of both front ends. The sequence rows above and this row are th
 
 ## RSCM revision UINT64-0 (W row): a 64-bit word has its own operators
 
-(the rows of this section are the whole revision.)
+(sonnet-lrc2 for cc, 2026-11-19; owner "那就做"; the rows of this section are the whole revision. closure_claim = 0.)
 
 Lean's `UInt64` (and `USize`, the same type on the 64-bit targets) is `Fin (2^64)` with primitive operations
 (`lean_uint64_*`). A value does not fit the wire's checked i64 (`litI` is 8 bytes of two's complement, `add sub mul`
@@ -341,7 +341,7 @@ tag in the code). An image with neither an expression tag 64 to 77 nor the type 
 under each existing layer set. A declared `UInt64` field occupies eight bytes under every layer set, including in images that
 have the type `11 64` without a `w64` operator.
 The stage (lib/lrc/FromWire, Prim, Emit) refuses an image with a tag 64 to 77 by the named code until it implements the
-operators (the UINT64-0 revision); it never miscompiles one. The stage's existing words `primAddW/SubW/MulW` (103 to 105),
+operators (Fable, item 2 of UINT64-0); it never miscompiles one. The stage's existing words `primAddW/SubW/MulW` (103 to 105),
 `primDivU/RemU` and the constant shift cover tags 65 to 69 and 77 with a constant count; it lacks unsigned less-than and
 less-or-equal, the variable shifts and `and/or/xor/not`, about six primitives. The scm layer gains the fourteen arms in S4 revision 2 (a sibling, never an edit of the frozen files): lean/rsd-cert/Residua/Bootstrap/R2/{SCM,SCMAuditCached,SCMSourceWire}.lean and Residua/EvalLean/R2/RscmDecode.lean, q's and rows in reports/uint64/S4-R2.md; this
 row is its specification. Written by `rsdc/Compile.rsd` and `instruments/rsdc-ml/rsdc.ml` (`tyW` writes `11 64`; the
@@ -353,14 +353,14 @@ on a value at or above 2^63, a missing reduction after `wMul`, a shift count not
 
 Metadata, unchecked: the `kind` byte of tag 10 and the `width` bytes of tags 10 and 11 are advisory. The readers
 skip them without validating them (a `10 7 99 T` reads as `list(T)`, an `11 99` as a word); nothing reads them yet
-(no reader uses them yet). A later reader that uses them must validate them first.
+(the stage's use is Fable's P2/P3). A later reader that uses them must validate them first.
 
 Edited bytes: a new image differs from the old one of the same program only at type positions, in the signature
 type table and in the inline type payloads of bodies (let, equality, list-length nodes carry their types): each
 old `04` (or `00`) becomes `0a kk ww` (or `0b ww`); the size grows by exactly 2 bytes per sequence type and 1 per
 fixed-width scalar type.
 
-Who reads which image (seed recipe, bootstrap/seed/stage-14274): the committed [seed](GLOSSARY.md)'s `rsdc` writes old-format
+Who reads which image (seed recipe, bootstrap/seed/stage-14274): the committed seed's `rsdc` writes old-format
 images only (it has no tag 10 or 11 writer); the seed's `rsc` reads old-format images only and refuses a tag 10
 or 11 by name. In stage 1 the seed's rsdc compiles the head's sources into old-format images and the seed's rsc
 lowers them, so the seed never meets a new image. The rsdc built in stage 1 writes the new format and the rsc built
@@ -378,7 +378,8 @@ listTysGo), `rsc/fuse.rsd` (readTyGo), the Lean decoders `lean/rsd-cert/Residua/
 
 ## RSCM revision FLOAT64-0 (F row): Lean's Float is the machine's binary64
 
-(IEEE 754 binary64 machine-word operators; the rows of this section are the whole revision.)
+(Fable 5.2, 2026-11-23; PERF-PLAN r2 step P1, numbers as machine words. The rows of this section are the whole revision.
+closure_claim = 0.)
 
 Lean's `Float` is IEEE 754 binary64 with primitive operations (`lean_float_*`, Init/Data/Float.lean). A front end without
 it computes binary64 in software on natural numbers, thousands of times the cost of the machine's instruction.
@@ -433,7 +434,7 @@ entry is taken as it is, by the same argument. A front end may still apply `fBit
 **Revision of 2026-11-27 (stores).** Until this revision the rule had a third place, `fBits` at every store into an
 object, "so a NaN in memory is always the one quiet NaN". Nothing reads memory that could tell: a public result is
 converted at the boundary and a program reads bits only through `fBits`. The instruction is a compare and a select on
-every Float store, in the inner loop of every numeric program. The direct lowering emits `primFBits`
+every Float store, in the inner loop of every numeric program. The direct lowering (rsdc/DirectLrc.rsd) emits `primFBits`
 at `Float.toBits` and in the boundary conversion of a public result (`convVal`, out direction, type 13) and nowhere else;
 the wire front end (rsdc/Compile.rsd `floatStoredW`, and its twin) still emits tag 94 at stores, which stays correct.
 Two consequences: (1) a host that reads a module's memory other than through a public entry's result sees unspecified
@@ -461,7 +462,7 @@ the stage wants an f64 local in place of an i64 one, it can read that from the o
 **Readers.** An image with no expression tag 78 to 94 compiles to the same bytes as before under each layer set. The
 present lowering refuses an image at the first of these tags by name (RscBase `skipEWith`: `rdFail (cUnsup + tag)`).
 
-## Array types in RSCM (the A row)
+## RSCM revision ARRAY-0 (A row): arrays by the type's kind (the stage's item 1)
 
 **Type.** `seq(kind, width, T)` (type tag 10) with kind 10 (ByteArray) or 12 (Array) is an array-typed value in
 the stage's lrc pipeline. Every other reader of identity, digests and sizes keeps reading it as `list(T)`. The
@@ -508,9 +509,21 @@ array kind at a signature position that is not canonical is refused as the A ope
 
 **Append-only sinks (`OUT-0`).** When `lib/lrc/Sink.rsd` (gated by option bit `8388608`) proves that a root
 public entry's returned scalar array is append-only, it rewrites that allocation from `primArrEmpty` to
-`primArrSink` (`220`). The wasm route emits `primArrSink` identically to `primArrEmpty` (holding the full
-array in memory). On the C route, when a host installs a flush hook, the entry streams
-`64 KiB` chunks as they fill and drains the remaining bytes at return: on a normal return the bytes written
-equal the entry's result bytes in order; on a refused run midway, a prefix has been written and the exit
-status names the refusal. With no flush hook installed (`NULL`), the C route grows the array in memory and
-returns the same in-memory result as the wasm route.
+`primArrSink` (`220`). For width 1 the emitted module has a second funcref table exported as `rsd_sink`,
+with one slot. A host may leave that slot null: allocation and growth are then ordinary, the whole array
+stays in memory, and no byte is read as output before the result boundary. Or the host may install one
+optional callback of signature `(ptr, len) -> status`; the allocation is then bounded at `64 KiB` and
+marked, and the owned byte-push and byte-append paths flush filled blocks through it. A nonzero callback
+status traps rather than losing a block. After a normal return the host still reads the result object and
+writes its remaining tail; callback bytes followed by that tail equal the entry's result bytes in order.
+On a refusal midway, a prefix has been written and the exit status names the refusal. There is no generic
+width-greater-than-1 stream and no source-name dispatch.
+
+The revcomp wasm2c chunk loop is the wasm port of `benchmarks/crust/crusthost-c.c` `call_chunks`, not a
+source-level wrapper: the host calls the guest's init, passes bounded input blocks to chunk, and calls done
+at EOF. Sink-enabled modules additionally export `rsd_arr_new` and `rsd_drop_cold` as aliases of the
+already-present heap functions. The host replaces only the append-only state slot with a marked `64 KiB`
+buffer and drops one replaced reference; the other state words remain guest-owned. At the wasm boundary the
+flush callback ABI is `(ptr, len) -> status`; in the wasm2c funcref representation the host function also
+receives its module-instance/user pointer first, validates the memory range, writes exactly `len` bytes,
+and returns zero on success or one on error. There is no heuristic scan or bulk-output copy.

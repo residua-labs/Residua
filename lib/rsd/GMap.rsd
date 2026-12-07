@@ -1,0 +1,217 @@
+-- GRAPH-STORE-0 §4, gmap/1. Ordered keys use the store's byte comparator.
+-- Concatenate after rsd/codec.rsd and rsd/store.rsd.
+namespace Lib.Rsd.GMap
+
+abbrev Bytes := List Int
+
+structure Profile where
+  keyLen : Nat
+  valueLen : Nat
+  deriving BEq
+
+structure Row where
+  key : Bytes
+  value : Bytes
+  deriving BEq
+
+inductive Node where
+  | empty
+  | leaf (rows : List Row)
+  | branch (bit count : Nat) (common left right : Bytes)
+  deriving BEq
+
+def validProfile (p : Profile) : Bool :=
+  8 ≤ p.keyLen && p.keyLen ≤ 255 && (p.valueLen == 0 || p.valueLen == 32)
+
+def sized (width : Nat) (bs : Bytes) : Bool :=
+  bs.length == width && Codec.bytesOk bs
+
+def validRow (p : Profile) (row : Row) : Bool :=
+  sized p.keyLen row.key && sized p.valueLen row.value
+
+def ordered : List Row → Bool
+  | [] | [_] => true
+  | a :: b :: rest => match Store.cmpQ a.key b.key with
+    | .lt => ordered (b :: rest)
+    | _ => false
+
+def be.go : Nat → Nat → Bytes → Bytes
+  | 0, _, suffix => suffix
+  | width + 1, n, suffix => be.go width (n / 256) (Int.ofNat (n % 256) :: suffix)
+
+/-- Write the low `width` bytes in big-endian order. -/
+def be (width n : Nat) : Bytes := be.go width n []
+
+def bitAt (key : Bytes) (i : Nat) : Bool :=
+  ((key.getD (i / 8) 0).toNat / Nat.pow 2 (7 - i % 8)) % 2 == 1
+
+/-- Common bits use the high bits of the final byte, with zero low bits. -/
+def commonBits (key : Bytes) (bit : Nat) : Bytes :=
+  let full := key.take (bit / 8)
+  let used := bit % 8
+  if used == 0 then full else
+    let unit := Nat.pow 2 (8 - used)
+    full ++ [Int.ofNat ((key.getD (bit / 8) 0).toNat / unit * unit)]
+
+def emptyBytes (p : Profile) : Bytes :=
+  [2, p.keyLen, p.valueLen]
+
+def leafBytes (p : Profile) (rows : List Row) : Bytes :=
+  ([0, p.keyLen, p.valueLen] : Bytes) ++ be 4 rows.length ++
+    rows.flatMap (fun row => row.key ++ row.value)
+
+def branchBytes (bit count : Nat) (common left right : Bytes) : Bytes :=
+  [1] ++ be 2 bit ++ be 8 count ++ common ++ left ++ right
+
+def encode (p : Profile) (node : Node) : Except String Bytes :=
+  if !validProfile p then .error "gmap_profile" else
+  match node with
+  | .empty => .ok (emptyBytes p)
+  | .leaf rows =>
+    if !rows.isEmpty && rows.length ≤ 64 then
+      if rows.all (validRow p) then
+        if ordered rows then .ok (leafBytes p rows) else .error "gmap_key_order"
+      else .error "gmap_row_width"
+    else .error "gmap_leaf_count"
+  | .branch bit count common left right =>
+    if bit < 8 * p.keyLen then
+      if 64 < count && count < 18446744073709551616 then
+        if sized ((bit + 7) / 8) common && commonBits common bit == common then
+          if sized 32 left && sized 32 right then .ok (branchBytes bit count common left right)
+          else .error "gmap_child_digest"
+        else .error "gmap_branch_prefix"
+      else .error "gmap_branch_count"
+    else .error "gmap_branch_bit"
+
+structure Built where
+  root : Store.Obj
+  descendants : List Store.Obj
+
+def object (p : Profile) (node : Node) : Except String Store.Obj := do
+  let bytes ← encode p node
+  let hash := Lib.Sha256.contentHashBytes bytes
+  unless hash.ok do throw hash.residue
+  return ⟨hash.bytes, bytes⟩
+
+/-- Rows arriving here have already passed the global width, order, and uniqueness checks.
+Each split consumes a previously common bit of the fixed-width key. -/
+private def buildSorted (p : Profile) (fuel : Nat) (rows : List Row) : Except String Built := do
+  if rows.length ≤ 64 then
+    let root ← object p (if rows.isEmpty then .empty else .leaf rows)
+    return ⟨root, []⟩
+  match fuel with
+  | 0 => throw "gmap_branch_depth"
+  | n + 1 =>
+    let some first := rows.head? | throw "gmap_leaf_count"
+    let some last := rows.getLast? | throw "gmap_leaf_count"
+    let some bit := (List.range (8 * p.keyLen)).find? (fun i => bitAt first.key i != bitAt last.key i)
+      | throw "gmap_key_order"
+    let (leftRows, rightRows) := rows.partition (fun row => !bitAt row.key bit)
+    let left ← buildSorted p n leftRows
+    let right ← buildSorted p n rightRows
+    let root ← object p (.branch bit rows.length (commonBits first.key bit) left.root.q right.root.q)
+    return ⟨root, left.root :: right.root :: (left.descendants ++ right.descendants)⟩
+
+/-- Build a canonical node catalog from the distinct keys of a finite map. -/
+def build (p : Profile) (rows : List Row) : Except String Built := do
+  unless validProfile p do throw "gmap_profile"
+  unless rows.all (validRow p) do throw "gmap_row_width"
+  let sorted := rows.mergeSort (fun a b => Store.cmpQ a.key b.key != .gt)
+  unless ordered sorted do throw "gmap_key_order"
+  buildSorted p (8 * p.keyLen) sorted
+
+private def readBE (bs : Bytes) : Nat :=
+  bs.foldl (fun n byte => n * 256 + byte.toNat) 0
+
+private def readRows (p : Profile) : Nat → Bytes → List Row
+  | 0, _ => []
+  | n + 1, bs =>
+    let tailBytes := bs.drop p.keyLen
+    ⟨bs.take p.keyLen, tailBytes.take p.valueLen⟩ :: readRows p n (tailBytes.drop p.valueLen)
+
+def parse (p : Profile) (bs : Bytes) : Except String Node :=
+  if !validProfile p then .error "gmap_profile" else
+  if !Codec.bytesOk bs then .error "gmap_byte" else
+  match bs with
+  | 2 :: k :: v :: [] =>
+    if k == p.keyLen && v == p.valueLen then .ok .empty else .error "gmap_profile"
+  | 0 :: k :: v :: tailBytes =>
+    if k == p.keyLen && v == p.valueLen then
+      let n := readBE (tailBytes.take 4)
+      if 0 < n && n ≤ 64 then
+        if tailBytes.length == 4 + n * (p.keyLen + p.valueLen) then
+          .ok (.leaf (readRows p n (tailBytes.drop 4)))
+        else .error "gmap_length"
+      else .error "gmap_leaf_count"
+    else .error "gmap_profile"
+  | 1 :: tailBytes =>
+    let bit := readBE (tailBytes.take 2)
+    let n := readBE ((tailBytes.drop 2).take 8)
+    let width := (bit + 7) / 8
+    if bit < 8 * p.keyLen then
+      if tailBytes.length == 10 + width + 64 then
+        let body := tailBytes.drop 10
+        .ok (.branch bit n (body.take width) ((body.drop width).take 32) (body.drop (width + 32)))
+      else .error "gmap_length"
+    else .error "gmap_branch_bit"
+  | _ => .error "gmap_tag"
+
+def decode (p : Profile) (bs : Bytes) : Except String Node :=
+  match parse p bs with
+  | .error e => .error e
+  | .ok node => match encode p node with
+    | .error e => .error e
+    | .ok canon => if canon == bs then .ok node else .error "gmap_noncanonical"
+
+def readNode (p : Profile) (store : Store.Store) (q : Bytes) : Except String Node :=
+  if !sized 32 q then .error "gmap_child_digest" else
+  let reply := Store.get store q
+  if !reply.ok then .error reply.residue else
+  if reply.form == "legacy" then decode p reply.bytes else .error "gmap_hash_domain"
+
+private def onSide (bit : Nat) (common : Bytes) (side : Bool) (row : Row) : Bool :=
+  commonBits row.key bit == common && bitAt row.key bit == side
+
+/-- Audit an externally supplied root against its complete catalog. An empty child,
+an out-of-range key, and a missing child are distinct from an absent map entry. -/
+private def auditAt (p : Profile) (store : Store.Store) (q : Bytes) (start fuel : Nat) :
+    Except String (List Row) :=
+  match readNode p store q with
+  | .error e => .error e
+  | .ok node => match node with
+    | .empty => .ok []
+    | .leaf rows => .ok rows
+    | .branch bit count common left right =>
+      match fuel with
+      | 0 => .error "gmap_branch_depth"
+      | n + 1 =>
+        if start ≤ bit then
+          if left == right then .error "gmap_child_range" else
+          match auditAt p store left (bit + 1) n with
+          | .error e => .error e
+          | .ok ls =>
+            if !ls.isEmpty && ls.all (onSide bit common false) then
+              match auditAt p store right (bit + 1) n with
+              | .error e => .error e
+              | .ok rs =>
+                if !rs.isEmpty && rs.all (onSide bit common true) then
+                  if ls.length + rs.length == count then .ok (ls ++ rs) else .error "gmap_branch_count"
+                else .error "gmap_child_range"
+            else .error "gmap_child_range"
+        else .error "gmap_branch_bit"
+
+def audit (p : Profile) (store : Store.Store) (q : Bytes) : Except String (List Row) :=
+  auditAt p store q 0 (8 * p.keyLen)
+
+def lookup (rows : List Row) (key : Bytes) : Option Bytes :=
+  (rows.find? (fun row => row.key == key)).map Row.value
+
+def publish (built : Built) (store : Store.Store) : Except String Store.Store := do
+  let mut current := store
+  for obj in built.descendants ++ [built.root] do
+    let (next, reply) := Store.commit (Store.stage current obj) obj.q
+    unless reply.ok do throw reply.residue
+    current := next
+  return current
+
+end Lib.Rsd.GMap

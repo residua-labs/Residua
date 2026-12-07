@@ -1,0 +1,199 @@
+-- provenance: ours (searched: rsd/RsdLand.rsd, rsd/RsdLanding.rsd, gates/SameHeadCheckpoint.rsd: no author-only landing instance)
+namespace LandingRecord
+
+inductive Residue where
+  | mergeConflict
+  | evidenceMissing
+  | evidenceSubject
+  | recipeRefused
+  | emptyLanding
+
+def residueName : Residue -> String
+  | .mergeConflict => "landing_merge_conflict"
+  | .evidenceMissing => "landing_evidence_missing"
+  | .evidenceSubject => "landing_evidence_subject"
+  | .recipeRefused => "landing_recipe_refused"
+  | .emptyLanding => "landing_empty"
+
+structure Evidence where
+  base : String
+  head : String
+  observedHead : Option String := none
+  replayedAgainst : Option String := none
+  paths : Array String
+  recipe : String
+  logQ : String
+  exit : Nat
+
+structure Raw where
+  head : String
+  mainTree : String
+  tree : Option String
+  evidence : Option Evidence
+  subjectOK : Bool
+  logQ : Option String
+  authorReadQ : String
+  mergedReadQ : String
+
+structure Rep where
+  tree : String
+  readQ : String
+  authorHead : String
+  authorReadQ : String
+  recipe : String
+  logQ : String
+
+inductive Class where
+  | conflict
+  | merged (rep : Rep) (evidenceOK subjectOK recipeOK changed : Bool)
+
+def q (r : Raw) : Class :=
+  match r.tree with
+  | none => .conflict
+  | some tree =>
+    match r.evidence with
+    | none => .merged ⟨tree, r.mergedReadQ, "", "", "", ""⟩ false false false (tree != r.mainTree)
+    | some e =>
+      .merged ⟨tree, r.mergedReadQ, e.observedHead.getD e.head, r.authorReadQ, e.recipe, e.logQ⟩
+        (r.logQ == some e.logQ) (e.head == r.head && r.subjectOK) (e.exit == 0)
+        (tree != r.mainTree)
+
+def admit (c : Class) : Except Residue Rep :=
+  match c with
+  | .conflict => .error .mergeConflict
+  | .merged rep evidenceOK subjectOK recipeOK changed =>
+    if !evidenceOK then .error .evidenceMissing
+    else if !subjectOK then .error .evidenceSubject
+    else if !recipeOK then .error .recipeRefused
+    else if !changed then .error .emptyLanding
+    else .ok rep
+
+def evalClass := admit
+def evalRaw (r : Raw) := evalClass (q r)
+def admissible := Lib.NF.admissibleOf admit
+def rho := Lib.NF.rhoOf admit
+def sigma := Lib.NF.sigmaOf admit
+
+def model : Lib.NF.ExecModel :=
+  { Raw := Raw, Class := Class, Rep := Rep, Residue := Residue, Outcome := Except Residue Rep,
+    q := q, evalRaw := evalRaw, evalClass := evalClass,
+    admissible := admissible, rho := rho, sigma := sigma }
+
+theorem quotientFactorization : Lib.NF.quotientFactorization model := fun _ => rfl
+
+theorem profile : Lib.NF.hasMSTNFProfile model :=
+  ⟨quotientFactorization,
+    (fun c rep h => Lib.NF.admissibilitySoundFromAdmit admit c rep h),
+    (fun c _ h => Lib.NF.residueTotalityFromAdmit admit c h),
+    (fun c _ h => Lib.NF.representativePrecisionFromAdmit admit c h)⟩
+
+end LandingRecord
+
+-- landing-record-io
+namespace LandingRecord
+open Lean RsdLand
+
+deriving instance FromJson for Evidence
+
+def isAncestor (repo base commit : String) : IO Bool := do
+  if base.length != 40 || !(base.toList.all (fun c => c.isDigit || ('a' ≤ c && c ≤ 'f'))) then
+    return false
+  let out ← IO.Process.output {cmd := "git", args := #["-C", repo, "merge-base", "--is-ancestor", base, commit]}
+  return out.exitCode == 0
+
+def reportSupplement (repo observed head : String) : IO Bool := do
+  if observed == head then return true
+  if !(← isAncestor repo observed head) then return false
+  let changed ← gitText repo #["diff", "--no-renames", "--name-only", "-z", observed, head, "--"]
+  return (changed.splitOn "\x00").all fun path =>
+    path.isEmpty || (path.startsWith "reports/" && (path.endsWith ".md" || path.endsWith ".tsv"))
+
+def replaySubject (repo main head observed previousMain : String)
+    (preparedTree : Option String) : IO Bool := do
+  if preparedTree.isNone || !(← isAncestor repo previousMain main) ||
+      !(← isAncestor repo previousMain observed) then return false
+  let expected ← if previousMain == main then pure preparedTree else mergeTree repo previousMain head
+  let measured := (← gitText repo #["rev-parse", observed ++ "^{tree}"]).trim
+  return expected == some measured
+
+def record (repo mainRef candidate receiptPath logPath : String)
+    (preparedTree : Option String := none) : IO UInt32 := do
+  if mainRef.startsWith "-" || candidate.startsWith "-" then refused "invalid landing revision"
+  let main ← rev repo mainRef
+  let head ← rev repo candidate
+  let mainTree := (← gitText repo #["rev-parse", main ++ "^{tree}"]).trim
+  let tree ← match preparedTree with
+    | none => mergeTree repo main head
+    | some tree => do
+      if tree.length != 40 || tree.startsWith "-" then refused "invalid prepared landing tree"
+      if (← gitText repo #["cat-file", "-t", tree]).trim != "tree" then
+        refused "prepared landing input is not a tree"
+      pure (some tree)
+  let receiptText ← try IO.FS.readFile receiptPath catch _ => pure ""
+  let evidence := (Json.parse receiptText >>= fromJson? (α := Evidence)).toOption
+  let evidence ← match evidence with
+    | some e =>
+      match canonicalReadPaths e.paths with
+      | .error _ => pure none
+      | .ok paths =>
+        if e.recipe.trim.isEmpty then pure none else pure (some {e with paths := paths})
+    | none => pure none
+  let raw ← match tree, evidence with
+    | some merged, some e => do
+      let log ← try some <$> IO.FS.readBinFile logPath catch _ => pure none
+      let logQ := log.map (fun bytes => bytesToHex (sha256BA bytes))
+      let observed := e.observedHead.getD e.head
+      let subjectOK ←
+        if e.head != head then pure false
+        else if !(← isAncestor repo e.base head) || !(← isAncestor repo e.base main) then pure false
+        else
+          match e.replayedAgainst with
+          | none =>
+            if !(← reportSupplement repo observed head) then pure false
+            else isAncestor repo e.base observed
+          | some previousMain =>
+            if e.observedHead.isNone || !(← isAncestor repo observed observed) then pure false
+            else replaySubject repo main head observed previousMain preparedTree
+      if !subjectOK || logQ != some e.logQ || e.exit != 0 then
+        pure {head, mainTree, tree, evidence, subjectOK, logQ, authorReadQ := "", mergedReadQ := ""}
+      else
+        let db ← dbPath
+        ensureSchema db
+        let (authorReadQ, _) ← importReadSet db repo observed e.paths
+        let candidateReadQ ← if e.replayedAgainst.isSome || observed == head then pure authorReadQ else do
+          let candidatePaths ← expandImportPaths db repo head e.paths
+          landingReadQ repo head candidatePaths
+        let mergedPaths ← expandImportPaths db repo merged e.paths
+        let mergedReadQ ← landingReadQ repo merged mergedPaths
+        pure {head, mainTree, tree, evidence, subjectOK := authorReadQ == candidateReadQ,
+              logQ, authorReadQ, mergedReadQ}
+    | _, _ => pure {head, mainTree, tree, evidence, subjectOK := false,
+                     logQ := none, authorReadQ := "", mergedReadQ := ""}
+  match evalRaw raw with
+  | .error error =>
+    IO.println s!"LAND REFUSE [{residueName error}] head={head} main={main}"
+    return 1
+  | .ok rep =>
+    let key := sha256Hex (Json.compress (.arr #[.str "rsd.landing/1", .str rep.tree, .str rep.readQ]))
+    let authorKey := sha256Hex (Json.compress (.arr #[.str "rsd.landing-author/1", .str rep.authorHead,
+      .str rep.authorReadQ, .str rep.recipe, .str rep.logQ]))
+    let readChanged := if rep.authorReadQ == rep.readQ then 0 else 1
+    if preparedTree.isSome && readChanged != 0 then
+      IO.println s!"LAND REFUSE [landing_readset_changed] head={head} main={main} author_read_q={rep.authorReadQ} merged_read_q={rep.readQ}"
+      return 1
+    IO.println s!"LAND_AUTHOR q={authorKey} head={rep.authorHead} read_q={rep.authorReadQ} log_q={rep.logQ} read_changed={readChanged} exit=0"
+    IO.println s!"LAND GO q={key} tree={rep.tree} read_q={rep.readQ} exit=0"
+    return 0
+
+def main (args : List String) : IO UInt32 := do
+  try
+    match args with
+    | [repo, mainRef, candidate, receiptPath, logPath] => record repo mainRef candidate receiptPath logPath
+    | [repo, mainRef, candidate, receiptPath, logPath, "--prepared-tree", tree] =>
+      record repo mainRef candidate receiptPath logPath (some tree)
+    | _ => refused "usage: rsd land record REPO MAIN CANDIDATE EVIDENCE LOG"
+  catch e =>
+    IO.eprintln s!"error: {e.toString}"
+    return (2 : UInt32)
+
+end LandingRecord

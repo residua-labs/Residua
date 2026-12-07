@@ -32,7 +32,7 @@ The check parses each example with each profile, prints the rsj and rsm bytes, p
 LEAN_PATH=build/syntax/rsd/lib:build/syntax lean --run tools/surface-docs/X3.rsd fast
 ```
 
-That command writes `examples/surfaces/*.rsj`, `examples/surfaces/*.rsm`, and `docs/surfaces/check.tsv` when those files are absent. A second run has to reproduce the same bytes. `docs/surfaces/check.tsv` records each tree q, the Lean exit code, and the refusal controls. Run `Gen.rsd` again afterwards so the side-by-side section shows the printed spellings.
+That command writes `examples/surfaces/*.rsj`, `examples/surfaces/*.rsm`, and `docs/surfaces/check.tsv` when those files are absent. A second run has to reproduce the same bytes. `docs/surfaces/check.tsv` records each tree q, the Lean exit code, the refusal controls, and `closure_claim=0`. Run `Gen.rsd` again afterwards so the side-by-side section shows the printed spellings.
 
 <!-- surface-docs:profiles -->
 | file | name line | header | line comment | block comment |

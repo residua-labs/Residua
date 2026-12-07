@@ -3,13 +3,13 @@
  * the result's bytes. Built against the module's wasm2c output, with
  * SEED_ENTRY (the entry's export) and SEED_FRONTEND (1 for rsdc).
  *
- * It is the stage-word Wasm2CHost.c executor host
+ * It is reports/codex4-assign5-stage-word/Wasm2CHost.c, the executor host
  * that bootstrap/seed/stage-14274 pins, with one difference: a number goes in
  * as its immediate (docs/OBJECT-ABI.md "Numbers at a public entry of a stage
  * module"). The pinned file passes every input byte as the object of a limb
  * list and the stage word as a limb list. The module takes both forms and
  * gives the same bytes; with the objects every comparison of a byte goes
- * through the limbs of both numbers (the HOST-SMALL note
+ * through the limbs of both numbers (reports/backend-opt-fable/HOST-SMALL.md
  * has the cost). A result is read in either form.
  * All compiler decisions remain in seed.c. No compiler interpretation here. */
 #include "seed.h"

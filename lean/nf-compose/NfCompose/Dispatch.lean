@@ -41,7 +41,7 @@ theorem compositeProfile_pinned (F : ProfileFamily)
     (h : ∀ (k : ProfileKind) (c : F.Class k),
       F.active k c = true ↔ ∃ r : F.Raw k, F.q k r = c) :
     hasMSTNFProfile (toPinned (ProfileFamily.compositeModel F)) :=
-  profile_to_pinned (ProfileFamily.compositeProfile F) (composite_active_agrees F h)
+  profile_to_pinned (ProfileFamily.compositeProfile F) (composite_active_agrees F h).imageActive
 
 theorem dispatch_q (F : ProfileFamily) (raw : (ProfileFamily.compositeModel F).Raw) :
     (toPinned (ProfileFamily.compositeModel F)).q raw =

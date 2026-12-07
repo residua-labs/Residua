@@ -1,0 +1,149 @@
+-- provenance: bootstrap/seed/Check.rsd@749287959977dadaf163a0e420ac49e7f1dd9f37 via import
+import LandingFacts
+import SeedRecut
+
+namespace LandingSeedStage
+
+open LandingFacts System
+open Lean (Json)
+
+structure Artifacts where
+  emitter : ObjectRef
+  lowerer : ObjectRef
+  validator : ObjectRef
+  runtime : ObjectRef
+
+structure Config where
+  recipeQ : String
+  assemblyRule : String → String
+  artifacts : Artifacts
+  scratch : FilePath
+  linux : Bool
+
+private def refSlot (scope : Scope) (slot : String) : IO ObjectRef := do
+  let some input := scope.inputs.find? (·.slot == slot) |
+    throw (IO.userError s!"seed_stage_input slot={slot}")
+  let some ref := input.object | throw (IO.userError s!"seed_stage_object slot={slot}")
+  return ref
+
+private def readSlot (scope : Scope) (slot : String) : IO ByteArray := do
+  scope.readObject (← refSlot scope slot)
+
+private def putExecutable (scope : Scope) (slot : String) (dest : FilePath) : IO Unit := do
+  let bytes ← readSlot scope slot
+  if bytes.isEmpty then throw (IO.userError s!"seed_stage_empty_executable slot={slot}")
+  IO.FS.writeBinFile dest bytes
+  let mode ← IO.Process.output { cmd := "chmod", args := #["+x", dest.toString] }
+  unless mode.exitCode == 0 do throw (IO.userError s!"seed_stage_executable {mode.stderr.trim}")
+
+/-- The bridge emits status before writing the output. The empty-or-write
+    diagnostic is ambiguous and requires independent compiler evidence. -/
+def compilerRefusal? (code : UInt32) (stdout stderr : String) : IO (Option String) := do
+  if code != 1 then return none
+  let reason := (stderr.splitOn "\n").headD "" |>.trim
+  if reason != "seed_compile_status" && reason != "seed_compile_refusal" then return none
+  let .ok status := Json.parse stdout.trim | return none
+  let tag ← SeedRecut.jfield status "tag"
+  let state ← SeedRecut.jfield status "status"
+  let detail ← SeedRecut.jfield status "detail"
+  let some tag := tag.toNat? | return none
+  let some state := state.toNat? | return none
+  let some detail := detail.toNat? | return none
+  if reason == "seed_compile_status" && tag == 0 && state == 0 then return none
+  if reason == "seed_compile_refusal" && (tag != 0 || state != 0) then return none
+  return some s!"{reason} tag={tag} status={state} detail={detail}"
+
+private def noOutput (cfg : SeedRecut.Cfg) (label : String) : IO Attempt := do
+  let exitFile := cfg.out / "raw" / (label ++ ".exit")
+  let some exit := (← IO.FS.readFile exitFile).trim.toNat? | return .unresolved "seed_stage_exit_form"
+  let out ← SeedRecut.readOut cfg label
+  let err ← SeedRecut.readErr cfg label
+  if let some refusal ← compilerRefusal? exit.toUInt32 out err then
+    return .verdict { passed := false, diagnostic := refusal }
+  return .unresolved s!"seed_stage_no_output step={label} exit={exit} summary={(err.splitOn "\n").headD ""}"
+
+private def executeStep (config : Config) (label kind outputName : String) (scope : Scope) : IO Attempt := do
+  let _ ← readSlot scope "runtime"
+  let work := config.scratch / s!"{label}-{← IO.monoNanosNow}"
+  IO.FS.createDirAll work
+  let work ← IO.FS.realPath work
+  try
+    let source := work / "source"
+    let output := work / outputName
+    let executor := work / "executor"
+    let cfg : SeedRecut.Cfg := {
+      root := work, out := work / "check", seed := work, linux := config.linux
+      lean := (← IO.appPath).toString, leanHeap := "4096" }
+    IO.FS.writeBinFile source (← readSlot scope "source")
+    putExecutable scope "executor" executor
+    let word := if kind == "rsdc" then "0" else SeedRecut.word
+    unless ← SeedRecut.compile cfg label executor.toString kind source output word do
+      return ← noOutput cfg label
+    if scope.sampled then
+      let cache ← SeedRecut.stepField cfg ("c-" ++ label) "cache"
+      unless cache == "put" || cache == "put_refused" do
+        return .unresolved s!"seed_stage_executor_not_run step={label} cache={cache}"
+    if kind == "rsc" then
+      let validator := work / "validator"
+      putExecutable scope "validator" validator
+      SeedRecut.runNeed cfg (label ++ "-validate") validator.toString #[output.toString]
+    let bytes ← IO.FS.readBinFile output
+    if bytes.isEmpty then return .unresolved s!"seed_stage_empty_output step={label}"
+    let result ← scope.putOutput outputName "blob" bytes
+    return .verdict { passed := true, outputs := #[result] }
+  finally
+    IO.FS.removeDirAll work
+
+private def rowName (stage : Nat) (root operation : String) : String :=
+  s!"seed-stage{stage}-{root}-{operation}"
+
+private def rootRules (config : Config) (stage : Nat) (emitter lowerer : InputSource)
+    (root : String) : Array Rule := Id.run do
+  let emit := rowName stage root "emit"
+  let lower := rowName stage root "lower"
+  let image := s!"{root}.rscm"
+  let wasm := s!"{root}.wasm"
+  let runtime : Declaration := { slot := "runtime", source := .object config.artifacts.runtime }
+  return #[
+    { name := emit, recipeQ := config.recipeQ, provenance := .toolMeasured
+      inputs := #[{ slot := "source", source := .product (config.assemblyRule root) root },
+        { slot := "executor", source := emitter }, runtime]
+      run := executeStep config emit "rsdc" image },
+    { name := lower, recipeQ := config.recipeQ, provenance := .toolMeasured
+      inputs := #[{ slot := "source", source := .product emit image },
+        { slot := "executor", source := lowerer },
+        { slot := "validator", source := .object config.artifacts.validator }, runtime]
+      run := executeStep config lower "rsc" wasm }]
+
+/-- Emit and lower the two existing SeedRecut roots as independent graph rows.
+    Each assembly rule must publish its source bundle under the root name. -/
+def rules (config : Config) : Array Rule :=
+  SeedRecut.roots.flatMap
+    (rootRules config 1 (.object config.artifacts.emitter) (.object config.artifacts.lowerer))
+
+private def compareOutput (name : String) (scope : Scope) : IO Attempt := do
+  let left ← readSlot scope "stage2"
+  let right ← readSlot scope "stage3"
+  if left.isEmpty || right.isEmpty then return .unresolved s!"seed_fixpoint_empty_output {name}"
+  if left.data != right.data then
+    return .verdict { passed := false, diagnostic := s!"seed_fixpoint_byte_difference {name}" }
+  return .verdict { passed := true, outputs := #[{ name, value := ← refSlot scope "stage3" }] }
+
+private def comparisonRules (recipeQ root : String) : Array Rule :=
+  #[ ("emit", "rscm"), ("lower", "wasm") ].map fun (operation, extension) =>
+    let output := s!"{root}.{extension}"
+    { name := s!"seed-fixpoint-{root}-{extension}", recipeQ, provenance := .toolMeasured
+      inputs := #[{ slot := "stage2", source := .product (rowName 2 root operation) output },
+        { slot := "stage3", source := .product (rowName 3 root operation) output }]
+      run := compareOutput output }
+
+/-- Run the same compiler steps with the executors produced from the previous
+    stage, then compare the four stage-2 and stage-3 output pairs independently.
+    Each executor rule publishes the executable under its compiler root name. -/
+def fixpointRules (config : Config) (stage2Executors stage3Executors : String) : Array Rule :=
+  let steps := fun stage executors => SeedRecut.roots.flatMap
+    (rootRules config stage (.product executors "rsdc") (.product executors "rsc"))
+  steps 2 stage2Executors ++ steps 3 stage3Executors ++
+    SeedRecut.roots.flatMap (comparisonRules config.recipeQ)
+
+end LandingSeedStage

@@ -1,9 +1,39 @@
 -- Checked source to the Bend target via the in-memory wire handoff.
 -- provenance: ours (searched: rsd/, rsc/, rsdc/ at ef2119b5a4)
 -- The source compiler places the entry and emits its wire image in one pass.
+-- `bend` emits C; `gpu run` emits, compiles and executes one route.
 -- closure_claim = 0.
 
 namespace Rsd
+
+private inductive BendRoute where
+  | seq | par | metal
+
+private def bendRouteOfName (name : String) : Option BendRoute :=
+  if name == "seq" then some .seq
+  else if name == "par" then some .par
+  else if name == "metal" then some .metal
+  else none
+
+private def bendCompileTarget (route : BendRoute)
+    (emitted : Except String (String × Bool)) : Except String String :=
+  match emitted with
+  | .error e => .error e
+  | .ok (src, hasLaunch) =>
+    match route with
+    | .seq => .ok ("#define RSC_BEND_GPU 0\n#define RSC_BEND_SEQ 1\n" ++ src)
+    | .par => .ok ("#define RSC_BEND_GPU 0\n#define RSC_BEND_SEQ 0\n" ++ src)
+    | .metal =>
+      if hasLaunch then .ok ("#define RSC_BEND_GPU 1\n" ++ src)
+      else .error "rsc_bend_metal_no_launch"
+
+structure BendFailure where
+  name : String
+  detail : String
+  code : UInt32
+
+private def bendFailure (name detail : String) (code : UInt32) : BendFailure :=
+  { name := name, detail := detail, code := code }
 
 private def bendEntry (entry : String) (rows : List Int) : Option Nat := do
   let data := ByteArray.mk (rows.toArray.map (fun b => b.toNat.toUInt8))
@@ -13,52 +43,298 @@ private def bendEntry (entry : String) (rows : List Int) : Option Nat := do
     | ["entry", id, name] => if name == entry then id.toNat? else none
     | _ => none)
 
-def bendMain (argv : List String) : IO UInt32 := do
-  let [mode, file, entry, operands, output] := argv
-    | refuse "bend_usage" "bend seq|par|metal SOURCE ENTRY ARG[,ARG...]|- OUTPUT.c" 2
-  let some route := Rsc.BendRoute.ofName mode | refuse "bend_route" mode 2
+private def bendRsdcFailure (stage : String) (err : Int) (pos : Int) (source : String) : BendFailure :=
+  let base : UInt32 := if stage == "parse" then 20 else 30
+  let lc := lcOf 0 (source.toUTF8.data.toList.map (fun b => (b.toNat : Int))) pos
+  let detail := if pos < 0 then s!"stage={stage}" else s!"stage={stage} pos={nthI lc 0}:{nthI lc 1}"
+  bendFailure s!"rsdc_{errName err}" detail (base + err.toNat.toUInt32)
+
+private def writeTextAtomic (path text : String) : IO Unit := do
+  let tmp := s!"{path}.tmp.{← IO.monoNanosNow}"
+  try
+    IO.FS.writeFile tmp text
+    IO.FS.rename tmp path
+  finally
+    if ← System.FilePath.pathExists tmp then IO.FS.removeFile tmp
+
+private def emitCachePaths (store : String) : String × String × String :=
+  (s!"{store}/gpu/emit", s!"{store}/gpu/c", s!"{store}/gpu/bin")
+
+private def gpuSelfQ : IO String := do
+  try
+    let exe ← IO.appPath
+    fileContentQ exe.toString
+  catch _ =>
+    return "unknown"
+
+private def cacheLookup (store key : String) : IO (Option String) := do
+  let (emitDir, cDir, _) := emitCachePaths store
+  let mapPath := s!"{emitDir}/{key}"
+  if !(← System.FilePath.pathExists mapPath) then return none
+  try
+    let cQ := (← IO.FS.readFile mapPath).trim
+    if cQ.length != 64 then return none
+    let cPath := s!"{cDir}/{cQ}.c"
+    if !(← System.FilePath.pathExists cPath) then return none
+    let c ← IO.FS.readFile cPath
+    if digestString c == cQ then return some c else return none
+  catch _ =>
+    return none
+
+private def cacheStoreEmit (store key c : String) : IO Unit := do
+  let (emitDir, cDir, _) := emitCachePaths store
+  IO.FS.createDirAll emitDir
+  IO.FS.createDirAll cDir
+  let cQ := digestString c
+  writeTextAtomic s!"{cDir}/{cQ}.c" c
+  writeTextAtomic s!"{emitDir}/{key}" (cQ ++ "\n")
+
+-- Emit one standalone source through the checked-source front end and the
+-- Bend target. When `store` is nonempty the emission is reused by the q of
+-- its input closure: source bytes, entry/arguments, route, runtime bytes,
+-- compiler-binary bytes and the compile-profile environment.
+def emitBendForRoute (route : BendRoute) (missingRuntimeName file entry operands store homeOverride : String)
+    : IO (Except BendFailure String) := do
   let args ← match Rsc.Gpu.Bend.Driver.parseArgsCsv operands with
     | .ok args => pure args
-    | .error e => return ← refuse "bend_operands" e 2
+    | .error e => return .error (bendFailure "bend_operands" e 2)
   try
-    let some home ← findHome { file := file }
-      | return ← refuse "host_unavailable" "no repo home (set RSD_HOME)" 70
+    let some home ← findHome { file := file, home := homeOverride }
+      | return .error (bendFailure "host_unavailable" "no repo home (set RSD_HOME)" 70)
     let source := stripShebang (← IO.FS.readFile file)
     if !(Lib.Rsd.RefQRun.headerImportList source).isEmpty then
-      return ← refuse "bend_imports" "expected a standalone source file" 60
-    let bytes := source.toUTF8.data.toList.map (fun b => Int.ofNat b.toNat)
-    let w := emitWireNamedParsed (fuelBudget 0) (parseSrc 0 bytes)
-    if w.err != 0 then
-      return ← refuseRsdc {} (emitStageName w.stage) (Int.ofNat w.err) w.pos source
-    let some fid := bendEntry entry w.entryBytes
-      | return ← refuse "bend_entry_absent" entry 62
-    let image ← match Rsc.Gpu.Bend.Driver.loadWireImage w.nTotal w.sigs w.bodies with
-      | .ok image => pure image
-      | .error e => return ← refuse "bend_lrc" e 40
+      return .error (bendFailure "bend_imports" "expected a standalone source file" 60)
     let rt := s!"{home}/instruments/bend2-rt"
+    for required in [s!"{rt}/runtime.c.tpl", s!"{rt}/print.c", s!"{rt}/print_err.c"] do
+      if !(← System.FilePath.pathExists required) then
+        return .error (bendFailure missingRuntimeName required 70)
     let runtime ← IO.FS.readFile s!"{rt}/runtime.c.tpl"
     let out ← IO.FS.readFile s!"{rt}/print.c"
     let err ← IO.FS.readFile s!"{rt}/print_err.c"
+    let bytes := source.toUTF8.data.toList.map (fun b => Int.ofNat b.toNat)
+    let countedBounds ← match route with
+      | .metal => pure false
+      | _ => pure ((← IO.getEnv "RSD_BEND_COUNTED_BOUNDS") != some "0")
+    let mut c? : Option String := none
+    let mut emitKey := ""
+    if store != "" then
+      let profileQ ← compileProfileQ
+      let selfQ ← gpuSelfQ
+      let routeName := match route with | .seq => "seq" | .par => "par" | .metal => "metal"
+      let keyText := String.intercalate "\n" [
+        "gpu-emit-v1", routeName, entry, operands, toString countedBounds,
+        contentQ source.toUTF8, digestString runtime, digestString out, digestString err,
+        profileQ, selfQ]
+      emitKey := digestString keyText
+      c? ← cacheLookup store emitKey
+    match c? with
+    | some c => return .ok c
+    | none => pure ()
+    let w := emitWireNamedParsed (fuelBudget 0) (parseSrc 0 bytes)
+    if w.err != 0 then
+      return .error (bendRsdcFailure (emitStageName w.stage) (Int.ofNat w.err) w.pos source)
+    let some fid := bendEntry entry w.entryBytes
+      | return .error (bendFailure "bend_entry_absent" entry 62)
+    let image ← match Rsc.Gpu.Bend.Driver.loadWireImage w.nTotal w.sigs w.bodies with
+      | .ok image => pure image
+      | .error e => return .error (bendFailure "bend_lrc" e 40)
     let request : Rsc.Gpu.Bend.Adapt.Request := {
       decls := image.decls, entry := fid, args := args,
       nImg := image.nImg, sigWs := image.sigWs, pubs := image.pubs,
       effs := [("print.c", "", out), ("print_err.c", "", err)] }
-    let countedBounds ← match route with
-      | .metal => pure false
-      | _ => pure ((← IO.getEnv "RSD_BEND_COUNTED_BOUNDS") != some "0")
-    let compiled := Rsc.compileBendTarget route
+    let compiled := bendCompileTarget route
       (Rsc.Gpu.Bend.Driver.compileRequest request runtime
         (routeHooks := true) (countedBounds := countedBounds))
     match compiled with
-    | .error e => refuse "bend_target" e 40
+    | .error e => return .error (bendFailure "bend_target" e 40)
     | .ok c =>
-      let tmp := s!"{output}.tmp.{← IO.monoNanosNow}"
-      try
-        IO.FS.writeFile tmp c
-        IO.FS.rename tmp output
-      finally
+      if store != "" then cacheStoreEmit store emitKey c
+      return .ok c
+  catch e =>
+    return .error (bendFailure "bend_file" (toString e) 70)
+
+def bendMain (argv : List String) : IO UInt32 := do
+  let [mode, file, entry, operands, output] := argv
+    | refuse "bend_usage" "bend seq|par|metal SOURCE ENTRY ARG[,ARG...]|- OUTPUT.c" 2
+  let some route := bendRouteOfName mode | refuse "bend_route" mode 2
+  match ← emitBendForRoute route "bend_runtime_missing" file entry operands "" "" with
+  | .error f => refuse f.name f.detail f.code
+  | .ok c =>
+    try
+      writeTextAtomic output c
+      return (0 : UInt32)
+    catch e =>
+      refuse "bend_file" (toString e) 70
+
+-- ============================================================================
+-- gpu run: one user step from a standalone .rsd source to a route binary.
+-- ============================================================================
+
+structure GpuRunRequest where
+  mode : String
+  file : String
+  entry : String
+  operands : String
+  store : String := ""
+  home : String := ""
+
+def gpuUsage : String :=
+  "usage: rsd gpu run [--store DIR] [--home DIR] seq|par|metal SOURCE ENTRY ARG[,ARG...]|-"
+
+def gpuParseGo (store home : String) (pos : List String) : Nat → List String → Except BendFailure GpuRunRequest
+  | 0, _ => .error (bendFailure "gpu_usage" gpuUsage 2)
+  | _ + 1, [] =>
+    match pos with
+    | [mode, file, entry, operands] =>
+      .ok { mode := mode, file := file, entry := entry, operands := operands, store := store, home := home }
+    | _ => .error (bendFailure "gpu_usage" gpuUsage 2)
+  | fuel + 1, "--store" :: v :: rest => gpuParseGo v home pos fuel rest
+  | fuel + 1, "--home" :: v :: rest => gpuParseGo store v pos fuel rest
+  | _ + 1, ["--store"] => .error (bendFailure "gpu_usage" gpuUsage 2)
+  | _ + 1, ["--home"] => .error (bendFailure "gpu_usage" gpuUsage 2)
+  | fuel + 1, a :: rest =>
+    if a.startsWith "--" then
+      .error (bendFailure "gpu_usage" s!"unknown flag {a}; {gpuUsage}" 2)
+    else gpuParseGo store home (pos ++ [a]) fuel rest
+
+def gpuParse (args : List String) : Except BendFailure GpuRunRequest :=
+  match args with
+  | "run" :: rest => gpuParseGo "" "" [] (rest.length + 1) rest
+  | _ => .error (bendFailure "gpu_usage" gpuUsage 2)
+
+def gpuDefaultStore : IO String := do
+  match ← IO.getEnv "RSD_STORE" with
+  | some s => return s
+  | none =>
+    let home := (← IO.getEnv "HOME").getD "."
+    return s!"{home}/.cache/rsd"
+
+def gpuVersionOf (compiler : String) : IO (Option String) := do
+  try
+    let r ← IO.Process.output { cmd := compiler, args := #["--version"] }
+    if r.exitCode == 0 then
+      return some (r.stdout ++ r.stderr)
+    else
+      return none
+  catch _ =>
+    return none
+
+def gpuChooseCompiler (route : BendRoute) : IO String := do
+  match route with
+  | .metal => return "clang"
+  | _ =>
+    let ccVersion? ← gpuVersionOf "cc"
+    let ccIsClang := match ccVersion? with
+      | some v => (v.splitOn "clang").length != 1
+      | none => false
+    if ccIsClang then
+      return "cc"
+    else
+      match ← gpuVersionOf "clang" with
+      | some _ => return "clang"
+      | none => return "cc"
+
+def gpuCompileArgs (route : BendRoute) (cPath outPath : String) : List String :=
+  match route with
+  | .metal =>
+    ["-std=c11", "-O3", "-DBEND_METAL=1", "-x", "objective-c", "-fobjc-arc",
+      cPath, "-lpthread", "-framework", "Metal", "-framework", "Foundation", "-o", outPath]
+  | _ =>
+    ["-std=c11", "-O3", cPath, "-lpthread", "-o", outPath]
+
+def gpuRtsArgs : BendRoute → List String
+  | .seq => ["+RTS", "--threads", "1", "--gpu", "off"]
+  | .par => ["+RTS", "--threads", "32", "--gpu", "off"]
+  | .metal => ["+RTS", "--gpu", "2GB"]
+
+def gpuRouteName : BendRoute → String
+  | .seq => "seq"
+  | .par => "par"
+  | .metal => "metal"
+
+private def textHas (hay needle : String) : Bool :=
+  (hay.splitOn needle).length != 1
+
+def gpuCompilerVersion (compiler : String) : IO (Except BendFailure String) := do
+  try
+    let r ← IO.Process.output { cmd := compiler, args := #["--version"] }
+    if r.exitCode == 0 then
+      return .ok (r.stdout ++ r.stderr)
+    else
+      return .error (bendFailure "gpu_compiler_missing" s!"{compiler} --version exited {r.exitCode}" 70)
+  catch e =>
+    return .error (bendFailure "gpu_compiler_missing" s!"{compiler}: {toString e}" 70)
+
+def gpuCompileBinary (route : BendRoute) (store c : String) : IO (Except BendFailure String) := do
+  let compiler ← gpuChooseCompiler route
+  match ← gpuCompilerVersion compiler with
+  | .error f => return .error f
+  | .ok version =>
+    let cQ := digestString c
+    let (_, cDir, binDir) := emitCachePaths store
+    IO.FS.createDirAll cDir
+    IO.FS.createDirAll binDir
+    let cPath := s!"{cDir}/{cQ}.c"
+    if !(← System.FilePath.pathExists cPath) then
+      writeTextAtomic cPath c
+    let platform := if System.Platform.isOSX then "macos" else "non-macos"
+    let compileArgs0 := gpuCompileArgs route cPath "OUT"
+    let keyText := String.intercalate "\n" (["gpu-bin-v1", gpuRouteName route, cQ, compiler, version, platform] ++ compileArgs0)
+    let key := digestString keyText
+    let binPath := s!"{binDir}/{key}"
+    if ← System.FilePath.pathExists binPath then
+      return .ok binPath
+    let tmp := s!"{binPath}.tmp.{← IO.monoNanosNow}"
+    let compileArgs := gpuCompileArgs route cPath tmp
+    try
+      let r ← IO.Process.output { cmd := compiler, args := compileArgs.toArray }
+      if r.exitCode == 0 then
+        IO.FS.rename tmp binPath
+        return .ok binPath
+      else
         if ← System.FilePath.pathExists tmp then IO.FS.removeFile tmp
-      return 0
-  catch e => refuse "bend_file" (toString e) 70
+        let detail := (r.stderr.trim.take 1200)
+        let metalMissing := match route with
+          | .metal => textHas detail "Metal" || textHas detail "Foundation" || textHas detail "rsc_bend_metal_host"
+          | _ => false
+        if metalMissing then
+          return .error (bendFailure "gpu_metal_unavailable" detail 70)
+        else
+          return .error (bendFailure "gpu_compile_failed" detail 70)
+    catch e =>
+      if ← System.FilePath.pathExists tmp then IO.FS.removeFile tmp
+      return .error (bendFailure "gpu_compile_failed" (toString e) 70)
+
+def gpuRunCompiled (route : BendRoute) (binPath : String) : IO UInt32 := do
+  try
+    let child ← IO.Process.spawn {
+      cmd := binPath
+      args := (gpuRtsArgs route).toArray
+      stdin := .null
+      stdout := .inherit
+      stderr := .inherit }
+    child.wait
+  catch e =>
+    refuse "gpu_run_start" (toString e) 70
+
+def gpuRunMain (argv : List String) : IO UInt32 := do
+  match gpuParse argv with
+  | .error f => refuse f.name f.detail f.code
+  | .ok req =>
+    let some route := bendRouteOfName req.mode | refuse "gpu_route" req.mode 2
+    match route with
+    | .metal =>
+      if !System.Platform.isOSX then
+        return ← refuse "gpu_metal_unavailable" "Metal requires macOS/arm64" 70
+    | _ => pure ()
+    let store0 ← if req.store != "" then pure req.store else gpuDefaultStore
+    IO.FS.createDirAll s!"{store0}/gpu"
+    let store := (← IO.FS.realPath store0).toString
+    match ← emitBendForRoute route "gpu_runtime_missing" req.file req.entry req.operands store req.home with
+    | .error f => refuse f.name f.detail f.code
+    | .ok c =>
+      match ← gpuCompileBinary route store c with
+      | .error f => refuse f.name f.detail f.code
+      | .ok binPath => gpuRunCompiled route binPath
 
 end Rsd

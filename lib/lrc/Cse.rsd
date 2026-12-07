@@ -621,12 +621,238 @@ def cseGo (calls counted : Bool) (tab : DeclTab) (writes : VSet) : List Decl →
   | [], acc => revCseDecls acc []
   | d :: ds, acc => cseGo calls counted tab writes ds (declCse calls counted tab writes d :: acc)
 
+/-! ## Dead-scalar-parameter call-site canonicalization
+
+A scalar parameter whose value never affects any branch, return, jump, constructor, heap operation,
+or refusing primitive (flowing only through pure total scalar primitives and into dead scalar
+parameter slots of direct calls) cannot change the result or refusal outcome of any call at any
+fuel budget. Canonicalizing such dead arguments at direct `fap` call sites to a typed zero literal
+before `cseGo` exposes identical calls (`buildTree seed d` and `buildTree (seed + 1) d`) to the
+existing call-CSE pass without altering function signatures or ABI. -/
+
+def csIsPureTotalScalarPrim (p : Nat) : Bool :=
+  (p >= primLt && p <= primNot) || (p >= primWAdd && p <= primWShr)
+    || (p >= primFAdd && p <= primFBits)
+    || p == primAddW || p == primSubW || p == primMulW || p == primMask || p == primShrW
+
+def csArgsUseTaint (taint : VSet) : List Int → Bool
+  | [] => false
+  | y :: ys => (y >= 0 && vsContains taint y.toNat) || csArgsUseTaint taint ys
+
+def csExprUsesTaint (taint : VSet) (e : N) : Bool :=
+  if e.op == opLit || e.op == opLitStr then false
+  else if e.op == opAp then (e.a >= 0 && vsContains taint e.a.toNat) || csArgsUseTaint taint e.ys
+  else if e.op == opReuse then
+    let v := intAt 0 e.ys
+    (v >= 0 && vsContains taint v.toNat) || csArgsUseTaint taint (e.ys.drop 2)
+  else csArgsUseTaint taint e.ys
+
+def csFapArgsTaintOk (cand taint : VSet) (calleeF : Nat) : Nat → List Int → Bool
+  | _, [] => true
+  | k, y :: ys =>
+    let ok := if y >= 0 && vsContains taint y.toNat then vsContains cand (calleeF * 64 + k) else true
+    ok && csFapArgsTaintOk cand taint calleeF (k + 1) ys
+
+def csFapTaintOk (tab : DeclTab) (cand taint : VSet) (e : N) : Bool :=
+  match dtFind tab (fapFn e) with
+  | some cd =>
+    !cd.ext && !declIsClosed cd && cd.xs.length < 64 && e.ys.length == cd.xs.length
+      && csFapArgsTaintOk cand taint cd.f 0 e.ys
+  | none => false
+
+mutual
+partial def csDeadWalk (tab : DeclTab) (cand taint : VSet) (n : N) : Bool :=
+  if n.op == opVDecl then
+    let e := vdeclExpr n
+    if !csExprUsesTaint taint e then csDeadWalk tab cand taint (bodyOf n)
+    else if n.ys.isEmpty && e.op == opPrim && csIsPureTotalScalarPrim (primOp e) && tyIsScalar n.b then
+      csDeadWalk tab cand (vsInsert taint (vdeclVar n)) (bodyOf n)
+    else if e.op == opFap && csFapTaintOk tab cand taint e then
+      csDeadWalk tab cand taint (bodyOf n)
+    else false
+  else if n.op == opJDecl then
+    csDeadWalk tab cand taint (jdeclBody n) && csDeadWalk tab cand taint (bodyOf n)
+  else if n.op == opCase then
+    !vsContains taint (caseVar n) && csDeadWalkAlts tab cand taint (caseAlts n)
+  else if n.op == opRet then !csArgsUseTaint taint (retArgs n)
+  else if n.op == opJmp then !csArgsUseTaint taint (jmpArgs n)
+  else if n.op == opUnreachable then true
+  else if n.op == opMData then csDeadWalk tab cand taint (bodyOf n)
+  else
+    !((n.a >= 0 && vsContains taint n.a.toNat) || csArgsUseTaint taint n.ys)
+      && csDeadWalk tab cand taint (bodyOf n)
+partial def csDeadWalkAlts (tab : DeclTab) (cand taint : VSet) : List N → Bool
+  | [] => true
+  | alt :: alts => csDeadWalk tab cand taint (altBody alt) && csDeadWalkAlts tab cand taint alts
+end
+
+structure CsDeadSlot where
+  f : Nat
+  pos : Nat
+  x : Nat
+  deriving Inhabited
+
+def csSeedParams (f : Nat) : Nat → List Param → VSet → VSet
+  | _, [], s => s
+  | k, p :: ps, s =>
+    let s1 := if tyIsScalar p.ty then vsInsert s (f * 64 + k) else s
+    csSeedParams f (k + 1) ps s1
+
+def csSeedAll : List Decl → VSet → VSet
+  | [], s => s
+  | d :: ds, s =>
+    let s1 := if !d.ext && !declIsClosed d && d.xs.length < 64 then csSeedParams d.f 0 d.xs s else s
+    csSeedAll ds s1
+
+structure CsInitR where
+  cand : VSet
+  slots : List CsDeadSlot
+  deriving Inhabited
+
+def csFilterInitParams (tab : DeclTab) (allCand : VSet) (d : Decl) : Nat → List Param → CsInitR → CsInitR
+  | _, [], r => r
+  | k, p :: ps, r =>
+    let r1 :=
+      if tyIsScalar p.ty && csDeadWalk tab allCand (vsInsert vsEmpty p.x) d.body then
+        { cand := vsInsert r.cand (d.f * 64 + k), slots := { f := d.f, pos := k, x := p.x } :: r.slots }
+      else r
+    csFilterInitParams tab allCand d (k + 1) ps r1
+
+def csFilterInitDecls (tab : DeclTab) (allCand : VSet) : List Decl → CsInitR → CsInitR
+  | [], r => r
+  | d :: ds, r =>
+    let r1 := if !d.ext && !declIsClosed d && d.xs.length < 64 then csFilterInitParams tab allCand d 0 d.xs r else r
+    csFilterInitDecls tab allCand ds r1
+
+structure CsPruneR where
+  cand : VSet
+  slots : List CsDeadSlot
+  changed : Bool
+  deriving Inhabited
+
+def csPruneSlots (tab : DeclTab) (cand : VSet) : List CsDeadSlot → CsPruneR → CsPruneR
+  | [], r => r
+  | sl :: rest, r =>
+    let ok :=
+      match dtFind tab sl.f with
+      | some d => csDeadWalk tab cand (vsInsert vsEmpty sl.x) d.body
+      | none => false
+    let r1 :=
+      if ok then { r with slots := sl :: r.slots }
+      else { cand := vsErase r.cand (sl.f * 64 + sl.pos), slots := r.slots, changed := true }
+    csPruneSlots tab cand rest r1
+
+partial def csDeadFix (tab : DeclTab) (cand : VSet) (slots : List CsDeadSlot) : VSet :=
+  if slots.isEmpty then cand
+  else
+    let r := csPruneSlots tab cand slots { cand := cand, slots := [], changed := false }
+    if r.changed then csDeadFix tab r.cand r.slots else r.cand
+
+def csFapNeedsCanon (cand : VSet) (calleeF : Nat) : Nat → List Int → Bool
+  | _, [] => false
+  | k, y :: ys =>
+    (y >= 0 && vsContains cand (calleeF * 64 + k)) || csFapNeedsCanon cand calleeF (k + 1) ys
+
+structure CsZeroBind where
+  x : Nat
+  ty : Int
+  deriving Inhabited
+
+structure CsCanonArgsR where
+  next : Nat
+  ys : List Int
+  zeros : List CsZeroBind
+  deriving Inhabited
+
+def csCanonArgs (cand : VSet) (calleeF : Nat) : Nat → Nat → List Param → List Int → CsCanonArgsR
+  | _, next, _, [] => { next := next, ys := [], zeros := [] }
+  | _, next, [], ys => { next := next, ys := ys, zeros := [] }
+  | k, next, p :: ps, y :: ys =>
+    if y >= 0 && vsContains cand (calleeF * 64 + k) then
+      let r := csCanonArgs cand calleeF (k + 1) (next + 1) ps ys
+      { next := r.next, ys := (next : Int) :: r.ys, zeros := { x := next, ty := p.ty } :: r.zeros }
+    else
+      let r := csCanonArgs cand calleeF (k + 1) next ps ys
+      { next := r.next, ys := y :: r.ys, zeros := r.zeros }
+
+def csWrapZeros : List CsZeroBind → N → N
+  | [], body => body
+  | z :: zs, body => mkVDecl z.x z.ty (mkLit 0) (csWrapZeros zs body)
+
+structure CsRewR where
+  next : Nat
+  node : N
+  deriving Inhabited
+
+structure CsRewAltsR where
+  next : Nat
+  alts : List N
+  deriving Inhabited
+
+mutual
+partial def csCanonBody (tab : DeclTab) (cand : VSet) (next : Nat) (n : N) : CsRewR :=
+  if n.op == opVDecl then
+    let e := vdeclExpr n
+    let r := csCanonBody tab cand next (bodyOf n)
+    if e.op == opFap then
+      match dtFind tab (fapFn e) with
+      | some cd =>
+        if !cd.ext && !declIsClosed cd && cd.xs.length < 64 && e.ys.length == cd.xs.length
+            && csFapNeedsCanon cand cd.f 0 e.ys then
+          let ca := csCanonArgs cand cd.f 0 r.next cd.xs e.ys
+          let vdecl2 := { n with kids := [{ e with ys := ca.ys }, r.node] }
+          { next := ca.next, node := csWrapZeros ca.zeros vdecl2 }
+        else { next := r.next, node := { n with kids := [e, r.node] } }
+      | none => { next := r.next, node := { n with kids := [e, r.node] } }
+    else { next := r.next, node := { n with kids := [e, r.node] } }
+  else if n.op == opJDecl then
+    let r1 := csCanonBody tab cand next (jdeclBody n)
+    let r2 := csCanonBody tab cand r1.next (bodyOf n)
+    { next := r2.next, node := { n with kids := [r1.node, r2.node] } }
+  else if n.op == opCase then
+    let ra := csCanonAlts tab cand next (caseAlts n)
+    { next := ra.next, node := { n with kids := ra.alts } }
+  else if isTerminal n then { next := next, node := n }
+  else
+    let r := csCanonBody tab cand next (bodyOf n)
+    { next := r.next, node := setBody n r.node }
+partial def csCanonAlts (tab : DeclTab) (cand : VSet) (next : Nat) : List N → CsRewAltsR
+  | [] => { next := next, alts := [] }
+  | alt :: alts =>
+    let r1 := csCanonBody tab cand next (altBody alt)
+    let r2 := csCanonAlts tab cand r1.next alts
+    { next := r2.next, alts := altSetBody alt r1.node :: r2.alts }
+end
+
+def csCanonDecls (tab : DeclTab) (cand : VSet) : List Decl → List Decl → List Decl
+  | [], acc => revCseDecls acc []
+  | d :: ds, acc =>
+    let d1 :=
+      if d.ext || declIsClosed d then d
+      else
+        let r := csCanonBody tab cand (declMaxIndex d + 1) d.body
+        { d with body := r.node }
+    csCanonDecls tab cand ds (d1 :: acc)
+
+def csCanonicalizeDeadParams (decls : List Decl) : List Decl :=
+  let tab := dtOfList decls
+  let allCand := csSeedAll decls vsEmpty
+  if vsIsEmpty allCand then decls
+  else
+    let init := csFilterInitDecls tab allCand decls { cand := vsEmpty, slots := [] }
+    if init.slots.isEmpty then decls
+    else
+      let fixed := csDeadFix tab init.cand init.slots
+      if vsIsEmpty fixed then decls
+      else csCanonDecls tab fixed decls []
+
 -- `calls`: a second call of a function with the same arguments takes the first one's results.
 -- That is the pass as Lean has it. It can change how much a program allocates by more than a
 -- constant: `node (bottomUp k) (bottomUp k)` builds one subtree and shares it (binarytrees: 4406
 -- allocations become 455 at depth 6). The value is the same; a table that compares allocators
 -- must say which way it ran.
 private def cseCore (calls counted : Bool) (decls : List Decl) : List Decl :=
+  let decls := if calls && !counted then csCanonicalizeDeadParams decls else decls
   let tab := dtOfList decls
   cseGo calls counted tab (csWriteTable counted tab decls) decls []
 

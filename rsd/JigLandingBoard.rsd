@@ -1,0 +1,1183 @@
+-- provenance: ours (searched: hyper/status/Jig.rsd, hyper/status/JigDesk.rsd, hyper/status/Fleet.rsd for an Orca and landing queue action projection)
+import Lean
+
+namespace JigLandingBoard
+
+open Lean System
+
+def rows (text : String) : List String :=
+  (text.splitOn "\n").filter (fun line => !line.trim.isEmpty)
+
+def words (text : String) : List String :=
+  (text.split Char.isWhitespace).filter (!·.isEmpty)
+
+def tokens (text : String) : List String :=
+  words (String.mk (text.toList.map fun c =>
+    if c.isAlphanum || "-_.".contains c then c else ' '))
+
+def value (line key : String) : String :=
+  let needle := key ++ "="
+  ((words line).find? (·.startsWith needle)).map (·.drop needle.length) |>.getD ""
+
+def includes (text part : String) : Bool := (text.splitOn part).length > 1
+
+def hexOfLength (text : String) (size : Nat) : Bool :=
+  text.length == size && text.data.all ("0123456789abcdef".contains ·)
+
+def readIfPresent (path : FilePath) : IO String := do
+  try IO.FS.readFile path catch
+    | .noFileOrDirectory .. => pure ""
+    | error => throw error
+
+def bounded (cmd : String) (args : Array String) (seconds : Nat := 8) : IO IO.Process.Output :=
+  IO.Process.output { cmd := "timeout", args := #[s!"--kill-after=2s", s!"{seconds}s", cmd] ++ args }
+
+def checked (source cmd : String) (args : Array String) (seconds : Nat := 8) : IO String := do
+  let result ← bounded cmd args seconds
+  unless result.exitCode == 0 do
+    throw (IO.userError s!"{source} exit={result.exitCode}")
+  return result.stdout
+
+def fromResult (observation : Except String α) (name : String) : IO α := do
+  match observation with
+  | .ok result => return result
+  | .error _ => throw (IO.userError s!"{name} malformed")
+
+def fileQ (path : String) : IO String := do
+  let platform ← bounded "sha256sum" #[path]
+  let output ← if platform.exitCode == 0 then pure platform.stdout
+    else checked "sha256" "shasum" #["-a", "256", path]
+  let q := (words output).headD ""
+  unless hexOfLength q 64 do throw (IO.userError "invalid sha256 receipt")
+  return q
+
+def sha256 (text : String) : IO String :=
+  IO.FS.withTempFile fun handle path => do
+    handle.putStr text
+    handle.flush
+    fileQ path.toString
+
+def inScratch (action : FilePath → IO α) : IO α := do
+  let scratch := FilePath.mk (← checked "scratch directory" "mktemp" #["-d"]).trim
+  try action scratch finally IO.FS.removeDirAll scratch
+
+def jsonField (json : Json) (key : String) : Json := (json.getObjVal? key).toOption.getD .null
+def str (json : Json) (key : String) : String := (json.getObjValAs? String key).toOption.getD ""
+def nat (json : Json) (key : String) : Nat := (json.getObjValAs? Nat key).toOption.getD 0
+
+structure Hole where
+  name : String
+  deriving Inhabited, ToJson
+
+structure Edge where
+  provider : String
+  consumer : String
+  leaf : String
+  deriving ToJson
+
+structure Plan where
+  q : String
+  recipeQ : String := ""
+  holes : List Hole
+  edges : List Edge
+  frontier : List String
+  deriving ToJson
+
+def parsePlan (text q : String) : Except String Plan := do
+  let columns := (rows text).map (·.splitOn "\t")
+  let reported := columns.findSome? fun fields =>
+    match fields with
+    | "sha" :: value :: _ => some value
+    | _ => none
+  unless reported == some q && hexOfLength q 64 do throw "stale plan q"
+  let holes := columns.filterMap fun fields =>
+    match fields with
+    | "hole" :: name :: _ => some ({ name } : Hole)
+    | _ => none
+  let edges := columns.filterMap fun fields =>
+    match fields with
+    | "dep" :: provider :: consumer :: leaf :: _ => some ({ provider, consumer, leaf } : Edge)
+    | _ => none
+  unless !holes.isEmpty && !edges.isEmpty && edges.all (fun edge =>
+    holes.any (·.name == edge.provider) && holes.any (·.name == edge.consumer)) do
+    throw "incomplete plan graph"
+  let support := columns.filterMap fun fields =>
+    match fields with
+    | "axiom" :: "Plan.chain_closed" :: name :: _ =>
+      some (if name.startsWith "Plan." then name.drop 5 else name)
+    | _ => none
+  unless !support.isEmpty do throw "missing chain_closed axiom facts"
+  let frontier := (support.filter (·.startsWith "open.")).eraseDups
+  unless frontier.all (fun name => holes.any (·.name == name)) do throw "unknown ChainClosed premise"
+  return { q, holes, edges, frontier }
+
+/-- Jig measures the typed plan. Rsd restores results for identical producers and main inputs. -/
+def measurePlan (jig rsd lean : String) (contracts : FilePath) : IO Plan := do
+  let text ← IO.FS.readFile (contracts / "plan" / "Closure.lean")
+  let q ← sha256 text
+  let main ← bounded "git" #["-C", contracts.toString, "show", "origin/main:plan/Closure.lean"]
+  let admissible := main.exitCode == 0 && main.stdout == text
+  let jid ← fileQ jig
+  let lid ← fileQ lean
+  let key ← sha256 (toJson #["jig-plan-board/v1", q, jid, lid]).compress
+  inScratch fun scratch => do
+    let payload := scratch / "result"
+    IO.FS.createDirAll payload
+    if admissible then
+      let restored ← bounded rsd #["cache", "get", key, payload.toString, "--who", "jig-board"]
+      if restored.exitCode == 0 then
+        let stored ← readIfPresent (payload / "plan.facts")
+        if let .ok plan := parsePlan stored q then return { plan with recipeQ := key }
+    let planDir := scratch / "input"
+    IO.FS.createDirAll (planDir / "plan")
+    IO.FS.writeFile (planDir / "plan" / "Closure.lean") text
+    let measured ← checked "jig plan" "env" #["-u", "LEAN_PATH",
+      s!"JIG_LEAN={lean}", jig, "plan", planDir.toString] 60
+    let plan ← fromResult (parsePlan measured q) "jig plan"
+    if admissible then
+      IO.FS.writeFile (payload / "plan.facts") measured
+      let _ ← bounded rsd #["cache", "put", key, payload.toString,
+        "--who", "jig-board", "--rc", "0"]
+    return { plan with recipeQ := key }
+
+structure Worker where
+  dispatch : String
+  terminal : String
+  activity : String
+  liveness : String
+  waitsOn : List String := []
+  deriving Inhabited, ToJson
+
+def seatWorker (json : Json) : Option Worker := do
+  let subject := jsonField json "subject"
+  let dispatch := str subject "dispatch"
+  let terminal := str subject "terminal"
+  let state := str json "statement"
+  if str json "schema" != "claim/1" || str json "family" != "Status" ||
+     str json "stance" != "observed-by-reader" || dispatch.isEmpty then none
+  else
+    let liveness := if state == "gone" then "gone"
+      else if !terminal.isEmpty && ["busy", "idle", "waiting-on-job", "paused"].contains state then "live"
+      else "unverifiable"
+    let activity := if state == "busy" then "working" else state
+    let waitsOn := (json.getObjValAs? (List String) "waits_on").toOption.getD []
+    some { dispatch, terminal, liveness, activity, waitsOn }
+
+def orcaRead (args : Array String) : IO Json := do
+  let text ← checked "Orca" "orca" (args ++ #["--json"])
+  let json ← fromResult (Json.parse text) "Orca response"
+  fromResult (json.getObjVal? "result") "Orca result"
+
+structure Assignment where
+  dispatch : String
+  seat : String
+  premise : String
+  card : String := ""
+  asOf : String := ""
+  deriving Inhabited, ToJson
+
+def assignmentOf (json : Json) : Option Assignment := do
+  let subject := jsonField json "subject"
+  let assignment : Assignment := {
+    dispatch := str subject "dispatch", seat := str subject "seat",
+    premise := str json "premise", card := str json "card", asOf := str json "as_of" }
+  if str json "schema" != "claim/1" || str json "family" != "Status" ||
+     str json "statement" != "serves" || str json "stance" != "asserted-by-cc" ||
+     assignment.dispatch.isEmpty || assignment.seat.isEmpty || assignment.premise.isEmpty then none
+  else some assignment
+
+def jsonLines (text name : String) : IO (List Json) :=
+  (rows text).mapM fun row => fromResult (Json.parse row) name
+
+def claimSnapshot (path : FilePath) : IO (String × List Json) := do
+  let json ← fromResult (Json.parse (← IO.FS.readFile path)) path.toString
+  let entries ← fromResult (json.getObjValAs? (List Json) "rows") path.toString
+  return (str json "as_of", entries)
+
+def envPath (setting : String) (fallback : FilePath) : IO FilePath := do
+  return FilePath.mk ((← IO.getEnv setting).getD fallback.toString)
+
+def idle (worker : Worker) : Bool :=
+  ["idle", "done", "errored", "blocked"].contains worker.activity
+
+def live (worker : Worker) : Bool := worker.liveness == "live"
+
+structure QueueRecord where
+  name : String
+  head : String
+  branch : String
+  author : String
+  key : String
+  deriving ToJson
+
+structure QueueOutcome where
+  key : String
+  event : String
+  destination : String
+  deriving ToJson
+
+def parseOutcomes (text : String) : List QueueOutcome :=
+  (rows text).filterMap fun line => do
+    let [_, _, _, destination, event] := line.splitOn "\t" | none
+    let key := value event "queue_key"
+    if !hexOfLength key 64 then none else
+      let state := if destination.endsWith " land_exit=0" then "landed"
+        else if event.startsWith "STOP " then "stopped"
+        else "pending"
+      let rule := if state == "stopped" then
+        String.mk ((((event.splitOn "[").drop 1).headD "").toList.takeWhile (fun c =>
+          c.isAlphanum || c == '_')) else ""
+      some { key, event := rule, destination := state }
+
+def queueRecords (text : String) : IO (List QueueRecord) := do
+  let mut records : List QueueRecord := []
+  for line in rows text do
+    if line.startsWith "#" then continue
+    match line.splitOn "\t" with
+    | [_, _, _] => pure () -- The retired service's queue has no subject head.
+    | [name, head, branch, author] =>
+      unless head.length >= 7 && head.length <= 40 && hexOfLength head head.length &&
+          [name, branch, author].all (!·.isEmpty) do
+        throw (IO.userError "invalid landing queue record")
+      let key ← sha256 (toJson #[name, head, branch, author]).compress
+      if !records.any (·.key == key) then records := { name, head, branch, author, key } :: records
+    | _ => throw (IO.userError "invalid landing queue record width")
+  return records.reverse
+
+def queueActions (records : List QueueRecord) (outcomes : List QueueOutcome)
+    (settled : List String) : List String :=
+  records.filterMap fun record =>
+    let subject := s!"name={record.name}\thead={record.head}\tauthor={record.author}\tqueue_key={record.key}"
+    let history := outcomes.filter (·.key == record.key)
+    if history.any (·.destination == "landed") then none
+    else match history.getLast? with
+    | some outcome =>
+      if outcome.destination == "stopped" then
+        some s!"tell\t{subject}\treason=STOP\trule={outcome.event}"
+      else if settled.contains record.key then
+        some s!"tell\t{subject}\treason=settlement_without_verdict"
+      else some s!"land\t{subject}\tstate=pending"
+    | none =>
+      if settled.contains record.key then some s!"tell\t{subject}\treason=settlement_without_verdict"
+      else some s!"land\t{subject}\tstate=queued"
+
+/-- The original service keyed its rows by name and kind. Require a unique author. -/
+def legacyQueueActions (queue log done : String) : List String :=
+  let legacy := (rows queue).filterMap fun line => do
+    let [name, kind, author] := line.splitOn "\t" | none
+    if line.startsWith "#" then none else some (name, kind, author)
+  let settled := rows done
+  let verdicts := (rows log).filterMap fun line => do
+    let [_, name, kind, destination, event] := line.splitOn "\t" | none
+    if (value event "queue_key").isEmpty then some (name, kind, destination, event) else none
+  let subjects := (legacy.map fun (name, kind, _) => (name, kind)).eraseDups
+  subjects.filterMap fun (name, kind) =>
+    let authors := (legacy.filterMap fun (n, k, author) =>
+      if (n, k) == (name, kind) then some author else none).eraseDups
+    let history := verdicts.filter fun (n, k, _, _) => (n, k) == (name, kind)
+    if history.any (fun (_, _, destination, _) => destination.endsWith " land_exit=0") then none
+    else if authors.length != 1 then
+      some s!"tell\tname={name}\tkind={kind}\treason=legacy_author_ambiguous"
+    else
+      let author := authors.headD ""
+      let subject := s!"name={name}\tkind={kind}\tauthor={author}"
+      if history.getLast?.any (fun (_, _, _, event) => event.startsWith "STOP") then
+        some s!"tell\t{subject}\treason=STOP"
+      else if settled.contains s!"{name}\t{kind}\t{author}" then none
+      else some s!"land\t{subject}\tstate=legacy_queued"
+
+def candidateInputs (plan : Plan) (candidates : List (String × String)) (hole : Hole)
+    : Option (List String) := do
+  let deps := plan.edges.filter (·.consumer == hole.name)
+  let leaves := (deps.map (·.leaf)).eraseDups
+  if leaves.isEmpty then none else
+    leaves.mapM fun leaf => do
+      let alternatives := deps.filter (·.leaf == leaf)
+      let realized := alternatives.filterMap fun edge =>
+        (candidates.find? (·.1 == edge.provider)).map (fun (_, q) => s!"{edge.provider}@{q}")
+      if let some support := realized.head? then some s!"{leaf}={support}"
+      else if let some edge := alternatives.find? (·.provider.startsWith "ext.") then
+        some s!"{leaf}={edge.provider}@plan:{plan.q}"
+      else none
+
+def frontierActions (plan : Plan) (workers : List Worker) (assignments : List Assignment)
+    (asOf : String) (records : List QueueRecord) (outcomes : List QueueOutcome) : List String :=
+  let holes := plan.holes.filter (fun hole => plan.frontier.contains hole.name)
+  let linked := records.filterMap fun record => do
+    let labels := tokens (record.name ++ " " ++ record.branch)
+    let exact := holes.filter (fun hole => labels.contains hole.name)
+    let history := outcomes.filter (·.key == record.key)
+    if !history.any (·.destination == "landed") &&
+        history.getLast?.any (·.destination == "stopped") then none
+    else
+      let dispatch := holes.filter fun hole => assignments.any fun assignment =>
+        record.author == "dispatch:" ++ assignment.dispatch && assignment.premise == hole.name
+      let selected := if exact.isEmpty then dispatch else exact
+      match selected with
+      | [hole] => some (hole.name, record.head)
+      | _ => none
+  let latest := linked.reverse
+  holes.filterMap fun hole =>
+    let assigned := assignments.filter (·.premise == hole.name)
+    let matching := assigned.filterMap fun entry =>
+      (workers.find? (·.dispatch == entry.dispatch)).map (fun worker => (entry, worker))
+    let inputs := candidateInputs plan latest hole
+    let binding := inputs.map (fun dependencies => "\tinputs=" ++ String.intercalate "," dependencies) |>.getD ""
+    if let some (entry, worker) := matching.find? (fun pair => live pair.2) then
+      if inputs.isSome && worker.activity != "paused" then
+        some s!"run\tpremise={hole.name}\tseat={entry.seat}\tdispatch={entry.dispatch}{binding}"
+      else none
+    else if let some entry := assigned.find? (fun entry =>
+      match matching.find? (fun pair => pair.1.dispatch == entry.dispatch) with
+      | some (_, worker) => worker.liveness == "unverifiable"
+      | none => asOf.isEmpty || entry.asOf > asOf) then
+      some s!"tell\tpremise={hole.name}\tseat={entry.seat}\tdispatch={entry.dispatch}\treason=liveness_unverifiable{binding}"
+    else
+      let seat := assigned.head?.map (·.seat) |>.getD "unassigned"
+      some s!"assign\tpremise={hole.name}\tseat={seat}\treason=no_live_seat{binding}"
+
+structure RemoteJob where
+  target : String
+  name : String
+  kind : String
+  rc : Option Nat
+  registered : Nat
+  occurred : Nat
+  deriving ToJson
+
+def remoteJobs (spool : FilePath) : IO (List RemoteJob) := do
+  unless ← spool.pathExists do throw (IO.userError "remote-run outbox missing")
+  let text ← checked "remote-run outbox" "sqlite3" #["-readonly", "-json", spool.toString,
+    "SELECT target,job,kind,line,CAST(registered * 1000000 AS INTEGER) AS registered,CAST(occurred AS INTEGER) AS occurred FROM (SELECT *,ROW_NUMBER() OVER(PARTITION BY target ORDER BY registered DESC,id DESC) AS newest FROM notice) WHERE newest=1 ORDER BY target;"]
+  if text.trim.isEmpty then return []
+  let json ← fromResult (Json.parse text) "remote jobs"
+  let entries ← fromResult (json.getArr?) "remote job entries"
+  return entries.toList.map fun entry =>
+    let kind := str entry "kind"
+    let event := str entry "line"
+    { target := str entry "target", name := str entry "job", kind,
+      rc := if kind == "end" && event.startsWith "::rr::end " then (value event "rc").toNat? else none,
+      registered := nat entry "registered", occurred := nat entry "occurred" }
+
+def latestJob (worker : Worker) (jobs : List RemoteJob) : Option RemoteJob :=
+  let targets := ["dispatch:" ++ worker.dispatch, worker.terminal]
+  ((jobs.filter (fun job => targets.contains job.target)).mergeSort
+    (fun first second => first.registered > second.registered)).head?
+
+structure JobState where
+  key : String
+  state : String
+  deriving ToJson
+
+def jobEventKey (entry : Json) : String :=
+  let event := jsonField entry "event"
+  if str entry "schema" == "claim/1" && str event "kind" == "remote-run-job" then
+    str event "key"
+  else ""
+
+def claimJob (entry : Json) : Option JobState := do
+  let key := jobEventKey entry
+  if key.isEmpty then none
+  else
+    let ended := str (jsonField entry "interval") "ended"
+    let state := if !ended.isEmpty then "ended" else str entry "statement"
+    some { key, state }
+
+def claimJobEvents (path : FilePath) (keys : List String) : IO (List Json) := do
+  let keys := (keys.filter (!·.isEmpty)).eraseDups
+  if keys.isEmpty then return []
+  let search := keys.toArray.flatMap fun key => #["-e", (Json.str key).compress]
+  let result ← bounded "rg" (#["--no-config", "--fixed-strings", "--no-filename"] ++ search ++ #["--", path.toString])
+  if result.exitCode == 1 then return []
+  unless result.exitCode == 0 do throw (IO.userError s!"structured job history exit={result.exitCode}")
+  return (← jsonLines result.stdout path.toString).filter (keys.contains ∘ jobEventKey)
+
+def jobHistory (path : FilePath) (workers : List Worker) : IO (List JobState) := do
+  let keys := (workers.flatMap (·.waitsOn)).eraseDups
+  return (← claimJobEvents path keys).filterMap claimJob
+
+def waitingActions (workers : List Worker) (states : List JobState) : List String :=
+  workers.flatMap fun worker => worker.waitsOn.filterMap fun key =>
+    let matching := states.filter (·.key == key)
+    let why := if matching.any (·.state == "ended") then "wait_ended"
+      else if matching.isEmpty then "wait_event_missing" else ""
+    if why.isEmpty then none else some s!"tell\tdispatch={worker.dispatch}\tjob={key}\treason={why}"
+
+structure AlertEvaluation where
+  rule : String
+  subject : String
+  state : String
+  asOf : String
+  deriving ToJson
+
+def alertEvaluation (entry : Json) : Option AlertEvaluation := do
+  let rule := str entry "rule"
+  let subject := str entry "subject"
+  let state := str entry "state"
+  let asOf := str entry "as_of"
+  if rule.isEmpty || subject.isEmpty || asOf.isEmpty || !["open", "closed"].contains state then none
+  else some { rule, subject, state, asOf }
+
+def openAlerts (history : List AlertEvaluation) : List AlertEvaluation :=
+  let newest := history.foldl (fun (acc : Std.HashMap (String × String) AlertEvaluation) entry =>
+    let key := (entry.rule, entry.subject)
+    if (acc[key]?).any (·.asOf > entry.asOf) then acc else acc.insert key entry) {}
+  let current := (newest.toList.map Prod.snd).filter (·.state == "open")
+  current.mergeSort fun a b => a.rule < b.rule || (a.rule == b.rule && a.subject ≤ b.subject)
+
+def readOpenAlerts (source : FilePath) : IO (Option (List AlertEvaluation)) := do
+  unless ← source.pathExists do return none
+  let entries ← jsonLines (← IO.FS.readFile source) source.toString
+  let alerts ← entries.mapM fun entry => match alertEvaluation entry with
+    | some value => pure value
+    | none => throw (IO.userError "invalid structured alert evaluation")
+  return some (openAlerts alerts)
+
+def resetWords (lines : List String) : Option (List String) := do
+  let tail := ((lines.filter (!·.trim.isEmpty)).reverse.take 12).reverse
+  let resetLine ← tail.reverse.find? fun line =>
+    includes line "(at " && includes line " UTC)" &&
+      ["rate limit", "usage limit", "quota", "limit reached", "out of credits",
+        "out of messages"].any (includes line.toLower)
+  let clock ← ((resetLine.splitOn " UTC)").headD "").splitOn "(at " |>.getLast?
+  some (words clock)
+
+def resetTime (when : String) : Option Nat := do
+  let [hour, minute] := when.splitOn ":" | none
+  let h ← hour.toNat?
+  let m ← minute.toNat?
+  if h >= 24 || m >= 60 then none else some (h * 3600 + m * 60)
+
+def nearestDaily (now time : Nat) : Nat :=
+  let today := now / 86400 * 86400 + time
+  if today + 43200 < now then today + 86400
+  else if today > now + 43200 then today - 86400 else today
+
+def epochDate (seconds : Nat) (format : String) : IO String := do
+  let iso ← bounded "date" #["-u", "-r", toString seconds, format]
+  if iso.exitCode == 0 then return iso.stdout.trim
+  return (← checked "clock" "date" #["-u", "-d", s!"@{seconds}", format]).trim
+
+def datedReset (year : Nat) (month day when : String) : IO (Option Nat) := do
+  let stamp := s!"{year} {month} {day} {when}"
+  let bsd ← bounded "env" #["LC_ALL=C", "date", "-u", "-j", "-f", "%Y %b %d %H:%M %S",
+    stamp ++ " 00", "+%s"]
+  if bsd.exitCode == 0 then return bsd.stdout.trim.toNat?
+  let linux ← bounded "env" #["LC_ALL=C", "date", "-u", "-d", stamp, "+%s"]
+  return if linux.exitCode == 0 then linux.stdout.trim.toNat? else none
+
+def screenReset (lines : List String) (now year : Nat) : IO (Option Nat) := do
+  match resetWords lines with
+  | some [when] => return (resetTime when).map (nearestDaily now)
+  | some [month, day, when] =>
+    if (resetTime when).isNone || day.toNat?.isNone || !month.data.all Char.isAlpha then
+      return none
+    let candidates ← [year - 1, year, year + 1].mapM fun candidate =>
+      datedReset candidate month day when
+    return (candidates.filterMap id |>.mergeSort fun a b =>
+      (a - now + (now - a)) <= (b - now + (now - b))).head?
+  | _ => return none
+
+structure WorkerScreen where
+  dispatch : String
+  reset : Option Nat
+  observed : Bool
+  deriving ToJson
+
+def observeReset (worker : Worker) (now year : Nat) : IO WorkerScreen := do
+  if worker.activity == "working" then return { dispatch := worker.dispatch, reset := none, observed := true }
+  try
+    let screen ← orcaRead #["terminal", "read", "--terminal", worker.terminal, "--screen", "--limit", "12"]
+    let terminal := jsonField screen "terminal"
+    let source := str terminal "source"
+    let lines := (terminal.getObjValAs? (List String) "tail").toOption.getD []
+    let reset ← if source == "screen" then screenReset lines now year else pure none
+    return { dispatch := worker.dispatch, reset, observed := source == "screen" }
+  catch _ => return { dispatch := worker.dispatch, reset := none, observed := false }
+
+inductive WakeCause where
+  | reset (epoch : Nat)
+  | ended (job : RemoteJob) (rc : Nat)
+  deriving ToJson
+
+structure Wake where
+  worker : Worker
+  cause : WakeCause
+  deriving ToJson
+
+def wakeCandidates (workers : List Worker) (screens : List WorkerScreen) (jobs : List RemoteJob)
+    (now : Nat) : List Wake :=
+  workers.filterMap fun worker =>
+    let screen := screens.find? (·.dispatch == worker.dispatch)
+    let reset := screen.bind (·.reset)
+    let job := latestJob worker jobs
+    if !live worker || !screen.any (·.observed) || worker.activity == "working" || worker.activity == "paused" then none
+    else if job.any (·.kind != "end") then none
+    else if reset.any (· > now) then none
+    else if let some expires := reset then
+      some ⟨worker, .reset expires⟩
+    else if let some completed := job then
+      if let some rc := completed.rc then
+        if (idle worker || worker.activity == "waiting-on-job") && worker.waitsOn.contains completed.name &&
+           !completed.name.isEmpty && completed.name.toList.all (fun c => c.isAlphanum || ['-', '_', '.'].contains c) &&
+           completed.occurred > 0 && completed.occurred <= now then
+          some ⟨worker, .ended completed rc⟩
+        else none
+      else none
+    else none
+
+def wakeLine (wake : Wake) : String :=
+  let subject := s!"dispatch={wake.worker.dispatch}\tterminal={wake.worker.terminal}"
+  match wake.cause with
+  | .reset epoch => s!"wake\t{subject}\treason=rate_limit_elapsed\treset_epoch={epoch}"
+  | .ended job rc => s!"wake\t{subject}\treason=job_ended\tjob={job.name}\trc={rc}"
+
+def wakeActions (workers : List Worker) (screens : List WorkerScreen) (jobs : List RemoteJob)
+    (now : Nat) : List String :=
+  (wakeCandidates workers screens jobs now).map wakeLine
+
+def wakeKey (wake : Wake) : IO String :=
+  let event := match wake.cause with
+    | .reset epoch => #["rate_limit_elapsed", toString epoch]
+    | .ended job _ => #["job_ended", job.name]
+  sha256 (toJson (#["jig-wake/v1", wake.worker.dispatch, wake.worker.terminal] ++ event)).compress
+
+def currentWakeWorker (run : String) (wake : Wake) (worker : Json) : Bool :=
+  let target := wake.worker
+  let activity := str worker "activity"
+  str worker "runId" == run && str worker "dispatchId" == target.dispatch &&
+    str worker "terminal" == target.terminal && str worker "state" == "ready" &&
+    str worker "liveness" == "live" && ["active", "retained"].contains (str worker "terminalState") &&
+    ["idle", "errored", "blocked"].contains activity
+
+def exactWakeWorker (run : String) (wake : Wake) (worker : Json) : Bool :=
+  let dispatch := jsonField worker "dispatch"
+  let resource := jsonField worker "terminalResource"
+  let observed := jsonField worker "observation"
+  let terminal := jsonField worker "terminal"
+  str dispatch "id" == wake.worker.dispatch && str dispatch "runId" == run &&
+    str dispatch "status" == "dispatched" && str resource "ownerDispatchId" == wake.worker.dispatch &&
+    str terminal "handle" == wake.worker.terminal &&
+    (terminal.getObjValAs? Bool "writable").toOption == some true &&
+    (observed.getObjValAs? Bool "exactWorker").toOption == some true &&
+    (observed.getObjVal? "agentWait").toOption == some .null
+
+def acceptedWake (response : Json) : Bool :=
+  (response.getObjValAs? Bool "ok").toOption == some true
+
+def sendWake (sender : String) (wake : Wake) : IO (Option Json) := do
+  let (subject, body) := match wake.cause with
+    | .reset epoch => ("Rate limit elapsed", s!"The agent's observed limit reset at UNIX time {epoch}. Continue from the last step.")
+    | .ended job rc => ("Remote job ended", s!"{job.name} ended with exit {rc}. Read its report and continue from the last step.")
+  let sent ← bounded "orca" #["orchestration", "send", "--from", sender,
+    "--to", "dispatch:" ++ wake.worker.dispatch, "--type", "handoff",
+    "--subject", subject, "--body", body, "--json"] 10
+  if sent.exitCode != 0 then return none
+  let response ← fromResult (Json.parse sent.stdout) "wake receipt"
+  return if acceptedWake response then some response else none
+
+def legacyResetRecorded (status : FilePath) (wake : Wake) : IO Bool := do
+  let .reset epoch := wake.cause | return false
+  for file in ["swe-resume.sent", "swe-resume.sent.queued"] do
+    let path := status / file
+    if ← path.pathExists then
+      for line in rows (← IO.FS.readFile path) do
+        if let dispatch :: date :: _ := line.splitOn " " then
+          if dispatch == wake.worker.dispatch && date.toNat?.any (· ≥ epoch) then return true
+  return false
+
+/-- Reserve the event key before sending. An ambiguous delivery stays visible
+    as pending and is never retried automatically. -/
+def deliverWake (ledger : FilePath) (sourceQ : String) (wake : Wake)
+    (send : IO (Option Json)) : IO String := do
+  let key ← wakeKey wake
+  let dir := ledger / key
+  let receipt := dir / "receipt.json"
+  IO.FS.createDirAll ledger
+  let claim ← bounded "mkdir" #[dir.toString]
+  if claim.exitCode != 0 then
+    unless ← dir.pathExists do throw (IO.userError s!"cannot reserve wake {key}")
+    unless ← receipt.pathExists do return "pending"
+    let stored := Json.parse (← IO.FS.readFile receipt)
+    return if stored.toOption.any (fun entry => str entry "event" == key &&
+      acceptedWake (jsonField entry "response")) then "reused" else "pending"
+  let fact := Json.mkObj [("event", toJson key), ("source_q", toJson sourceQ), ("wake", toJson wake)]
+  IO.FS.writeFile (dir / "attempt.json") (fact.compress ++ "\n")
+  let some response ← send | return "pending"
+  unless acceptedWake response do return "pending"
+  let temp := dir / "receipt.tmp"
+  let completed := Json.mkObj [("event", toJson key), ("response", response)]
+  IO.FS.writeFile temp (completed.compress ++ "\n")
+  IO.FS.rename temp receipt
+  return "sent"
+
+def runBeat (apply : Bool) : IO UInt32 := do
+  let home := FilePath.mk ((← IO.getEnv "HOME").getD "")
+  let state ← envPath "JIG_STATE" (home / ".residua-lean")
+  let status ← envPath "JIG_STATUS" (state / "status")
+  let claims ← envPath "JIG_CLAIMS" (state / "claims")
+  let spool ← envPath "JIG_REMOTE_OUTBOX"
+    (home / ".residua-swe-remoterun" / "notify-notify-2b884bb2a33bc88b" / "outbox.sqlite3")
+  let sender := (← IO.getEnv "ORCA_TERMINAL_HANDLE").getD ""
+  let run := (← IO.getEnv "JIG_ORCA_RUN").getD ""
+  if apply && (run.isEmpty || sender.isEmpty) then throw (IO.userError "beat needs an Orca run and the caller's terminal")
+  let observer ← IO.getEnv "JIG_BOARD_SOURCE"
+  let some observer := observer | throw (IO.userError "beat source path missing")
+  let sourceQ ← fileQ observer
+  let seatsPath := claims / "seats-live.json"
+  let (asOf, seats) ← claimSnapshot seatsPath
+  let active := (seats.filterMap seatWorker).filter fun worker =>
+    live worker && worker.terminal != sender && worker.activity != "working" && worker.activity != "paused"
+  let jobs ← remoteJobs spool
+  let clock ← checked "clock" "date" #["-u", "+%s"]
+  let some now := clock.trim.toNat? | throw (IO.userError "clock did not report UNIX seconds")
+  let year := (← epochDate now "+%Y").toNat?.getD 0
+  let screens ← active.mapM fun worker => observeReset worker now year
+  let candidates := wakeCandidates active screens jobs now
+  let mut outcomes : Array String := #[]
+  for wake in candidates do
+    let key ← wakeKey wake
+    let args := #["orchestration", "worker-show", "--dispatch", wake.worker.dispatch]
+    let disposition ← if !apply then pure "proposed" else do
+      try
+        if ← legacyResetRecorded status wake then pure "legacy" else do
+          let worker ← orcaRead args
+          if !currentWakeWorker run wake worker then pure "changed" else do
+            let observed ← orcaRead (args.push "--full")
+            if !exactWakeWorker run wake observed then pure "changed" else do
+              let screen ← observeReset wake.worker now year
+              let (_, currentSeats) ← claimSnapshot seatsPath
+              let current := (currentSeats.filterMap seatWorker).filter fun seat =>
+                seat.dispatch == wake.worker.dispatch && seat.terminal == wake.worker.terminal
+              let fresh := wakeCandidates current [screen] (← remoteJobs spool) now
+              let keys ← fresh.mapM wakeKey
+              if !keys.contains key then pure "changed"
+              else deliverWake (claims / "jig-wakes") sourceQ wake (sendWake sender wake)
+      catch _ => pure "unavailable"
+    outcomes := outcomes.push disposition
+    IO.println s!"JIG_BEAT_WAKE key={key} disposition={disposition} {wakeLine wake}"
+  let count := fun state => (outcomes.filter (· == state)).size
+  let q ← sha256 (toJson #[toJson "jig-beat/v1", toJson sourceQ, toJson run, toJson apply,
+    toJson asOf, toJson now, toJson candidates, toJson outcomes]).compress
+  IO.println s!"JIG_BEAT q={q} source_q={sourceQ} candidates={candidates.length} sent={count "sent"} reused={count "reused"} pending={count "pending"} changed={count "changed"} legacy={count "legacy"} unavailable={count "unavailable"}"
+  return if count "pending" + count "unavailable" == 0 then 0 else 2
+
+structure CounterObservation where
+  seat : String
+  latest : String
+  moved : String
+  measurements : List String
+  deriving ToJson
+
+def measurements (line : String) : List String :=
+  (words line).drop 2 |>.filter fun token =>
+    let (field, reading) := match token.splitOn "=" with
+      | [field, reading] => (field, reading)
+      | _ => ("", token)
+    let denominator := match reading.splitOn "/" with
+      | [numerator, denominator] => numerator.toNat?.isSome && denominator.toNat?.isSome
+      | _ => false
+    let counter := !field.isEmpty && !field.startsWith "peak" && !field.endsWith "_wall" &&
+      !field.endsWith "_rss" && !field.endsWith "_q" && !field.endsWith "_exit" &&
+      !field.endsWith "_rc" && field != "round_wall" && field != "rc" && field != "exit"
+    (counter && reading.toNat?.isSome) || ((field.isEmpty || counter) && denominator)
+
+def counterObservation (seat text : String) : Option CounterObservation :=
+  let series := (rows text).filterMap fun row =>
+    let time := (words row).headD ""
+    let facts := (measurements row).mergeSort (· ≤ ·)
+    if time.length == 20 && time.endsWith "Z" && time.contains 'T' && !facts.isEmpty then
+      some (time, facts)
+    else none
+  match series.mergeSort (fun a b => a.1 ≤ b.1) with
+  | [] => none
+  | (first, facts) :: tail =>
+    let initial : CounterObservation := { seat, latest := first, moved := first, measurements := facts }
+    some (tail.foldl (fun prior (time, facts) =>
+      let moved := if prior.measurements == facts then prior.moved else time
+      { prior with latest := time, moved, measurements := facts }) initial)
+
+def readCounters (directory : FilePath) (workers : List Worker)
+    (assignments : List Assignment) : IO (List CounterObservation) := do
+  let active := workers.filter fun worker => live worker || worker.liveness == "unverifiable"
+  let seats := (assignments.filter fun entry => active.any (·.dispatch == entry.dispatch)).map (·.seat)
+  let available ← directory.readDir
+  let observed ← available.toList.filterMapM fun entry => do
+    let name := entry.fileName
+    let seat := String.mk (name.data.take (name.length - 4))
+    if name.endsWith ".txt" && seats.contains seat then
+      return counterObservation seat (← IO.FS.readFile entry.path)
+    else return none
+  return observed.mergeSort (fun a b => a.seat ≤ b.seat)
+
+def counterActions (counters : List CounterObservation) (cutoff : String) : List String :=
+  counters.filterMap fun counter =>
+    if counter.moved ≤ cutoff then
+      some s!"tell\tseat={counter.seat}\treason=counter_flat\tmoved={counter.moved}\tlatest={counter.latest}"
+    else none
+
+structure QueueHeartbeat where
+  runnerQ : String
+  phase : String
+  observed : Nat
+  expires : Nat
+  pid : Nat
+  rc : Nat
+  depth : Nat
+  last : String
+  lastAt : String
+  deriving ToJson
+
+def parseHeartbeat (raw : String) : Except String QueueHeartbeat := do
+  let pulse ← Json.parse raw
+  unless str pulse "schema" == "rsd.queue-heartbeat/1" do throw "unknown heartbeat schema"
+  let runnerQ := str pulse "runner_q"
+  let phase := str pulse "phase"
+  let observed ← pulse.getObjValAs? Nat "at"
+  let expires ← pulse.getObjValAs? Nat "expires"
+  let pid ← pulse.getObjValAs? Nat "pid"
+  let rc ← pulse.getObjValAs? Nat "exit"
+  let depth ← pulse.getObjValAs? Nat "depth"
+  let last ← pulse.getObjValAs? String "last"
+  let lastAt ← pulse.getObjValAs? String "last_at"
+  unless hexOfLength runnerQ 64 && ["working", "ready", "failed"].contains phase &&
+      observed > 0 && expires > observed && expires - observed ≤ 240 && pid > 1 && rc ≤ 255 &&
+      (phase == "failed") == (rc != 0) && last.isEmpty == lastAt.isEmpty do
+    throw "invalid heartbeat fields"
+  return { runnerQ, phase, observed, expires, pid, rc, depth, last, lastAt }
+
+def queueServiceActions (pulse : Option QueueHeartbeat) (problem : String) (now : Nat)
+    (workingPidAlive : Bool) : List String := Id.run do
+  let some row := pulse | return [s!"tell\tservice=landing_queue\treason={problem}"]
+  let reason := if row.observed > now then "queue_heartbeat_future"
+    else if now > row.expires || (row.phase == "working" && !workingPidAlive) then "queue_consumer_stalled"
+    else if row.phase == "failed" then "queue_consumer_failed"
+    else ""
+  let last := (toJson row.last).compress
+  let detail := s!"service=landing_queue\tlast={last}\tlast_at={row.lastAt}\tdepth={row.depth}\tphase={row.phase}\texit={row.rc}\tobserved={row.observed}\tlease_until={row.expires}\trunner_q={row.runnerQ}"
+  let status := s!"queue\t{detail}\talive={if reason.isEmpty then 1 else 0}"
+  return if reason.isEmpty then [status] else [status, s!"tell\t{detail}\treason={reason}"]
+
+def readQueueService (state : FilePath) (now : Nat) : IO (List String) := do
+  let queuePath ← envPath "LAND_QUEUE" (state / "landq" / "QUEUE.tsv")
+  let raw ← readIfPresent (FilePath.mk (queuePath.toString ++ ".heartbeat"))
+  let parsed := parseHeartbeat raw
+  let alive ← match parsed with
+    | .ok pulse => do
+      if pulse.phase == "working" && pulse.observed ≤ now && now ≤ pulse.expires then
+        pure ((← bounded "/bin/kill" #["-0", toString pulse.pid]).exitCode == 0)
+      else pure true
+    | .error _ => pure false
+  let problem := if raw.isEmpty then "queue_heartbeat_missing" else "queue_heartbeat_invalid"
+  return queueServiceActions parsed.toOption problem now alive
+
+structure QueueView where
+  records : List QueueRecord
+  outcomes : List QueueOutcome
+  settled : List String
+  legacyActions : List String
+  deriving ToJson
+
+def readQueueView (state : FilePath) : IO QueueView := do
+  let queuePath ← envPath "LAND_QUEUE" (state / "landq" / "QUEUE.tsv")
+  let serviceLog ← envPath "LAND_LOG" (state / "landq" / "svc.log")
+  let legacyDone ← envPath "LAND_LEGACY_DONE" (state / "landq" / "QUEUE.done.tsv")
+  let queue ← readIfPresent queuePath
+  let done ← readIfPresent legacyDone
+  let settled := rows (← readIfPresent (FilePath.mk (queuePath.toString ++ ".settled")))
+  let log ← IO.FS.readFile serviceLog
+  let records ← queueRecords queue
+  return {
+    records, outcomes := parseOutcomes log, settled
+    legacyActions := legacyQueueActions queue log done }
+
+def readPlan (state : FilePath) : IO Plan := do
+  let contracts ← envPath "JIG_CONTRACTS" (state / "contracts")
+  let producer ← envPath "JIG_PLAN_TOOL" (state / "bin" / "jig")
+  let rsd ← envPath "RSD" (state / "bin" / "rsd")
+  let lean ← match ← IO.getEnv "JIG_LEAN" with
+    | some tool => pure tool
+    | none => do
+      let tool ← checked "pinned Lean" "elan" #["which", "lean"]
+      pure tool.trim
+  measurePlan producer.toString rsd.toString lean contracts
+
+def rcicPremise : String := "open.rcic_corpora"
+
+def parseCheckSummary (text : String) : Except String (List (String × String)) := do
+  let (header :: fields) := rows text | throw "missing summary header"
+  unless header == "key\tvalue" do throw "invalid summary header"
+  let fields ← fields.mapM fun line =>
+    match line.splitOn "\t" with
+    | [key, val] => if key.isEmpty || val.isEmpty then throw "empty summary field" else pure (key, val)
+    | _ => throw "invalid summary field"
+  unless (fields.map Prod.fst).eraseDups.length == fields.length do throw "duplicate summary field"
+  return fields
+
+def summaryField (fields : List (String × String)) (key : String) : String :=
+  (fields.find? (·.1 == key)).map Prod.snd |>.getD ""
+
+structure PremiseJob where
+  role : String
+  key : String
+  copyBackQ : String
+  deriving ToJson
+
+def premiseJobEvent (key : String) (events : List Json) : Option Json :=
+  if key.isEmpty then none else
+    match events.filter (fun entry => jobEventKey entry == key) with
+    | [entry] => some entry
+    | _ => none
+
+def checkPremiseJob (job : PremiseJob) (events : List Json) : List String := Id.run do
+  let some entry := premiseJobEvent job.key events |
+    return [job.role ++ ":missing_or_duplicate_event"]
+  let obs := jsonField entry "obs"
+  let invocation := jsonField entry "invocation"
+  let mut reasons : Array String := #[]
+  unless str invocation "dirty" == "0" do reasons := reasons.push "dirty_input"
+  unless hexOfLength (str invocation "sha") 40 do reasons := reasons.push "invocation_sha_unbound"
+  if (str invocation "repo").isEmpty then reasons := reasons.push "invocation_repo_unbound"
+  if (str (jsonField entry "interval") "ended").isEmpty then reasons := reasons.push "end_unbound"
+  for field in ["remote_rc", "log_rc"] do
+    match (obs.getObjValAs? Nat field).toOption with
+    | some 0 => pure ()
+    | some rc => reasons := reasons.push s!"{field}={rc}"
+    | none => reasons := reasons.push s!"{field}_unbound"
+  unless hexOfLength job.copyBackQ 64 && str obs "copy_back_q" == job.copyBackQ do
+    reasons := reasons.push "copy_back_q_unbound"
+  match (entry.getObjValAs? (List String) "open").toOption with
+  | some openFields =>
+    for field in openFields do reasons := reasons.push s!"{field}_open"
+  | none => reasons := reasons.push "binding_state_unbound"
+  return reasons.toList.map (fun reason => job.role ++ ":" ++ reason)
+
+def rcicValidation (checker : String) (entry : Json) : Bool :=
+  let outcome := jsonField entry "outcome"
+  hexOfLength checker 64 && !((jobEventKey entry).isEmpty) &&
+    str entry "family" == "Check" && str entry "stance" == "measured-by-job" &&
+    str entry "checker_q" == checker && str outcome "executed_checker_sha256" == checker &&
+    (entry.getObjValAs? (List String) "open").toOption == some [] &&
+    [("checker_sha_match", 1), ("receipt_rows", 1132),
+      ("receipt_matches", 1132), ("receipt_mismatches", 0)].all fun (field, expected) =>
+      (outcome.getObjValAs? Nat field).toOption == some expected
+
+def validationBindings (entry : Json) (events : List Json) : List String :=
+  let key := jobEventKey entry
+  match premiseJobEvent key events with
+  | none => ["validation:missing_or_duplicate_event"]
+  | some job =>
+    let invocation := jsonField entry "invocation"
+    let actual := jsonField job "invocation"
+    let obs := jsonField job "obs"
+    (if ["repo", "sha"].all (fun field => str invocation field == str actual field) then []
+      else ["validation:invocation_mismatch"]) ++
+      checkPremiseJob ⟨"validation", key, str obs "copy_back_q"⟩ events
+
+def runPremiseCheck (premise : String) : IO UInt32 := do
+  unless premise == rcicPremise do throw (IO.userError s!"unsupported premise {premise}")
+  let home := FilePath.mk ((← IO.getEnv "HOME").getD "")
+  let state ← envPath "JIG_STATE" (home / ".residua-lean")
+  let claims ← envPath "JIG_CLAIMS" (state / "claims")
+  let repo ← envPath "JIG_REPO" ⟨"."⟩
+  let plan ← readPlan state
+  unless plan.frontier.contains premise do throw (IO.userError s!"{premise} absent from typed frontier")
+  let observer ← IO.getEnv "JIG_BOARD_SOURCE"
+  let some observer := observer | throw (IO.userError "check source path missing")
+  let observerQ ← fileQ observer
+  let main ← (·.trim) <$> checked "main reference" "git" #["-C", repo.toString, "rev-parse", "origin/main"]
+  let summary := fun file => checked "premise report" "git"
+    #["-C", repo.toString, "show", main ++ ":reports/rcic-images/" ++ file]
+  let receiptText ← summary "C7-BPRIME-RECEIPT-SUMMARY.tsv"
+  let corpusText ← summary "C7-CORPORA-BPRIME-SUMMARY.tsv"
+  let receiptQ ← sha256 receiptText
+  let corpusQ ← sha256 corpusText
+  let receipt ← fromResult (parseCheckSummary receiptText) "receipt summary"
+  let corpus ← fromResult (parseCheckSummary corpusText) "corpus summary"
+  let receiptField := summaryField receipt
+  let corpusField := summaryField corpus
+  let checker := receiptField "checker_exnref_sha256"
+  let jobs : List PremiseJob := [
+    ⟨"image", corpusField "image_build_job", corpusField "image_build_result_q"⟩,
+    ⟨"receipt", receiptField "bprime_receipt_job", receiptField "bprime_receipt_result_q"⟩,
+    ⟨"corpus", corpusField "whole_corpus_job", corpusField "whole_corpus_copyback_q"⟩]
+  let verdicts := claims / "verdicts.jsonl"
+  let validations := (← jsonLines (← readIfPresent verdicts) verdicts.toString).filter (rcicValidation checker)
+  let validationKeys := (validations.map jobEventKey).eraseDups
+  let jobClaims ← claimJobEvents (claims / "jobs.jsonl") ((jobs.map (·.key)) ++ validationKeys)
+  let measurements := validationKeys.map fun key =>
+    let reasons := match validations.filter (fun entry => jobEventKey entry == key) with
+      | [entry] => validationBindings entry jobClaims
+      | _ => ["validation:duplicate_verdict"]
+    (key, reasons)
+  let mut reasons := jobs.flatMap (checkPremiseJob · jobClaims)
+  unless hexOfLength checker 64 && checker == corpusField "checker_exnref_sha256" do
+    reasons := reasons ++ ["checker_summary_disagreement"]
+  if let some build := premiseJobEvent (corpusField "image_build_job") jobClaims then
+    let buildSha := str (jsonField build "invocation") "sha"
+    let lineage ← if hexOfLength buildSha 40 then
+      bounded "git" #["-C", repo.toString, "merge-base", "--is-ancestor", buildSha, main]
+    else pure { exitCode := 2, stdout := "", stderr := "" }
+    if lineage.exitCode != 0 then reasons := reasons ++ ["image:main_lineage_unproven"]
+  -- The report reconciles separately run shards. No producer has supplied a
+  -- complete combined-acceptance witness with a bound population and checker.
+  reasons := reasons ++ ["combined_acceptance_unbound"]
+  let q ← sha256 (toJson #[toJson "jig-check/v1", toJson premise, toJson observerQ,
+    toJson plan.q, toJson receiptQ, toJson corpusQ, toJson jobs,
+    toJson validations, toJson jobClaims, toJson reasons]).compress
+  for job in jobs do
+    IO.println s!"JIG_CHECK_JOB role={job.role} event={job.key} copy_back_q={job.copyBackQ}"
+  for (key, missing) in measurements do
+    let binding := if missing.isEmpty then "complete" else "partial"
+    IO.println s!"JIG_CHECK_VALIDATION event={key} checker_q={checker} binding={binding} reasons={String.intercalate "," missing}"
+  let bound := (measurements.filter (·.2.isEmpty)).length
+  IO.println s!"JIG_CHECK premise={premise} disposition=REFUSE q={q} source_q={observerQ} plan_q={plan.q} receipt_q={receiptQ} corpus_q={corpusQ} checker_q={checker} validations={measurements.length} bound_validations={bound} reasons={String.intercalate "," reasons}"
+  return 2
+
+def runBoard : IO Unit := do
+  let home := FilePath.mk ((← IO.getEnv "HOME").getD "")
+  let state ← envPath "JIG_STATE" (home / ".residua-lean")
+  let status ← envPath "JIG_STATUS" (state / "status")
+  let claims ← envPath "JIG_CLAIMS" (state / "claims")
+  let spool ← envPath "JIG_REMOTE_OUTBOX"
+    (home / ".residua-swe-remoterun" / "notify-notify-2b884bb2a33bc88b" / "outbox.sqlite3")
+  let (seatsAsOf, seats) ← claimSnapshot (claims / "seats-live.json")
+  let active := seats.filterMap seatWorker
+  let assignmentsPath := claims / "assignments.jsonl"
+  let assignments := (← jsonLines (← IO.FS.readFile assignmentsPath) assignmentsPath.toString).filterMap assignmentOf
+  let (jobsAsOf, currentJobs) ← claimSnapshot (claims / "jobs-live.json")
+  let plan ← readPlan state
+  let queue ← readQueueView state
+  let alertsPath ← envPath "JIG_ALERTS" (claims / "alerts.jsonl")
+  let alertResult ← readOpenAlerts alertsPath
+  let alerts := alertResult.getD []
+  let jobs ← remoteJobs spool
+  let settledJobs ← jobHistory (claims / "jobs.jsonl") active
+  let eventStates := currentJobs.filterMap claimJob ++ settledJobs ++
+    jobs.filterMap fun job => if job.kind == "end" then some { key := job.name, state := "ended" } else none
+  let clock ← checked "clock" "date" #["-u", "+%s"]
+  let some now := clock.trim.toNat? | throw (IO.userError "clock did not report UNIX seconds")
+  let queueService ← readQueueService state now
+  let year := (← epochDate now "+%Y").toNat?.getD 0
+  let cutoff ← epochDate (now - 7200) "+%FT%TZ"
+  let screens ← (active.filter live).mapM fun worker => observeReset worker now year
+  let counters ← readCounters (status / "closure") active assignments
+  let selected := (active.filterMap fun worker => latestJob worker jobs).map toJson
+  let observer ← IO.getEnv "JIG_BOARD_SOURCE"
+  let some observer := observer | throw (IO.userError "board source path missing")
+  let observerQ ← fileQ observer
+  let q ← sha256 (toJson #[toJson "jig-board/v3", toJson observerQ, toJson plan,
+    toJson seatsAsOf, toJson active, toJson assignments, toJson screens, toJson selected,
+    toJson jobsAsOf, toJson eventStates, toJson now, toJson cutoff,
+    toJson counters, toJson queue, toJson queueService, toJson alertResult]).compress
+  let actions := wakeActions active screens jobs now ++
+    frontierActions plan active assignments seatsAsOf queue.records queue.outcomes ++
+    waitingActions active eventStates ++
+    counterActions counters cutoff ++ queueActions queue.records queue.outcomes queue.settled ++
+    queue.legacyActions ++ queueService ++
+    (if alertResult.isNone then ["tell\treason=alerts_source_unavailable"] else []) ++
+    screens.filterMap (fun screen => if screen.observed then none else
+      some s!"tell\tdispatch={screen.dispatch}\treason=screen_unavailable")
+  unless alerts.isEmpty && actions.isEmpty do
+    IO.println (String.intercalate "\n" (alerts.map (fun entry => "alert\t" ++ (toJson entry).compress) ++ actions))
+  let count := fun action => (actions.filter (·.startsWith (action ++ "\t"))).length
+  IO.println s!"JIG_BOARD q={q} source_q={observerQ} plan_q={plan.q} frontier={plan.frontier.length} alerts={alerts.length} alerts_available={if alertResult.isSome then 1 else 0} workers={active.length} assign={count "assign"} wake={count "wake"} run={count "run"} land={count "land"} tell={count "tell"}"
+
+def require (condition : Bool) (reason : String) : IO Unit := do
+  unless condition do throw (IO.userError s!"jig board fixture: {reason}")
+
+def premiseFixture : IO Unit := do
+  let q ← sha256 "receipt result"
+  let checker ← sha256 "checker"
+  let summary := "key\tvalue\nchecker\t" ++ checker ++ "\n"
+  let fields ← fromResult (parseCheckSummary summary) "fixture summary"
+  require (summaryField fields "checker" == checker) "checker field missing"
+  require ((parseCheckSummary (summary ++ "checker\tduplicate\n")).isOk == false) "duplicate summary field admitted"
+  let job : PremiseJob := ⟨"receipt", "fixture-job", q⟩
+  let sha := String.mk (List.replicate 40 'a')
+  let toEvent := fun key => Json.mkObj [("kind", toJson "remote-run-job"), ("key", toJson (key : String))]
+  let invocation := fun dirty => Json.mkObj [("repo", toJson "fixture"), ("sha", toJson sha), ("dirty", toJson (dirty : String))]
+  let observed := fun key dirty openFields => Json.mkObj [
+    ("schema", toJson "claim/1"), ("event", toEvent key), ("invocation", invocation dirty),
+    ("interval", Json.mkObj [("ended", toJson "2026-12-02T00:01:00Z")]),
+    ("open", toJson (openFields : List String)),
+    ("obs", Json.mkObj [("remote_rc", toJson (0 : Nat)), ("log_rc", toJson (0 : Nat)), ("copy_back_q", toJson q)])]
+  let good := observed job.key "0" []
+  require ((checkPremiseJob job [good]).isEmpty) "bound job refused"
+  require (checkPremiseJob job [good, good] == ["receipt:missing_or_duplicate_event"]) "duplicate job admitted"
+  require (checkPremiseJob job [observed "different" "0" []] == ["receipt:missing_or_duplicate_event"]) "unrelated result admitted"
+  require (checkPremiseJob job [observed job.key "1" ["read_set"]] == ["receipt:dirty_input", "receipt:read_set_open"])
+    "dirty input or unbound read set admitted"
+  let verdict := fun executed => Json.mkObj [
+    ("schema", toJson "claim/1"), ("event", toEvent job.key), ("invocation", invocation "0"),
+    ("family", toJson "Check"), ("stance", toJson "measured-by-job"),
+    ("checker_q", toJson checker), ("open", toJson ([] : List String)),
+    ("outcome", Json.mkObj [("checker_sha_match", toJson (1 : Nat)), ("receipt_rows", toJson (1132 : Nat)),
+      ("receipt_matches", toJson (1132 : Nat)), ("receipt_mismatches", toJson (0 : Nat)),
+      ("executed_checker_sha256", toJson (executed : String))])]
+  require (rcicValidation checker (verdict checker)) "matching executed checker refused"
+  require (!rcicValidation checker (verdict q)) "different executed checker admitted"
+  require ((validationBindings (verdict checker) [good]).isEmpty) "joined validation refused"
+  require (validationBindings (verdict checker) [observed job.key "0" ["executed_bins"]] == ["validation:executed_bins_open"])
+    "validation joined to unbound executable"
+  IO.println "JIG_CHECK_FIXTURE bound_job=1 duplicate_summary_refused=1 duplicate_job_refused=1 unrelated_job_refused=1 dirty_refused=1 open_read_set_refused=1 wrong_checker_refused=1 unbound_executable_refused=1"
+
+def fixture : IO Unit := do
+  premiseFixture
+  let q ← sha256 "plan receipt"
+  let facts := s!"sha\t{q}\naxiom\tPlan.chain_closed\tPlan.open.a\t2026-12-02T01:00:00Z\naxiom\tPlan.chain_closed\tPlan.open.b\n" ++
+    "axiom\tPlan.chain_closed\tPlan.open.c\naxiom\tPlan.chain_closed\tPlan.ext.d\naxiom\tPlan.chain_proved\tPlan.open.air\n" ++
+    "hole\topen.a\tC\t1\tstale-a\t\nhole\topen.b\tC\t1\tstale-b\t\n" ++
+    "hole\topen.c\tC\t1\tstale-c\t\nhole\text.d\tC\t1\td\t\nhole\topen.air\tC\t1\tair\t\n" ++
+    "dep\topen.a\topen.c\tA\ndep\topen.b\topen.c\tA\ndep\text.d\topen.c\tD\n"
+  let plan ← fromResult (parsePlan facts q) "fixture plan"
+  require ((parsePlan facts (← sha256 "changed plan")).isOk == false) "stale plan accepted"
+  let a := "1123456"
+  let b := "2123456"
+  let queued := s!"queued\t{a}\tunrelated\tlane:example"
+  let stopped := s!"same\t{a}\topen.a\tdispatch:ctx_a"
+  let offered := s!"same\t{b}\topen.b\tdispatch:ctx_b"
+  let records ← queueRecords (String.intercalate "\n" [queued, stopped, offered, offered])
+  let [_, stop, landed] := records | throw (IO.userError "fixture queue records")
+  require (stop.key != landed.key) "different subjects collapsed"
+  let log := s!"2026-12-02T01:00:00Z\tsame\tfast\tnot-landed\tSTOP [proof_check] queue_key={stop.key}\n" ++
+    s!"2026-12-02T01:01:00Z\tsame\tfast\t{b} land_exit=0\tQUEUE_ACCEPTED queue_key={landed.key}\n"
+  let outcomes := parseOutcomes log
+  let pending := queueActions records outcomes []
+  require (pending.length == 2 && pending.any (includes · "state=queued") &&
+    pending.any (fun row => includes row "rule=proof_check" && includes row "author=dispatch:ctx_a") &&
+    !pending.any (includes · s!"head={b}")) "modern pending, stopped, or landed projection"
+  let old := legacyQueueActions "old\tfast\tlane:a\n" "time\told\tfast\tnot-landed \tSTOP: attestation\n" ""
+  require (old.length == 1 && old.any (includes · "author=lane:a")) "legacy STOP author"
+  require ((legacyQueueActions "old\tfast\tlane:a\n" "" "old\tfast\tlane:a\n").isEmpty)
+    "retired queue settlement appeared as work"
+  let raw := Json.mkObj [("schema", .str "rsd.queue-heartbeat/1"), ("runner_q", .str q),
+    ("phase", .str "working"), ("at", toJson 100), ("expires", toJson 340), ("pid", toJson 42),
+    ("exit", toJson 0), ("depth", toJson 3), ("last", .str "proofscheck"),
+    ("last_at", .str "2026-12-02T01:00:00Z")]
+  let pulse ← fromResult (parseHeartbeat raw.compress) "queue heartbeat"
+  let observe := fun now alive => queueServiceActions (some pulse) "" now alive
+  require ((observe 131 true).length == 1 && (observe 131 true).any
+    (includes · "last=\"proofscheck\"\tlast_at=2026-12-02T01:00:00Z\tdepth=3"))
+    "heartbeat lost the last record or depth"
+  require ((observe 341 true).any (includes · "reason=queue_consumer_stalled") &&
+    (observe 131 false).any (includes · "reason=queue_consumer_stalled") &&
+    (observe 90 true).any (includes · "reason=queue_heartbeat_future") &&
+    !(parseHeartbeat "{}").isOk) "stalled, future or invalid heartbeats were accepted"
+  let makeWorker := fun name activity liveness =>
+    { dispatch := "ctx_" ++ name, terminal := "term_" ++ name, activity, liveness : Worker }
+  let wa := makeWorker "a" "done" "live"
+  let wb := makeWorker "b" "unknown" "unverifiable"
+  let wc := makeWorker "c" "working" "live"
+  let assignments := ["a", "b", "c"].filterMap fun key => assignmentOf (Json.mkObj [
+    ("schema", .str "claim/1"), ("family", .str "Status"), ("statement", .str "serves"),
+    ("stance", .str "asserted-by-cc"), ("premise", .str ("open." ++ key)),
+    ("subject", Json.mkObj [("dispatch", .str ("ctx_" ++ key)), ("seat", .str key)])])
+  let frontier := frontierActions plan [wb, wc] assignments "2026-12-02T01:00:00Z" records outcomes
+  require (frontier.any (includes · "premise=open.a\tseat=a\treason=no_live_seat") &&
+    frontier.any (includes · "liveness_unverifiable") &&
+    frontier.any (includes · s!"seat=c\tdispatch=ctx_c\tinputs=A=open.b@{b},D=ext.d@plan:{q}") &&
+    !frontier.any (includes · "open.air") && !frontier.any (includes · "stale-")) "frontier support or liveness"
+  let alias := { landed with name := "ambiguous", branch := "candidate-b", author := "dispatch:ctx_b" }
+  require ((frontierActions plan [wc] assignments "now" [alias] []).any (includes · s!"A=open.b@{b}"))
+    "queue dispatch did not bind a plan premise"
+  let claims : List JobState := [{ key := "ended", state := "ended" }, { key := "running", state := "started" }]
+  let waits := waitingActions [{ wa with waitsOn := ["ended", "running", "missing"] }] claims
+  require (waits.length == 2 && waits.any (includes · "reason=wait_ended") &&
+    waits.any (includes · "reason=wait_event_missing")) "unbound wait or ended job"
+  inScratch fun dir => do
+    let history := dir / "jobs.jsonl"
+    IO.FS.writeFile history ("{\"event\": {\"key\": \"compile\", \"kind\": \"remote-run-job\"}, " ++
+      "\"interval\": {\"ended\": \"2026-12-02T01:00:00Z\"}, \"schema\": \"claim/1\"}\n")
+    let found ← jobHistory history [{ wa with waitsOn := ["compile", "missing"] }]
+    require (found.length == 1 && found.any (fun job => job.key == "compile" && job.state == "ended"))
+      "job history did not resolve the settled event"
+  let first : AlertEvaluation := { rule := "rule", subject := "seat-a", state := "open", asOf := "09:00" }
+  let closed := { first with state := "closed", asOf := "09:01" }
+  let other := { first with subject := "seat-b" }
+  let alerts := openAlerts [other, closed, first, first]
+  require (alerts.length == 1 && alerts.any (·.subject == "seat-b")) "open alert projection"
+  let endJob : RemoteJob := {
+    target := "dispatch:ctx_a", name := "compile", kind := "end"
+    rc := some 7, registered := 10, occurred := 12 }
+  let running : RemoteJob := { endJob with registered := 13, kind := "", rc := none }
+  let reset : WorkerScreen := { dispatch := wb.dispatch, reset := some 15, observed := true }
+  let observedJob : WorkerScreen := { dispatch := wa.dispatch, reset := none, observed := true }
+  let waiting := { wa with waitsOn := [endJob.name], activity := "waiting-on-job" }
+  let limited := { wb with activity := "idle", liveness := "live" }
+  let workers := [waiting, limited, wc]
+  let screens := [observedJob, reset]
+  let wakes := wakeActions workers screens [endJob] 20
+  require (wakes.length == 2 && wakes.any (includes · "job=compile\trc=7") &&
+    wakes.any (includes · "rate_limit_elapsed")) "job ended or quota reset missing"
+  require ((wakeActions [{ wb with activity := "paused", liveness := "live" }] [reset] [] 20).isEmpty)
+    "paused worker was set to wake"
+  require ((wakeActions workers [observedJob, { reset with reset := some 30 }] [endJob, running] 20).isEmpty)
+    "running job or future quota woke early"
+  require ((wakeActions [wa, wb] screens [endJob] 20).isEmpty) "old job or unverifiable worker woke"
+  require ((wakeActions [limited] [reset] [{ running with target := "dispatch:" ++ limited.dispatch }] 20).isEmpty)
+    "quota reset woke a worker with a running job"
+  let [jobWake, resetWake] := wakeCandidates workers screens [endJob] 20 |
+    throw (IO.userError "beat fixture wake population")
+  let workerClaim := fun terminal activity => Json.mkObj [
+    ("runId", .str "fixture"), ("dispatchId", .str wa.dispatch), ("terminal", .str terminal),
+    ("state", .str "ready"), ("liveness", .str "live"), ("terminalState", .str "active"), ("activity", .str activity)]
+  require (currentWakeWorker "fixture" jobWake (workerClaim wa.terminal "idle")) "current idle worker refused"
+  require (!currentWakeWorker "fixture" jobWake (workerClaim "term_replacement" "idle") &&
+    !currentWakeWorker "fixture" jobWake (workerClaim wa.terminal "working")) "busy or replaced worker accepted"
+  let exact := fun waitFields => Json.mkObj [
+    ("dispatch", Json.mkObj [("id", .str wa.dispatch), ("runId", .str "fixture"), ("status", .str "dispatched")]),
+    ("terminal", Json.mkObj [("handle", .str wa.terminal), ("writable", .bool true)]),
+    ("terminalResource", Json.mkObj [("ownerDispatchId", .str wa.dispatch)]),
+    ("observation", Json.mkObj (("exactWorker", .bool true) :: waitFields))]
+  require (exactWakeWorker "fixture" jobWake (exact [("agentWait", .null)])) "exact worker with clear wait refused"
+  require (!exactWakeWorker "fixture" jobWake (exact []) &&
+    !exactWakeWorker "fixture" jobWake (exact [("agentWait", .bool true)])) "missing or manual wait evidence accepted"
+  inScratch fun dir => do
+    let calls ← IO.mkRef (0 : Nat)
+    let send := do
+      calls.modify (· + 1)
+      pure (some (Json.mkObj [("ok", .bool true)]))
+    let first ← deliverWake dir q jobWake send
+    let replay ← deliverWake dir q jobWake send
+    let unknown ← deliverWake dir q resetWake (pure none)
+    let hold ← deliverWake dir q resetWake send
+    require ([first, replay, unknown, hold] == ["sent", "reused", "pending", "pending"] &&
+      (← calls.get) == 1) "wake receipt replay or pending delivery"
+    let key ← wakeKey jobWake
+    IO.FS.writeFile (dir / key / "receipt.json") "{}"
+    require ((← deliverWake dir q jobWake send) == "pending" && (← calls.get) == 1) "invalid wake receipt reused"
+    IO.FS.writeFile (dir / "swe-resume.sent") s!"{resetWake.worker.dispatch} 14\n"
+    IO.FS.writeFile (dir / "swe-resume.sent.queued") s!"{resetWake.worker.dispatch} 15 queued\n"
+    require ((← legacyResetRecorded dir resetWake) && !(← legacyResetRecorded dir jobWake)) "legacy reset replay"
+  let now ← datedReset 2026 "Dec" "02" "08:00"
+  let some now := now | throw (IO.userError "fixture clock input")
+  let overdue ← screenReset ["You've reached your usage limit (at Dec 02 07:30 UTC)"] now 2026
+  let expected ← datedReset 2026 "Dec" "02" "07:30"
+  require (overdue == expected && overdue.any (· < now)) "dated screen quota"
+  require ((← screenReset ["Worker data completed (at 07:30 UTC)"] now 2026).isNone)
+    "non-quota screen woke a worker"
+  let series := "2026-12-02T07:00:00Z abc CLOSURE 1/2 round_wall=15\n" ++
+    "2026-12-02T09:00:00Z def CLOSURE 1/2 round_wall=4\n"
+  let flat := (counterObservation "a" series).toList
+  let moved := (counterObservation "b" (series ++
+    "2026-12-02T09:01:00Z def CLOSURE 2/2 round_wall=4\n")).toList
+  require ((counterActions (flat ++ moved) "2026-12-02T09:00:00Z").length == 1) "flat counter query"
+  IO.println s!"JIG_BOARD_FIXTURE stale_plan_refused=1 modern_actions={pending.length} legacy_actions={old.length} frontier_actions={frontier.length} off_frontier_refused=1 open_alerts={alerts.length} invalid_waits={waits.length} wakes={wakes.length} running_wake_refused=1 future_wake_refused=1 non_quota_refused=1 flat_actions={flat.length}"
+  IO.println "JIG_QUEUE_HEARTBEAT_FIXTURE active=1 stale=1 dead_pid=1 future=1 invalid=1 last_record=1 depth=3"
+  IO.println "JIG_BEAT_FIXTURE sent=1 reused=1 ambiguous_held=1 invalid_receipt_held=1 legacy_reused=1 working_refused=1 replaced_refused=1 human_wait_refused=1 running_job_refused=1 unrelated_job_refused=1"
+
+end JigLandingBoard
+
+def main (args : List String) : IO UInt32 := do
+  try
+    match args with
+    | ["board"] => JigLandingBoard.runBoard; pure (0 : UInt32)
+    | ["check", premise] => JigLandingBoard.runPremiseCheck premise
+    | ["beat"] => JigLandingBoard.runBeat true
+    | ["beat", "--dry-run"] => JigLandingBoard.runBeat false
+    | ["fixture"] => JigLandingBoard.fixture; pure (0 : UInt32)
+    | _ => pure (64 : UInt32)
+  catch error =>
+    IO.eprintln s!"jig board refusal: {error}"
+    pure (1 : UInt32)

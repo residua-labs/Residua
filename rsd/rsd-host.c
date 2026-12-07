@@ -467,7 +467,7 @@ static int contains_bytes(const char *s, size_t n, const char *k, size_t kn) {
 // wasmtime 50's default engine rejects the exception-handling proposal's
 // legacy `try` (`legacy_exceptions` is off, and this C API has no switch
 // for it). `wasm_exceptions` accepts only the exnref / try_table form.
-// The seed recipe does this same rewrite before seed-host (bootstrap/seed/stage-14274/seed-host.c).
+// The seed recipe does this same rewrite before seed-host (rsd/seed-host.c).
 // *code is the child's exit status, 127 when execlp finds no wasm-opt,
 // or -1 when the child could not be started or waited for.
 static int wasm_opt_exnref(const char *in_path, const char *out_path, int *code) {
@@ -578,7 +578,7 @@ static int alloc_mag(uint64_t *cursor, const uint8_t *ds, size_t n, int64_t *out
   return 1;
 }
 
-// Precompiled module cache (rsd warm
+// Precompiled module cache (CHAIN-CLOSE-0 Methods by source, rsd warm
 // start: wasmtime's Module::serialize / Module::deserialize):
 //   --cwasm-in P   deserialize the compiled module from P. The caller has
 //                  checked P's bytes against their q; wasmtime itself refuses

@@ -33,10 +33,11 @@ def checked (cmd : String) (argv : Array String) (cwd : Option FilePath := none)
   return run.stdout.trim
 
 def scratch (parent : Option FilePath) (run : FilePath → IO α) : IO α := do
-  let args := match parent with
-    | none => #["-d"]
-    | some p => #["-d", (p / ".landing-XXXXXXXX").toString]
-  let work := FilePath.mk (← checked "mktemp" args)
+  let directory ← match parent with
+    | some path => pure path
+    | none => pure (FilePath.mk ((← IO.getEnv "TMPDIR").getD "/tmp"))
+  let template := (directory / ".landing-XXXXXXXX").toString
+  let work := FilePath.mk (← checked "mktemp" #["-d", template])
   try run work finally IO.FS.removeDirAll work
 
 def hashFile (p : FilePath) : IO String := do
@@ -113,6 +114,105 @@ def rowsJson (rows : Rows) : Json :=
 
 def verdictQ (work : FilePath) (ok : Bool) (observation : Option String) : IO String :=
   hashJson work (.arr (#[toJson "landing-verdict/1", toJson ok] ++ observation.toArray.map toJson))
+
+structure RowFact where
+  head : String
+  receipt : Receipt
+  deriving ToJson, FromJson
+
+def sqlLiteral (s : String) : String :=
+  "'" ++ s.replace "'" "''" ++ "'"
+
+def factStore : IO FilePath := do
+  if let some path ← IO.getEnv "LAND_GRAPH" then
+    if !path.isEmpty then return FilePath.mk path
+  let some home ← IO.getEnv "HOME" | refused "input_missing" "HOME for landing fact store"
+  return FilePath.mk home / ".residua-rhizome" / "graph-store-v1.sqlite"
+
+def factSQL (work : FilePath) (sql : String) : IO String := do
+  let db ← factStore
+  if let some parent := db.parent then IO.FS.createDirAll parent
+  let request := work / "row-facts.sql"
+  IO.FS.writeFile request (".bail on\n.timeout 30000\n" ++
+    "CREATE TABLE IF NOT EXISTS fact_verdict(\n" ++
+    "q TEXT NOT NULL, provenance TEXT NOT NULL CHECK (provenance IN (" ++
+    "'kernel-checked','compiler-resolved','tool-measured','parser-extracted','document-extracted','model-inferred')),\n" ++
+    "check_name TEXT NOT NULL, outcome TEXT NOT NULL, detail TEXT NOT NULL, PRIMARY KEY (q, provenance));\n" ++ sql)
+  checked "sqlite3" #["-batch", "-noheader", "-init", request.toString, db.toString, ".quit"]
+
+def mainRef (root : FilePath) : IO (Option String) := do
+  let result ← capture "git" #["rev-parse", "--verify", "refs/remotes/origin/main^{commit}"] root
+  let head := result.stdout.trim
+  return if result.exitCode == 0 && commitHex head then some head else none
+
+def ancestor (root : FilePath) (a b : String) : IO Bool := do
+  let result ← capture "git" #["merge-base", "--is-ancestor", a, b] root
+  return result.exitCode == 0
+
+/-- A merge carries its side-parent history into Git. Only the first-parent
+    line records the actual publication of a tree by the landing queue. -/
+def publishedOnMain (root : FilePath) (head tip : String) : IO Bool := do
+  if head == tip then return true
+  let result ← capture "git" #["rev-list", "--first-parent", "--count", tip, "^" ++ head] root
+  let some distance := result.stdout.trim.toNat? | return false
+  if result.exitCode != 0 then return false
+  let marker ← capture "git" #["rev-parse", "--verify", s!"{tip}~{distance}"] root
+  return marker.exitCode == 0 && marker.stdout.trim == head
+
+def factOutcome (r : Receipt) : String :=
+  if r.ok then "pass" else "fail"
+
+def rowDivergence (label : String) (row : Receipt) : IO α :=
+  refused "receipt_recompute_divergence"
+    s!"{label} key={row.key} inputs={String.intercalate "," row.inputs.toList}: sampled recompute disagrees"
+
+def quarantineFact (work : FilePath) (label : String) (prior : Receipt) : IO α := do
+  let key := sqlLiteral prior.key
+  let outcome := sqlLiteral (factOutcome prior)
+  let receipt := sqlLiteral (toJson prior).compress
+  let _ ← factSQL work (s!"UPDATE fact_verdict SET outcome='divergence' WHERE q={key} " ++
+    s!"AND provenance='tool-measured' AND check_name='landing-row' AND outcome={outcome} " ++
+    s!"AND json_extract(detail, '$.receipt')=json({receipt});")
+  rowDivergence label prior
+
+def readFacts (root work : FilePath) (main : String) (keys : Array String) : IO Rows := do
+  if keys.isEmpty then return mkRBMap String Receipt compare
+  let quoted := String.intercalate "," (keys.toList.map sqlLiteral)
+  let select := s!"SELECT json_array(q, outcome, detail) FROM fact_verdict WHERE q IN ({quoted}) AND provenance='tool-measured' AND check_name='landing-row';"
+  let records ← factSQL work select
+  let mut trusted := mkRBMap String Bool compare
+  let mut rows := mkRBMap String Receipt compare
+  for line in records.splitOn "\n" do
+    if line.isEmpty then continue
+    let fail {α : Type} (v : Except String α) := decode "hash_mismatch" "landing row fact" v
+    let #[.str key, .str outcome, .str body] ← fail ((← fail (Json.parse line)).getArr?) |
+      refused "hash_mismatch" "invalid landing row fact"
+    let fact ← fail (fromJson? (← fail (Json.parse body)) : Except String RowFact)
+    let row := fact.receipt
+    unless commitHex fact.head && row.inputs.size == 3 && row.inputs.all digestHex &&
+        row.key == key && (factOutcome row == outcome || outcome == "divergence") &&
+        row.verdict == (← verdictQ work row.ok row.observation) do
+      refused "hash_mismatch" s!"invalid landing row fact {key}"
+    let admitted ← match trusted.find? fact.head with
+      | some ok => pure ok
+      | none => publishedOnMain root fact.head main
+    trusted := trusted.insert fact.head admitted
+    if admitted then
+      if outcome == "divergence" then rowDivergence "landing row fact" row
+      rows := rows.insert key row
+  return rows
+
+def publishFacts (work : FilePath) (head : String) (receipts : Rows) : IO Unit := do
+  let insert := receipts.toList.map fun (_, row) =>
+    let data := (toJson ({head, receipt := row} : RowFact)).compress
+    let key := sqlLiteral row.key
+    let outcome := sqlLiteral (factOutcome row)
+    let body := sqlLiteral data
+    s!"INSERT INTO fact_verdict(q, provenance, check_name, outcome, detail) VALUES ({key}, 'tool-measured', 'landing-row', {outcome}, {body}) " ++
+    "ON CONFLICT(q, provenance) DO UPDATE SET detail=excluded.detail, outcome=CASE WHEN check_name='landing-row' " ++
+    "AND outcome=excluded.outcome AND json_extract(detail, '$.receipt')=json_extract(excluded.detail, '$.receipt') " ++
+    "THEN outcome ELSE NULL END;"
+  let _ ← factSQL work (String.intercalate "\n" (["BEGIN IMMEDIATE;"] ++ insert ++ ["COMMIT;"]))
 
 def snapshotQ (work : FilePath) (head suite : String) (rows : Rows) : IO String :=
   hashJson work (.arr #[toJson "landing-snapshot/1", toJson head, toJson suite, rowsJson rows])
@@ -458,9 +558,15 @@ def recipe (j : Json) (batch batchCheck batchVariant : Bool) : Except String Rec
 structure Suite where
   rows : Array Recipe
   batch : Array String
+  batchReadset : Array String
+  batchSources : Array String
+  batchTools : Array String
   batchCheck : Array String
   variants : Array String
   report : Array String
+  reportSources : Array String
+  reportOutputs : Array String
+  reportTools : Array String
   compileInputs : Array String
   wallSeconds : Option Nat
 
@@ -497,9 +603,15 @@ def readSuite (root : FilePath) (suite : String) : IO Suite := do
   let parse {α : Type} (x : Except String α) := decode "input_invalid" path x
   let common ← parse (fieldOr manifest "common" (Json.mkObj []))
   let batch ← parse (wordList manifest "batch" false)
+  let batchReadset ← parse (wordList manifest "batch_readset" false)
+  let batchSources ← parse (wordList manifest "batch_sources" (!batchReadset.isEmpty))
+  let batchTools ← parse (wordList manifest "batch_tools" false)
   let batchCheck ← parse (wordList manifest "batch_check" false)
   let variants ← parse (wordList manifest "batch_variants" false)
   let report ← parse (wordList manifest "report" false)
+  let reportSources ← parse (wordList manifest "report_sources" (!report.isEmpty))
+  let reportOutputs ← parse (wordList manifest "report_outputs" (!report.isEmpty))
+  let reportTools ← parse (wordList manifest "report_tools" (!report.isEmpty))
   let compileInputs ← parse (wordList manifest "compile_inputs" false)
   let wallSeconds ← parse (fieldOr manifest "wall_s" (none : Option Nat))
   if wallSeconds == some 0 then
@@ -512,6 +624,8 @@ def readSuite (root : FilePath) (suite : String) : IO Suite := do
   let mutations := kind == "c_mutations" || kind == "direct_mutations"
   if mutations != !compileInputs.isEmpty || (mutations && (batch.isEmpty || batchCheck.isEmpty)) then
     refused "input_invalid" s!"invalid mutation compile inputs in {path}"
+  if !batchReadset.isEmpty && (batch.isEmpty || mutations || !variants.isEmpty) then
+    refused "input_invalid" s!"invalid cached batch in {path}"
   if variants.any (fun v => !v.startsWith "w" || (v.drop 1).toNat?.isNone) ||
       (names variants.toList).size != variants.size ||
       (!variants.isEmpty && (batch.isEmpty || (kind != "program_glob" && kind != "image_table"))) then
@@ -539,9 +653,22 @@ def readSuite (root : FilePath) (suite : String) : IO Suite := do
     refused "input_invalid" s!"empty suite or duplicate row in {path}"
   if rows.any (fun row => row.anchor.isSome != mutations) then
     refused "input_invalid" s!"unexpected mutation anchor in {path}"
-  tracked root (path :: sources ++ (rows.toList.flatMap fun r =>
+  tracked root (path :: sources ++ batchSources.toList ++ reportSources.toList ++ (rows.toList.flatMap fun r =>
     r.program.toList ++ r.checker.toList ++ r.compileInputs.toList))
-  return { rows, batch, batchCheck, variants, report, compileInputs, wallSeconds }
+  return {
+    rows
+    batch
+    batchReadset
+    batchSources
+    batchTools
+    batchCheck
+    variants
+    report
+    reportSources
+    reportOutputs
+    reportTools
+    compileInputs
+    wallSeconds }
 
 abbrev Inventory := Array (String × String)
 
@@ -660,6 +787,20 @@ def ClassWall.run (wall : ClassWall) (args : IO.Process.SpawnArgs) : IO IO.Proce
     refused "device_failure" s!"class wall expired for {wall.suite}: {(resultText result).take 1200}"
   return result
 
+def terminateChild {cfg : IO.Process.StdioConfig} (child : IO.Process.Child cfg) : IO Unit := do
+  try child.kill catch _ => pure ()
+  try let _ ← child.wait catch _ => pure ()
+
+partial def waitForNativeServe (wall : ClassWall) {cfg : IO.Process.StdioConfig}
+    (child : IO.Process.Child cfg) (binary : FilePath) : IO Unit := do
+  if ← binary.pathExists then return
+  match ← child.tryWait with
+  | some code => throw (IO.userError s!"native serve exited {code} before rsc-native")
+  | none =>
+    let _ ← wall.remaining
+    IO.sleep 200
+    waitForNativeServe wall child binary
+
 def prepare (root work cache : FilePath) (tools : Tools) (wall : ClassWall)
     (commands : Array String) : IO (Option String × Array String) := do
   let uses (token : String) := commands.any (fun arg => (arg.splitOn token).length > 1)
@@ -679,19 +820,26 @@ def prepare (root work cache : FilePath) (tools : Tools) (wall : ClassWall)
     requirePassed "build rsdc" wall.suite result
     tools.built.set true
   if native && !(← tools.native.get) then
-    let src := tools.directory / "native-bootstrap.rsd"
-    IO.FS.writeFile src "def main : Int := 42\n"
     let store := tools.directory / "native-store"
     let binary := store / "build/rsc-native"
-    let nativeEnv := env.push "RSD_FORCE_RSC_SUBPROC=1"
-    let nativeEnv := if Platform.isOSX then nativeEnv else nativeEnv.push "RSD_NO_APPLE_LD=1"
-    let result ← wall.run {
-      cmd := "env"
-      cwd := some root
-      args := #["-i"] ++ nativeEnv ++ #[(tools.directory / "rsdc").toString,
-        "--store", store.toString, "--home", root.toString, src.toString] }
-    if result.exitCode != 42 || result.stdout.trim != "42" || !(← binary.pathExists) then
-      refused "device_failure" s!"native 42 bootstrap exit {result.exitCode}: {resultText result}"
+    let nativeEnv := if Platform.isOSX then env else env.push "RSD_NO_APPLE_LD=1"
+    unless ← binary.pathExists do
+      let child ← IO.Process.spawn {
+        cmd := "env"
+        cwd := some root
+        args := #["-i"] ++ nativeEnv ++ #[(tools.directory / "rsdc").toString,
+          "serve", "--store", store.toString, "--home", root.toString]
+        stdin := .null
+        stdout := .null
+        stderr := .inherit }
+      try
+        waitForNativeServe wall child binary
+      catch e =>
+        terminateChild child
+        throw e
+      terminateChild child
+    unless ← binary.pathExists do
+      refused "device_failure" "native direct serve did not produce rsc-native"
     let _ ← checked "cp" #["-p", binary.toString, (tools.directory / "rsc-native").toString]
     tools.native.set true
   return (q, env)
@@ -762,31 +910,35 @@ def Observed.request (s : Observed) : String :=
   let prior := s.prior.map (fun r => r.inputs.push r.verdict) |>.getD #[]
   String.intercalate "\t" (s.inputs ++ prior).toList
 
-def LandingSummary (head suite : String) (rows compiled reused failures nanos : Nat) : String :=
+def LandingSummary (head suite : String) (rows compiled reused sampled failures nanos : Nat) : String :=
   s!"LANDING head={head} suite={suite} compiled={compiled} reused={reused} " ++
-    s!"rerun={rows - reused} failed={failures} wall_s={nanos / 1000000000} rows={rows}"
+    s!"rerun={rows - reused - sampled} sampled={sampled} failed={failures} wall_s={nanos / 1000000000} rows={rows}"
 
 def failedRows (rows : Rows) : Nat :=
   rows.fold (fun total _ r => total + if r.ok then 0 else 1) 0
 
-def plan (root work : FilePath) (tools : Tools) (wall : ClassWall) (states : Array Observed) :
+def classifyRows (root work : FilePath) (tools : Tools) (wall : ClassWall) (requests : Array String) :
     IO (Array (String × Bool)) := do
   let classify ← copyModules root work "LandingRows.lean" landingCore
-  let requests := work / "requests.tsv"
-  IO.FS.writeFile requests (String.intercalate "\n" (states.toList.map Observed.request) ++ "\n")
+  let requestFile := work / "requests.tsv"
+  IO.FS.writeFile requestFile (String.intercalate "\n" requests.toList ++ "\n")
   let result ← wall.run {
     cmd := tools.lean.toString
     cwd := some root
-    args := #["--run", classify.toString, "classify", requests.toString]
+    args := #["--run", classify.toString, "classify", requestFile.toString]
     env := #[("LEAN_PATH", none)] }
   requirePassed "classify" wall.suite result
   let answers := (result.stdout.trim.splitOn "\n").toArray
-  if answers.size != states.size then refused "device_failure" "landing cutoff denominator mismatch"
+  if answers.size != requests.size then refused "device_failure" "landing cutoff denominator mismatch"
   answers.mapM fun answer => do
     let [q, decision] := answer.splitOn "\t" | refused "device_failure" s!"invalid cutoff {answer}"
     if !digestHex q || (decision != "reuse" && decision != "check") then
       refused "device_failure" s!"invalid cutoff {answer}"
     return (q, decision == "reuse")
+
+def plan (root work : FilePath) (tools : Tools) (wall : ClassWall) (states : Array Observed) :
+    IO (Array (String × Bool)) :=
+  classifyRows root work tools wall (states.map Observed.request)
 
 def identify (root work batch checkRoot : FilePath) (tools : Tools) (context : Suite)
     (env : Array String) (pin : Option String) (sharedChecks executables buildInputs : Inventory)
@@ -854,6 +1006,7 @@ def finishRow (work : FilePath) (suite : String) (tools : Tools) (wall : ClassWa
     let out := resultText result
     if !out.isEmpty then IO.eprintln out
     pure (result.exitCode == 0, none)
+  let verdict ← verdictQ work ok observation
   if let some emitted := state.emitted then
     if emitted != (← products state.area state.row) then
       refused "hash_mismatch" s!"compiled output changed during checking {name}"
@@ -861,7 +1014,6 @@ def finishRow (work : FilePath) (suite : String) (tools : Tools) (wall : ClassWa
     refused "hash_mismatch" s!"checker input changed during checking {name}"
   if !ok then IO.eprintln s!"LANDING_FAIL suite={suite} row={name} key={key}"
   if let some witness := observation then IO.eprintln witness
-  let verdict ← verdictQ work ok observation
   return { inputs := state.inputs, key, ok, observation, verdict }
 
 def anchorAudit (root : FilePath) (rows : Array Recipe) : IO Unit := do
@@ -880,17 +1032,6 @@ def anchorAudit (root : FilePath) (rows : Array Recipe) : IO Unit := do
 def batchInventory (batch : FilePath) : IO Names :=
   return names ((← batch.readDir).toList.map (·.fileName))
 
-def reportBatch (root batch : FilePath) (tools : Tools) (env command : Array String) (suite : String) :
-    IO Unit := do
-  if command.isEmpty then return
-  try
-    let start ← IO.monoNanosNow
-    let result ← runAction root batch tools ⟨suite, some (start + 600000000000)⟩ env command
-    if !result.stdout.isEmpty then IO.eprint result.stdout
-    requirePassed "report" suite result
-  catch error =>
-    IO.eprintln s!"LANDING_REPORT_UNAVAILABLE suite={suite} {error.toString.take 180}"
-
 def compileInputInventory (root work : FilePath) (tools : Tools) (wall : ClassWall) (env : Array String)
     (context : Suite) : IO Inventory := do
   if context.compileInputs.isEmpty then return #[]
@@ -903,26 +1044,646 @@ def compileInputInventory (root work : FilePath) (tools : Tools) (wall : ClassWa
   if !context.batch.contains "{rsc-native}" then return inputs
   return inputs.push ("rsc-native", ← hashFile (tools.directory / "rsc-native"))
 
+def hexNibble (c : Char) : Nat :=
+  if '0' ≤ c && c ≤ '9' then c.toNat - ('0').toNat
+  else if 'a' ≤ c && c ≤ 'f' then 10 + c.toNat - ('a').toNat
+  else 0
+
+def keyByte (key : String) : Nat :=
+  match key.toList with
+  | a :: b :: _ => 16 * hexNibble a + hexNibble b
+  | _ => 0
+
+/-- Percent of reused rows recomputed as a planted-verdict audit. The host owns
+    this setting; candidates cannot influence it. 100 means every reuse is
+    recomputed, 0 disables the audit, and the default is 10 percent. -/
+def samplingRate : IO Nat := do
+  match ← IO.getEnv "LANDING_SAMPLE_RATE" with
+  | some s =>
+    match s.toNat? with
+    | some n => return min n 100
+    | none => refused "bad_argument" "LANDING_SAMPLE_RATE must be a natural percentage"
+  | none => return 10
+
+def sampledReuse (key : String) (rate : Nat) : Bool :=
+  keyByte key * 100 < rate * 256
+
+structure GateRow where
+  id : String
+  source : Array String
+  outputs : Array String
+  checker : Array String
+  tools : Array String
+  command : Array String
+  deriving FromJson
+
+structure GateRows where
+  wall_s : Nat
+  rows : Array GateRow
+  deriving FromJson
+
+structure ProofGate where
+  baseline : String
+  targets : Array String
+  externalQ : String
+
+structure GateProduct where
+  emitted : Array String
+  destination : FilePath
+  cache : FilePath
+  rsd : FilePath
+  refusal : Option String
+
+def productRefused (product : GateProduct) (result : IO.Process.Output) : Bool :=
+  result.exitCode == 1 && product.refusal.any fun reason =>
+    (result.stdout.splitOn "\n").contains s!"GATE_REFUSAL {reason}"
+
+def productQ (work area : FilePath) (emitted : Array String) : IO String := do
+  let files ← inventory area emitted
+  let modes ← emitted.mapM fun name => do
+    let file ← leaf area name
+    if (← file.metadata).type != .file then refused "input_invalid" s!"non-file product {name}"
+    let mode ← capture "test" #["-x", file.toString]
+    return mode.exitCode == 0
+  hashJson work (.arr #[toJson "landing-product/1", inventoryJson files, toJson modes])
+
+def projectProducts (source target : FilePath) (emitted : Array String) : IO Unit := do
+  IO.FS.createDirAll target
+  for name in emitted do
+    let src ← leaf source name
+    let dst := target / name
+    IO.FS.createDirAll (dst.parent.getD target)
+    let _ ← checked "cp" #["-p", src.toString, dst.toString]
+
+def productCache (root : FilePath) (wall : ClassWall) (product : GateProduct)
+    (args : Array String) : IO IO.Process.Output :=
+  wall.run {
+    cmd := product.rsd.toString
+    cwd := some root
+    args := #["cache"] ++ args ++ #["--store", product.cache.toString] }
+
+def restoreProducts (root work : FilePath) (wall : ClassWall) (product : GateProduct)
+    (key : String) (fact : Receipt) : IO Bool := do
+  let restored := work / "restored"
+  let result ← productCache root wall product #["get", key, restored.toString]
+  if result.exitCode == 1 && result.stdout.trim == s!"miss {key}" && result.stderr.isEmpty then
+    return false
+  requirePassed "product cache get" wall.suite result
+  let area := restored / "product"
+  if fact.observation != some (← productQ work area product.emitted) then
+    refused "receipt_recompute_divergence" s!"product={wall.suite} key={key}: cached outputs disagree"
+  IO.FS.rename area (work / "product")
+  return true
+
+def publishProducts (root work : FilePath) (wall : ClassWall) (product : GateProduct)
+    (head key : String) : IO Unit := do
+  let payload := work / "publish"
+  projectProducts (work / "product") (payload / "product") product.emitted
+  let result ← productCache root wall product #["put", key, payload.toString,
+    "--kind", "landing-product", "--githash", head, "--rc", "0"]
+  requirePassed "product cache put" wall.suite result
+  if result.stdout.trim != s!"stored {key}" then
+    refused "device_failure" s!"product cache did not publish {key}"
+
+def fileFacet (root work : FilePath) (tag : String) (files : Array String) : IO String := do
+  let ordered := (names files.toList).toList.toArray.map Prod.fst
+  let inv ← inventory root ordered
+  let mut modes := #[]
+  for i in [:ordered.size:64] do
+    let batch := ordered.extract i (i + 64)
+    let flags ← checked "sh" (#["-c",
+      "for path do if [ -x \"$path\" ]; then printf 1; else printf 0; fi; done",
+      "landing-file-modes"] ++ batch) root
+    if flags.length != batch.size || !(flags.toList.all fun c => c == '0' || c == '1') then
+      refused "device_failure" "invalid executable bit inventory"
+    modes := modes ++ (flags.toList.map (· == '1')).toArray
+  hashJson work (.arr #[toJson tag, inventoryJson inv, toJson modes])
+
+/-- A standalone checker supplies its committed source closure, generated stage
+    outputs, and executable dependencies. The host runs its argv and records the
+    verdict with the same key encoder and database as suite checks. -/
+def gateRowInputs (root checkerRoot work : FilePath) (tools : Tools) (pin : Option String)
+    (env : Array String) (adapter : String) (row : GateRow) : IO (Array String) := do
+  if !suiteName row.id || row.source.isEmpty ||
+      row.command.isEmpty || row.command.any (fun arg =>
+        (arg.splitOn "{rsdc}").length > 1 || (arg.splitOn "{rsc-native}").length > 1) then
+    refused "input_invalid" s!"invalid gate row {row.id}"
+  let exe := row.command[0]!
+  let hostTools := if exe == "{lean}" then row.tools else row.tools.push exe
+  if hostTools.any (fun name => name.isEmpty || name.startsWith "-" || name.contains '/') then
+    refused "input_invalid" s!"invalid host tool for {row.id}"
+  let sourceQ ← fileFacet root work "landing-gate-source/1" row.source
+  let outputQ ← fileFacet root work "landing-gate-output/1" row.outputs
+  let checkerInputs ← fileFacet checkerRoot work "landing-gate-files/1" row.checker
+  let executables ← toolInventory root env hostTools
+  let checkerQ ← hashJson work (.arr #[toJson "landing-gate-checker/1", toJson row.id,
+    toJson row.command, toJson checkerInputs, inventoryJson executables, toJson pin,
+    toJson tools.platform, toJson env, toJson adapter])
+  return #[sourceQ, outputQ, checkerQ]
+
+def readGateRows (manifest : FilePath) : IO GateRows := do
+  let request ← decode "input_invalid" manifest.toString (fromJson? (← json manifest) : Except String GateRows)
+  if request.wall_s == 0 || request.rows.isEmpty ||
+      (names (request.rows.toList.map (·.id))).size != request.rows.size then
+    refused "input_invalid" "invalid gate row denominator or wall"
+  return request
+
+def gateSubject (root : FilePath) (pinned : Option String) : IO String := do
+  let some commit := pinned | subject root
+  let status ← checked "git" #["status", "--porcelain", "--untracked-files=no"] root
+  if !status.isEmpty || (← revision root "HEAD") != commit then
+    refused "hash_mismatch" s!"batch source tree differs from {commit}"
+  return commit
+
+def gateCommand (checkerRoot : FilePath) (separate : Bool) (row : GateRow) : IO (Array String) :=
+  row.command.mapM fun argument => do
+    if (argument.splitOn "{controller}").length == 1 then
+      if separate && row.checker.contains argument then
+        refused "input_invalid" s!"controller input needs a controller path for {row.id}: {argument}"
+      return argument
+    let controllerMarker := "{controller}/"
+    let path := argument.drop controllerMarker.length
+    if !argument.startsWith controllerMarker || !row.checker.contains path then
+      refused "input_invalid" s!"undeclared controller input for {row.id}: {argument}"
+    return (← leaf checkerRoot path).toString
+
+def proofBaselineQ (root work : FilePath) (proof : ProofGate)
+    (files : Array String) : IO String := do
+  let paths := (names files.toList).toList.toArray.map Prod.fst
+  let mut entries : Array String := #[]
+  for index in [:paths.size:32] do
+    let listing ← capture "git" (#["--literal-pathspecs", "ls-tree", "-z", "--full-tree",
+      proof.baseline, "--"] ++ paths.extract index (index + 32)) root
+    requirePassed "baseline read set" "proof-cone" listing
+    entries := entries.push listing.stdout
+  hashJson work (.arr #[toJson "landing-proof-baseline/1", toJson paths, toJson entries,
+    toJson proof.targets, toJson proof.externalQ])
+
+def runProofChecker (root work : FilePath) (tools : Tools) (wall : ClassWall)
+    (env command : Array String) (head : String) (proof : ProofGate) (checkerQ : String) :
+    IO IO.Process.Output := do
+  let targets := work / "proof-targets.txt"
+  IO.FS.writeFile targets (String.intercalate "\n" proof.targets.toList ++ "\n")
+  let cache ← IO.getEnv "COLD_CACHE_ROOT"
+  let cache ← match cache with
+    | some value => pure (some value)
+    | none => pure ((← IO.getEnv "HOME").map (· ++ "/.residua-coldcache"))
+  let scope ← hashJson work (.arr #[toJson "landing-proof-module-cache/1",
+    toJson proof.externalQ, toJson checkerQ])
+  let env := match cache with
+    | some "off" | none => env.push "COLD_CACHE_ROOT=off"
+    | some value => env.push s!"COLD_CACHE_ROOT={value}/{scope}"
+  let result ← runAction root work tools wall env (command ++ #[targets.toString, head, proof.baseline])
+  let statusFile := root / "out/proof-input-cold/status.txt"
+  let status ← if ← statusFile.pathExists then IO.FS.readFile statusFile else pure ""
+  let green := s!"green targets={proof.targets.size} "
+  let summary := s!"PROOF_INPUT_COLD_GATE_GREEN targets={proof.targets.size} "
+  let sameHead := (status.splitOn " ").any (fun field => field.trim == s!"head={head}")
+  if result.exitCode == 0 && status.startsWith green && sameHead &&
+      (result.stdout.splitOn "\n").any (fun line => line.startsWith summary &&
+        (line.splitOn " ").contains s!"head={head}") then
+    IO.print result.stdout
+    return result
+  if result.exitCode == 1 && status.startsWith s!"red targets={proof.targets.size} " && sameHead &&
+      (status.splitOn " ").any (fun field => field.startsWith "new_sorries=" &&
+        ((field.drop "new_sorries=".length).toNat?.getD 0) > 0) then
+    IO.print result.stdout
+    return result
+  refused "device_failure" s!"cold proof cone at {head} exit={result.exitCode}: {(resultText result).take 1200}"
+
+def checkGateRows (root : FilePath) (rows : Array GateRow) (wall : ClassWall)
+    (pinned : Option String := none) (proof : Option ProofGate := none)
+    (product : Option GateProduct := none) (checkerRoot : FilePath := root) :
+    IO (Array String) := scratch none fun work => do
+  let head ← gateSubject root pinned
+  let checkerRoot ← IO.FS.realPath checkerRoot
+  let separate := checkerRoot != (← IO.FS.realPath root)
+  if separate then
+    let status ← checked "git" #["status", "--porcelain", "--untracked-files=no"] checkerRoot
+    if !status.isEmpty then refused "hash_mismatch" "gate controller has modified tracked files"
+  let tools ← newTools work
+  let adapterFiles := #["rsd/RsdLanding.rsd"] ++ landingCore
+  let sources := rows.toList.flatMap (·.source.toList)
+  let checkers := adapterFiles.toList ++ rows.toList.flatMap (·.checker.toList)
+  if separate then
+    tracked root sources
+    tracked checkerRoot checkers
+  else
+    tracked root (sources ++ checkers)
+  let adapter ← fileFacet checkerRoot work "landing-gate-adapter/1" adapterFiles
+  let commands ← rows.mapM (gateCommand checkerRoot separate)
+  let env := toolEnv tools true
+  let useLean := rows.any (fun row =>
+    row.command.contains "{lean}" || row.command[0]? == some "lean" || row.tools.contains "lean")
+  let pin ← if useLean then some <$> leanToolchain root work tools else pure none
+  let hasher ← if proof.isSome then do
+    let sha ← inEnv root env #["which", "sha256sum"]
+    pure (some (if sha.exitCode == 0 then "sha256sum" else "shasum"))
+  else pure none
+  let fields := fun row => do
+    let row := {row with tools := row.tools ++ hasher.toArray}
+    let fields ← gateRowInputs root checkerRoot work tools pin env adapter row
+    if let some p := product then
+      let cacheQ ← hashFile p.rsd
+      let checker ← hashJson work (.arr #[toJson "landing-product-checker/1", toJson fields[2]!,
+        toJson cacheQ, toJson p.emitted, toJson p.refusal])
+      return fields.set! 2 checker
+    match proof with
+    | none => pure fields
+    | some p => return fields.set! 1 (← proofBaselineQ root work p row.source)
+  let inputs ← rows.mapM fields
+  let keys := (← classifyRows checkerRoot work tools wall (inputs.map (fun f =>
+    String.intercalate "\t" f.toList))).map Prod.fst
+  let main ← mainRef root
+  let facts ← match main with
+    | some tip => readFacts root work tip keys
+    | none => pure (mkRBMap String Receipt compare)
+  let rate ← samplingRate
+  let verifyInputs : IO Unit := do
+    if (← rows.mapM fields) != inputs || head != (← gateSubject root pinned) ||
+        adapter != (← fileFacet checkerRoot work "landing-gate-adapter/1" adapterFiles) then
+      refused "hash_mismatch" "gate row inputs changed during verification"
+    let _ ← wall.remaining
+  let mut receipts : Rows := mkRBMap String Receipt compare
+  let mut reused := 0
+  let mut sampled := 0
+  let mut failed : Array String := #[]
+  for (((row, input), key), command) in ((rows.zip inputs).zip keys).zip commands do
+    let previous := facts.find? key
+    if previous.any (fun fact => fact.inputs != input) then
+      refused "hash_mismatch" s!"landing row key inputs differ for {key}"
+    let sample := previous.isSome && sampledReuse key rate
+    let restored ← match product, previous with
+      | some p, some fact => do
+        if fact.ok then
+          unless fact.observation.any digestHex do
+            refused "hash_mismatch" s!"invalid product verdict {key}"
+          if sample then pure false else restoreProducts root work wall p key fact
+        else if p.refusal.isNone || fact.observation.isSome then
+          refused "hash_mismatch" s!"invalid product verdict {key}"
+        else pure false
+      | _, _ => pure false
+    let (receipt, state) ← if let some fact := previous.filter (fun fact =>
+        !sample && (product.isNone || !fact.ok || restored)) then
+        pure (fact, "reuse")
+      else do
+        let area := if product.isSome then work / "product" else work
+        IO.FS.createDirAll area
+        let result ← match proof with
+          | none => runAction root area tools wall env command
+          | some p => runProofChecker root work tools wall env command head p input[2]!
+        if !result.stderr.isEmpty then IO.eprint result.stderr
+        if product.any (fun p => !productRefused p result) || result.exitCode > 1 then
+          requirePassed "checker" row.id result
+        let ok := result.exitCode == 0
+        let observation ← match product.filter (fun _ => ok) with
+          | some p => some <$> productQ work area p.emitted
+          | none => pure none
+        let verdict ← verdictQ work ok observation
+        if let some fact := previous then
+          if fact.verdict != verdict then
+            verifyInputs
+            quarantineFact work s!"row={row.id}" fact
+        pure ({inputs := input, key, ok, observation, verdict}, if sample then "sample" else "run")
+    reused := reused + (if state == "reuse" then 1 else 0)
+    sampled := sampled + (if sample then 1 else 0)
+    if !receipt.ok then failed := failed.push row.id
+    IO.println s!"GATE_ROW id={row.id} key={key} outcome={factOutcome receipt} state={state}"
+    receipts := receipts.insert row.id receipt
+  verifyInputs
+  if let some tip ← mainRef root then
+    if ← publishedOnMain root head tip then
+      if let some p := product.filter (fun _ => failed.isEmpty) then
+        if reused == 0 then publishProducts root work wall p head keys[0]!
+      publishFacts work head receipts
+  if let some p := product.filter (fun _ => failed.isEmpty) then
+    let parent := p.destination.parent.getD (FilePath.mk ".")
+    scratch (some parent) fun stage => do
+      let files := stage / "product"
+      projectProducts (work / "product") files p.emitted
+      IO.FS.rename files p.destination
+  let runs := rows.size - reused - sampled
+  IO.println s!"GATE_ROWS head={head} rows={rows.size} reused={reused} runs={runs} sampled={sampled} failed={failed.size}"
+  return failed
+
+def runGateRows (root manifest : FilePath) : IO UInt32 := do
+  let request ← readGateRows manifest
+  let start ← IO.monoNanosNow
+  let wall := ClassWall.mk "gate-rows" (some (start + request.wall_s * 1000000000))
+  let failed ← checkGateRows root request.rows wall
+  return if failed.isEmpty then 0 else 1
+
+def runGateProduct (root manifest destination cache : FilePath)
+    (pinned : Option String := none) (checkerRoot : FilePath := root) : IO UInt32 := do
+  let request ← readGateRows manifest
+  let spec ← json manifest
+  let emitted ← decode "input_invalid" manifest.toString (spec.getObjValAs? (Array String) "emitted")
+  let refusal ← match spec.getObjVal? "refusal" with
+    | .error _ => pure none
+    | .ok value => some <$> decode "input_invalid" manifest.toString (value.getStr?)
+  if refusal.any (fun reason => !suiteName reason) then refused "input_invalid" "invalid product refusal marker"
+  let invalid := emitted.any fun name => !relative name ||
+    (name.splitOn "/").any (fun part => part.isEmpty || part == ".")
+  if request.rows.size != 1 || emitted.isEmpty || invalid ||
+      (names emitted.toList).size != emitted.size || (← destination.pathExists) then
+    refused "input_invalid" "expected one producer, distinct emitted files, and a fresh destination"
+  let some row := request.rows[0]? | refused "input_invalid" "missing producer"
+  let rsd ← checked "which" #[(← IO.getEnv "RSD").getD "rsd"] root
+  let rsd ← IO.FS.realPath (FilePath.mk rsd)
+  let product : GateProduct := {emitted, destination, cache, rsd, refusal}
+  let start ← IO.monoNanosNow
+  let wall := ClassWall.mk row.id (some (start + request.wall_s * 1000000000))
+  let failed ← checkGateRows root request.rows wall pinned none (some product) checkerRoot
+  return if failed.isEmpty then 0 else 1
+
+def runProofGate (root manifest : FilePath) (baseline externalQ : String) (targets : Array String)
+    (pinned : Option String := none) (checkerRoot : FilePath := root) : IO UInt32 := do
+  let request ← readGateRows manifest
+  let head ← gateSubject root pinned
+  let base ← revision root baseline
+  if request.rows.size != 1 || targets.isEmpty || !digestHex externalQ ||
+      !(← ancestor root base head) then
+    refused "input_invalid" "invalid proof gate roots or baseline"
+  let some row := request.rows[0]? | refused "input_invalid" "missing proof cone row"
+  let runner := "gates/proofs/ColdBuild.rsd"
+  let command := #["{lean}", "--run", "{controller}/" ++ runner]
+  let legacy := pinned.isNone && row.command == #["{lean}", "--run", runner]
+  if row.id != "proof-cone" || !row.outputs.isEmpty || !targets.all row.source.contains ||
+      (!legacy && row.command != command) || !row.checker.contains runner then
+    refused "input_invalid" "invalid proof cone checker"
+  let start ← IO.monoNanosNow
+  let wall := ClassWall.mk "proof-cone" (some (start + request.wall_s * 1000000000))
+  let proof := {baseline := base, targets, externalQ : ProofGate}
+  let failed ← checkGateRows root #[row] wall (some head) (some proof) none checkerRoot
+  return if failed.isEmpty then 0 else 1
+
+/-- Every active row has a pass at `low` and a fail at `high`. Split the rows
+    at a common probe, preserving that invariant for each child interval. -/
+partial def bisectGateRows (commits : Array String) (low high : Nat) (rows : Array GateRow)
+    (probe : String → Array GateRow → IO (Array String)) : IO Unit := do
+  if rows.isEmpty then return
+  if high <= low + 1 then
+    for row in rows do
+      IO.println s!"BATCH_BOUNDARY row={row.id} pass={commits[low]!} fail={commits[high]!}"
+    return
+  let mid := (low + high) / 2
+  let failed ← probe commits[mid]! rows
+  let (left, right) := rows.partition (fun row => failed.contains row.id)
+  bisectGateRows commits low mid left probe
+  bisectGateRows commits mid high right probe
+
+def batchCommitLine (root : FilePath) (base head : String) : IO (Array String) := do
+  let line ← checked "git" #["rev-list", "--first-parent", "--reverse", s!"{base}..{head}"] root
+  let commits := ((line.splitOn "\n").filter (! ·.isEmpty)).toArray
+  let some first := commits[0]? | refused "input_invalid" "empty landing batch"
+  if (← revision root (first ++ "^1")) != base || commits.back! != head then
+    refused "input_invalid" "batch baseline must be an earlier first parent of main"
+  return #[base] ++ commits
+
+def batchWorktree (root : FilePath) : IO String := do
+  if let some worktree ← IO.getEnv "LAND_BATCH_WORKTREE" then return worktree
+  let rsdName := (← IO.getEnv "RSD").getD "rsd"
+  let executable := FilePath.mk rsdName
+  let installed ← if executable.isAbsolute then pure executable
+    else if rsdName.contains '/' then pure (root / executable)
+    else FilePath.mk <$> checked "which" #[rsdName] root
+  let rsd ← IO.FS.realPath installed
+  let some installation := rsd.parent.bind (·.parent)
+    | refused "input_missing" "tool installation for gate-batch"
+  return (installation / "tools" / "apfs-worktree" / "apfs-worktree").toString
+
+def runGateBatch (root manifest : FilePath) (baseRef : String) : IO UInt32 := do
+  let request ← readGateRows manifest
+  let head ← subject root
+  if (← mainRef root) != some head then refused "input_invalid" "batch HEAD must be pinned origin/main"
+  let base ← revision root baseRef
+  let commits ← batchCommitLine root base head
+  let start ← IO.monoNanosNow
+  let wall := ClassWall.mk "gate-batch" (some (start + request.wall_s * 1000000000))
+  let failed ← checkGateRows root request.rows wall (some head)
+  IO.println s!"BATCH_FINAL base={base} head={head} rows={request.rows.size} failed={failed.size}"
+  if failed.isEmpty then return 0
+  let tools := #["rsd/RsdLanding.rsd"] ++ landingCore
+  let adapter ← inventory root tools
+  let worktree ← batchWorktree root
+  scratch none fun work => do
+    let probe := fun commit rows => do
+      let tree := work / commit
+      let added ← wall.run {
+        cmd := worktree
+        args := #["--repo", root.toString, "add", commit, tree.toString] }
+      requirePassed "batch materialization" commit added
+      try
+        if (← inventory tree tools) != adapter then
+          refused "input_invalid" s!"landing checker adapter changed at {commit}"
+        IO.println s!"BATCH_PROBE head={commit} rows={rows.size}"
+        checkGateRows tree rows wall (some commit)
+      finally
+        let _ ← checked "git" #["worktree", "remove", tree.toString] root
+    let candidates := request.rows.filter (fun row => failed.contains row.id)
+    let preexisting ← probe base candidates
+    for row in preexisting do
+      IO.println s!"BATCH_PREEXISTING row={row} base={base} head={head}"
+    let bisect := candidates.filter (fun row => !preexisting.contains row.id)
+    bisectGateRows commits 0 (commits.size - 1) bisect probe
+  return 1
+
+def gateRowKey (root : FilePath) (inputs : Array String) : IO UInt32 := scratch none fun work => do
+  unless inputs.size == 3 && inputs.all digestHex do
+    refused "input_invalid" "row-key requires three SHA-256 digests"
+  let tools ← newTools work
+  let start ← IO.monoNanosNow
+  let wall := ClassWall.mk "row-key" (some (start + 60000000000))
+  let answers ← classifyRows root work tools wall #[String.intercalate "\t" inputs.toList]
+  IO.println answers[0]!.1
+  return 0
+
+def gateRowGet (root : FilePath) (key : String) : IO UInt32 := scratch none fun work => do
+  unless digestHex key do refused "input_invalid" "invalid gate row key"
+  if let some main ← mainRef root then
+    if let some fact := (← readFacts root work main #[key]).find? key then
+      IO.println (toJson fact).compress
+      return 0
+  IO.println s!"ROW key={key} outcome=miss"
+  return 1
+
+def reportToolchain (root work : FilePath) (env names : Array String) : IO Json := do
+  let bins ← toolInventory root env names
+  if !names.contains "ocamlopt" then return inventoryJson bins
+  let config ← inEnv root env #["ocamlopt", "-config"]
+  requirePassed "toolchain config" "host guard" config
+  let where_ ← inEnv root env #["ocamlopt", "-where"]
+  requirePassed "toolchain library" "host guard" where_
+  let library := FilePath.mk where_.stdout.trim
+  let listing ← checked "find" #[".", "(", "-type", "f", "-o", "-type", "l", ")", "-print0"] library
+  let files := ((listing.splitOn (String.singleton (Char.ofNat 0))).filter (! ·.isEmpty)).mergeSort
+  let standardLibrary ← hashJson work (inventoryJson (← hashFiles library files.toArray))
+  let cc ← inEnv root env #["cc", "-v"]
+  requirePassed "C toolchain config" "host guard" cc
+  return .arr #[inventoryJson bins, toJson config.stdout, toJson standardLibrary, toJson cc.stderr]
+
+def reportObservation (rows : Array Recipe) (stdout : String) : Option String := do
+  let lines := (stdout.trim.splitOn "\n").toArray
+  if lines.size != rows.size then none
+  if (rows.zip lines).all (fun (row, line) =>
+      line.startsWith s!"HOST_GUARD {row.id} pass image_bytes=" ||
+      line.startsWith s!"HOST_GUARD {row.id} refuse rc=") then
+    some (String.intercalate "\n" lines.toList)
+  else none
+
+def reportBatch (root work batch : FilePath) (tools : Tools) (head suite : String)
+    (env : Array String) (pin : Option String) (context : Suite) : IO Unit := do
+  if context.report.isEmpty then return
+  let unavailable (detail : String) := IO.eprintln
+    s!"LANDING_REPORT_UNAVAILABLE suite={suite} {detail.take 180}"
+  let start ← IO.monoNanosNow
+  let wall := ClassWall.mk suite (some (start + 600000000000))
+  let fields := do
+    let source ← fileFacet root work "landing-report-source/1" context.reportSources
+    let outputs ← fileFacet batch work "landing-report-output/1" context.reportOutputs
+    let device ← reportToolchain root work env context.reportTools
+    let adapter ← hashFile (← leaf root "rsd/RsdLanding.rsd")
+    let checker ← hashJson work (.arr #[toJson "landing-report-checker/1", toJson suite,
+      toJson context.report, toJson (context.rows.map (·.id)), device, toJson pin,
+      toJson tools.platform, toJson env, toJson adapter])
+    pure #[source, outputs, checker]
+  let some inputs ← (try some <$> fields catch error => unavailable error.toString *> pure none) |
+    return
+  let answers ← classifyRows root work tools wall #[String.intercalate "\t" inputs.toList]
+  let key := answers[0]!.1
+  let main ← mainRef root
+  let previous ← match main with
+    | some tip => pure ((← readFacts root work tip #[key]).find? key)
+    | none => pure none
+  if previous.any (fun fact => fact.inputs != inputs || !fact.ok ||
+      (fact.observation.bind (reportObservation context.rows)).isNone) then
+    refused "hash_mismatch" s!"invalid informational verdict for {suite} key={key}"
+  let sample := previous.isSome && sampledReuse key (← samplingRate)
+  if let some observation := previous.filter (fun _ => !sample) |>.bind (·.observation) then
+    IO.eprintln observation
+    IO.eprintln s!"LANDING_REPORT suite={suite} key={key} reused=1 runs=0 sampled=0"
+    return
+  let some result ← (try some <$> runAction root batch tools wall env context.report
+    catch error => unavailable error.toString *> pure none) | return
+  if !result.stdout.isEmpty then IO.eprint result.stdout
+  if result.exitCode != 0 then
+    unavailable s!"exit={result.exitCode} {resultText result}"
+    return
+  let some observation := reportObservation context.rows result.stdout |
+    unavailable "incomplete observation"
+  let verdict ← verdictQ work true (some observation)
+  if (← fields) != inputs || head != (← subject root) then
+    refused "hash_mismatch" s!"report inputs changed during verification for {suite}"
+  if let some fact := previous then
+    if fact.verdict != verdict then
+      let _ ← wall.remaining
+      quarantineFact work s!"report={suite}" fact
+  if let some tip ← mainRef root then
+    if ← publishedOnMain root head tip then
+      let receipt : Receipt := {inputs, key, ok := true, observation := some observation, verdict}
+      publishFacts work head ((mkRBMap String Receipt compare).insert suite receipt)
+  IO.eprintln s!"LANDING_REPORT suite={suite} key={key} reused=0 runs={if sample then 0 else 1} sampled={if sample then 1 else 0}"
+
+def batchProducts (batch : FilePath) (rows : Array Recipe) : IO Inventory := do
+  let actual ← batchInventory batch
+  let expected := names (rows.toList.map (·.id))
+  if expected.toList != actual.toList then
+    refused "device_failure" "cached batch output inventory differs from row inventory"
+  let mut result := #[]
+  for row in rows do
+    let emitted ← products (batch / row.id) row
+    result := result ++ emitted.map (fun (name, q) => (row.id ++ "/" ++ name, q))
+  return result
+
+def compileBatch (root work batch cache : FilePath) (tools : Tools) (wall : ClassWall)
+    (head : String) (env : Array String) (pin : Option String) (context : Suite) : IO Bool := do
+  let compile := do
+    let result ← runAction root batch tools wall (env.push s!"RSD_GIT_SHA={head}") context.batch
+    requirePassed "batch compile" wall.suite result
+  if context.batchReadset.isEmpty then
+    compile
+    return false
+  let rsd := (← IO.getEnv "RSD").getD "rsd"
+  let cacheAPI := fun args => wall.run { cmd := rsd, cwd := some root, args := args }
+  let scratch := work / "batch-readset"
+  IO.FS.createDirAll scratch
+  let listed ← runAction root scratch tools wall env context.batchReadset
+  requirePassed "batch read set" wall.suite listed
+  let discovered := (listed.stdout.splitOn "\n").filter (! ·.isEmpty)
+  if discovered.isEmpty then refused "input_invalid" s!"empty batch read set for {wall.suite}"
+  let paths := (names (discovered ++ context.batchSources.toList ++
+    ["rsd/RsdLanding.rsd", s!"gates/landing/{wall.suite}.json"])).toList.map Prod.fst
+  tracked root paths
+  let binaries ← toolInventory root env context.batchTools
+  let facet ← hashJson work (.arr #[inventoryJson binaries, toJson pin,
+    toJson tools.platform, toJson env, toJson context.batchReadset])
+  let decl := paths.toArray.flatMap fun path => #["--inputs", path]
+  let keyCall := cacheAPI (#["cache", "key", "--class", "landing-batch"] ++ decl ++
+    #[root.toString, "--", "landing-batch/1", facet] ++ context.batch)
+  let keyed ← keyCall
+  requirePassed "batch key" wall.suite keyed
+  let key := keyed.stdout.trim
+  let restored := work / "batch-restored"
+  let result ← cacheAPI #["cache", "get", key, restored.toString, "--store", cache.toString]
+  let mut prior : Option Inventory := none
+  if result.exitCode == 0 then
+    let origin := (← IO.FS.readFile (restored / "origin")).trim
+    if let some tip ← mainRef root then
+      if commitHex origin && (← publishedOnMain root origin tip) then
+        let candidate := restored / "rows"
+        let emitted ← batchProducts candidate context.rows
+        if !sampledReuse key (← samplingRate) then
+          if (← keyCall).stdout.trim != key || head != (← subject root) then
+            refused "hash_mismatch" s!"batch inputs changed for {wall.suite}"
+          IO.FS.removeDir batch
+          IO.FS.rename candidate batch
+          IO.eprintln s!"LANDING_BATCH suite={wall.suite} key={key} reused=1 runs=0 sampled=0"
+          return true
+        prior := some emitted
+  compile
+  let emitted ← batchProducts batch context.rows
+  if prior.any (· != emitted) then
+    refused "receipt_recompute_divergence" s!"batch={wall.suite} key={key}: sampled outputs disagree"
+  let relisted ← runAction root scratch tools wall env context.batchReadset
+  requirePassed "batch read set" wall.suite relisted
+  if relisted.stdout != listed.stdout then
+    refused "hash_mismatch" s!"batch read set changed for {wall.suite}"
+  if (← keyCall).stdout.trim != key || head != (← subject root) then
+    refused "hash_mismatch" s!"batch inputs changed for {wall.suite}"
+  if prior.isNone then
+    if let some tip ← mainRef root then
+      if ← publishedOnMain root head tip then
+        let payload := work / "batch-publish"
+        IO.FS.createDirAll payload
+        let rows := payload / "rows"
+        IO.FS.rename batch rows
+        IO.FS.writeFile (payload / "origin") (head ++ "\n")
+        let put ← cacheAPI #["cache", "put", key, payload.toString, "--store", cache.toString,
+          "--kind", "landing-batch", "--githash", head, "--rc", "0"]
+        IO.FS.rename rows batch
+        requirePassed "batch publish" wall.suite put
+  IO.eprintln s!"LANDING_BATCH suite={wall.suite} key={key} reused=0 runs={if prior.isNone then 1 else 0} sampled={if prior.isSome then 1 else 0}"
+  return false
+
 def runSuite (root cache : FilePath) (tools : Tools) (head suite : String) (prior : Rows) :
-    IO (Rows × Nat × Nat × String) := scratch none fun work => do
+    IO (Rows × Nat × Nat × Nat × String) := scratch none fun work => do
   let start ← IO.monoNanosNow
   let context ← readSuite root suite
   let wall := ClassWall.mk suite (context.wallSeconds.map fun s => start + s * 1000000000)
   anchorAudit root context.rows
   let commands := context.rows.foldl (fun commands row => commands ++ row.compile ++ row.check)
-    (context.batch ++ context.batchCheck ++ context.compileInputs)
+    (context.batch ++ context.batchReadset ++ context.batchCheck ++ context.compileInputs ++ context.report)
   let (pin, env) ← prepare root work cache tools wall commands
   let batch := work / "batch"
   IO.FS.createDirAll batch
   let selective := !context.compileInputs.isEmpty
-  let rows ← if context.batch.isEmpty || selective then pure context.rows else do
-    let compiled ← runAction root batch tools wall (env.push s!"RSD_GIT_SHA={head}") context.batch
-    requirePassed "batch compile" suite compiled
+  let (rows, batchReused) ← if context.batch.isEmpty || selective then pure (context.rows, false) else do
+    let reused ← compileBatch root work batch cache tools wall head env pin context
     let output ← batchInventory batch
     let expanded := context.rows.flatMap (variantsOf · context.variants output)
     if (names (expanded.toList.map (·.id))).toList != output.toList then
       refused "device_failure" s!"batch output inventory differs from row inventory for {suite}"
-    pure expanded
+    pure (expanded, reused)
   let shared := !context.batchCheck.isEmpty
   let checkFiles := if shared then
     ((rows.foldl (fun m row => row.checker.foldl (fun m name => m.insert name ()) m) (names [])).toList.map
@@ -946,8 +1707,28 @@ def runSuite (root cache : FilePath) (tools : Tools) (head suite : String) (prio
       let outputs ← batchInventory batch
       if outputs.toList != (names selected.toList).toList then
         refused "device_failure" s!"batch output inventory differs from selected rows for {suite}"
-  let states ← inputs.mapM (observe root work head tools wall context env)
-  let plans ← plan root work tools wall states
+  let observed ← inputs.mapM (observe root work head tools wall context env)
+  let cutoff ← plan root work tools wall observed
+  let main ← mainRef root
+  let facts ← match main with
+    | some tip => readFacts root work tip (cutoff.map Prod.fst)
+    | none => pure (mkRBMap String Receipt compare)
+  let mut states := #[]
+  let mut cutoffPlans := #[]
+  for (state, key, reused) in observed.zip cutoff do
+    if let some fact := facts.find? key then
+      if fact.inputs != state.inputs then refused "hash_mismatch" s!"landing row key inputs differ for {key}"
+      states := states.push { state with prior := some fact }
+      cutoffPlans := cutoffPlans.push (key, true)
+    else
+      states := states.push state
+      cutoffPlans := cutoffPlans.push (key, reused)
+  let rate ← samplingRate
+  let sampled := cutoffPlans.filter (fun (key, reused) => reused && sampledReuse key rate)
+  if !sampled.isEmpty then
+    IO.eprintln s!"LANDING_SAMPLE suite={suite} rate={rate} rows={sampled.size}"
+  let plans := cutoffPlans.map fun (key, reused) =>
+    (key, reused && !sampledReuse key rate)
   let checks := (states.zip plans).filterMap fun (state, _, reused) =>
     if reused then none else some state.row.id
   let verdicts ← if shared && !checks.isEmpty then
@@ -958,15 +1739,25 @@ def runSuite (root cache : FilePath) (tools : Tools) (head suite : String) (prio
   let mut receipts : Rows := mkRBMap String Receipt compare
   for (state, key, reused) in states.zip plans do
     let row ← finishRow work suite tools wall env shared verdicts state key reused
+    if !reused && state.prior.any (fun fact =>
+        fact.inputs.extract 1 3 == state.inputs.extract 1 3 && fact.verdict != row.verdict) then
+      if let some fact := facts.find? key then
+        if head != (← subject root) || (shared && (← inventory checkRoot checkFiles) != sharedChecks) then
+          refused "hash_mismatch" "landing row inputs changed during verification"
+        let _ ← wall.remaining
+        quarantineFact work s!"row={state.row.id}" fact
+      rowDivergence s!"row={state.row.id}" row
     receipts := receipts.insert state.row.id row
   if head != (← subject root) then refused "hash_mismatch" "tree changed during verification"
+  if let some tip ← mainRef root then
+    if ← publishedOnMain root head tip then publishFacts work head receipts
   let _ ← wall.remaining
-  let compiled := (states.filter (·.emitted.isSome)).size
+  let compiled := if batchReused then 0 else (states.filter (·.emitted.isSome)).size
   let reused := rows.size - checks.size
   let elapsed := (← IO.monoNanosNow) - start
-  reportBatch root batch tools env context.report suite
-  return (receipts, compiled, reused,
-    LandingSummary head suite rows.size compiled reused (failedRows receipts) elapsed)
+  reportBatch root work batch tools head suite env pin context
+  return (receipts, compiled, reused, sampled.size,
+    LandingSummary head suite rows.size compiled reused sampled.size (failedRows receipts) elapsed)
 
 def requireSameDirectEmission (baseline current : Rows) : IO Unit := do
   let before := baseline.toList.map fun (id, row) => (id, row.inputs[1]!)
@@ -979,10 +1770,12 @@ def requireSameDirectEmission (baseline current : Rows) : IO Unit := do
     refused "hash_mismatch" s!"direct-crust emitted code changed: {String.intercalate ", " changed}"
 
 def test (root cache store work : FilePath) (suite : String) (since : Option String)
-    (expectSameEmission : Bool := false) :
+    (expectSameEmission : Bool := false) (onlySuites : Array String := #[]) :
     IO (Json × String) := do
   let head ← subject root
   let children ← suiteChildren root suite
+  for only in onlySuites do
+    if !children.contains only then refused "bad_argument" s!"unknown landing child suite {only}"
   if expectSameEmission && (since.isNone || !children.contains "direct-crust") then
     refused "bad_argument" "--expect-same-emission requires --since and the direct-crust class"
   let baseline ← if let some rev := since then do
@@ -997,13 +1790,18 @@ def test (root cache store work : FilePath) (suite : String) (since : Option Str
   let mut receipts : Rows := mkRBMap String Receipt compare
   let mut compiled := 0
   let mut reused := 0
+  let mut sampledTotal := 0
   for child in children do
     let prefixPath := if child == suite then "" else child ++ "/"
     let prior := baseline.fold (fun m name r =>
       if name.startsWith prefixPath then m.insert (name.drop prefixPath.length) r else m)
       (mkRBMap String Receipt compare)
+    if !onlySuites.isEmpty && !onlySuites.contains child && !prior.isEmpty then
+      receipts := prior.fold (fun m name row => m.insert (prefixPath ++ name) row) receipts
+      reused := reused + prior.size
+      continue
     let childStart ← IO.monoNanosNow
-    let (rows, childCompiled, childReused, report) ← try
+    let (rows, childCompiled, childReused, childSampled, report) ← try
       let result ← runSuite root cache tools head child prior
       if expectSameEmission && child == "direct-crust" then
         requireSameDirectEmission prior result.1
@@ -1016,15 +1814,38 @@ def test (root cache store work : FilePath) (suite : String) (since : Option Str
     receipts := rows.fold (fun m name row => m.insert (prefixPath ++ name) row) receipts
     compiled := compiled + childCompiled
     reused := reused + childReused
+    sampledTotal := sampledTotal + childSampled
   writeRows store work head suite receipts
   let failed := failedRows receipts
   let elapsed := (← IO.monoNanosNow) - start
-  let summary := LandingSummary head suite receipts.size compiled reused failed elapsed
+  let summary := LandingSummary head suite receipts.size compiled reused sampledTotal failed elapsed
   if failed > 0 then
     IO.eprintln summary
     refused "device_failure" s!"{failed} landing row checks failed"
   return (Json.mkObj [("head", toJson head), ("suite", toJson suite), ("rows", rowsJson receipts),
-    ("compiled", toJson compiled), ("reused", toJson reused), ("wall_s", toJson (elapsed / 1000000000))], summary)
+    ("compiled", toJson compiled), ("reused", toJson reused), ("sampled", toJson sampledTotal),
+    ("wall_s", toJson (elapsed / 1000000000))], summary)
+
+/-- Carry already verified rows onto a commit whose read-set decision proved that
+    every row input is unchanged. With sampling disabled this writes the new
+    snapshot identity without rerunning a row checker. With sampling enabled the
+    carry is audited through the ordinary `--since` reuse path: miss-driven
+    reruns should still be zero, while sampled rows are recomputed and compared
+    with their stored verdicts. -/
+def carry (root cache store work : FilePath) (suite since : String) : IO (Json × String) := do
+  let head ← subject root
+  let base ← revision root since
+  let rate ← samplingRate
+  if rate != 0 then
+    let audited ← test root cache store work suite (some base)
+    let summary := (audited.2.replace "LANDING " "LANDING_CARRY ") ++ s!" since={base}"
+    return (audited.1, summary)
+  let rows ← readRows store work base suite
+  if failedRows rows != 0 then refused "input_invalid" s!"baseline {base} contains a failed check"
+  writeRows store work head suite rows
+  let summary := s!"LANDING_CARRY head={head} suite={suite} rows={rows.size} since={base} rerun=0 sampled=0"
+  return (Json.mkObj [("head", toJson head), ("suite", toJson suite), ("rows", rowsJson rows),
+    ("since", toJson base), ("rerun", toJson 0), ("sampled", toJson 0)], summary)
 
 structure Options where
   values : RBMap String String compare := mkRBMap String String compare
@@ -1099,7 +1920,7 @@ def handle (verb repo store explicitStore jsonMode toolQ catalogQ : String) (boo
     return ← seamDiff root explicitStore jsonMode rest
   let (valued, boolean) := match verb with
     | "q" => (["kind", "type"], [])
-    | "test" => (["suite", "since"], ["rebuild", "landing", "expect-same-emission"])
+    | "test" => (["suite", "since", "only"], ["rebuild", "landing", "expect-same-emission"])
     | _ => (["suite"], ["landing"])
   let opts ← options (valued ++ landingOptions) (boolean ++ ["json"]) rest
   let isJson := if opts.has "json" then "json" else jsonMode
@@ -1110,11 +1931,13 @@ def handle (verb repo store explicitStore jsonMode toolQ catalogQ : String) (boo
     let result ← match verb, opts.files with
       | "q", [path] => q root work (opts.get "kind" "bytes") path (opts.values.find? "type")
       | "diff", [a, b] => diff root store work (opts.get "suite" "landing") a b
+      | "carry", [since] => carry root cache store work (opts.get "suite" "landing") since
       | "test", [] => do
         let since := opts.values.find? "since"
         if opts.has "rebuild" && since.isSome then refused "bad_argument" "--since --rebuild"
+        let only := ((opts.get "only" "").splitOn ",").filter (! ·.isEmpty)
         test root cache store work (opts.get "suite" "landing") since
-          (opts.has "expect-same-emission")
+          (opts.has "expect-same-emission") only.toArray
       | _, _ => refused "bad_argument" s!"invalid {verb} arguments"
     printOutcome verb isJson toolQ catalogQ boot result
     return 0
@@ -1129,11 +1952,41 @@ def diagnostic (catalog : FilePath) (detail : String) : IO (String × String × 
     | _ => ("device_failure", detail)
   let lookup := fun key => rows.find? (fun row => (row.getObjValAs? String "name").toOption == some key)
   if let some spec := lookup name then return (name, actual, spec)
+  if name == "receipt_recompute_divergence" then
+    if let some spec := lookup "hash_mismatch" then return (name, actual, spec)
   let some spec := lookup "device_failure" |
     refused "input_invalid" s!"device_failure absent from {catalog}"
   return ("device_failure", detail, spec)
 
 def cli (args : List String) : IO UInt32 := do
+  let standalone := match args with
+    | ["row-check", repo, manifest] =>
+      some (runGateRows (FilePath.mk repo) (FilePath.mk manifest))
+    | ["row-produce", repo, manifest, destination, cache] =>
+      some (runGateProduct (FilePath.mk repo) (FilePath.mk manifest)
+        (FilePath.mk destination) (FilePath.mk cache))
+    | ["row-produce", repo, manifest, destination, cache, head] =>
+      some (runGateProduct (FilePath.mk repo) (FilePath.mk manifest)
+        (FilePath.mk destination) (FilePath.mk cache) (some head))
+    | ["row-produce", repo, manifest, destination, cache, head, controller] =>
+      some (runGateProduct (FilePath.mk repo) (FilePath.mk manifest)
+        (FilePath.mk destination) (FilePath.mk cache) (some head) (FilePath.mk controller))
+    | "proof-row" :: repo :: manifest :: base :: externalQ :: targets =>
+      some (runProofGate (FilePath.mk repo) (FilePath.mk manifest) base externalQ targets.toArray)
+    | "proof-row-pinned" :: repo :: head :: manifest :: base :: externalQ :: tail =>
+      match tail.reverse with
+      | controller :: targets => some (runProofGate (FilePath.mk repo) (FilePath.mk manifest)
+          base externalQ targets.reverse.toArray (some head) (FilePath.mk controller))
+      | [] => none
+    | ["row-batch", repo, manifest, base] =>
+      some (runGateBatch (FilePath.mk repo) (FilePath.mk manifest) base)
+    | ["row-key", repo, i, o, c] => some (gateRowKey (FilePath.mk repo) #[i, o, c])
+    | ["row-get", repo, key] => some (gateRowGet (FilePath.mk repo) key)
+    | _ => none
+  if let some run := standalone then
+    try return ← run catch error =>
+      IO.eprintln error.toString
+      return 2
   let verb :: repo :: store :: explicitStore :: jsonMode :: codec :: catalogQ :: boot :: catalog :: rest := args |
     return 2
   let structured := jsonMode == "json" || ((rest.takeWhile (· != "--")).contains "--json")
