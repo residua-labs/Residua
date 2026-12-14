@@ -10,7 +10,7 @@ The longer-term design is a language where a program and a proof are terms of a 
 
 ## Status
 
-rsd 0.43.1. patch: publication record repaired for 0.43; no implementation change
+rsd 0.43.1 records a publication repair and the landed licence remedy for 0.43: the release entry, changelog, README and release notes were completed, the map implementation's old sentence is gone, and the source archive was regenerated. [Release notes](release/notes/0.43.1.md).
 
 ## Evaluation
 
