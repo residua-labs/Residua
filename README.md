@@ -10,7 +10,7 @@ The longer-term design is a language where a program and a proof are terms of a 
 
 ## Status
 
-rsd 0.43.1 records a publication repair and the landed licence remedy for 0.43: the release entry, changelog, README and release notes were completed, the map implementation's old sentence is gone, and the source archive was regenerated. [Release notes](release/notes/0.43.1.md).
+rsd 0.43.1. patch: publication record repaired for 0.43; no implementation change
 
 ## Evaluation
 
@@ -211,6 +211,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md). Development happens in the project's pri
 | [0.41](https://github.com/residua-labs/Residua/releases/tag/rsd-0.41) | 2026-11-30 | `10cacce4…` | process entry point closed, numeric command-line arguments by declared type, Linux and macOS suite measurements |
 | [0.42](https://github.com/residua-labs/Residua/releases/tag/rsd-0.42) | 2026-12-01 | `6e053e4d…` | R-CIC kernel premise closed: the kernel built by the chain admits every definition and explicit-term proof of the chain's own sources |
 | [0.43](https://github.com/residua-labs/Residua/releases/tag/rsd-0.43) | 2026-12-07 | `d4f3086f…` | R-CIC corpus agreement closed: 1,132 of 1,132 receipt rows and 15,089 of 15,089 corpus groups carried, with mutant controls caught |
+| [0.43.1](https://github.com/residua-labs/Residua/releases/tag/rsd-0.43.1) | 2026-12-15 | `f6800f28…` | patch: publication record repaired for 0.43; no implementation change |
 
 Full history: [CHANGELOG.md](CHANGELOG.md).
 
