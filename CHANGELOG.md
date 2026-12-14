@@ -10,6 +10,37 @@ test suites; the inputs of the bootstrap recipe unchanged) is numbered
 0.x.y. A published tag is never moved. Each release lists the SHA-256 of its
 source archive; the repository tree at the tag equals the archive.
 
+## [0.43.1] — 2026-12-15
+
+### Fixed
+
+- Completed the GitHub Release entry for 0.43, including the corrected source archive and its SHA-256 asset.
+- Added the missing 0.41, 0.42 and 0.43 entries to the English and Chinese changelogs.
+- The public README now carries the reviewed project description from main; the release tool still edits only the release table and Status section.
+- The landed licence remedy replaces the map implementation, deletes its old attribution sentence, drops the unlicensed effect-oracle dependency, and regenerates the source archive. Other paths stay as in the previous tag.
+
+## [0.43] — 2026-12-07
+
+### Added
+
+- **R-CIC corpora**: The kernel compiled by this chain agrees with the reference checkers on the recorded corpora: 1,132 of 1,132 receipt rows and 15,089 of 15,089 corpus groups are carried, with 0 whole mismatches. Recorded values include `receipt_rows=1132`, `receipt_mismatches=0`, `groups=15089/15089`, `positive_controls_all_matched=9/9`, and `checker_sha_match=1`. The closure record is at source commit `f692d1d10768673806c8c0a7cf90d337296a5502`. ([Audit evidence](release/notes/0.43-audit.tsv))
+- **Definition-body controls**: Nat pins are 8 of 8, the redefined-body mutant is refused, and 27 of 27 mutant controls are caught. ([Closure evidence](release/notes/0.43-evidence.tsv))
+
+## [0.42] — 2026-12-01
+
+### Added
+
+- **R-CIC kernel**: The kernel compiled by this chain admits every definition and every explicit-term proof of the chain's own sources. The closure record at source commit `ad3ccfea7d42684872e68e863accee5bf2dc971f` has 5 of 5 conditions. Each of the two compiled checkers returned 1,132 of 1,132 verdicts, with 344 of 344 rule pairs, 0 wrong accepts, 0 compiled wrong refusals, and 0 unresolved rule cases. ([Audit evidence](release/notes/0.42-audit.tsv))
+- **Seed images**: `rsdc.wasm` is 13,350,354 bytes and `rsc.wasm` is 18,076,573 bytes. The images are the raw lower, without the exnref translation. The public entries are `f933` and `f3395`. ([Audit evidence](release/notes/0.42-audit.tsv))
+
+## [0.41] — 2026-11-30
+
+### Added
+
+- **Process entry point**: A compiled `main : Proc UInt8` runs on the execution host and can read and write files, receive arguments, and return an exit code. The independent audit at source commit `0484fa3beb69e3137f90d3c63062152ee904bf4d` recorded 34 of 34 suite checks and 9 of 9 planted refusal checks in each configuration, and 10 of 10 command-line checks across the C host and the JavaScript fallback. ([Audit evidence](release/notes/0.41-audit.tsv))
+- **Numeric command-line arguments**: The runner marshals `Int` and `Nat` according to the declared parameter types on both the C host and the JavaScript fallback. The audit checked negative integers, an integer result beyond the signed 64-bit range, and natural-number division by zero. ([Argument example](rsd/examples/echo_args.rsd))
+- **Suite measurements**: The suite selects the system timing flags on Linux and macOS and records peak resident memory in KiB on either host. ([Suite](rsd/suite.rsd))
+
 ## [0.4] — 2026-11-25
 
 ### Added
@@ -73,7 +104,7 @@ source archive; the repository tree at the tag equals the archive.
   IEEE-754 `Float` (`binary64`), multi-module `import` support, `Proc`
   `do`-notation, `\0RSDC-ENTRIES\n` entry inspection, and updated array,
   constructor-layout and reference-counting passes.
-- `lib/AvlMap.rsd`: replaced the 0.3 OCaml `stdlib/map.ml` port with an
+- `lib/AvlMap.rsd`: replaced the 0.3 OCaml `map module` port with an
   Apache-2.0 port of Lean `v4.36.0`'s weight-balanced tree
   (`Std/Data/DTreeMap/Internal/Def.lean` and `Balancing.lean`).
 - `rsd/`, `lib/rsd/` and `benchmarks/MANIFEST.tsv`: updated build-tool

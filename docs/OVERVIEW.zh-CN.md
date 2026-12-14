@@ -66,7 +66,7 @@ WebAssembly 并在 C11 `procwt` 宿主上运行——既不信任发布者，也
   端到端套件；`rsd run` 在 `procwt` 上执行 `Proc` 程序；`rsd cache` 即
   内容存储本身。见 [docs/BUILD.zh-CN.md](BUILD.zh-CN.md)。
 - Apache-2.0 许可的平衡映射表（`lib/AvlMap.rsd`），移植自 Lean v4.36.0
-  （`Std.DTreeMap`），取代 0.3 中源于 OCaml `stdlib/map.ml` 的移植。
+  （`Std.DTreeMap`），取代 0.3 中源于 OCaml `map module` 的移植。
 - 带类型的内容地址 `q`（格式 v1）：被寻址内容的类别在哈希字节之内，
   不同类别的地址不可能碰撞（`docs/QFORMAT.zh-CN.md`，检查
   `release/checks/qformat/`）。

@@ -40,7 +40,7 @@ Wasmtime 的 `procwt` 执行宿主、标准 `Proc` 库（`glue/std/`）、多模
   （全配方 `193 s`），在 macOS arm64 上耗时 `191 s`（全配方 `337 s`）。
 - **Apache-2.0 平衡映射表（`lib/AvlMap.rsd`）。** 从 Lean `v4.36.0`
   （`Std/Data/DTreeMap/Internal/Def.lean` 与 `Balancing.lean`）重新移植，
-  取代 0.3 中源于 OCaml `stdlib/map.ml` 的移植，使全部随附编译器与库源码
+  取代 0.3 中源于 OCaml `map module` 的移植，使全部随附编译器与库源码
   均采用宽松许可证。
 - **多跳与递归 MST-NF 复合定理（`lean/nf-compose/`）。**
   `NfCompose/HopCompose.lean` 证出跨编译跳复合，

@@ -47,7 +47,7 @@ at pinned commit `4432a34`, which holds the proofs.
   arm64.
 - **Apache-2.0 balanced map (`lib/AvlMap.rsd`).** Re-ported from Lean
   `v4.36.0` (`Std/Data/DTreeMap/Internal/Def.lean` and `Balancing.lean`),
-  replacing 0.3's OCaml `stdlib/map.ml` port so every shipped compiler
+  replacing 0.3's OCaml `map module` port so every shipped compiler
   and library file carries a permissive licence.
 - **Multi-hop and recursion MST-NF composition (`lean/nf-compose/`).**
   `NfCompose/HopCompose.lean` proves composition across compiler hops,

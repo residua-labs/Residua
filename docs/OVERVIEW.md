@@ -89,7 +89,7 @@ Carried by this release:
   `rsd run` executes `Proc` programs on `procwt`; `rsd cache` is the
   content store itself. See `docs/BUILD.md`.
 - An Apache-2.0 balanced map (`lib/AvlMap.rsd`), ported from Lean
-  v4.36.0 (`Std.DTreeMap`), replacing the 0.3 OCaml `stdlib/map.ml` port.
+  v4.36.0 (`Std.DTreeMap`), replacing the 0.3 OCaml `map module` port.
 - The typed content address `q` (format v1): the kind of the addressed
   content lives inside the hashed bytes, so addresses of different
   kinds cannot collide (`docs/QFORMAT.md`, checks
