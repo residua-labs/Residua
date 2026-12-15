@@ -10,7 +10,7 @@ Residua 是一个可以逐字节核对自身构建的编译器：提交的 WebAs
 
 ## 状态
 
-rsd 0.43.1 记录 0.43 的发布修复和已落地的许可证补救：补齐 Release 条目、更新日志、README 和发布说明，映射实现的旧句已删除，源码归档已重新生成。[发布说明](release/notes/0.43.1.zh-CN.md)。
+rsd 0.4.4 记录 0.4.3 的发布修复和已落地的许可证补救：补齐 Release 条目、更新日志、README 和发布说明，映射实现的旧句已删除，源码归档已重新生成。[发布说明](release/notes/0.4.4.zh-CN.md)。
 
 ## 快速开始
 
@@ -194,10 +194,10 @@ def main : Proc := do {
 | [0.2](https://github.com/residua-labs/Residua/releases/tag/rsd-0.2) | 2026-11-20 | `151bfd4f…` | q 格式 v1、语法引擎、效应语义 |
 | [0.3](https://github.com/residua-labs/Residua/releases/tag/rsd-0.3) | 2026-11-24 | `b07ae731…` | rsd 构建工具、UInt64、重切 seed、恢复套件、开源文档 |
 | [0.4](https://github.com/residua-labs/Residua/releases/tag/rsd-0.4) | 2026-11-25 | `d25d1c17…` | 模块、Proc 文件/命令行 I/O、Float（binary64）、app04 示例、更小更快的 seed、Apache-2.0 映射表 |
-| [0.41](https://github.com/residua-labs/Residua/releases/tag/rsd-0.41) | 2026-11-30 | `10cacce4…` | 进程入口闭合、数值命令行参数按声明类型传递、Linux 与 macOS 测试套件测量 |
-| [0.42](https://github.com/residua-labs/Residua/releases/tag/rsd-0.42) | 2026-12-01 | `6e053e4d…` | R-CIC 内核前提闭合：本链编译出的内核接受本链全部源码的每个定义与显式项证明 |
-| [0.43](https://github.com/residua-labs/Residua/releases/tag/rsd-0.43) | 2026-12-07 | `d4f3086f…` | R-CIC 语料一致性闭合：承载 1,132/1,132 条回执和 15,089/15,089 个语料组，变异控制被捕获 |
-| [0.43.1](https://github.com/residua-labs/Residua/releases/tag/rsd-0.43.1) | 2026-12-15 | `f6800f28…` | 补丁：修复 0.43 的发布记录；实现不变 |
+| [0.4.1](https://github.com/residua-labs/Residua/releases/tag/rsd-0.4.1) | 2026-11-30 | `10cacce4…` | 进程入口闭合、数值命令行参数按声明类型传递、Linux 与 macOS 测试套件测量 |
+| [0.4.2](https://github.com/residua-labs/Residua/releases/tag/rsd-0.4.2) | 2026-12-01 | `6e053e4d…` | R-CIC 内核前提闭合：本链编译出的内核接受本链全部源码的每个定义与显式项证明 |
+| [0.4.3](https://github.com/residua-labs/Residua/releases/tag/rsd-0.4.3) | 2026-12-07 | `d4f3086f…` | R-CIC 语料一致性闭合：承载 1,132/1,132 条回执和 15,089/15,089 个语料组，变异控制被捕获 |
+| [0.4.4](https://github.com/residua-labs/Residua/releases/tag/rsd-0.4.4) | 2026-12-15 | `f6800f28…` | 补丁：修复 0.4.3 的发布记录；实现不变 |
 
 完整历史：[CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md)。
 

@@ -1,4 +1,4 @@
-# VERIFY-RELEASE — checking a 0.41 release archive
+# VERIFY-RELEASE — checking a 0.4.1 release archive
 
 What a reader or automated agent can check with only the release files,
 `sha256sum` (`shasum -a 256` on macOS), `cmp`, `tar`, `sed`, `awk`,
@@ -132,7 +132,7 @@ and run the three-module CLI `examples/app04/{Stats,Table,Main}.rsd`
 - **`rsd` tool planted-row checks**: `release/checks/rsd-tool/README.md`
   runs under stock Lean 4.14.0 where a Lean toolchain is installed.
 
-## 7. Open limits in 0.41
+## 7. Open limits in 0.4.1
 
 See `release/GAPS.tsv` for what is not runnable from this archive alone:
 building `rsd`'s full native compiler worker without repository-side
