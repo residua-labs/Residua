@@ -10,7 +10,7 @@ Residua 是一个可以逐字节核对自身构建的编译器：提交的 WebAs
 
 ## 状态
 
-rsd 0.4.4 记录 0.4.3 的发布修复和已落地的许可证补救：补齐 Release 条目、更新日志、README 和发布说明，映射实现的旧句已删除，源码归档已重新生成。[发布说明](release/notes/0.4.4.zh-CN.md)。
+rsd 0.4.5 加入 RSD 0.4.1 表层语言规格、playground 数据和由验收回执生成的验收摘要；编译链与 0.4.4 相同。[发布说明](release/notes/0.4.5.zh-CN.md)。
 
 ## 快速开始
 
@@ -198,6 +198,7 @@ def main : Proc := do {
 | [0.4.2](https://github.com/residua-labs/Residua/releases/tag/rsd-0.4.2) | 2026-12-01 | `6e053e4d…` | R-CIC 内核前提闭合：本链编译出的内核接受本链全部源码的每个定义与显式项证明 |
 | [0.4.3](https://github.com/residua-labs/Residua/releases/tag/rsd-0.4.3) | 2026-12-07 | `d4f3086f…` | R-CIC 语料一致性闭合：承载 1,132/1,132 条回执和 15,089/15,089 个语料组，变异控制被捕获 |
 | [0.4.4](https://github.com/residua-labs/Residua/releases/tag/rsd-0.4.4) | 2026-12-15 | `f6800f28…` | 补丁：修复 0.4.3 的发布记录；实现不变 |
+| [0.4.5](https://github.com/residua-labs/Residua/releases/tag/rsd-0.4.5) | 2026-12-17 | `c0b52796…` | RSD 0.4.1 表层语言规格、playground 数据和验收摘要；编译链不变 |
 
 完整历史：[CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md)。
 

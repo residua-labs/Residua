@@ -10,7 +10,7 @@ The longer-term design is a language where a program and a proof are terms of a 
 
 ## Status
 
-rsd 0.4.4 records a publication repair and the landed licence remedy for 0.4.3: the release entry, changelog, README and release notes were completed, the map implementation's old sentence is gone, and the source archive was regenerated. [Release notes](release/notes/0.4.4.md).
+rsd 0.4.5 adds the RSD 0.4.1 surface language specification, its playground data and an acceptance summary generated from the recorded receipts; the compiler chain stays that of 0.4.4. [Release notes](release/notes/0.4.5.md).
 
 ## Evaluation
 
@@ -212,6 +212,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md). Development happens in the project's pri
 | [0.4.2](https://github.com/residua-labs/Residua/releases/tag/rsd-0.4.2) | 2026-12-01 | `6e053e4d…` | R-CIC kernel premise closed: the kernel built by the chain admits every definition and explicit-term proof of the chain's own sources |
 | [0.4.3](https://github.com/residua-labs/Residua/releases/tag/rsd-0.4.3) | 2026-12-07 | `d4f3086f…` | R-CIC corpus agreement closed: 1,132 of 1,132 receipt rows and 15,089 of 15,089 corpus groups carried, with mutant controls caught |
 | [0.4.4](https://github.com/residua-labs/Residua/releases/tag/rsd-0.4.4) | 2026-12-15 | `f6800f28…` | patch: publication record repaired for 0.4.3; no implementation change |
+| [0.4.5](https://github.com/residua-labs/Residua/releases/tag/rsd-0.4.5) | 2026-12-17 | `c0b52796…` | the RSD 0.4.1 surface language specification, playground data and acceptance summary; no compiler change |
 
 Full history: [CHANGELOG.md](CHANGELOG.md).
 

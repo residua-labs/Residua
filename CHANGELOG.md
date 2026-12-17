@@ -10,6 +10,14 @@ test suites; the inputs of the bootstrap recipe unchanged) is numbered
 0.x.y. A published tag is never moved. Each release lists the SHA-256 of its
 source archive; the repository tree at the tag equals the archive.
 
+## [0.4.5] — 2026-12-17
+
+### Added
+
+- The RSD 0.4.1 surface language specification under `docs/rsd-0.4.1/`, in English and Chinese.
+- Playground example data for the language in `playground/rsd-0.4.1.json`.
+- An acceptance summary generated from the recorded acceptance receipts.
+
 ## [0.4.4] — 2026-12-15
 
 ### Fixed
