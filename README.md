@@ -10,7 +10,7 @@ The longer-term design is a language where a program and a proof are terms of a 
 
 ## Status
 
-rsd 0.4.5 adds the RSD 0.4.1 surface language specification, its playground data and an acceptance summary generated from the recorded receipts; the compiler chain stays that of 0.4.4. [Release notes](release/notes/0.4.5.md).
+rsd 0.4.5. the RSD 0.4.1 surface language specification, playground data and acceptance summary; no compiler change
 
 ## Evaluation
 
