@@ -10,7 +10,7 @@ The longer-term design is a language where a program and a proof are terms of a 
 
 ## Status
 
-rsd 0.4.6 ships the first new compiler since 0.4.3. It repairs a wrong compilation that every earlier version has, and it comes together with the closure it was compiled from, so that it can rebuild itself with nothing but a C compiler at hand. The native command-line compiler built from the same source, of which the archive holds no built copy, gives the results of official Lean `4.14.0` for basic data on 26177 of 26177 compared rows. Outside these rows, seven operations are known to give a wrong result without any message; the release notes name them. [Release notes](release/notes/0.4.6.md).
+rsd 0.4.6. a new compiler that rebuilds itself from its own closure, the repair of a wrong compilation, and a comparison of basic data with official Lean on 26177 rows, made with the native command-line compiler of the same source. Outside these rows, seven operations are known to give a wrong result without any message; the release notes name them.
 
 ## Evaluation
 
