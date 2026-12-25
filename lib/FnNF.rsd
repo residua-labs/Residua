@@ -1,0 +1,271 @@
+-- FnNF: a compiler as an NF per function. One unit of work is one function:
+--   q     = SHA-256 over (q of the input node bytes, the q of every callee
+--           signature the unit reads, the q of the module context it reads,
+--           compiler q, profile q, stage),
+--   a     = the compiler's own accept/refuse, carried in the unit's output,
+--   sigma = the canonical output bytes for that q (one store object),
+--   rho   = closed: the unit's run reads nothing outside its key.
+-- A whole compile is a fold over units with a memo by q.
+--
+-- Algorithm: constructive traces, Mokhov, Mitchell, Peyton Jones, "Build
+-- systems a la carte", ICFP 2018 (PDF q d6c175a48cc908ca3f185e1fb4620e32
+-- 78c5655218ac687d83dfa7f405624ede), section 4.3: a trace maps the hash of
+-- everything a task reads to the hash of its value; a lookup that finds the
+-- trace returns the stored value, otherwise the task runs and the trace is
+-- recorded. The dependencies here are static per unit, so the trace key is
+-- one hash of all of them (the CHAIN-CLOSE-0 key rule).
+--
+-- One store, one hash: traces are lib/rsd/store.rsd actions (key q,
+-- key bytes, one "sigma" facet naming an object q), values are its objects
+-- (a hit re-hashes the bytes), the hash is lib/Sha256.rsd.
+-- Concatenate after lib/Word32.rsd, lib/Word64.rsd, lib/Sha256.rsd,
+-- lib/rsd/store.rsd, lib/fnnf/Memo.rsd. closure_claim = 0.
+namespace Lib.FnNF
+
+-- Byte codec for unit values: zigzag LEB128 per Int, lengths first.
+def zz (x : Int) : Nat :=
+  if x >= 0 then (2 * x).toNat else (-2 * x - 1).toNat
+
+def unzz (n : Nat) : Int :=
+  if n % 2 == 0 then Int.ofNat (n / 2) else -(Int.ofNat ((n + 1) / 2))
+
+-- General numeric recursion: emitted execution receives EMIT-FUEL's named
+-- resource refusal. A private byte limit must not return a partial encoding.
+partial def lebGo : Nat → List Int → List Int
+  | n, acc =>
+    if n < 128 then Int.ofNat n :: acc
+    else lebGo (n / 128) (Int.ofNat (n % 128 + 128) :: acc)
+
+-- Reversed output: callers build their bytes backwards and reverse once.
+def putInt (acc : List Int) (x : Int) : List Int :=
+  lebGo (zz x) acc
+
+def putInts (acc : List Int) : List Int → List Int
+  | [] => acc
+  | x :: xs => putInts (putInt acc x) xs
+
+def putList (acc : List Int) (xs : List Int) : List Int :=
+  putInts (putInt acc (Int.ofNat xs.length)) xs
+
+def putLists (acc : List Int) : List (List Int) → List Int
+  | [] => acc
+  | x :: xs => putLists (putList acc x) xs
+
+def encList (xs : List Int) : List Int :=
+  (putList [] xs).reverse
+
+def encLL (xss : List (List Int)) : List Int :=
+  (putLists (putInt [] (Int.ofNat xss.length)) xss).reverse
+
+-- Structural on the remaining input bytes; none denotes malformed input.
+def getNat : Nat → Nat → List Int → Option (Nat × List Int)
+  | _, _, [] => none
+  | acc, sh, b :: bs =>
+    if b < 0 || b > 255 then none
+    else if b < 128 then some (acc + b.toNat * 2 ^ sh, bs)
+    else getNat (acc + (b.toNat - 128) * 2 ^ sh) (sh + 7) bs
+
+def getInt (bs : List Int) : Option (Int × List Int) :=
+  match getNat 0 0 bs with
+  | none => none
+  | some (n, r) => some (unzz n, r)
+
+def getInts : Nat → List Int → List Int → Option (List Int × List Int)
+  | 0, acc, bs => some (acc.reverse, bs)
+  | k + 1, acc, bs =>
+    match getInt bs with
+    | none => none
+    | some (x, r) => getInts k (x :: acc) r
+
+def getList (bs : List Int) : Option (List Int × List Int) :=
+  match getInt bs with
+  | none => none
+  | some (n, r) => if n < 0 then none else getInts n.toNat [] r
+
+def getLists : Nat → List (List Int) → List Int → Option (List (List Int) × List Int)
+  | 0, acc, bs => some (acc.reverse, bs)
+  | k + 1, acc, bs =>
+    match getList bs with
+    | none => none
+    | some (x, r) => getLists k (x :: acc) r
+
+def decLL (bs : List Int) : Option (List (List Int)) :=
+  match getInt bs with
+  | none => none
+  | some (n, r) =>
+    if n < 0 then none
+    else
+      match getLists n.toNat [] r with
+      | some (v, []) => some v
+      | _ => none
+
+/-- Q-FORMAT 1: every q this fold computes names its preimage domain — nf-sig
+    for signature lists, nf-node for the embedded unit node, nf-key for action
+    keys, blob for stored result objects (CLASSIFY rows 38-39). -/
+def qOf (kind : String) (bs : List Int) : List Int :=
+  (Lib.Rsd.Store.qFast kind bs).bytes
+
+-- A unit: its name (for counting), its input node bytes, the canonical bytes
+-- of every callee signature it reads, and the q of the module context it reads.
+structure Job where
+  name : String
+  node : List Int
+  sigs : List (List Int)
+  ctx : List Int
+  deriving Inhabited
+
+structure Cfg where
+  compilerQ : List Int
+  profileQ : List Int
+  dropSigs : Bool
+
+def sigQs (acc : List Int) : List (List Int) → List Int
+  | [] => acc
+  | s :: ss => sigQs ((qOf "nf-sig" (encList s)).reverse ++ acc) ss
+
+-- The key's preimage. `dropSigs` is the mutant that leaves the callee
+-- signatures out of the key.
+def keyBytes (cfg : Cfg) (stage : Nat) (u : Job) : List Int :=
+  let sg := if cfg.dropSigs then [] else (putInt [] (Int.ofNat u.sigs.length)).reverse ++ (sigQs [] u.sigs).reverse
+  [78, 70, 49] ++ encList [Int.ofNat stage] ++ qOf "nf-node" (encList u.node) ++ sg
+    ++ encList u.ctx ++ cfg.compilerQ ++ cfg.profileQ
+
+-- The trace key = sha256 of the key's preimage; the durable store's entry
+-- filename (lib/rsd/DirStore.rsd) is its hex.
+def keyOf (cfg : Cfg) (stage : Nat) (u : Job) : List Int :=
+  qOf "nf-key" (keyBytes cfg stage u)
+
+def keyAndBytes (cfg : Cfg) (stage : Nat) (u : Job) : List Int × List Int :=
+  let kb := keyBytes cfg stage u
+  (qOf "nf-key" kb, kb)
+
+inductive Got where
+  | hit (v : List (List Int))
+  | miss
+  | refused (residue : String) (obj : List Int)
+
+-- Store effects produce observations; Memo is the one admission decision.
+def recallRequest (s : Lib.Rsd.Store.Store) (key kb : List Int) : Memo.Request :=
+  let absent := Memo.absent key kb
+  match Lib.Rsd.Store.lookupAction s key with
+  | none => absent
+  | some a =>
+    let found := { absent with found := true, storedKeyBytes := a.keyBytes }
+    if a.keyBytes != kb then found
+    else
+      match a.outputs with
+      | [("sigma", oq)] =>
+        let r := Lib.Rsd.Store.resolve s oq
+        let resolved := { found with shapeOK := true, objectQ := oq, objectBytes := r.bytes, objectOK := r.ok, objectResidue := r.residue }
+        if !r.ok then resolved
+        else
+          match decLL r.bytes with
+          | some v => { resolved with decoded := true, value := v }
+          | none => resolved
+      | _ => found
+
+-- Exact complete-key equality and the entire decoded outcome are shared with
+-- the SCM instance. A cache miss remains the legacy Got.miss at this boundary.
+def recall (s : Lib.Rsd.Store.Store) (key kb : List Int) : Got :=
+  let request := recallRequest s key kb
+  let result := Memo.step request Memo.empty
+  if result.state.hit then .hit result.state.value
+  else if !request.found then .miss
+  else .refused result.state.refusalName result.state.objectQ
+
+-- A refused entry leaves the store: its trace is dropped, its object quarantined.
+def evict (s : Lib.Rsd.Store.Store) (key oq : List Int) : Lib.Rsd.Store.Store :=
+  let gone := match Lib.Rsd.Store.lookupObj s oq with
+    | none => s.quarantine
+    | some o => o :: s.quarantine
+  { s with actions := Lib.Rsd.Store.dropAction s.actions key
+         , objects := Lib.Rsd.Store.dropObj s.objects oq
+         , actMap := Lib.Rsd.Store.QMap.erase s.actMap key
+         , objMap := Lib.Rsd.Store.QMap.erase s.objMap oq
+         , quarantine := gone }
+
+def record (s : Lib.Rsd.Store.Store) (key kb : List Int) (v : List (List Int)) : Lib.Rsd.Store.Store :=
+  let bytes := encLL v
+  let oq := qOf "blob" bytes
+  let c := Lib.Rsd.Store.commit (Lib.Rsd.Store.stage s { q := oq, bytes := bytes }) oq
+  (Lib.Rsd.Store.putAction c.1 { key := key, keyBytes := kb, outputs := [("sigma", oq)] }).1
+
+structure Acc where
+  store : Lib.Rsd.Store.Store
+  outs : List (List (List Int))
+  ran : List String
+  keys : List (String × List Int)
+  refused : List String
+
+def stepPrepared {α : Type} (run : α → List (List Int)) (acc : Acc) (u : Job) (key kb : List Int) (arg : α) : Acc :=
+  let keys := (u.name, key) :: acc.keys
+  match recall acc.store key kb with
+  | .hit v => { acc with outs := v :: acc.outs, keys := keys }
+  | .miss =>
+    let v := run arg
+    { acc with store := record acc.store key kb v, outs := v :: acc.outs, ran := u.name :: acc.ran, keys := keys }
+  | .refused r oq =>
+    let v := run arg
+    let s := record (evict acc.store key oq) key kb v
+    { store := s, outs := v :: acc.outs, ran := u.name :: acc.ran, keys := keys
+    , refused := (u.name ++ " [" ++ r ++ "]") :: acc.refused }
+
+def step {α : Type} (cfg : Cfg) (stage : Nat) (run : α → List (List Int)) (acc : Acc) (t : Job × α) : Acc :=
+  let u := t.1
+  let kb := keyBytes cfg stage u
+  let key := qOf "nf-key" kb
+  stepPrepared run acc u key kb t.2
+
+def foldGo {α : Type} (cfg : Cfg) (stage : Nat) (run : α → List (List Int)) : Acc → List (Job × α) → Acc
+  | acc, [] => acc
+  | acc, t :: ts => foldGo cfg stage run (step cfg stage run acc t) ts
+
+def foldPreparedGo {α : Type} (run : α → List (List Int)) : Acc → List ((Job × List Int × List Int) × α) → Acc
+  | acc, [] => acc
+  | acc, ((u, key, kb), arg) :: ts => foldPreparedGo run (stepPrepared run acc u key kb arg) ts
+
+structure Res where
+  store : Lib.Rsd.Store.Store
+  outs : List (List (List Int))
+  ran : List String
+  keys : List (String × List Int)
+  refused : List String
+
+-- The fold over units in the caller's order (call-graph order for rsdc).
+def fold {α : Type} (cfg : Cfg) (stage : Nat) (run : α → List (List Int))
+    (s : Lib.Rsd.Store.Store) (ts : List (Job × α)) : Res :=
+  let a := foldGo cfg stage run { store := s, outs := [], ran := [], keys := [], refused := [] } ts
+  { store := a.store, outs := a.outs.reverse, ran := a.ran.reverse, keys := a.keys.reverse
+  , refused := a.refused.reverse }
+
+def foldPrepared {α : Type} (run : α → List (List Int))
+    (s : Lib.Rsd.Store.Store) (ts : List ((Job × List Int × List Int) × α)) : Res :=
+  let a := foldPreparedGo run { store := s, outs := [], ran := [], keys := [], refused := [] } ts
+  { store := a.store, outs := a.outs.reverse, ran := a.ran.reverse, keys := a.keys.reverse
+  , refused := a.refused.reverse }
+
+-- The key-changed cone: units of `now` whose (name, key) is not in `before`.
+def keyIn (k : String × List Int) : List (String × List Int) → Bool
+  | [] => false
+  | x :: xs => (x.1 == k.1 && x.2 == k.2) || keyIn k xs
+
+def cone (before now : List (String × List Int)) : List String :=
+  (now.filter (fun k => !keyIn k before)).map (fun k => k.1)
+
+-- Rows' tamper: flip one byte of a stored object, keeping its q.
+def flipFirst : List Int → List Int
+  | [] => [1]
+  | b :: bs => (if b == 0 then 1 else 0) :: bs
+
+def tamper (s : Lib.Rsd.Store.Store) (oq : List Int) : Lib.Rsd.Store.Store :=
+  let objs := s.objects.map (fun o => if o.q == oq then { o with bytes := flipFirst o.bytes } else o)
+  { s with objects := objs, objMap := Lib.Rsd.Store.buildObjMap objs }
+
+def objOf (s : Lib.Rsd.Store.Store) (key : List Int) : List Int :=
+  match Lib.Rsd.Store.lookupAction s key with
+  | some a => match a.outputs with
+    | [(_, oq)] => oq
+    | _ => []
+  | none => []
+
+end Lib.FnNF

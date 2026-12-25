@@ -1,0 +1,659 @@
+#!/bin/sh
+# Assemble the shared .rsd definitions as Lean modules. The boundaries
+# end before the legacy emitters. No legacy compiler olean is a build input.
+set -eu
+case "$(uname -s)" in Darwin) SHASUM="shasum -a 256" ;; *) SHASUM=sha256sum ;; esac
+
+out=out/rsx-lrc/w11
+[ -z "${W11_OUT:-}" ] || out=$W11_OUT
+mkdir -p "$out"
+export ELAN_TOOLCHAIN=${W11_LEAN_TOOLCHAIN:-leanprover/lean4:v4.14.0}
+export LEAN_PATH="$out"
+src=reports/frontend-boot
+
+section() {
+  awk -v first="$2" -v last="$3" '
+    index($0, last) == 1 && in_section { ended++; in_section = 0 }
+    index($0, first) == 1 { started++; in_section = 1 }
+    in_section { print }
+    END {
+      if (started != 1 || ended != 1) {
+        print "invalid section", FILENAME, first, last, started, ended > "/dev/stderr"
+        exit 1
+      }
+    }
+  ' "$1"
+}
+
+body() {
+  sed '/^import /d' "$@"
+}
+
+w11_cg_mode=1
+cgb=
+if [ "$#" -eq 1 ] || [ "${COMPILER_GRAPH_DISABLE:-0}" = 1 ]; then
+  w11_cg_mode=0
+elif [ -n "${COMPILER_GRAPH_BUILD_BIN:-}" ] && [ -x "${COMPILER_GRAPH_BUILD_BIN}" ]; then
+  cgb="$COMPILER_GRAPH_BUILD_BIN"
+  printf '%s\n' "$cgb" > "$out/.cgb-bin"
+elif [ -f "$out/.cgb-bin" ] && [ -x "$(cat "$out/.cgb-bin")" ]; then
+  cgb=$(cat "$out/.cgb-bin")
+elif [ -f rsd/build.rsd ] && [ -f rsd/BuildAssembly.rsd ]; then
+  cg_asm="$out/.cg-asm"
+  mkdir -p "$cg_asm/rsd"
+  if [ ! -s "$cg_asm/rsd/BuildAssembly.olean" ]; then
+    ELAN_TOOLCHAIN=leanprover/lean4:v4.14.0 LEAN_PATH= \
+      lean -o "$cg_asm/rsd/BuildAssembly.olean" rsd/BuildAssembly.rsd
+  fi
+  cgb=$(ELAN_TOOLCHAIN=leanprover/lean4:v4.14.0 LEAN_PATH="$cg_asm" \
+    lean --run rsd/build.rsd ensure-compiler-graph-build)
+  printf '%s\n' "$cgb" > "$out/.cgb-bin"
+else
+  w11_cg_mode=0
+fi
+
+# Restore saved umbrella files before running module() or compiler-graph-build so
+# repeated in-place invocations match GraphStore receipts byte-for-byte.
+if [ -f "$out/WasmLrcStage_umbrella.c" ]; then
+  cp -p "$out/WasmLrcStage_umbrella.c" "$out/WasmLrcStage.c"
+fi
+if [ -f "$out/WasmLrcStage_umbrella.rel.o" ]; then
+  cp -p "$out/WasmLrcStage_umbrella.rel.o" "$out/WasmLrcStage.rel.o"
+fi
+
+previous=
+module() {
+  if ! cmp -s "$out/$1.lean.next" "$out/$1.lean"; then
+    mv "$out/$1.lean.next" "$out/$1.lean"
+  else
+    rm "$out/$1.lean.next"
+  fi
+  if [ "$w11_cg_mode" = 0 ]; then
+    if [ ! -s "$out/$1.olean" ] || [ ! -s "$out/$1.c" ] ||
+       [ "$out/$1.lean" -nt "$out/$1.olean" ] ||
+       { [ -n "$previous" ] && [ "$previous" -nt "$out/$1.olean" ]; }; then
+      rm -f "$out/$1.olean" "$out/$1.c"
+      if ! lean --root="$out" -o "$out/$1.olean" -c "$out/$1.c" "$out/$1.lean" > "$out/$1.log" 2>&1; then
+        cat "$out/$1.log" >&2
+        return 1
+      fi
+    fi
+    previous="$out/$1.olean"
+  fi
+}
+
+lower=semantics/Rsx/Lower.rsd
+reader=semantics/Rsx/LowerCode.rsd
+limits='set_option maxRecDepth 100000
+set_option maxHeartbeats 0'
+
+compat_import=
+compat_mod=
+if [ "$ELAN_TOOLCHAIN" = leanprover/lean4:v4.36.0 ]; then
+  cat > "$out/RsxLean436Compat.lean.next" <<'EOF_COMPAT'
+import Std.Sync.Mutex
+
+namespace List
+
+/-- Lean 4.14's list lookup interface, restored for the 4.36-only export stage. -/
+def get? {α : Type} : List α → Nat → Option α
+  | [], _ => none
+  | x :: _, 0 => some x
+  | _ :: xs, n + 1 => get? xs n
+
+theorem get?_cons_zero {α : Type} (x : α) (xs : List α) : get? (x :: xs) 0 = some x := rfl
+theorem get?_cons_succ {α : Type} (x : α) (xs : List α) (n : Nat) : get? (x :: xs) (n + 1) = get? xs n := rfl
+
+/-- The restored lookup is the modern indexed lookup. -/
+@[simp] theorem get?_eq_getElem? {α : Type} (l : List α) (i : Nat) : l.get? i = l[i]? := by
+  induction l generalizing i with
+  | nil => cases i <;> rfl
+  | cons x xs ih =>
+      cases i with
+      | zero => rfl
+      | succ n =>
+          rw [List.getElem?_cons_succ]
+          exact ih n
+
+/-- Lean 4.14's append lookup lemmas, restored over the modern indexed forms. -/
+theorem get?_append_right {α : Type} {l₁ l₂ : List α} {n : Nat} (h : l₁.length ≤ n) :
+    (l₁ ++ l₂).get? n = l₂.get? (n - l₁.length) := by
+  rw [get?_eq_getElem? (l₁ ++ l₂) n, get?_eq_getElem? l₂ (n - l₁.length)]
+  exact List.getElem?_append_right h
+
+theorem get?_append {α : Type} {l₁ l₂ : List α} {n : Nat} (hn : n < l₁.length) :
+    (l₁ ++ l₂).get? n = l₁.get? n := by
+  rw [get?_eq_getElem? (l₁ ++ l₂) n, get?_eq_getElem? l₁ n]
+  exact List.getElem?_append_left hn
+
+/-- Other 4.14 lookup lemmas used by the direct compiler sources, restored over
+    the modern indexed forms. -/
+theorem get?_map {α β : Type} (f : α → β) : ∀ l n, (List.map f l).get? n = (l.get? n).map f := by
+  intro l n
+  rw [get?_eq_getElem? (List.map f l) n, get?_eq_getElem? l n]
+  exact List.getElem?_map
+
+theorem get?_mem {α : Type} {l : List α} {n : Nat} {a : α} (e : l.get? n = some a) : a ∈ l := by
+  rw [get?_eq_getElem?] at e
+  exact List.mem_iff_getElem?.mpr ⟨n, e⟩
+
+theorem get?_eq_none {α : Type} {l : List α} {n : Nat} : l.get? n = none ↔ l.length ≤ n := by
+  rw [get?_eq_getElem?]
+  exact List.getElem?_eq_none_iff
+
+/-- Lean 4.14's indexed list interface, restored for the 4.36-only export stage. -/
+def enumFrom {α : Type} : Nat → List α → List (Nat × α)
+  | _, [] => []
+  | n, x :: xs => (n, x) :: enumFrom (n + 1) xs
+
+def enum {α : Type} (xs : List α) : List (Nat × α) := enumFrom 0 xs
+
+end List
+
+namespace Array
+
+/-- Lean 4.14's array repetition constructor, restored for the 4.36-only export stage. -/
+def mkArray {α : Type} (n : Nat) (v : α) : Array α := Array.replicate n v
+
+/-- How `get` runs: the indexed read (`Array.getInternal`), which is Lean's runtime read `lean_array_fget`. -/
+def getImpl {α : Type} (a : Array α) (i : Fin a.size) : α := a[i.1]'i.2
+
+/-- Lean 4.14's checked array lookup interface, restored for the 4.36-only export stage. Lean 4.14 runs it as the
+    runtime read (`@[extern "lean_array_fget"]`); here it runs as `getImpl`, the same read. Compiled from this
+    body instead, one read built the list of the whole array and walked it (2026-12-14). -/
+@[implemented_by getImpl]
+def get {α : Type} (a : Array α) (i : Fin a.size) : α := a.toList.get i
+
+/-- The implementation is the definition (Lean does not check an `implemented_by`). -/
+theorem getImpl_eq_get {α : Type} (a : Array α) (i : Fin a.size) : getImpl a i = get a i := rfl
+
+/-- Lean 4.14's optional array lookup interface, restored for the 4.36-only export stage. -/
+def get? {α : Type} (a : Array α) (i : Nat) : Option α :=
+  if h : i < a.size then some a[i] else none
+
+/-- Lean 4.14's in-bounds-or-unchanged array write, restored for the 4.36-only export stage. -/
+def setD {α : Type} (a : Array α) (i : Nat) (v : α) : Array α :=
+  if h : i < a.size then a.set i v h else a
+
+end Array
+
+namespace ByteArray
+
+/-- Lean 4.14's capacity-reserving empty byte array, restored for the 4.36-only export stage. -/
+def mkEmpty (c : Nat) : ByteArray := ByteArray.mk (Array.mkEmpty c)
+
+end ByteArray
+
+/-- Lean 4.14's unqualified array repetition constructor, restored for the 4.36-only export stage. -/
+def mkArray {α : Type} (n : Nat) (v : α) : Array α := Array.mkArray n v
+
+namespace String
+
+/-- Lean 4.14's whitespace trimming interface, restored for the 4.36-only export stage. -/
+def trim (s : String) : String := (String.trimAscii s).toString
+
+end String
+
+namespace IO
+
+/-- Lean 4.14's names of the lock, the condition variable and the task of a promise, over the
+    forms that later versions keep in `Std`. -/
+abbrev BaseMutex := Std.BaseMutex
+abbrev Condvar := Std.Condvar
+
+def BaseMutex.new : BaseIO BaseMutex := Std.BaseMutex.new
+def Condvar.new : BaseIO Condvar := Std.Condvar.new
+def Promise.result {α : Type} (p : IO.Promise α) : Task α := p.result!
+
+end IO
+EOF_COMPAT
+  module RsxLean436Compat
+  compat_import='import RsxLean436Compat'
+  compat_mod=RsxLean436Compat
+fi
+
+{
+  printf '%s\n' 'import Std' "$compat_import" "$limits"
+  cat semantics/Rsx/Core.rsd semantics/Rsx/Norm.rsd
+  printf '%s\n' 'namespace Rsx'
+  section semantics/Rsx/Adequacy.rsd 'def isPropSort ' '/-- no field of the constructor tree'
+  section semantics/Rsx/Adequacy.rsd 'def lebEncIntGo ' 'def r2FrameWords '
+  printf '%s\n' 'end Rsx'
+  printf '%s\n' 'namespace Rsx' 'namespace Lower'
+  section "$lower" 'inductive LExpr : Type' '/-! ## Stage 4: emission'
+  section "$lower" 'def relevantArgs ' '/-- emission at the requested type'
+  section "$lower" 'def boxTag :' 'end Lower'
+  cat semantics/Rsx/LowerCaseAdapterScan.rsd
+  printf '%s\n' 'end Lower' 'end Rsx'
+} > "$out/RsxWasmCore.lean.next"
+module RsxWasmCore
+
+{
+  printf '%s\n' 'import Std' "$compat_import" "$limits"
+  body lib/AvlMap.rsd lib/lrc/Ir.rsd lib/lrc/Set.rsd lib/lrc/Prim.rsd \
+    lib/lrc/FreeVars.rsd lib/lrc/Classes.rsd lib/lrc/NormIds.rsd lib/lrc/Closures.rsd
+} > "$out/WasmLrcIR.lean.next"
+module WasmLrcIR
+
+wire=lib/lrc/FromWire.rsd
+rsc_core=rsc/RscCore.rsd
+rsc_assembly=rsc/LrcAssembly.rsd
+{
+  printf '%s\n' 'import WasmLrcIR' "$limits"
+  cat lib/ObjectLayout.rsd
+  body lib/Fuel.rsd
+  if [ -n "$compat_import" ]; then
+    sed '/^import /d; s/s\.split (fun c =>/String.splitToList s (fun c =>/' lib/RscBase.rsd
+  else
+    body lib/RscBase.rsd
+  fi
+  body lib/lrc/TypeIndex.rsd
+  body lib/lrc/ApplyResult.rsd
+} > "$out/WasmLrcBytes.lean.next"
+module WasmLrcBytes
+
+{
+  printf '%s\n' 'import RsxWasmCore' 'import WasmLrcBytes' "$limits"
+  body semantics/Rsx/LowerLrc.rsd semantics/Rsx/LowerLrcScalars.rsd
+  printf '%s\n' 'end Rsx.LowerLrc'
+  body reports/rsx-lrc/LowerLrcNatLinks.rsd reports/rsx-lrc/LowerLrcIntLinks.rsd \
+    reports/rsx-lrc/LowerLrcBuiltinBoxes.rsd reports/rsx-lrc/LowerLrcArrayLinks.rsd \
+    reports/rsx-lrc/LowerLrcByteGetLinks.rsd reports/rsx-lrc/LowerLrcScalarLinks.rsd \
+    reports/rsx-lrc/LowerLrcStringLinks.rsd reports/rsx-lrc/LowerLrcBuiltinBundle.rsd
+} > "$out/RsxWasmLower.lean.next"
+module RsxWasmLower
+
+{
+  printf '%s\n' 'import RsxWasmLower' "$limits" 'namespace Rsx.LowerCode' 'open Rsx.Lower'
+  section "$reader" 'inductive PTree ' 'private structure Nodes where'
+  section "$reader" 'private def addUniqNat ' 'private def addNode '
+  section "$reader" 'inductive RsxName : Type' 'private def opToNodeRef '
+  section "$reader" 'private def parseNatOpTag ' '/-- Compile `(ref, inputs)` roots over a resolved'
+  section "$reader" 'private inductive RsxbRef ' '/-- The composed semantic lowering entry'
+  printf '%s\n' 'end Rsx.LowerCode'
+  sed -n '/^namespace Rsx.LowerCode/,$p' "$src/LowerLrcNative.lean" |
+    sed -E 's/\(reader% ([^)]*)\)/\1/g'
+  cat reports/rsx-lrc/W11ArrayLinks.part.rsd reports/rsx-lrc/W11NativeLinks.part.rsd
+} > "$out/RsxWasmInput.lean.next"
+module RsxWasmInput
+
+# Fine-grained WasmLrc_<Mod> DAG + WasmLrcStage umbrella (MST-NF Layer-3 compiler graph).
+{
+  printf '%s\n' 'import WasmLrcBytes' "$limits" 'namespace Lrc'
+  sed '/^import /d; /^namespace Lrc$/d; /^end Lrc$/d' lib/lrc/Boundary.rsd
+  section "$wire" 'def fwFieldAt ' 'def q '
+  printf '%s\n' 'end Lrc'
+} > "$out/WasmLrc_BoundaryWire.lean.next"
+module WasmLrc_BoundaryWire
+
+stage_spec="$out/.stage-dag.tsv"
+awk '
+  BEGIN {
+    split("Ir Set Prim FreeVars Classes NormIds Closures TypeIndex ApplyResult Boundary FromWire Emit", a)
+    for (i in a) skip[a[i]] = 1
+  }
+  FNR == 1 {
+    m = FILENAME
+    sub(/^.*\//, "", m)
+    sub(/\.rsd$/, "", m)
+  }
+  /^import[ \t]+Lib\.Lrc\.[A-Za-z0-9_]+/ {
+    d = $2
+    sub(/^Lib\.Lrc\./, "", d)
+    n = ++cnt[m]
+    deps[m, n] = d
+  }
+  function visit(mod,   i, d, kept, seen_d) {
+    if (mod in seen || mod in skip) return
+    seen[mod] = 1
+    for (i = 1; i <= cnt[mod]; i++) {
+      d = deps[mod, i]
+      visit(d)
+    }
+    kept = ""
+    delete seen_d
+    for (i = 1; i <= cnt[mod]; i++) {
+      d = deps[mod, i]
+      if (!(d in skip) && !(d in seen_d)) {
+        seen_d[d] = 1
+        kept = (kept == "" ? d : kept "," d)
+      }
+    }
+    order[++norder] = mod
+    mod_deps[mod] = kept
+  }
+  END {
+    # Loops.rsd calls spArgs defined in Inline.rsd (previously visible via flat concatenation).
+    deps["Loops", ++cnt["Loops"]] = "Inline"
+    for (i = 1; i <= cnt["Emit"]; i++) {
+      d = deps["Emit", i]
+      visit(d)
+      if (!(d in skip) && !(d in root_seen)) { root_seen[d] = 1; roots = (roots == "" ? d : roots "," d) }
+    }
+    split("Pipeline Specialize ResultArity ClosedCalls ResultParts TotalCases ScalarFields LocalWords", rs)
+    for (i in rs) {
+      visit(rs[i])
+      if (!(rs[i] in skip) && !(rs[i] in root_seen)) { root_seen[rs[i]] = 1; roots = (roots == "" ? rs[i] : roots "," rs[i]) }
+    }
+    for (i = 1; i <= norder; i++) {
+      m = order[i]
+      printf "MOD\t%s\t%s\n", m, mod_deps[m]
+    }
+    printf "ROOTS\t%s\n", roots
+  }
+' lib/lrc/*.rsd > "$stage_spec"
+
+stage_components=$(awk -F '\t' '$1 == "MOD" { print $2 }' "$stage_spec")
+stage_roots=$(awk -F '\t' '$1 == "ROOTS" { print $2 }' "$stage_spec" | tr ',' ' ')
+
+while IFS="$(printf '\t')" read -r kind comp cdeps; do
+  [ "$kind" = "MOD" ] || continue
+  {
+    printf '%s\n' 'import WasmLrc_BoundaryWire'
+    if [ -n "$cdeps" ]; then
+      old_ifs=$IFS
+      IFS=,
+      for dep in $cdeps; do
+        printf 'import WasmLrc_%s\n' "$dep"
+      done
+      IFS=$old_ifs
+    fi
+    printf '%s\n' "$limits"
+    body "lib/lrc/$comp.rsd"
+  } > "$out/WasmLrc_${comp}.lean.next"
+  module "WasmLrc_${comp}"
+done < "$stage_spec"
+
+if [ "$w11_cg_mode" = 1 ]; then
+  "$cgb" slice-w11-lrc "$out" "$stage_spec" "$limits"
+  stage_components=$(awk -F '\t' '$1 == "MOD" { print $2 }' "$stage_spec")
+fi
+
+{
+  printf '%s\n' 'import WasmLrc_BoundaryWire'
+  for r in $stage_roots; do
+    printf 'import WasmLrc_%s\n' "$r"
+  done
+  printf '%s\n' "$limits"
+} > "$out/WasmLrcStage.lean.next"
+module WasmLrcStage
+
+{
+  printf '%s\n' 'import WasmLrcStage' "$limits"
+  body lib/WasmDecode.rsd lib/RuntimeInline.rsd
+  emit=lib/lrc/Emit.rsd
+  # The W19 emitter uses SigR for its legacy public-entry arm. The signature
+  # decoders belong to the wire adapter, outside the direct compiler.
+  section "$emit" 'namespace Lrc' '-- the words of a public entry'
+  section "$emit" 'def pubMapOf ' '-- A signature of the wire'
+  printf '%s\n' 'end Lrc'
+  section "$rsc_core" 'structure Out where' '-- Native observers'
+  section "$rsc_core" 'def outFail ' 'structure OutP where'
+  section "$rsc_core" 'def rtWFnAt ' 'def rtFnListForLayers '
+  section "$rsc_core" 'def shiftFns ' 'def hasArenaMark '
+  section "$rsc_core" 'structure RgF where' '-- The v2 node table:'
+  section "$rsc_assembly" 'def postWFns ' 'def lrcStringNative '
+  section "$rsc_assembly" 'def lrcPipelineOptions ' 'def lrcModuleEmit '
+} > "$out/WasmLrcBackend.lean.next"
+module WasmLrcBackend
+
+# The first assembly takes checked direct Nat rows and the bootstrap modules.
+# Subsequent invocations reuse the typed resource source.
+if [ "$#" -eq 2 ]; then
+  # The bootstrap's checked direct compiler produced these typed rows from
+  # the three tracked Nat source files. The receipt records their SHA-256.
+  test -s "$2"
+  actual=$($SHASUM "$2")
+  printf 'nat_rows_sha256=%s\n' "${actual%% *}"
+  {
+    sed -n '/^import /p' reports/rsx-lrc/W11Resources.lean
+    section "$src/LowerLrcImageSmoke.lean" 'private def runtime ' 'def emitImage '
+    body reports/rsx-lrc/W11Resources.lean
+  } > "$out/BootstrapResources.lean"
+  LEAN_PATH="$1" lean --run "$out/BootstrapResources.lean" "$2" \
+    > "$out/WasmLrcResources.lean.next"
+elif [ "$#" -eq 0 ] && [ -s "$out/WasmLrcResources.lean" ]; then
+  cp "$out/WasmLrcResources.lean" "$out/WasmLrcResources.lean.next"
+else
+  echo 'usage: w11.recipe bootstrap-lean-path NatRows.lean' >&2
+  exit 2
+fi
+actual=$($SHASUM "$out/WasmLrcResources.lean.next")
+# The historical resource hashes remain pinned for their recorded replays.
+# The checked direct Nat rows generate the current source resource.
+case "${actual%% *}" in
+  9d0c5092b600915f0a9b17e9886d0185775e914c4ca9a32a3b854fa607e9d726) : ;; # direct Nat rows
+  67f54a73beb0c788e3593542a2394c175b26a86a229d1136e43ff2b284cdc7ce) : ;; # historical W11
+  aa8e3e5d13a06b47f79b35ac61e96cc1235f2d405ccf2ad68b6a8a500acdb80c) : ;; # historical W11 with W9 runtime
+  0fdbe45c2058778cc8199601dd256ac22c0f606b20f25ea9185771a208af7cd8) : ;; # DIRECT-C r2
+  1e9be54edd4cf76d8b083d368f02a2d0fbcb74e20a58ef2a43c9fc718484934b) : ;; # INLINE-COLD
+  602444715374c39e5776e6c0c2b0f4c92c0669b975fcbf9015e9de8c74a083e8) : ;; # INLINE-COLD with W9 runtime
+  0764e27a0a5a2e5c2af7aed9167d0f50db224d0faac6c6c23b22d8135b3958c7) : ;; # positive list-drop countdown
+  *) printf '%s\n' "unexpected W11 resource hash: ${actual%% *}" >&2; exit 1 ;;
+esac
+printf 'resource_sha256=%s\n' "${actual%% *}"
+module WasmLrcResources
+
+cp semantics/Rsx/CompileWasm.rsd "$out/RsxCompileWasm.lean.next"
+module RsxCompileWasm
+
+# The native driver's parallel compile (`w11-compile --workers N`); outside RsxCompileWasm's closure.
+cp reports/rsx-lrc/W11Par.lean "$out/W11Par.lean.next"
+module W11Par
+
+{
+  printf '%s\n' "$compat_import"
+  cat semantics/Rsx/FromDedukti/batch/Sha256.lean reports/rsx-lrc/W11Receipt.rsd
+} > "$out/W11Receipt.lean.next"
+module W11Receipt
+
+cp reports/rsx-lrc/W11Run.lean "$out/W11Run.lean.next"
+module W11Run
+
+if [ "$w11_cg_mode" = 1 ]; then
+  tc_root=$(lean --print-prefix)
+  lean_ver=$(lean --version)
+  host_arch=$(uname -srm)
+  build_objs=true
+  if [ "${W11_OLEANS_ONLY:-0}" = 1 ]; then
+    build_objs=false
+  fi
+  no_store=false
+  if [ "${COMPILER_GRAPH_NO_STORE:-0}" = 1 ]; then
+    no_store=true
+  fi
+  if [ -n "${COMPILER_GRAPH_JOBS:-}" ]; then
+    cg_jobs="$COMPILER_GRAPH_JOBS"
+  else
+    cg_jobs=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
+    if [ "$cg_jobs" -gt 16 ]; then cg_jobs=16; fi
+    cg_mem_bytes=$(python3 - <<'PY' 2>/dev/null || true
+import os
+paths = []
+try:
+    for line in open("/proc/self/cgroup"):
+        parts = line.strip().split(":", 2)
+        if len(parts) == 3:
+            sub = parts[2].lstrip("/")
+            while sub:
+                paths.append(f"/sys/fs/cgroup/{sub}/memory.max")
+                paths.append(f"/sys/fs/cgroup/memory/{sub}/memory.limit_in_bytes")
+                sub = os.path.dirname(sub)
+except OSError:
+    pass
+paths += ["/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"]
+for p in paths:
+    try:
+        raw = open(p).read().strip()
+        if raw.isdigit():
+            val = int(raw)
+            if 0 < val < (1 << 50):
+                print(val)
+                break
+    except OSError:
+        pass
+PY
+)
+    case "$cg_mem_bytes" in
+      ''|*[!0-9]*) ;;
+      *)
+        cg_mem_cap=$(( (cg_mem_bytes / 1048576) / 3200 ))
+        if [ "$cg_mem_cap" -lt 1 ]; then cg_mem_cap=1; fi
+        if [ "$cg_jobs" -gt "$cg_mem_cap" ]; then cg_jobs="$cg_mem_cap"; fi
+        ;;
+    esac
+  fi
+
+  python3 - "$out" "$stage_spec" "$compat_mod" "$tc_root" "$lean_ver" "$host_arch" \
+    "$build_objs" "$no_store" "$cg_jobs" "$ELAN_TOOLCHAIN" <<'PY'
+import json, os, sys
+
+out, spec_path, compat_mod, tc_root, lean_ver, host_arch, build_objs_s, no_store_s, jobs_s, elan_tc = sys.argv[1:]
+out_real = os.path.realpath(out)
+build_objs = (build_objs_s == "true")
+no_store = (no_store_s == "true")
+jobs = max(1, int(jobs_s))
+
+mods = []
+def add(name, imports):
+    mods.append({
+        "name": name,
+        "imports": imports,
+        "needsOlean": True,
+        "leanExtraArgs": [],
+        "cExtraArgs": [],
+    })
+
+compat_list = [compat_mod] if compat_mod else []
+if compat_mod:
+    add(compat_mod, [])
+add("RsxWasmCore", compat_list)
+add("WasmLrcIR", compat_list)
+add("WasmLrcBytes", ["WasmLrcIR"])
+add("RsxWasmLower", ["RsxWasmCore", "WasmLrcBytes"])
+add("RsxWasmInput", ["RsxWasmLower"])
+add("WasmLrc_BoundaryWire", ["WasmLrcBytes"])
+
+stage_roots = []
+for raw in open(spec_path):
+    parts = raw.rstrip("\n").split("\t")
+    if parts[0] == "MOD":
+        comp = parts[1]
+        cdeps = [d for d in parts[2].split(",") if d] if len(parts) > 2 else []
+        add(f"WasmLrc_{comp}", ["WasmLrc_BoundaryWire"] + [f"WasmLrc_{d}" for d in cdeps])
+    elif parts[0] == "ROOTS":
+        stage_roots = [r for r in parts[1].split(",") if r]
+
+add("WasmLrcStage", ["WasmLrc_BoundaryWire"] + [f"WasmLrc_{r}" for r in stage_roots])
+add("WasmLrcBackend", ["WasmLrcStage"])
+add("WasmLrcResources", ["WasmLrcBackend", "RsxWasmLower"])
+add("RsxCompileWasm", ["RsxWasmInput", "WasmLrcResources"])
+add("W11Par", ["RsxCompileWasm"])
+add("W11Receipt", compat_list)
+add("W11Run", ["RsxCompileWasm", "W11Par", "W11Receipt"])
+
+plan = {
+    "planName": f"w11-{elan_tc}",
+    "workDir": out_real,
+    "leanBin": os.path.join(tc_root, "bin", "lean"),
+    "leancBin": os.path.join(tc_root, "bin", "leanc"),
+    "toolchainQ": f"elan={elan_tc}|ver={lean_ver}|arch={host_arch}",
+    "hostArch": host_arch,
+    "leanEnv": [],
+    "ccEnv": [],
+    "useCleanEnv": False,
+    "hostPath": "",
+    "leanArgs": ["--root=."],
+    "cArgs": ["-O3", "-DNDEBUG"],
+    "fixHexEscapes": False,
+    "buildObjects": build_objs,
+    "noStore": no_store,
+    "jobs": jobs,
+    "modules": mods,
+}
+with open(os.path.join(out, "w11-plan.json"), "w") as f:
+    json.dump(plan, f, separators=(",", ":"))
+PY
+
+  "$cgb" run "$out/w11-plan.json"
+else
+  if [ "${W11_OLEANS_ONLY:-0}" != 1 ]; then
+    seq_mods="RsxWasmCore WasmLrcIR RsxWasmLower RsxWasmInput WasmLrcBytes WasmLrc_BoundaryWire"
+    for comp in $stage_components; do
+      seq_mods="$seq_mods WasmLrc_${comp}"
+    done
+    seq_mods="$seq_mods WasmLrcStage WasmLrcBackend WasmLrcResources RsxCompileWasm W11Par W11Receipt W11Run"
+    for m in $seq_mods; do
+      if [ ! -s "$out/$m.rel.o" ] || [ "$out/$m.c" -nt "$out/$m.rel.o" ]; then
+        leanc -c -O3 -DNDEBUG "$out/$m.c" -o "$out/$m.rel.o"
+      fi
+    done
+  fi
+fi
+
+# Synthesize a self-contained combined WasmLrcStage.c (preserving the umbrella in
+# WasmLrcStage_umbrella.c) so external C-compiling gates like gates/irsem/Check.rsd
+# link cleanly and observe every lib/lrc/*.rsd C change in WasmLrcStage.c.
+if [ -s "$out/WasmLrcStage.c" ]; then
+  cp -p "$out/WasmLrcStage.c" "$out/WasmLrcStage_umbrella.c"
+  python3 - "$out" "$stage_spec" <<'PY'
+import os, re, sys
+out, spec_path = sys.argv[1], sys.argv[2]
+comps = ["WasmLrc_BoundaryWire"]
+for raw in open(spec_path):
+    parts = raw.rstrip("\n").split("\t")
+    if parts[0] == "MOD":
+        comps.append(f"WasmLrc_{parts[1]}")
+comps.append("WasmLrcStage_umbrella")
+pat = re.compile(r"\b_G_initialized\b")
+chunks = []
+for name in comps:
+    p = os.path.join(out, f"{name}.c")
+    with open(p, "r", encoding="utf-8") as f:
+        text = f.read()
+    chunks.append(pat.sub(f"_G_initialized_{name}", text))
+tmp = os.path.join(out, "WasmLrcStage.combined.c")
+with open(tmp, "w", encoding="utf-8") as f:
+    f.write("\n".join(chunks))
+os.replace(tmp, os.path.join(out, "WasmLrcStage.c"))
+PY
+fi
+
+# Every module's C is compiled as Lake's default build type compiles Lean's C: `release`,
+# -O3 -DNDEBUG (Lean 4.14.0 src/lake/Lake/Config/LeanConfig.lean `BuildType.leancArgs`).
+# Combine the split WasmLrc_<Mod> relocatable objects + WasmLrcStage umbrella into one
+# relocatable WasmLrcStage.rel.o so external recipes linking WasmLrcStage.rel.o by name
+# keep working seamlessly alongside incremental per-module GraphStore JobReceipts.
+if [ "${W11_OLEANS_ONLY:-0}" != 1 ]; then
+  (
+    cd "$out"
+    cp -p WasmLrcStage.rel.o WasmLrcStage_umbrella.rel.o
+    stage_objs="WasmLrc_BoundaryWire.rel.o"
+    for comp in $stage_components; do
+      stage_objs="$stage_objs WasmLrc_${comp}.rel.o"
+    done
+    stage_objs="$stage_objs WasmLrcStage_umbrella.rel.o"
+    ld -r $stage_objs -o WasmLrcStage.combined.rel.o
+    mv WasmLrcStage.combined.rel.o WasmLrcStage.rel.o
+  )
+  objects=
+  for m in RsxWasmCore WasmLrcIR RsxWasmLower RsxWasmInput WasmLrcBytes WasmLrcStage WasmLrcBackend WasmLrcResources RsxCompileWasm W11Par W11Receipt W11Run; do
+    objects="$objects $out/$m.rel.o"
+  done
+  case "$(uname -s)" in
+    Darwin)
+      tc=$(lean --print-prefix)
+      cc -Wl,-stack_size,0x20000000 $objects "$tc/lib/lean/libStd.a" \
+        -L"$tc/lib/lean" -L"$tc/lib" -lInit_shared -lleanshared_1 -lleanshared \
+        -Wl,-rpath,"$tc/lib/lean" -o "$out/w11-compile"
+      ;;
+    *) leanc $objects -o "$out/w11-compile" ;;
+  esac
+fi
+if [ "${W11_BUILD_EXPORT436:-0}" = 1 ] && [ -z "${W11_OUT:-}" ]; then
+  export436="$out/export436"
+  mkdir -p "$export436"
+  cp "$out/WasmLrcResources.lean" "$export436/WasmLrcResources.lean"
+  W11_OUT="$export436" W11_LEAN_TOOLCHAIN=leanprover/lean4:v4.36.0 W11_OLEANS_ONLY=1 \
+    COMPILER_GRAPH_BUILD_BIN="$cgb" sh "$0"
+fi

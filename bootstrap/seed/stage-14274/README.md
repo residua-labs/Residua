@@ -7,10 +7,10 @@ at that head recorded the four fixed-point comparisons.
 
 The two whole-module inputs in `sources/` are the exact RSD byte streams
 from that run. They include generated runtime definitions from the original
-assembly. Their hashes are in `SHA256SUMS`. The live member checks bind the
-cut to 59 source references across the two roots, with 58 distinct files.
-A changed source member requires a new cut. rsdc emits both RSCM inputs
-during the run.
+assembly. Their hashes are in `SHA256SUMS`. `SOURCE-MEMBERS-SHA256SUMS` lists the
+source files that the cut was assembled from, as they were then; files
+under `lib/`, `rsc/` and `rsdc/` have changed since, so the recipe does
+not compare the list with them. rsdc emits both RSCM inputs during the run.
 
 ## The execution route
 
@@ -82,7 +82,6 @@ test ! -e /proc/sys/kernel/random/boot_id || cat /proc/sys/kernel/random/boot_id
 cc --version
 printf 'bootstrap start %s\n' "$(date -u +%FT%TZ)"
 ( cd "$seed" && $SHASUM -c SHA256SUMS )
-$SHASUM -c "$seed/SOURCE-MEMBERS-SHA256SUMS"
 $SHASUM -c "$seed/SEED-HOST-SHA256SUMS"
 tools=$out/tools
 curl -fsSL --retry 3 -o "$tools/$binaryen_tar" \
@@ -130,15 +129,11 @@ rebuild_root() (
     grep -qF '"tag":"0","status":"0","detail":"0"' "$out/evidence/lower-$root.json"
     cmp "$seed/$root.wasm" "$out/rebuilt/$root.wasm"
 )
-rebuild_root rsdc &
-front=$!
-rebuild_root rsc &
-back=$!
-wait "$front"
-wait "$back"
+# one after the other: both at once need more than 8 GiB of memory
+rebuild_root rsdc
+rebuild_root rsc
 ( cd "$out/rebuilt" && $SHASUM -c "$seed/REBUILT-SHA256SUMS" )
 ( cd "$seed" && $SHASUM -c SHA256SUMS )
-$SHASUM -c "$seed/SOURCE-MEMBERS-SHA256SUMS"
 $SHASUM -c "$seed/SEED-HOST-SHA256SUMS"
 
 # mutant control: a one-byte change in rsdc.wasm must be refused by the

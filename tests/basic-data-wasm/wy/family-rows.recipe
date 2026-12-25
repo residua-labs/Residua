@@ -1,0 +1,236 @@
+#!/bin/sh
+# Measure one generated basic-data family through the product rsdc and
+# compare its stdout rows with the stock Lean reference, byte for byte.
+# usage: family-rows.recipe FAMILY HEAD COMPILER COMPILER_SHA256 OUT [MODE] [HOST_SHA256] [OFFSET] [SPAN]
+set -u
+
+family=$1
+head=$2
+compiler=$3
+compiler_sha_expected=$4
+out=$5
+mode=${6:-base}
+host_sha_expected=${7:-any}
+chunk_offset=${8:-0}
+chunk_span=${9:-0}
+
+# remote-run's CAS overlay is a materialized tree, not a git repository.
+if actual=$(git rev-parse HEAD 2>/dev/null); then
+  head_check=git
+  if [ "$actual" != "$head" ]; then
+    echo "head_mismatch expected=$head actual=$actual" >&2
+    exit 65
+  fi
+else
+  actual=$head
+  head_check=materialized_overlay
+fi
+if [ "$compiler" = cache ]; then
+  compiler="$HOME/.cache/rsd/build/rsdc"
+fi
+if [ ! -x "$compiler" ]; then
+  echo "compiler_missing=$compiler" >&2
+  exit 66
+fi
+
+sha256_file() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  else
+    shasum -a 256 "$1" | awk '{print $1}'
+  fi
+}
+
+compiler_sha=$(sha256_file "$compiler")
+if [ "$compiler_sha_expected" != any ] && [ "$compiler_sha" != "$compiler_sha_expected" ]; then
+  echo "compiler_sha_mismatch expected=$compiler_sha_expected actual=$compiler_sha" >&2
+  exit 67
+fi
+
+host_bin="$HOME/.cache/rsd/build/rsd-host"
+if [ -x "$host_bin" ]; then
+  host_sha=$(sha256_file "$host_bin")
+else
+  host_sha=node-runhost
+fi
+if [ "$host_sha_expected" != any ] && [ "$host_sha" != "$host_sha_expected" ]; then
+  echo "host_sha_mismatch expected=$host_sha_expected actual=$host_sha" >&2
+  exit 69
+fi
+
+mkdir -p "$out/programs"
+export ELAN_TOOLCHAIN=leanprover/lean4:v4.14.0
+export LC_ALL=C
+export RSD_NO_SERVE=1
+
+# Regenerate the mechanical corpus from its committed generators and frozen
+# inputs: Gen.rsd covers Nat and Int, Gen2.rsd the other families.
+: > "$out/generator.stdout"; : > "$out/generator.stderr"
+lean --run tests/basic-data-wasm/Gen.rsd >> "$out/generator.stdout" 2>> "$out/generator.stderr"
+gen1_rc=$?
+lean --run tests/basic-data-wasm/Gen2.rsd >> "$out/generator.stdout" 2>> "$out/generator.stderr"
+gen2_rc=$?
+{
+  echo "generator_gen_rc=$gen1_rc"
+  echo "generator_gen2_rc=$gen2_rc"
+} > "$out/generator.receipt"
+if [ "$gen1_rc" -ne 0 ] || [ "$gen2_rc" -ne 0 ]; then
+  cat "$out/generator.stderr"
+  if [ "$gen1_rc" -ne 0 ]; then exit "$gen1_rc"; else exit "$gen2_rc"; fi
+fi
+cat tests/basic-data-wasm/manifest.tsv tests/basic-data-wasm/manifest2.tsv > "$out/manifests.tsv"
+
+capture() {
+  prefix=$1
+  limit=$2
+  shift 2
+  : > "$prefix.out"
+  : > "$prefix.err"
+  timeout -k 5 "$limit" "$@" > "$prefix.out" 2> "$prefix.err"
+  return $?
+}
+
+first_tag() {
+  sed -n 's/.*\[\([^][[:space:]]*\)\].*/\1/p' "$1" | awk '$0 != "rsd_lrc_groups" { print; exit }'
+}
+
+compare_prefix=compare.tmp
+count_equal_different() {
+  expected=$1
+  observed=$2
+  rows=$3
+  if cmp -s "$expected" "$observed"; then
+    printf '%s %s\n' "$rows" 0
+    return 0
+  fi
+  awk -v total="$rows" '
+    NR == FNR { e[FNR] = $0; ne = FNR; next }
+    { a[FNR] = $0; na = FNR }
+    END {
+      equal = 0; different = 0
+      for (i = 1; i <= total; i++) {
+        if ((i in e) && (i in a) && e[i] == a[i]) equal++
+        else different++
+      }
+      printf "%d %d\n", equal, different
+    }' "$expected" "$observed"
+}
+
+programs_tsv="$out/programs.tsv"
+summary_tsv="$out/summary.tsv"
+: > "$programs_tsv"
+: > "$summary_tsv"
+
+total_rows=0
+total_equal=0
+total_refused=0
+total_different=0
+total_unresolved=0
+program_count=0
+family_ordinal=0
+
+while IFS='	' read -r fam name rows kind ops <&3; do
+  [ "$fam" = "$family" ] || continue
+  [ -n "$name" ] || continue
+  family_ordinal=$((family_ordinal + 1))
+  if [ "$chunk_span" -ne 0 ]; then
+    if [ "$family_ordinal" -le "$chunk_offset" ] || [ "$family_ordinal" -gt $((chunk_offset + chunk_span)) ]; then
+      continue
+    fi
+  fi
+  program_count=$((program_count + 1))
+  total_rows=$((total_rows + rows))
+  prog="tests/basic-data-wasm/progs/$fam/$name.rsd"
+  ref="tests/basic-data-wasm/progs/$fam/$name.ref.lean"
+  base="$out/programs/$fam--$name"
+  ref_compile_rc=0; ref_link_rc=0; ref_rc=0
+  if [ ! -f "$prog" ] || [ ! -f "$ref" ]; then
+    equal=0; refused=$rows; different=0; unresolved=0
+    outcome="missing_input"
+    rc=64
+    tag="missing_input"
+    : > "$base.expected"; : > "$base.actual"; : > "$base.referr"; : > "$base.err"
+  else
+    begin_s=$(date +%s)
+    printf 'FAMILY_BEGIN %s/%s rows=%s ordinal=%s\n' "$fam" "$name" "$rows" "$family_ordinal"
+    # The references are native Lean programs, not `lean --run` interpreter
+    # rows. String extract's reference depends on native persistent-literal
+    # ownership; the generator names `lean -c` + `leanc` as its reference
+    # route. Build products stay outside the copied-back evidence directory.
+    refbin=".family-rows-refbuild-$fam--$name"
+    : > "$base.ref.out"; : > "$base.ref.err"
+    : > "$base.refcompile.err"; : > "$base.reflink.err"
+    capture "$base.refcompile" 1800 lean -M6144 -s65536 -c "$refbin.c" "$ref"
+    ref_compile_rc=$?
+    if [ "$ref_compile_rc" -ne 0 ]; then
+      ref_rc=$ref_compile_rc
+    else
+      capture "$base.reflink" 600 leanc -fbracket-depth=1024 -O2 -o "$refbin" "$refbin.c"
+      ref_link_rc=$?
+      if [ "$ref_link_rc" -ne 0 ]; then
+        ref_rc=$ref_link_rc
+      else
+        capture "$base.ref" 300 "./$refbin"
+        ref_rc=$?
+      fi
+    fi
+    rm -f "$refbin" "$refbin.c"
+    capture "$base.product" 300 "$compiler" --home "$PWD" "$prog"
+    rc=$?
+    cp "$base.ref.out" "$base.expected"
+    cp "$base.refcompile.err" "$base.referr"
+    cat "$base.reflink.err" "$base.ref.err" >> "$base.referr" 2>/dev/null || true
+    cp "$base.product.out" "$base.actual"
+    cp "$base.product.err" "$base.err"
+    tag=$(first_tag "$base.err")
+    if [ "$ref_rc" -ne 0 ]; then
+      equal=0; refused=0; different=0; unresolved=$rows
+      if [ "$ref_compile_rc" -ne 0 ]; then
+        outcome="stock_reference_compile_failed"
+      elif [ "$ref_link_rc" -ne 0 ]; then
+        outcome="stock_reference_link_failed"
+      else
+        outcome="stock_reference_run_failed"
+      fi
+    elif [ "$rc" -ne 0 ]; then
+      equal=0; different=0
+      if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+        refused=0; unresolved=$rows; outcome="timeout"
+      elif [ -n "$tag" ] && [ "$tag" != host_trap ]; then
+        refused=$rows; unresolved=0; outcome="refused"
+      else
+        refused=0; unresolved=$rows; outcome="nonzero_without_refusal"
+      fi
+    else
+      counts=$(count_equal_different "$base.expected" "$base.actual" "$rows")
+      equal=${counts% *}
+      different=${counts#* }
+      refused=0; unresolved=0
+      if [ "$different" -eq 0 ]; then outcome="equal"; else outcome="different"; fi
+    fi
+  fi
+  total_equal=$((total_equal + equal))
+  total_refused=$((total_refused + refused))
+  total_different=$((total_different + different))
+  total_unresolved=$((total_unresolved + unresolved))
+  expected_sha=$(sha256_file "$base.expected")
+  actual_sha=$(sha256_file "$base.actual")
+  err_sha=$(sha256_file "$base.err")
+  expected_lines=$(wc -l < "$base.expected" | tr -d ' ')
+  actual_lines=$(wc -l < "$base.actual" | tr -d ' ')
+  line="$fam/$name	rows=$rows	equal=$equal	refused=$refused	different=$different	unresolved=$unresolved	rc=$rc	ref_compile_rc=$ref_compile_rc	ref_link_rc=$ref_link_rc	ref_rc=$ref_rc	outcome=$outcome	tag=${tag:-none}	expected_lines=$expected_lines	actual_lines=$actual_lines	expected_sha256=$expected_sha	actual_sha256=$actual_sha	stderr_sha256=$err_sha	elapsed_s=$(( $(date +%s) - begin_s ))"
+  printf '%s\n' "$line" >> "$programs_tsv"
+  printf 'FAMILY_PROGRAM %s\n' "$line"
+done 3< "$out/manifests.tsv"
+
+family_line="family=$family	rows=$total_rows	equal=$total_equal	refused=$total_refused	different=$total_different	unresolved=$total_unresolved	programs=$program_count	head=$actual	compiler_sha256=$compiler_sha	host_sha256=$host_sha	mode=$mode	chunk_offset=$chunk_offset	chunk_span=$chunk_span"
+printf '%s\n' "$family_line" > "$summary_tsv"
+printf 'FAMILY_RESULT %s\n' "$family_line"
+printf 'manifest_sha256=%s\n' "$(sha256_file "$out/manifests.tsv")" >> "$summary_tsv"
+printf 'generator_stdout_sha256=%s\n' "$(sha256_file "$out/generator.stdout")" >> "$summary_tsv"
+printf 'generator_stderr_sha256=%s\n' "$(sha256_file "$out/generator.stderr")" >> "$summary_tsv"
+
+if [ "$program_count" -eq 0 ]; then
+  exit 68
+fi
+exit 0

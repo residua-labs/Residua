@@ -15,6 +15,7 @@
 -- blocks are ExpandResetReuse's (lib/lrc/ExpandResetReuse.rsd `erEraseProjInc`, `erIncs`,
 -- `erReleaseGo`). It runs after explicitRC and expandResetReuse, on the `dec`s they left.
 import Lib.Lrc.ExpandResetReuse
+import Lib.Lrc.Cse
 
 namespace Lrc
 
@@ -23,52 +24,2278 @@ def dsKnown (x : Nat) : List Int → Int
   | y :: n :: rest => if y == (x : Int) then n else dsKnown x rest
   | _ => -1
 
+def dsNatMem (a : Nat) : List Nat → Bool
+  | [] => false
+  | x :: xs => x == a || dsNatMem a xs
+
 -- does the mask name a field that was read and counted
 def dsAny : List Int → Bool
   | [] => false
   | z :: zs => z >= 0 || dsAny zs
 
+-- Both release paths enter the same continuation.
+def dsJoin (y next : Nat) (mask : List Int) (check persistent : Bool) (rest fast : N) : N :=
+  let c := next + 1
+  let slow := erIncs mask (mkDec y 1 check persistent (mkJmp next []))
+  mkJDecl next [] rest (mkVDecl c tyU8 (mkIsShared y) (mkIf c slow fast))
+
 mutual
 -- `bsRev` holds the instructions before b in its straight line, the last one first
 -- (as ExpandResetReuse.lean:250 searchAndExpand carries them); `known` the constructors fixed here
-partial def dsGo (known : List Int) (b : N) (bsRev : List N) (next : Nat) : ErR :=
-  if b.op == opDec && rcN b == 1 && dsKnown (rcVar b) known > 0 then
-    let y := rcVar b
-    let r := erEraseProjInc (dsKnown y known).toNat y bsRev
-    if !dsAny r.mask then dsGo known (bodyOf b) (b :: bsRev) next
+def dsGo (known : List Int) (b : N) (bsRev : List N) (next : Nat) (internTys : List Nat := []) : ErR :=
+  match b with
+  | ⟨op, a, b, c, d, ys, s, kids⟩ =>
+    let node : N := { op := op, a := a, b := b, c := c, d := d, ys := ys, s := s, kids := kids }
+    -- Only a nonnegative raw operand reads the variable named by rcVar.
+    if op == opDec && rcN node == 1 && dsKnown (rcVar node) known > 0 && a >= 0 then
+      let y := rcVar node
+      let r := erEraseProjInc (dsKnown y known).toNat y bsRev
+      if !dsAny r.mask then
+        match kids with
+        | [] => { next := next, body := reshape (node :: bsRev).reverse mkUnreachable }
+        | k :: _ => dsGo known k (node :: bsRev) next internTys
+      else
+        let fast := erReleaseGo y r.mask 0 (mkDel y (mkJmp next [])) (next + 2)
+        let rest : ErR := match kids with
+          | [] => { next := fast.next, body := mkUnreachable }
+          | k :: _ => dsGo known k [] fast.next internTys
+        { next := rest.next,
+          body := reshape r.bs (dsJoin y next r.mask (rcCheck node) (rcPersistent node) rest.body fast.body) }
+    else if op == opJDecl then
+      let rv : ErR := match kids with
+        | [] => { next := next, body := mkUnreachable }
+        | j :: _ => dsGo known j [] next internTys
+      let bsRev' := mkJDecl (jdeclId node) (jdeclParams node) rv.body mkUnreachable :: bsRev
+      match kids with
+      | _ :: k :: _ => dsGo known k bsRev' rv.next internTys
+      | _ => { next := rv.next, body := reshape bsRev'.reverse mkUnreachable }
+    else if op == opCase then
+      let r := dsAlts known (caseVar node) kids next internTys
+      { next := r.next, body := reshape bsRev.reverse { node with kids := r.alts } }
+    else if isTerminal node then { next := next, body := reshape bsRev.reverse node }
+    else if op == opVDecl then
+      match kids with
+      | _ :: k :: _ => dsGo known k (node :: bsRev) next internTys
+      | _ => { next := next, body := reshape (node :: bsRev).reverse mkUnreachable }
     else
-      let j := next
-      let c := next + 1
-      let fast := erReleaseGo y r.mask 0 (mkDel y (mkJmp j [])) (next + 2)
-      let slow := erIncs r.mask (mkDec y 1 (rcCheck b) (rcPersistent b) (mkJmp j []))
-      let rest := dsGo known (bodyOf b) [] fast.next
-      { next := rest.next,
-        body := reshape r.bs (mkJDecl j [] rest.body (mkVDecl c tyU8 (mkIsShared y) (mkIf c slow fast.body))) }
-  else if b.op == opJDecl then
-    let rv := dsGo known (jdeclBody b) [] next
-    dsGo known (bodyOf b) (mkJDecl (jdeclId b) (jdeclParams b) rv.body mkUnreachable :: bsRev) rv.next
-  else if b.op == opCase then
-    let r := dsAlts known (caseVar b) (caseAlts b) next
-    { next := r.next, body := reshape bsRev.reverse { b with kids := r.alts } }
-  else if isTerminal b then { next := next, body := reshape bsRev.reverse b }
-  else dsGo known (bodyOf b) (b :: bsRev) next
+      match kids with
+      | [] => { next := next, body := reshape (node :: bsRev).reverse mkUnreachable }
+      | k :: _ => dsGo known k (node :: bsRev) next internTys
 -- each alternative starts its own straight line; a constructor alternative with object fields
 -- fixes the case variable's constructor in it, unless the alternative's size is not the cell's
 -- (lib/lrc/Ir.rsd `CtorInfo.sizeOpen`: a lowered closure). Taken as fixed, a closure of two captured
 -- values lost the counts of both on the shared path (their projections stand past the mask of one
 -- field, lib/lrc/ExpandResetReuse.rsd `erMaskSet`) and was used after its release
 -- (observed by the constructor-selection replay).
-partial def dsAlts (known : List Int) (x : Nat) : List N → Nat → ErA
-  | [], next => { next := next, alts := [] }
-  | alt :: alts, next =>
+def dsAlts (known : List Int) (x : Nat) (alts : List N) (next : Nat) (internTys : List Nat := []) : ErA :=
+  match alts with
+  | [] => { next := next, alts := [] }
+  | ⟨op, a, b, c, d, ys, s, kids⟩ :: alts =>
+    let alt : N := { op := op, a := a, b := b, c := c, d := d, ys := ys, s := s, kids := kids }
     let fixes := alt.op == opAltCtor && !(infoOf alt).isScalar && (infoOf alt).size > 0 && !(infoOf alt).sizeOpen
+      && (internTys.isEmpty || !dsNatMem (infoOf alt).tid internTys)
     let k := if fixes then (x : Int) :: ((infoOf alt).size : Int) :: known else known
-    let r := dsGo k (altBody alt) [] next
-    let rest := dsAlts known x alts r.next
+    let r : ErR := match kids with
+      | [] => { next := next, body := mkUnreachable }
+      | body :: _ => dsGo k body [] next internTys
+    let rest := dsAlts known x alts r.next internTys
     { next := rest.next, alts := altSetBody alt r.body :: rest.alts }
 end
 
-def declDropSpec (d : Decl) : Decl :=
-  if d.ext then d else { d with body := (dsGo [] d.body [] (declMaxIndex d + 1)).body }
+def declDropSpec (d : Decl) (internTys : List Nat := []) : Decl :=
+  if d.ext then d else { d with body := (dsGo [] d.body [] (declMaxIndex d + 1) internTys).body }
+
+/-! ## Canonical static IR & counted ownership checker (`Lrc.lrcWf`, `Lrc.lrcLinkWf`)
+
+-- provenance: computable port of `semantics/NF/WaistLrc.lean` (`LrcResidue`, `OW`, `lrcWf`,
+-- `lrcLinkWf`), derived from Lean 4.14.0 `src/lean/Lean/Compiler/IR/Checker.lean`,
+-- `RC.lean`, `Borrow.lean`, and `semantics/Lrc/Sem.rsd`, with:
+--   1. O(1) declaration trie (`OwDeclTrie`) and O(|IR| log |ds|) precomputed `calledFns : VSet`,
+--   2. O(log V) balanced-tree variable maps (`IMap`, `VSet`, `OwIntTree`, `OwKindTree`),
+--   3. cross-branch observable join-entry signature memoization (`OwMemo`), eliminating the
+--      O(2^K) inline join re-expansion blowup on diamond `case -> jmp` chains while preserving
+--      exact extensional equivalence with `NF.WaistLrc.lrcWf` and `NF.WaistLrc.lrcLinkWf`,
+--   4. zero `partial`, zero `unsafe`, and zero `deriving BEq` (`ctorIdx`-free on Lean 4.36). -/
+
+inductive LrcResidue where
+  | linkOrder
+  | paramOrder (f x : Nat)
+  | dupVar (f x : Nat)
+  | unboundVar (f x : Nat)
+  | useReleased (f x : Nat)
+  | borrowedDec (f x : Nat)
+  | borrowedDel (f x : Nat)
+  | borrowedConsume (f x : Nat)
+  | objExpected (f x : Nat)
+  | leftoverOwn (f x : Nat)
+  | borrowedSpare (f x : Nat)
+  | jpContext (f j : Nat)
+  | jpUnknown (f j : Nat)
+  | arityMismatch (f g : Nat)
+  | callUnknown (f g : Nat)
+  | callExt (f g : Nat)
+  | badShape (f : Nat)
+  | borrowNonObject (f x : Nat)
+  | resultTooWide (f : Nat)
+  deriving Inhabited
+
+def lrcResidueTag : LrcResidue → Nat
+  | .linkOrder => 0
+  | .paramOrder _ _ => 1
+  | .dupVar _ _ => 2
+  | .unboundVar _ _ => 3
+  | .useReleased _ _ => 4
+  | .borrowedDec _ _ => 5
+  | .borrowedDel _ _ => 6
+  | .borrowedConsume _ _ => 7
+  | .objExpected _ _ => 8
+  | .leftoverOwn _ _ => 9
+  | .borrowedSpare _ _ => 10
+  | .jpContext _ _ => 11
+  | .jpUnknown _ _ => 12
+  | .arityMismatch _ _ => 13
+  | .callUnknown _ _ => 14
+  | .callExt _ _ => 15
+  | .badShape _ => 16
+  | .borrowNonObject _ _ => 17
+  | .resultTooWide _ => 18
+
+def lrcResidueArgs : LrcResidue → List Nat
+  | .linkOrder => []
+  | .paramOrder a b => [a, b]
+  | .dupVar a b => [a, b]
+  | .unboundVar a b => [a, b]
+  | .useReleased a b => [a, b]
+  | .borrowedDec a b => [a, b]
+  | .borrowedDel a b => [a, b]
+  | .borrowedConsume a b => [a, b]
+  | .objExpected a b => [a, b]
+  | .leftoverOwn a b => [a, b]
+  | .borrowedSpare a b => [a, b]
+  | .jpContext a b => [a, b]
+  | .jpUnknown a b => [a, b]
+  | .arityMismatch a b => [a, b]
+  | .callUnknown a b => [a, b]
+  | .callExt a b => [a, b]
+  | .badShape a => [a]
+  | .borrowNonObject a b => [a, b]
+  | .resultTooWide a => [a]
+
+def lrcResidueNatsEq : List Nat → List Nat → Bool
+  | [], [] => true
+  | x :: xs, y :: ys => x == y && lrcResidueNatsEq xs ys
+  | [], _ :: _ => false
+  | _ :: _, [] => false
+
+def lrcResidueEq (r1 r2 : LrcResidue) : Bool :=
+  lrcResidueTag r1 == lrcResidueTag r2 && lrcResidueNatsEq (lrcResidueArgs r1) (lrcResidueArgs r2)
+
+def lrcResidueOptEq (o1 o2 : Option LrcResidue) : Bool :=
+  match o1 with
+  | none =>
+    match o2 with
+    | none => true
+    | some _ => false
+  | some r1 =>
+    match o2 with
+    | none => false
+    | some r2 => lrcResidueEq r1 r2
+
+def lrcResidueStr : LrcResidue → String
+  | .linkOrder => "LrcResidue.linkOrder"
+  | .paramOrder f x => "LrcResidue.paramOrder " ++ toString f ++ " " ++ toString x
+  | .dupVar f x => "LrcResidue.dupVar " ++ toString f ++ " " ++ toString x
+  | .unboundVar f x => "LrcResidue.unboundVar " ++ toString f ++ " " ++ toString x
+  | .useReleased f x => "LrcResidue.useReleased " ++ toString f ++ " " ++ toString x
+  | .borrowedDec f x => "LrcResidue.borrowedDec " ++ toString f ++ " " ++ toString x
+  | .borrowedDel f x => "LrcResidue.borrowedDel " ++ toString f ++ " " ++ toString x
+  | .borrowedConsume f x => "LrcResidue.borrowedConsume " ++ toString f ++ " " ++ toString x
+  | .objExpected f x => "LrcResidue.objExpected " ++ toString f ++ " " ++ toString x
+  | .leftoverOwn f x => "LrcResidue.leftoverOwn " ++ toString f ++ " " ++ toString x
+  | .borrowedSpare f x => "LrcResidue.borrowedSpare " ++ toString f ++ " " ++ toString x
+  | .jpContext f j => "LrcResidue.jpContext " ++ toString f ++ " " ++ toString j
+  | .jpUnknown f j => "LrcResidue.jpUnknown " ++ toString f ++ " " ++ toString j
+  | .arityMismatch f g => "LrcResidue.arityMismatch " ++ toString f ++ " " ++ toString g
+  | .callUnknown f g => "LrcResidue.callUnknown " ++ toString f ++ " " ++ toString g
+  | .callExt f g => "LrcResidue.callExt " ++ toString f ++ " " ++ toString g
+  | .badShape f => "LrcResidue.badShape " ++ toString f
+  | .borrowNonObject f x => "LrcResidue.borrowNonObject " ++ toString f ++ " " ++ toString x
+  | .resultTooWide f => "LrcResidue.resultTooWide " ++ toString f
+
+def lrcResidueOptStr : Option LrcResidue → String
+  | none => "none"
+  | some r => "some (" ++ lrcResidueStr r ++ ")"
+
+namespace OW
+
+inductive ObjKind where
+  | ctor (info : CtorInfo) (usize : Nat) (objFields : List Bool)
+  | resetTok (info : CtorInfo)
+  | boxedScalar (ty : Int)
+  | scalarCtor (info : CtorInfo)
+  | litStr
+  | litObj (tag : Nat)
+  | arr
+  | clo
+  | other
+  deriving Inhabited
+
+structure FieldRead where
+  result : Nat
+  parent : Nat
+  field : Nat
+  deriving Inhabited
+
+inductive Recent where
+  | none
+  | sharedTest (flag parent : Nat) (reads : List FieldRead) (exclusive : Option Nat)
+  | exclusive (parent : Nat)
+  | projections (reads : List FieldRead) (exclusive : Option Nat)
+  deriving Inhabited
+
+/-! ### Balanced trees & indexed maps (`ctorIdx`-free, structurally total) -/
+
+def owItMinKey : ITree → Int
+  | .leaf => 0
+  | .node _ key _ .leaf _ => key
+  | .node _ _ _ l _ => owItMinKey l
+
+def owItMinVal : ITree → Int
+  | .leaf => 0
+  | .node _ _ val .leaf _ => val
+  | .node _ _ _ l _ => owItMinVal l
+
+def owItDelMin : ITree → ITree
+  | .leaf => .leaf
+  | .node _ _ _ .leaf r => r
+  | .node h key val l r =>
+    let l1 := owItDelMin l
+    if itH l1 == itH l then .node h key val l1 r
+    else itBal l1 key val r
+
+def owItDel : ITree → Int → ITree
+  | .leaf, _ => .leaf
+  | .node h key val l r, k =>
+    if k == key then
+      if itH l == 0 then r
+      else if itH r == 0 then l
+      else itBal l (owItMinKey r) (owItMinVal r) (owItDelMin r)
+    else if k < key then
+      let l1 := owItDel l k
+      if itH l1 == itH l then .node h key val l1 r
+      else itBal l1 key val r
+    else
+      let r1 := owItDel r k
+      if itH r1 == itH r then .node h key val l r1
+      else itBal l key val r1
+
+def owImErase (t : IMap) (k : Nat) : IMap :=
+  let ki : Int := (k : Int)
+  if !itHas t.m ki then t else { m := owItDel t.m ki }
+
+-- Exact `Nat -> Int` balanced tree (`Option Int` lookup so negative `ty : Int` never collides with absent).
+inductive OwIntTree where
+  | leaf
+  | node (h : Int) (key : Nat) (val : Int) (l : OwIntTree) (r : OwIntTree)
+  deriving Inhabited
+
+def owIntH : OwIntTree → Int
+  | .leaf => 0
+  | .node h _ _ _ _ => h
+
+def owIntMk (l : OwIntTree) (key : Nat) (val : Int) (r : OwIntTree) : OwIntTree :=
+  .node ((if owIntH l > owIntH r then owIntH l else owIntH r) + 1) key val l r
+
+def owIntBal (l : OwIntTree) (key : Nat) (val : Int) (r : OwIntTree) : OwIntTree :=
+  if owIntH l > owIntH r + 2 then
+    match l with
+    | .node _ lk lv ll lr =>
+      if owIntH ll >= owIntH lr then owIntMk ll lk lv (owIntMk lr key val r)
+      else
+        match lr with
+        | .node _ lrk lrv lrl lrr => owIntMk (owIntMk ll lk lv lrl) lrk lrv (owIntMk lrr key val r)
+        | .leaf => owIntMk ll lk lv (owIntMk lr key val r)
+    | .leaf => owIntMk l key val r
+  else if owIntH r > owIntH l + 2 then
+    match r with
+    | .node _ rk rv rl rr =>
+      if owIntH rr >= owIntH rl then owIntMk (owIntMk l key val rl) rk rv rr
+      else
+        match rl with
+        | .node _ rlk rlv rll rlr => owIntMk (owIntMk l key val rll) rlk rlv (owIntMk rlr rk rv rr)
+        | .leaf => owIntMk (owIntMk l key val rl) rk rv rr
+    | .leaf => owIntMk l key val r
+  else owIntMk l key val r
+
+def owIntFind : OwIntTree → Nat → Option Int
+  | .leaf, _ => none
+  | .node _ key val l r, k =>
+    if k == key then some val
+    else if k < key then owIntFind l k
+    else owIntFind r k
+
+def owIntPut : OwIntTree → Nat → Int → OwIntTree
+  | .leaf, k, v => .node 1 k v .leaf .leaf
+  | .node h key val l r, k, v =>
+    if k == key then (if v == val then .node h key val l r else .node h key v l r)
+    else if k < key then
+      let l1 := owIntPut l k v
+      if owIntH l1 == owIntH l then .node h key val l1 r else owIntBal l1 key val r
+    else
+      let r1 := owIntPut r k v
+      if owIntH r1 == owIntH r then .node h key val l r1 else owIntBal l key val r1
+
+-- Exact `Nat -> ObjKind` balanced tree.
+inductive OwKindTree where
+  | leaf
+  | node (h : Int) (key : Nat) (val : ObjKind) (l : OwKindTree) (r : OwKindTree)
+  deriving Inhabited
+
+def owKindH : OwKindTree → Int
+  | .leaf => 0
+  | .node h _ _ _ _ => h
+
+def owKindMk (l : OwKindTree) (key : Nat) (val : ObjKind) (r : OwKindTree) : OwKindTree :=
+  .node ((if owKindH l > owKindH r then owKindH l else owKindH r) + 1) key val l r
+
+def owKindBal (l : OwKindTree) (key : Nat) (val : ObjKind) (r : OwKindTree) : OwKindTree :=
+  if owKindH l > owKindH r + 2 then
+    match l with
+    | .node _ lk lv ll lr =>
+      if owKindH ll >= owKindH lr then owKindMk ll lk lv (owKindMk lr key val r)
+      else
+        match lr with
+        | .node _ lrk lrv lrl lrr => owKindMk (owKindMk ll lk lv lrl) lrk lrv (owKindMk lrr key val r)
+        | .leaf => owKindMk ll lk lv (owKindMk lr key val r)
+    | .leaf => owKindMk l key val r
+  else if owKindH r > owKindH l + 2 then
+    match r with
+    | .node _ rk rv rl rr =>
+      if owKindH rr >= owKindH rl then owKindMk (owKindMk l key val rl) rk rv rr
+      else
+        match rl with
+        | .node _ rlk rlv rll rlr => owKindMk (owKindMk l key val rll) rlk rlv (owKindMk rlr rk rv rr)
+        | .leaf => owKindMk (owKindMk l key val rl) rk rv rr
+    | .leaf => owKindMk l key val r
+  else owKindMk l key val r
+
+def owKindFind : OwKindTree → Nat → Option ObjKind
+  | .leaf, _ => none
+  | .node _ key val l r, k =>
+    if k == key then some val
+    else if k < key then owKindFind l k
+    else owKindFind r k
+
+def owKindPut : OwKindTree → Nat → ObjKind → OwKindTree
+  | .leaf, k, v => .node 1 k v .leaf .leaf
+  | .node h key val l r, k, v =>
+    if k == key then .node h key v l r
+    else if k < key then
+      let l1 := owKindPut l k v
+      if owKindH l1 == owKindH l then .node h key val l1 r else owKindBal l1 key val r
+    else
+      let r1 := owKindPut r k v
+      if owKindH r1 == owKindH r then .node h key val l r1 else owKindBal l key val r1
+
+-- First-match 32-bit declaration trie (`owDeclAt` == `declAt`).
+def owPow32 : Nat := 4294967296
+
+inductive OwDeclTrie where
+  | leaf
+  | node (val : Option Decl) (even odd : OwDeclTrie)
+  deriving Inhabited
+
+def owTrieIns : Nat → Nat → Decl → OwDeclTrie → OwDeclTrie
+  | 0, _, d, .leaf => .node (some d) .leaf .leaf
+  | 0, _, d, .node v l r =>
+    match v with
+    | some _ => .node v l r
+    | none => .node (some d) l r
+  | b + 1, f, d, .leaf =>
+    if f % 2 == 0 then .node none (owTrieIns b (f / 2) d .leaf) .leaf
+    else .node none .leaf (owTrieIns b (f / 2) d .leaf)
+  | b + 1, f, d, .node v l r =>
+    if f % 2 == 0 then .node v (owTrieIns b (f / 2) d l) r
+    else .node v l (owTrieIns b (f / 2) d r)
+
+def owTrieFind : Nat → Nat → OwDeclTrie → Option Decl
+  | _, _, .leaf => none
+  | 0, _, .node v _ _ => v
+  | b + 1, f, .node _ l r =>
+    if f % 2 == 0 then owTrieFind b (f / 2) l
+    else owTrieFind b (f / 2) r
+
+def owBuildTrieGo : List Decl → OwDeclTrie → OwDeclTrie
+  | [], t => t
+  | d :: ds, t =>
+    let t1 := if d.f < owPow32 then owTrieIns 32 d.f d t else t
+    owBuildTrieGo ds t1
+
+def owDeclAt (trie : OwDeclTrie) (ds : List Decl) (g : Nat) : Option Decl :=
+  if g < owPow32 then owTrieFind 32 g trie else declAt g ds
+
+-- Balanced set of `List Int` keys for cross-branch join-entry memoization.
+def owCmpInts : List Int → List Int → Int
+  | [], [] => 0
+  | [], _ :: _ => -1
+  | _ :: _, [] => 1
+  | x :: xs, y :: ys =>
+    if x < y then -1
+    else if x > y then 1
+    else owCmpInts xs ys
+
+inductive OwMemoTree where
+  | leaf
+  | node (h : Int) (key : List Int) (l : OwMemoTree) (r : OwMemoTree)
+  deriving Inhabited
+
+def owMemoH : OwMemoTree → Int
+  | .leaf => 0
+  | .node h _ _ _ => h
+
+def owMemoMk (l : OwMemoTree) (key : List Int) (r : OwMemoTree) : OwMemoTree :=
+  .node ((if owMemoH l > owMemoH r then owMemoH l else owMemoH r) + 1) key l r
+
+def owMemoBal (l : OwMemoTree) (key : List Int) (r : OwMemoTree) : OwMemoTree :=
+  if owMemoH l > owMemoH r + 2 then
+    match l with
+    | .node _ lk ll lr =>
+      if owMemoH ll >= owMemoH lr then owMemoMk ll lk (owMemoMk lr key r)
+      else
+        match lr with
+        | .node _ lrk lrl lrr => owMemoMk (owMemoMk ll lk lrl) lrk (owMemoMk lrr key r)
+        | .leaf => owMemoMk ll lk (owMemoMk lr key r)
+    | .leaf => owMemoMk l key r
+  else if owMemoH r > owMemoH l + 2 then
+    match r with
+    | .node _ rk rl rr =>
+      if owMemoH rr >= owMemoH rl then owMemoMk (owMemoMk l key rl) rk rr
+      else
+        match rl with
+        | .node _ rlk rll rlr => owMemoMk (owMemoMk l key rll) rlk (owMemoMk rlr rk rr)
+        | .leaf => owMemoMk (owMemoMk l key rl) rk rr
+    | .leaf => owMemoMk l key r
+  else owMemoMk l key r
+
+def owMemoHas : OwMemoTree → List Int → Bool
+  | .leaf, _ => false
+  | .node _ key l r, k =>
+    let c := owCmpInts k key
+    if c == 0 then true
+    else if c < 0 then owMemoHas l k
+    else owMemoHas r k
+
+def owMemoPutNew : OwMemoTree → List Int → OwMemoTree
+  | .leaf, k => .node 1 k .leaf .leaf
+  | .node h key l r, k =>
+    if owCmpInts k key < 0 then
+      let l1 := owMemoPutNew l k
+      if owMemoH l1 == owMemoH l then .node h key l1 r else owMemoBal l1 key r
+    else
+      let r1 := owMemoPutNew r k
+      if owMemoH r1 == owMemoH r then .node h key l r1 else owMemoBal l key r1
+
+def owMemoIns (t : OwMemoTree) (k : List Int) : OwMemoTree :=
+  if owMemoHas t k then t else owMemoPutNew t k
+
+structure OwMemo where
+  nextUid : Nat := 1
+  seen : OwMemoTree := .leaf
+  deriving Inhabited
+
+/-! ### Ownership and typing state (`LSt`) -/
+
+structure LSt where
+  ownMap : IMap := imEmpty
+  ownKeys : List Nat := []
+  brwMap : IMap := imEmpty
+  brwKeys : List Nat := []
+  tys : OwIntTree := .leaf
+  kinds : OwKindTree := .leaf
+  parentsMap : IMap := imEmpty
+  parentsList : List (Nat × Nat) := []
+  scalarTests : IMap := imEmpty
+  tagTests : IMap := imEmpty
+  otherTests : IMap := imEmpty
+  cloObjs : VSet := vsEmpty
+  immediates : VSet := vsEmpty
+  movedField : Option (Nat × Nat) := none
+  recent : Recent := .none
+  deriving Inhabited
+
+def LSt.empty : LSt := {}
+
+def owEraseNat (x : Nat) : List Nat → List Nat
+  | [] => []
+  | y :: ys => if x == y then owEraseNat x ys else y :: owEraseNat x ys
+
+def owEraseParentKey (x : Nat) : List (Nat × Nat) → List (Nat × Nat)
+  | [] => []
+  | (y, p) :: rest => if x == y then rest else (y, p) :: owEraseParentKey x rest
+
+def owNatMem (x : Nat) : List Nat → Bool
+  | [] => false
+  | y :: ys => x == y || owNatMem x ys
+
+def nodupNats : List Nat → Bool
+  | [] => true
+  | x :: xs => !owNatMem x xs && nodupNats xs
+
+def owOwnLk (x : Nat) (st : LSt) : Option Nat :=
+  let v := imFind st.ownMap x
+  if v < 0 then none else some v.toNat
+
+def owBrwLk (x : Nat) (st : LSt) : Option Nat :=
+  let v := imFind st.brwMap x
+  if v < 0 then none else some v.toNat
+
+def owParentLk (x : Nat) (st : LSt) : Option Nat :=
+  let v := imFind st.parentsMap x
+  if v < 0 then none else some v.toNat
+
+def owOwnPrep (x c : Nat) (st : LSt) : LSt :=
+  let keys := if imFind st.ownMap x >= 0 then x :: owEraseNat x st.ownKeys else x :: st.ownKeys
+  { st with ownMap := imInsert st.ownMap x c, ownKeys := keys }
+
+def owOwnPut (x c : Nat) (st : LSt) : LSt :=
+  let keys := if imFind st.ownMap x >= 0 then st.ownKeys else st.ownKeys ++ [x]
+  { st with ownMap := imInsert st.ownMap x c, ownKeys := keys }
+
+def owOwnRem (x : Nat) (st : LSt) : LSt :=
+  if imFind st.ownMap x < 0 then st
+  else { st with ownMap := owImErase st.ownMap x, ownKeys := owEraseNat x st.ownKeys }
+
+def owBrwPrep (x s : Nat) (st : LSt) : LSt :=
+  let keys := if imFind st.brwMap x >= 0 then x :: owEraseNat x st.brwKeys else x :: st.brwKeys
+  { st with brwMap := imInsert st.brwMap x s, brwKeys := keys }
+
+def owBrwPut (x s : Nat) (st : LSt) : LSt :=
+  let keys := if imFind st.brwMap x >= 0 then st.brwKeys else st.brwKeys ++ [x]
+  { st with brwMap := imInsert st.brwMap x s, brwKeys := keys }
+
+def owBrwRem (x : Nat) (st : LSt) : LSt :=
+  if imFind st.brwMap x < 0 then st
+  else { st with brwMap := owImErase st.brwMap x, brwKeys := owEraseNat x st.brwKeys }
+
+def owParentPrep (x p : Nat) (st : LSt) : LSt :=
+  { st with parentsMap := imInsert st.parentsMap x p, parentsList := (x, p) :: st.parentsList }
+
+def owParentRem (x : Nat) (st : LSt) : LSt :=
+  if imFind st.parentsMap x < 0 then st
+  else { st with parentsMap := owImErase st.parentsMap x, parentsList := owEraseParentKey x st.parentsList }
+
+def inScope (st : LSt) (x : Nat) : Bool :=
+  (owIntFind st.tys x).isSome
+
+def isUnboxedObjExpr (v : N) : Bool :=
+  if v.op == opCtor then (infoOf v).isScalar && ctorUsize v == 0
+  else if v.op == opLit then !isLitObj v && v.a >= 0
+  else if v.op == opLitStr then true
+  else if v.op == opPrim then primOp v == 108 || primOp v == 127
+  else if v.op == opBox then
+    let ty := boxTy v
+    ty != tyUSizeC && ty != tyI64 && ty != tyFloatC
+  else false
+
+def isArgHeapObj (st : LSt) (y : Int) : Bool :=
+  if y < 0 then false
+  else
+    let x := y.toNat
+    imFind st.ownMap x >= 0 || imFind st.brwMap x >= 0
+
+def owMapArgsHeapObj (st : LSt) : List Int → List Bool
+  | [] => []
+  | y :: ys => isArgHeapObj st y :: owMapArgsHeapObj st ys
+
+def exprObjKind (st : LSt) (v : N) : ObjKind :=
+  if v.op == opCtor then
+    let info := infoOf v
+    let usize := ctorUsize v
+    if info.isScalar && usize == 0 then .scalarCtor info
+    else .ctor info usize (owMapArgsHeapObj st (ctorArgs v))
+  else if v.op == opReuse then
+    let info := infoOf v
+    .ctor info 0 (owMapArgsHeapObj st (reuseArgs v))
+  else if v.op == opReset then
+    let x := resetVar v
+    let info := match owKindFind st.kinds x with
+      | some (.ctor c _ _) => c
+      | _ => { cidx := 0, size := resetN v, ssize := 0, tid := 0 }
+    .resetTok info
+  else if v.op == opPap then .clo
+  else if v.op == opBox then .boxedScalar (boxTy v)
+  else if isLitObj v then .litObj (litObjTag v)
+  else if v.op == opLitStr then .litStr
+  else if v.op == opPrim then
+    let p := primOp v
+    if p == 108 || p == 127 then .boxedScalar tyI64
+    else if p == 122 || p == 123 || p == 124 || p == 126 then .arr
+    else .other
+  else .other
+
+def bindV (st : LSt) (x : Nat) (ty : Int) (borrow : Bool)
+    (kind : ObjKind := .other) (parent : Option Nat := none) : LSt :=
+  let st0 := match parent with
+    | some p => owParentPrep x p st
+    | none => st
+  if tyIsObj ty then
+    if borrow then
+      let st1 := owBrwPrep x 0 st0
+      { st1 with tys := owIntPut st1.tys x ty, kinds := owKindPut st1.kinds x kind }
+    else
+      let st1 := owOwnPrep x 1 st0
+      { st1 with tys := owIntPut st1.tys x ty, kinds := owKindPut st1.kinds x kind }
+  else
+    { st0 with tys := owIntPut st0.tys x ty }
+
+def owBindParams : LSt → List Param → LSt
+  | st, [] => st
+  | st, p :: ps => owBindParams (bindV st p.x p.ty p.borrow) ps
+
+def checkParentLiveGo (f origX : Nat) (st : LSt) : Nat → Nat → Except LrcResidue Unit
+  | 0, _ => .ok ()
+  | k + 1, x =>
+    if imFind st.brwMap x == 0 then
+      match owParentLk x st with
+      | none => .ok ()
+      | some p =>
+        match owOwnLk p st with
+        | some 0 => .error (.useReleased f origX)
+        | some _ => .ok ()
+        | none => checkParentLiveGo f origX st k p
+    else .ok ()
+
+def checkParentLive (f : Nat) (st : LSt) (x : Nat) : Except LrcResidue Unit :=
+  checkParentLiveGo f x st (st.parentsList.length + 1) x
+
+def owIsResetTok (st : LSt) (x : Nat) : Bool :=
+  match owKindFind st.kinds x with
+  | some (.resetTok _) => true
+  | _ => false
+
+def owIsLitStr (st : LSt) (x : Nat) : Bool :=
+  match owKindFind st.kinds x with
+  | some .litStr => true
+  | _ => false
+
+def consume (f : Nat) (st : LSt) (y : Int) : Except LrcResidue LSt :=
+  if y < 0 then .ok st
+  else
+    let x := y.toNat
+    if owIsResetTok st x then .error (.badShape f)
+    else if vsContains st.immediates x then .ok st
+    else
+      match owOwnLk x st with
+      | some c =>
+        if c == 0 then .error (.useReleased f x)
+        else .ok (owOwnPut x (c - 1) st)
+      | none =>
+        match owBrwLk x st with
+        | some 0 =>
+          if vsContains st.immediates x then .ok st else .error (.borrowedConsume f x)
+        | some (s + 1) => .ok (owBrwPut x s st)
+        | none =>
+          if inScope st x then .ok st
+          else .error (.unboundVar f x)
+
+def readV (f : Nat) (st : LSt) (y : Int) : Except LrcResidue LSt :=
+  if y < 0 then .ok st
+  else
+    let x := y.toNat
+    if vsContains st.immediates x then .ok st
+    else
+      match owOwnLk x st with
+      | some c =>
+        if c == 0 then .error (.useReleased f x) else .ok st
+      | none =>
+        if inScope st x then
+          match checkParentLive f st x with
+          | .ok () => .ok st
+          | .error r => .error r
+        else .error (.unboundVar f x)
+
+def readObjV (f : Nat) (st : LSt) (x : Nat) : Except LrcResidue LSt :=
+  match readV f st (x : Int) with
+  | .error r => .error r
+  | .ok _ =>
+    match owIntFind st.tys x with
+    | some t =>
+      match owKindFind st.kinds x with
+      | some .clo => .error (.objExpected f x)
+      | some (.resetTok _) => .error (.objExpected f x)
+      | _ =>
+        if tyIsObj t then .ok st
+        else .error (.objExpected f x)
+    | none => .error (.unboundVar f x)
+
+def readScalarV (f : Nat) (st : LSt) (y : Int) : Except LrcResidue LSt :=
+  if y < 0 then .error (.badShape f)
+  else
+    let x := y.toNat
+    match readV f st y with
+    | .error r => .error r
+    | .ok _ =>
+      match owIntFind st.tys x with
+      | some t =>
+        if tyIsScalar t then .ok st
+        else .error (.badShape f)
+      | none => .error (.unboundVar f x)
+
+def checkArgType (f : Nat) (st : LSt) (y : Int) (ety : Int) : Except LrcResidue Unit :=
+  if y < 0 then
+    if tyIsIrr ety then .ok () else .error (.badShape f)
+  else
+    let x := y.toNat
+    match owIntFind st.tys x with
+    | none => .error (.unboundVar f x)
+    | some xty =>
+      if tyIsIrr ety then .ok ()
+      else if tyIsObj ety then
+        if tyIsObj xty then .ok () else .error (.objExpected f x)
+      else if tyIsScalar ety then
+        if tyIsScalar xty then .ok () else .error (.badShape f)
+      else .error (.badShape f)
+
+def owKindDisallowsExclusive : Option ObjKind → Bool
+  | some .clo => true
+  | some (.resetTok _) => true
+  | some .arr => true
+  | some .litStr => true
+  | some (.litObj _) => true
+  | some (.scalarCtor _) => true
+  | some (.boxedScalar _) => true
+  | _ => false
+
+def checkExclusiveObj (f : Nat) (st : LSt) (x : Nat) : Except LrcResidue Unit :=
+  if owKindDisallowsExclusive (owKindFind st.kinds x) then .error (.objExpected f x)
+  else
+    match owOwnLk x st with
+    | some 1 => .ok ()
+    | some 0 => .error (.useReleased f x)
+    | some _ => .error (.leftoverOwn f x)
+    | none =>
+      if imFind st.brwMap x >= 0 then .error (.borrowedConsume f x)
+      else if inScope st x then .error (.objExpected f x)
+      else .error (.unboundVar f x)
+
+def isLwCloInfo (info : CtorInfo) : Bool :=
+  info.cidx == cloTag && info.tid == cloLowTid && info.ssize == 8
+
+def isLoweredClosure (st : LSt) (x : Nat) : Bool :=
+  match owKindFind st.kinds x with
+  | some (.ctor info _ _) => isLwCloInfo info
+  | _ => false
+
+def unfinishedLwCloCtor (e : N) (bs : List (Nat × Int)) (cont : N) : Bool :=
+  match bs with
+  | [(x, _)] =>
+    if e.op == opCtor then
+      let info := infoOf e
+      isLwCloInfo info &&
+        !(cont.op == opSSet && ssetVar cont == x &&
+          ssetN cont == info.size && ssetOff cont == 0 && cont.d == tyI64)
+    else false
+  | _ => false
+
+def checkDestinationObj (f : Nat) (st : LSt) (x : Nat) : Except LrcResidue Unit :=
+  if owKindDisallowsExclusive (owKindFind st.kinds x) then .error (.objExpected f x)
+  else
+    match owOwnLk x st with
+    | some 1 => .ok ()
+    | some 0 => .error (.useReleased f x)
+    | some _ => .error (.leftoverOwn f x)
+    | none =>
+      if imFind st.brwMap x >= 0 then checkParentLive f st x
+      else if inScope st x then .error (.objExpected f x)
+      else .error (.unboundVar f x)
+
+def incV (f : Nat) (st : LSt) (x : Nat) (n : Nat) : Except LrcResidue LSt :=
+  if n == 0 then .error (.badShape f)
+  else if vsContains st.immediates x then .ok st
+  else if owIsResetTok st x || owIsLitStr st x then .error (.objExpected f x)
+  else
+    match owOwnLk x st with
+    | some c =>
+      if c == 0 then .error (.useReleased f x)
+      else .ok (owOwnPut x (c + n) st)
+    | none =>
+      match owBrwLk x st with
+      | some s =>
+        match checkParentLive f st x with
+        | .error r => .error r
+        | .ok () => .ok (owBrwPut x (s + n) st)
+      | none =>
+        match owIntFind st.tys x with
+        | some t =>
+          if tyIsObj t then .ok st
+          else .error (.objExpected f x)
+        | none => .error (.unboundVar f x)
+
+def decV (f : Nat) (st : LSt) (x : Nat) (n : Nat) (check : Bool) : Except LrcResidue LSt :=
+  if n != 1 then .error (.badShape f)
+  else if owIsLitStr st x then .error (.objExpected f x)
+  else if vsContains st.immediates x then .ok st
+  else
+    match owOwnLk x st with
+    | some c =>
+      if c < 1 then .error (.useReleased f x)
+      else .ok (owOwnPut x (c - 1) st)
+    | none =>
+      match owBrwLk x st with
+      | some s =>
+        if s < 1 then .error (.borrowedDec f x)
+        else .ok (owBrwPut x (s - 1) st)
+      | none =>
+        match owIntFind st.tys x with
+        | some t =>
+          if check && tyIsObj t then .ok st
+          else .error (.objExpected f x)
+        | none => .error (.unboundVar f x)
+
+def owAnyTrue : List Bool → Bool
+  | [] => false
+  | b :: bs => b || owAnyTrue bs
+
+def owAllTrue : List Bool → Bool
+  | [] => true
+  | b :: bs => b && owAllTrue bs
+
+def owFillBools (v : Bool) : List Bool → List Bool
+  | [] => []
+  | _ :: bs => v :: owFillBools v bs
+
+def owSetBool : List Bool → Nat → Bool → List Bool
+  | [], _, _ => []
+  | _ :: bs, 0, v => v :: bs
+  | b :: bs, i + 1, v => b :: owSetBool bs i v
+
+def owGetBoolD : List Bool → Nat → Bool
+  | [], _ => false
+  | b :: _, 0 => b
+  | _ :: bs, i + 1 => owGetBoolD bs i
+
+def owReplicateBool : Nat → Bool → List Bool
+  | 0, _ => []
+  | k + 1, v => v :: owReplicateBool k v
+
+def delV (f : Nat) (st : LSt) (x : Nat) : Except LrcResidue LSt :=
+  match owOwnLk x st with
+  | some c =>
+    if c == 0 then .error (.useReleased f x)
+    else if c != 1 then .error (.leftoverOwn f x)
+    else
+      match owKindFind st.kinds x with
+      | some (.resetTok _) => .ok (owOwnPut x 0 st)
+      | some (.ctor _ _ objFields) =>
+        if owAnyTrue objFields then .error (.leftoverOwn f x)
+        else .ok (owOwnPut x 0 st)
+      | _ => .error (.leftoverOwn f x)
+  | none =>
+    if imFind st.brwMap x >= 0 then .error (.borrowedDel f x)
+    else if inScope st x then .error (.objExpected f x)
+    else .error (.unboundVar f x)
+
+def adoptHoleObject (st : LSt) (target : Nat) (y : Int) : LSt :=
+  if y < 0 then st
+  else
+    let x := y.toNat
+    match owOwnLk x st with
+    | some 0 =>
+      let st1 := owOwnRem x st
+      let st2 := owBrwPrep x 0 st1
+      owParentPrep x target st2
+    | _ => st
+
+def consumeArgs (f : Nat) (st : LSt) : List Int → Except LrcResidue LSt
+  | [] => .ok st
+  | y :: ys =>
+    match consume f st y with
+    | .error r => .error r
+    | .ok st' => consumeArgs f st' ys
+
+def readArgs (f : Nat) (st : LSt) : List Int → Except LrcResidue LSt
+  | [] => .ok st
+  | y :: ys =>
+    match readV f st y with
+    | .error r => .error r
+    | .ok st' => readArgs f st' ys
+
+def readScalarArgs (f : Nat) (st : LSt) : List Int → Except LrcResidue LSt
+  | [] => .ok st
+  | y :: ys =>
+    match readScalarV f st y with
+    | .error r => .error r
+    | .ok st' => readScalarArgs f st' ys
+
+def owCallArgsRead (f : Nat) (st : LSt) : List Param → List Int → Except LrcResidue LSt
+  | [], [] => .ok st
+  | p :: ps, y :: ys =>
+    match checkArgType f st y p.ty with
+    | .error r => .error r
+    | .ok () =>
+      if p.borrow then
+        match readV f st y with
+        | .error r => .error r
+        | .ok st1 => owCallArgsRead f st1 ps ys
+      else owCallArgsRead f st ps ys
+  | _, _ => .error (.arityMismatch f 0)
+
+def owCallArgsConsume (f : Nat) (st : LSt) : List Param → List Int → Except LrcResidue LSt
+  | [], [] => .ok st
+  | p :: ps, y :: ys =>
+    if p.borrow then owCallArgsConsume f st ps ys
+    else
+      match consume f st y with
+      | .error r => .error r
+      | .ok st1 => owCallArgsConsume f st1 ps ys
+  | _, _ => .error (.arityMismatch f 0)
+
+def callArgs (f : Nat) (st : LSt) (xs : List Param) (ys : List Int) : Except LrcResidue LSt :=
+  if xs.length != ys.length then .error (.arityMismatch f 0)
+  else
+    match owCallArgsRead f st xs ys with
+    | .error r => .error r
+    | .ok st' => owCallArgsConsume f st' xs ys
+
+def pairs : List Int → List (Nat × Int)
+  | x :: ty :: r => (x.toNat, ty) :: pairs r
+  | _ => []
+
+/-! ### Join points & primitive / expression checks -/
+
+structure Jp where
+  uid : Nat := 0
+  id : Nat
+  xs : List Param
+  live : VSet := vsEmpty
+  binders : VSet := vsEmpty
+  jmpTargets : VSet := vsEmpty
+  own : List (Nat × Nat)
+  brw : List (Nat × Nat)
+  body : N
+  active : Bool := false
+  deriving Inhabited
+
+def jpAt : Nat → List Jp → Option Jp
+  | _, [] => none
+  | j, p :: ps => if p.id == j then some p else jpAt j ps
+
+def jpPut (jp : Jp) : List Jp → List Jp
+  | [] => []
+  | q :: qs => if q.id == jp.id then jp :: qs else q :: jpPut jp qs
+
+def isBinaryWordPrim (p : Nat) : Bool :=
+  p == primWAdd || p == primWSub || p == primWMul || p == primWDiv || p == primWMod ||
+    p == primWLt || p == primWLe || p == primWAnd || p == primWOr || p == primWXor ||
+    p == primWShl || p == primWShr
+
+def isBinaryFloatPrim (p : Nat) : Bool :=
+  p == primFAdd || p == primFSub || p == primFMul || p == primFDiv ||
+    p == primFLt || p == primFLe || p == primFEq
+
+def isUnaryFloatPrim (p : Nat) : Bool :=
+  p == primFNeg || p == primFAbs || p == primFSqrt || p == primFFloor || p == primFCeil ||
+    p == primFRound || p == primFOfW || p == primFOfI || p == primFToW || p == primFBits
+
+def checkPrim (f : Nat) (st : LSt) (e : N) (rty : Int) : Except LrcResidue LSt :=
+  let p := primOp e
+  let ys := primArgs e
+  if isBinaryWordPrim p || isBinaryFloatPrim p || p == 6 || p == 7 || p == 8 || p == 10 || p == 11 || p == 12 || p == 13
+      || p == 14 || p == 15 || p == 16 || p == 103 || p == 104 || p == 105
+      || p == 117 || p == 118 then
+    if ys.length != 2 then .error (.arityMismatch f p)
+    else if !tyIsScalar rty then .error (.badShape f)
+    else readScalarArgs f st ys
+  else if p == primWNot || isUnaryFloatPrim p || p == 56 || p == 9 || p == 17 || p == 106 || p == 116 then
+    if ys.length != 1 then .error (.arityMismatch f p)
+    else if !tyIsScalar rty then .error (.badShape f)
+    else readScalarArgs f st ys
+  else if p == 101 then
+    readArgs f st ys
+  else if p == 102 then
+    match ys with
+    | [y1, y2] =>
+      if !tyIsScalar rty then .error (.badShape f)
+      else
+        match checkArgType f st y1 tyObj with
+        | .error r => .error r
+        | .ok () =>
+          match checkArgType f st y2 tyObj with
+          | .error r => .error r
+          | .ok () =>
+            match readV f st y1 with
+            | .error r => .error r
+            | .ok st1 => readV f st1 y2
+    | _ => .error (.arityMismatch f p)
+  else if p == 100 || p == 107 || p == 109 || p == 128 || p == 119 || p == 120 || p == 165 then
+    match ys with
+    | [y] =>
+      if !tyIsScalar rty || y < 0 then .error (.badShape f)
+      else readObjV f st y.toNat
+    | _ => .error (.arityMismatch f p)
+  else if p == 108 || p == 127 then
+    match ys with
+    | [y] =>
+      if !tyIsObj rty then .error (.badShape f)
+      else readScalarV f st y
+    | _ => .error (.arityMismatch f p)
+  else if p == 121 then
+    match ys with
+    | [a, i] =>
+      if a < 0 || (e.b != 0) != tyIsObj rty then .error (.badShape f)
+      else
+        match readObjV f st a.toNat with
+        | .error r => .error r
+        | .ok st1 => readScalarV f st1 i
+    | _ => .error (.arityMismatch f p)
+  else if p == 166 then
+    match ys with
+    | [a, i] =>
+      if a < 0 || !tyIsScalar rty then .error (.badShape f)
+      else
+        match readObjV f st a.toNat with
+        | .error r => .error r
+        | .ok st1 => readScalarV f st1 i
+    | _ => .error (.arityMismatch f p)
+  else if p == 122 then
+    match ys with
+    | [a, v] =>
+      if !tyIsObj rty then .error (.badShape f)
+      else
+        match checkArgType f st a tyObj with
+        | .error r => .error r
+        | .ok () =>
+          match consume f st a with
+          | .error r => .error r
+          | .ok st1 =>
+            if e.b == 0 then
+              match readScalarV f st1 v with
+              | .error r => .error r
+              | .ok _ => consume f st1 v
+            else
+              match checkArgType f st1 v tyObj with
+              | .error r => .error r
+              | .ok () => consume f st1 v
+    | _ => .error (.arityMismatch f p)
+  else if p == 123 then
+    match ys with
+    | [a, i, v] =>
+      if !tyIsObj rty then .error (.badShape f)
+      else
+        match checkArgType f st a tyObj with
+        | .error r => .error r
+        | .ok () =>
+          match consume f st a with
+          | .error r => .error r
+          | .ok st1 =>
+            match readScalarV f st1 i with
+            | .error r => .error r
+            | .ok st2 =>
+              if e.b == 0 then
+                match readScalarV f st2 v with
+                | .error r => .error r
+                | .ok _ => consume f st2 v
+              else
+                match checkArgType f st2 v tyObj with
+                | .error r => .error r
+                | .ok () => consume f st2 v
+    | _ => .error (.arityMismatch f p)
+  else if p == 124 || p == 125 then
+    match ys with
+    | [a] =>
+      if !tyIsObj rty then .error (.badShape f)
+      else
+        match checkArgType f st a tyObj with
+        | .error r => .error r
+        | .ok () => consume f st a
+    | _ => .error (.arityMismatch f p)
+  else if p == 126 then
+    match ys with
+    | [a, lo, hi] =>
+      if !tyIsObj rty || a < 0 then .error (.badShape f)
+      else
+        match readObjV f st a.toNat with
+        | .error r => .error r
+        | .ok st1 =>
+          match readScalarV f st1 lo with
+          | .error r => .error r
+          | .ok st2 => readScalarV f st2 hi
+    | _ => .error (.arityMismatch f p)
+  else .error (.arityMismatch f p)
+
+def owIsSingleIrr : List (Nat × Int) → Bool
+  | [(_, t)] => t == tyIrr
+  | _ => false
+
+def owRetsMatchBinds : List (Nat × Int) → List Int → Bool
+  | [], _ => true
+  | _, [] => true
+  | (_, bty) :: bs, dty :: ds =>
+    tyIsObj bty == tyIsObj dty && tyIsScalar bty == tyIsScalar dty && owRetsMatchBinds bs ds
+
+def owAnyBorrowedObjParam : List Param → Bool
+  | [] => false
+  | p :: ps => (p.borrow && tyIsObj p.ty) || owAnyBorrowedObjParam ps
+
+def owPapArgs (f : Nat) (st : LSt) : List Param → List Int → Except LrcResidue LSt
+  | _, [] => .ok st
+  | [], _ :: _ => .ok st
+  | p :: ps, y :: ys =>
+    match checkArgType f st y p.ty with
+    | .error r => .error r
+    | .ok () =>
+      match consume f st y with
+      | .error r => .error r
+      | .ok st1 => owPapArgs f st1 ps ys
+
+def expr (trie : OwDeclTrie) (ds : List Decl) (f : Nat) (st : LSt) (e : N) (bs : List (Nat × Int)) :
+    Except LrcResidue LSt :=
+  let rty := match bs with | (_, t) :: _ => t | [] => tyIrr
+  let bvar0 := match bs with | (v, _) :: _ => v | [] => 0
+  if e.op == opCtor then
+    let info := infoOf e
+    if !tyIsObj rty then .error (.objExpected f bvar0)
+    else if info.cidx == cloTag && !isLwCloInfo info then .error (.badShape f)
+    else if (ctorArgs e).length != info.size then .error (.arityMismatch f 0)
+    else consumeArgs f st (ctorArgs e)
+  else if e.op == opReset then
+    let x := resetVar e
+    if !tyIsObj rty then .error (.objExpected f bvar0)
+    else if owKindDisallowsExclusive (owKindFind st.kinds x) then .error (.objExpected f x)
+    else
+      match owOwnLk x st with
+      | some 0 => .error (.useReleased f x)
+      | some c => .ok (owOwnPut x (c - 1) st)
+      | none =>
+        if imFind st.brwMap x >= 0 then .error (.borrowedConsume f x)
+        else if inScope st x then .error (.objExpected f x)
+        else .error (.unboundVar f x)
+  else if e.op == opReuse then
+    let info := infoOf e
+    let x := reuseVar e
+    if !tyIsObj rty then .error (.objExpected f bvar0)
+    else if (reuseArgs e).length != info.size then .error (.arityMismatch f 0)
+    else
+      match owKindFind st.kinds x with
+      | some (.resetTok c) =>
+        match owOwnLk x st with
+        | some 1 =>
+          if !reuseUpdt e && c.cidx != info.cidx then .error (.badShape f)
+          else consumeArgs f (owOwnPut x 0 st) (reuseArgs e)
+        | some 0 => .error (.useReleased f x)
+        | _ => .error (.badShape f)
+      | _ => .error (.badShape f)
+  else if e.op == opProj then
+    let x := projVar e
+    match owKindFind st.kinds x with
+    | some .arr => .error (.objExpected f x)
+    | some .litStr => .error (.objExpected f x)
+    | some (.litObj _) => .error (.objExpected f x)
+    | some (.scalarCtor _) => .error (.objExpected f x)
+    | some (.boxedScalar _) => .error (.objExpected f x)
+    | some (.ctor info _ _) =>
+      if projIdx e >= info.size then .error (.badShape f)
+      else readObjV f st x
+    | _ => readObjV f st x
+  else if e.op == opSProj then
+    let x := sprojVar e
+    if !tyIsScalar rty then .error (.badShape f)
+    else
+      match owKindFind st.kinds x with
+      | some .arr => .error (.objExpected f x)
+      | some .litStr => .error (.objExpected f x)
+      | some (.scalarCtor _) => .error (.objExpected f x)
+      | some (.boxedScalar _) => .error (.objExpected f x)
+      | some (.ctor info _ _) =>
+        if sprojN e != info.size || sprojOff e >= info.ssize then .error (.badShape f)
+        else readObjV f st x
+      | _ => readObjV f st x
+  else if e.op == opUProj then
+    let x := uprojVar e
+    if !tyIsScalar rty then .error (.badShape f)
+    else
+      match owKindFind st.kinds x with
+      | some .arr => .error (.objExpected f x)
+      | some .litStr => .error (.objExpected f x)
+      | some (.litObj _) => .error (.objExpected f x)
+      | some (.scalarCtor _) => .error (.objExpected f x)
+      | some (.boxedScalar _) => .error (.objExpected f x)
+      | some (.ctor _ usize _) =>
+        if uprojIdx e >= usize then .error (.badShape f)
+        else readObjV f st x
+      | _ => readObjV f st x
+  else if e.op == opCInd then
+    if !tyIsObj rty then .error (.badShape f)
+    else
+      match e.ys with
+      | [] => .error (.arityMismatch f 0)
+      | idx :: args =>
+        if args.length != cindArity e then .error (.arityMismatch f (cindArity e))
+        else
+          match readScalarV f st idx with
+          | .error r => .error r
+          | .ok st' => consumeArgs f st' args
+  else if e.op == opFap then
+    match owDeclAt trie ds (fapFn e) with
+    | none => .error (.callUnknown f (fapFn e))
+    | some d =>
+      let voidBinder := d.rets.isEmpty && owIsSingleIrr bs
+      if !voidBinder && d.rets.length != bs.length then .error (.arityMismatch f (fapFn e))
+      else if !owRetsMatchBinds bs d.rets then .error (.badShape f)
+      else callArgs f st d.xs (fapArgs e)
+  else if e.op == opPrim then
+    checkPrim f st e rty
+  else if e.op == opLit then
+    if !tyIsScalar rty then .error (.badShape f)
+    else .ok st
+  else if e.op == opLitStr then
+    if !tyIsObj rty then .error (.objExpected f bvar0)
+    else .ok st
+  else if e.op == opIsShared then
+    if !tyIsScalar rty then .error (.badShape f)
+    else readObjV f st (isSharedVar e)
+  else if e.op == opPap then
+    if !tyIsObj rty then .error (.objExpected f bvar0)
+    else
+      match owDeclAt trie ds (papFn e) with
+      | none => .error (.callUnknown f (papFn e))
+      | some d =>
+        if d.ext then .error (.callExt f (papFn e))
+        else if (papArgs e).length >= d.xs.length then .error (.arityMismatch f (papFn e))
+        else if owAnyBorrowedObjParam d.xs then .error (.borrowedConsume f (papFn e))
+        else owPapArgs f st d.xs (papArgs e)
+  else if e.op == opAp then
+    let x := apVar e
+    let nonClo := match owKindFind st.kinds x with
+      | some (.ctor _ _ _) => true
+      | some (.resetTok _) => true
+      | some (.scalarCtor _) => true
+      | some (.boxedScalar _) => true
+      | some .litStr => true
+      | some (.litObj _) => true
+      | some .arr => true
+      | _ => false
+    if nonClo then .error (.objExpected f x)
+    else
+      match owIntFind st.tys x with
+      | some t =>
+        if !tyIsObj t then .error (.objExpected f x)
+        else
+          match readV f st (x : Int) with
+          | .error r => .error r
+          | .ok _ =>
+            match consume f st (x : Int) with
+            | .error r => .error r
+            | .ok st' => consumeArgs f st' (apArgs e)
+      | none => .error (.unboundVar f x)
+  else if e.op == opBox then
+    if !tyIsObj rty || !tyIsScalar (boxTy e) then .error (.badShape f)
+    else readScalarV f st (boxVar e : Int)
+  else if e.op == opUnbox then
+    let x := unboxVar e
+    let uty := unboxTy e
+    if !tyIsScalar rty || !tyIsScalar uty then .error (.badShape f)
+    else
+      match readObjV f st x with
+      | .error r => .error r
+      | .ok st' =>
+        match owKindFind st.kinds x with
+        | some (.boxedScalar bty) =>
+          if bty == uty then .ok st'
+          else if (uty == tyUSizeC || uty == tyI64 || uty == tyFloatC)
+              || (bty == tyUSizeC || bty == tyI64 || bty == tyFloatC) then
+            .error (.badShape f)
+          else .ok st'
+        | some (.ctor info usize _) =>
+          if uty == tyUSizeC then
+            if usize >= 1 then .ok st' else .error (.badShape f)
+          else if uty == tyI64 || uty == tyFloatC then
+            if info.ssize >= 16 then .ok st' else .error (.badShape f)
+          else .error (.badShape f)
+        | some (.scalarCtor _) => .error (.badShape f)
+        | some .litStr => .error (.badShape f)
+        | some (.litObj _) => .error (.badShape f)
+        | some .arr => .error (.badShape f)
+        | _ => .ok st'
+  else .error (.badShape f)
+
+/-! ### Path refinements & dynamic uniqueness window -/
+
+def refineCaseAlt (st : LSt) (x : Nat) (alt : N) : LSt :=
+  if altIsDefault alt then st
+  else
+    let c := infoOf alt
+    if !c.isRef then
+      let st1 := owOwnRem x (owBrwRem x st)
+      { st1 with kinds := owKindPut st1.kinds x (.scalarCtor c) }
+    else
+      { st with kinds := owKindPut st.kinds x (.ctor c (altUsize alt) (owReplicateBool c.size true)) }
+
+def rememberScalarTest (st : LSt) (e : N) (bs : List (Nat × Int)) : LSt :=
+  match bs with
+  | [(flag, _)] =>
+    match primArgs e with
+    | [y] =>
+      if e.op == opPrim && primOp e == primIsScalar && y >= 0 then
+        { st with scalarTests := imInsert st.scalarTests flag y.toNat }
+      else st
+    | _ => st
+  | _ => st
+
+def owAltsHaveTag (tag : Int) : List N → Bool
+  | [] => false
+  | a :: rest => (a.op == opAltCtor && a.a == tag) || owAltsHaveTag tag rest
+
+def refineScalarTest (st : LSt) (x : Nat) (alt : N) (alts : List N) : LSt :=
+  let v := imFind st.scalarTests x
+  if v < 0 then st
+  else
+    let holds := (alt.op == opAltCtor && alt.a == 1) ||
+      (altIsDefault alt && owAltsHaveTag 0 alts && !owAltsHaveTag 1 alts)
+    if holds then { st with immediates := vsInsert st.immediates v.toNat } else st
+
+def rememberObjectTest (st : LSt) (e : N) (bs : List (Nat × Int)) : LSt :=
+  match bs with
+  | [(r, _)] =>
+    match primArgs e with
+    | [y] =>
+      if e.op == opPrim && y >= 0 then
+        if primOp e == primTagOf then
+          { st with tagTests := imInsert st.tagTests r y.toNat }
+        else if primOp e == primOther then
+          { st with otherTests := imInsert st.otherTests r y.toNat }
+        else st
+      else st
+    | _ => st
+  | _ => st
+
+def lwCloInfoOf (size : Nat) : CtorInfo :=
+  { cidx := cloTag, size := size, ssize := 8, tid := cloLowTid }
+
+def refineClosureCase (st : LSt) (x : Nat) (alt : N) : LSt :=
+  let vt := imFind st.tagTests x
+  let st1 :=
+    if vt < 0 then st
+    else if alt.op == opAltCtor && alt.a == cloTag then
+      { st with cloObjs := vsInsert st.cloObjs vt.toNat }
+    else st
+  let vo := imFind st1.otherTests x
+  if vo < 0 then st1
+  else
+    let obj := vo.toNat
+    if vsContains st1.cloObjs obj && alt.op == opAltCtor && alt.a >= 0 then
+      let size := alt.a.toNat
+      { st1 with kinds := owKindPut st1.kinds obj (.ctor (lwCloInfoOf size) 0 (owReplicateBool size true)) }
+    else st1
+
+def afterBinding (before : Recent) (e : N) (bs : List (Nat × Int)) : Recent :=
+  match bs with
+  | [(x, ty)] =>
+    if e.op == opIsShared then
+      match before with
+      | .projections reads exclusive => .sharedTest x (isSharedVar e) reads exclusive
+      | .exclusive unique => .sharedTest x (isSharedVar e) [] (some unique)
+      | _ => .sharedTest x (isSharedVar e) [] none
+    else if e.op == opSProj then
+      match before with
+      | .exclusive p => if sprojVar e == p then before else .none
+      | _ => .none
+    else if e.op == opProj && tyIsObj ty then
+      let p := projVar e
+      let read : FieldRead := { result := x, parent := p, field := projIdx e }
+      match before with
+      | .projections reads exclusive => .projections (read :: reads) exclusive
+      | .exclusive unique => .projections [read] (some unique)
+      | _ => .projections [read] none
+    else .none
+  | _ => .none
+
+def afterBranch (before : Recent) (flag : Nat) (alt : N) (alts : List N) : Recent :=
+  match before with
+  | .sharedTest tested p reads exclusive =>
+    let unique :=
+      if flag == tested && ((alt.op == opAltCtor && alt.a == 0) ||
+          (altIsDefault alt && owAltsHaveTag 1 alts && !owAltsHaveTag 0 alts)) then some p else exclusive
+    if reads.isEmpty then
+      match unique with
+      | some parent => .exclusive parent
+      | none => .none
+    else .projections reads unique
+  | _ => .none
+
+def owHasOtherParentKid (p old : Nat) : List (Nat × Nat) → Bool
+  | [] => false
+  | (q, a) :: rest => (a == p && q != old) || owHasOtherParentKid p old rest
+
+def takeField? (st : LSt) (before : Recent) (n : N) : Option Nat :=
+  match before with
+  | .projections (read :: _) (some unique) =>
+    let old := read.result
+    let p := read.parent
+    let i := read.field
+    if p == unique && !setIsAt n && setVar n == p && setIdx n == i &&
+        setArg n != (old : Int) && imFind st.ownMap p == 1 &&
+        imFind st.brwMap old == 0 && !owHasOtherParentKid p old st.parentsList
+    then some old else none
+  | _ => none
+
+def afterTake (old : Option Nat) (n : N) : Recent :=
+  if old.isSome && !argIsVar (setArg n) then .exclusive (setVar n) else .none
+
+def detachField (st : LSt) (old : Option Nat) : LSt :=
+  match old with
+  | none => st
+  | some x => owParentRem x (owBrwRem x (owOwnPrep x 1 st))
+
+def delMoveFor (st : LSt) (parent idx : Nat) (live : VSet) : List FieldRead → Option Nat
+  | [] => none
+  | r :: rest =>
+    if r.parent == parent && r.field == idx &&
+        vsContains live r.result && imFind st.brwMap r.result == 0 then
+      some r.result
+    else delMoveFor st parent idx live rest
+
+def delMovesGo (st : LSt) (reads : List FieldRead) (parent : Nat)
+    (live : VSet) : List Nat → Option (List Nat)
+  | [] => some []
+  | idx :: rest =>
+    match delMoveFor st parent idx live reads with
+    | none => none
+    | some x =>
+      match delMovesGo st reads parent live rest with
+      | none => none
+      | some xs => some (x :: xs)
+
+def ownedFieldIndicesGo : Nat → List Bool → List Nat
+  | _, [] => []
+  | idx, owned :: rest =>
+    if owned then idx :: ownedFieldIndicesGo (idx + 1) rest
+    else ownedFieldIndicesGo (idx + 1) rest
+
+def ownedFieldIndices (bs : List Bool) : List Nat :=
+  ownedFieldIndicesGo 0 bs
+
+def prepareDelMoves (st : LSt) (x : Nat) (before : Recent) (live : VSet) : LSt × List Nat :=
+  match before with
+  | .projections reads (some unique) =>
+    if unique != x then (st, [])
+    else
+      match owKindFind st.kinds x with
+      | some (.ctor info usize objFields) =>
+        match delMovesGo st reads x live (ownedFieldIndices objFields) with
+        | none => (st, [])
+        | some moves =>
+          ({ st with kinds := owKindPut st.kinds x (.ctor info usize (owFillBools false objFields)) }, moves)
+      | _ => (st, [])
+  | _ => (st, [])
+
+def creditDelMoves : LSt → List Nat → LSt
+  | st, [] => st
+  | st, x :: xs =>
+    let st1 := match owBrwLk x st with
+      | some s => owBrwPut x (s + 1) st
+      | none => st
+    creditDelMoves st1 xs
+
+def owIntListHas (target : Int) : List Int → Bool
+  | [] => false
+  | y :: ys => y == target || owIntListHas target ys
+
+def owIsReplaceSafeExprOp (op : Nat) : Bool :=
+  op == opFap || op == opLit || op == opPrim || op == opCtor || op == opProj || op == opSProj
+
+def owAllAlts (pred : N → Bool) : List N → Bool
+  | [] => true
+  | alt :: alts => pred (altBody alt) && owAllAlts pred alts
+
+def replacesField (parent index : Nat) : Nat → N → Bool
+  | 0, _ => false
+  | k + 1, n =>
+    if n.op == opSet && setVar n == parent then
+      !setIsAt n && setIdx n == index && setArg n != (parent : Int)
+    else if n.op == opCase then
+      caseVar n != parent && !(caseAlts n).isEmpty &&
+        owAllAlts (replacesField parent index k) (caseAlts n)
+    else if n.op == opVDecl then
+      let e := vdeclExpr n
+      owIsReplaceSafeExprOp e.op && !owIntListHas (parent : Int) (exprArgs e) &&
+        replacesField parent index k (bodyOf n)
+    else
+      (n.op == opInc || n.op == opDec) && rcVar n != parent &&
+        replacesField parent index k (bodyOf n)
+
+def borrowDependsOn (parentsMap : IMap) (parent x fuel : Nat) : Bool :=
+  match fuel with
+  | 0 => false
+  | k + 1 =>
+    if x == parent then true
+    else
+      let next := imFind parentsMap x
+      if next < 0 then false
+      else borrowDependsOn parentsMap parent next.toNat k
+
+def owAllIndependent (parentsMap : IMap) (parent fuel : Nat) : List Nat → Bool
+  | [] => true
+  | x :: xs => !borrowDependsOn parentsMap parent x fuel && owAllIndependent parentsMap parent fuel xs
+
+def independentBorrows (st : LSt) (parent : Nat) : Bool :=
+  owAllIndependent st.parentsMap parent (st.parentsList.length + 1) st.brwKeys
+
+def moveBeforeCall (before : Recent) (entry bound : LSt) (e : N)
+    (bs : List (Nat × Int)) (fuel : Nat) (later : N) : LSt :=
+  match before with
+  | .exclusive p =>
+    match bs with
+    | [(x, ty)] =>
+      let idx := projIdx e
+      if e.op == opProj && projVar e == p && tyIsObj ty &&
+          entry.movedField.isNone && independentBorrows entry p && imFind entry.ownMap p == 1 &&
+          later.op != opSet && replacesField p idx fuel later then
+        { (detachField bound (some x)) with movedField := some (p, idx) }
+      else bound
+    | _ => bound
+  | _ => bound
+
+/-! ### Structural liveness, join metadata, and observable join-entry keys -/
+
+def owLkVSet : Nat → List (Nat × VSet) → VSet
+  | _, [] => vsEmpty
+  | j, (k, s) :: rest => if j == k then s else owLkVSet j rest
+
+mutual
+def owJoinLive : N → List (Nat × VSet) → VSet
+  | ⟨op, fa, fb, fc, fd, ys, s, kids⟩, joins =>
+    let n : N := { op := op, a := fa, b := fb, c := fc, d := fd, ys := ys, s := s, kids := kids }
+    if op == opVDecl then
+      match kids with
+      | e :: b :: _ =>
+        let later := vsEraseAll (owJoinLive b joins) (bindVars (vdeclBinds n))
+        let later1 := if e.op == opAp then vsInsert later (apVar e) else later
+        vsInsertArgs later1 (exprArgs e)
+      | _ =>
+        let e := vdeclExpr n
+        let later := vsEraseAll vsEmpty (bindVars (vdeclBinds n))
+        let later1 := if e.op == opAp then vsInsert later (apVar e) else later
+        vsInsertArgs later1 (exprArgs e)
+    else if op == opJDecl then
+      match kids with
+      | jb :: cont :: _ =>
+        let captured := vsEraseAll (owJoinLive jb joins) (paramVars (jdeclParams n))
+        owJoinLive cont ((jdeclId n, captured) :: joins)
+      | [jb] =>
+        let _ := owJoinLive jb joins
+        vsEmpty
+      | [] => vsEmpty
+    else if op == opCase then
+      vsInsert (owJoinLiveAlts kids joins) (caseVar n)
+    else if op == opJmp then
+      vsInsertArgs (owLkVSet (jmpId n) joins) (jmpArgs n)
+    else if op == opRet then
+      vsInsertArgs vsEmpty (retArgs n)
+    else if op == opUnreachable then
+      vsEmpty
+    else
+      match kids with
+      | b :: _ => vsInsertArgs (owJoinLive b joins) (insUses n)
+      | [] => vsInsertArgs vsEmpty (insUses n)
+
+def owJoinLiveAlts : List N → List (Nat × VSet) → VSet
+  | [], _ => vsEmpty
+  | ⟨_, _, _, _, _, _, _, altKids⟩ :: alts, joins =>
+    let arm := match altKids with
+      | b :: _ => owJoinLive b joins
+      | [] => vsEmpty
+    vsUnion arm (owJoinLiveAlts alts joins)
+end
+
+def owJpLives : List Jp → List (Nat × VSet)
+  | [] => []
+  | jp :: jps => (jp.id, jp.live) :: owJpLives jps
+
+def owCloseParents : List (Nat × Nat) → VSet → VSet
+  | [], acc => acc
+  | (x, parent) :: rest, acc =>
+    let acc1 := if vsContains acc x then vsInsert acc parent else acc
+    owCloseParents rest acc1
+
+def joinCaptures (st : LSt) (jps : List Jp) (ps : List Param) (jb : N) : VSet :=
+  let live := vsEraseAll (owJoinLive jb (owJpLives jps)) (paramVars ps)
+  owCloseParents st.parentsList live
+
+mutual
+def owJoinMeta : N → List Jp → VSet × VSet
+  | ⟨op, fa, fb, fc, fd, ys, s, kids⟩, jps =>
+    let n : N := { op := op, a := fa, b := fb, c := fc, d := fd, ys := ys, s := s, kids := kids }
+    if op == opVDecl then
+      let r := owJoinMetaKids kids jps
+      (vsInsertAll r.1 (bindVars (vdeclBinds n)), r.2)
+    else if op == opJDecl then
+      let jid := jdeclId n
+      let pvs := paramVars (jdeclParams n)
+      let r := owJoinMetaKids kids jps
+      (vsInsert (vsInsertAll r.1 pvs) jid, vsErase r.2 jid)
+    else if op == opJmp then
+      let t := jmpId n
+      match jpAt t jps with
+      | some q => (vsUnion q.binders vsEmpty, vsInsert q.jmpTargets t)
+      | none => (vsEmpty, vsInsert vsEmpty t)
+    else owJoinMetaKids kids jps
+
+def owJoinMetaKids : List N → List Jp → VSet × VSet
+  | [], _ => (vsEmpty, vsEmpty)
+  | m :: ms, jps =>
+    let r1 := owJoinMeta m jps
+    let r2 := owJoinMetaKids ms jps
+    (vsUnion r1.1 r2.1, vsUnion r1.2 r2.2)
+end
+
+mutual
+def owHasJmp (jid : Nat) : N → Bool
+  | ⟨op, fa, _, _, _, _, _, kids⟩ =>
+    (op == opJmp && fa.toNat == jid) || owHasJmpList jid kids
+
+def owHasJmpList (jid : Nat) : List N → Bool
+  | [] => false
+  | m :: ms => owHasJmp jid m || owHasJmpList jid ms
+end
+
+mutual
+def nodeFuel : N → Nat
+  | ⟨_, _, _, _, _, _, _, kids⟩ => 1 + listFuel kids
+
+def listFuel : List N → Nat
+  | [] => 1
+  | k :: ks => nodeFuel k + listFuel ks
+end
+
+def owJpCaptures (live : VSet) (m : IMap) : List Nat → List (Nat × Nat)
+  | [] => []
+  | x :: xs =>
+    if vsContains live x then
+      let v := imFind m x
+      if v >= 0 then (x, v.toNat) :: owJpCaptures live m xs
+      else owJpCaptures live m xs
+    else owJpCaptures live m xs
+
+def owPairsToMapGo : List (Nat × Nat) → IMap → List Nat → IMap × List Nat
+  | [], m, revKeys => (m, revKeys.reverse)
+  | (x, c) :: rest, m, revKeys =>
+    owPairsToMapGo rest (imInsert m x c) (x :: revKeys)
+
+def owPairsToMap (pairs : List (Nat × Nat)) : IMap × List Nat :=
+  owPairsToMapGo pairs imEmpty []
+
+def owJoinAllowancesGo (live : VSet) (src : IMap) : List Nat → IMap → IMap
+  | [], dst => dst
+  | x :: xs, dst =>
+    let v := imFind src x
+    let dst1 := if v < 0 then dst else imInsert dst x (if vsContains live x then v.toNat else 0)
+    owJoinAllowancesGo live src xs dst1
+
+def owCheckDeadZeroOwn (live imm : VSet) (ownMap : IMap) : List Nat → Bool
+  | [] => true
+  | x :: xs =>
+    let c := imFind ownMap x
+    (c <= 0 || vsContains live x || vsContains imm x) && owCheckDeadZeroOwn live imm ownMap xs
+
+def owCheckDeadZeroBrw (live imm : VSet) (brwMap : IMap) : List Nat → Bool
+  | [] => true
+  | x :: xs =>
+    let s := imFind brwMap x
+    (s <= 0 || vsContains live x || vsContains imm x) && owCheckDeadZeroBrw live imm brwMap xs
+
+def checkJpDeadZero (f jid : Nat) (jp : Jp) (st : LSt) : Except LrcResidue Unit :=
+  if !owCheckDeadZeroOwn jp.live st.immediates st.ownMap st.ownKeys then
+    .error (.jpContext f jid)
+  else if !owCheckDeadZeroBrw jp.live st.immediates st.brwMap st.brwKeys then
+    .error (.borrowedSpare f jid)
+  else .ok ()
+
+def owLkNat : Nat → List (Nat × Nat) → Option Nat
+  | _, [] => none
+  | x, (y, c) :: r => if x == y then some c else owLkNat x r
+
+def owAllPairsMatch : List (Nat × Nat) → List (Nat × Nat) → Bool
+  | [], _ => true
+  | (x, c) :: rest, target =>
+    (match owLkNat x target with | some c2 => c == c2 | none => false) && owAllPairsMatch rest target
+
+def checkJpContext (f jid : Nat) (jp : Jp) (st' : LSt) : Except LrcResidue Unit :=
+  let own := owJpCaptures jp.live st'.ownMap st'.ownKeys
+  let brw := owJpCaptures jp.live st'.brwMap st'.brwKeys
+  if !owAllPairsMatch jp.own own then .error (.jpContext f jid)
+  else if !owAllPairsMatch own jp.own then .error (.jpContext f jid)
+  else if !owAllPairsMatch jp.brw brw then .error (.jpContext f jid)
+  else if !owAllPairsMatch brw jp.brw then .error (.borrowedSpare f jid)
+  else .ok ()
+
+-- Injective serialization of `Jp`'s observable entry slice into `List Int` for `OwMemoTree`.
+def owEncBools : List Bool → List Int
+  | [] => []
+  | b :: bs => (if b then 1 else 0) :: owEncBools bs
+
+def owEncKind : Option ObjKind → List Int
+  | none => [0]
+  | some (.ctor info usize objFields) =>
+    [1, (info.cidx : Int), (info.size : Int), (info.ssize : Int), (info.tid : Int),
+     (usize : Int), (objFields.length : Int)] ++ owEncBools objFields
+  | some (.resetTok info) =>
+    [2, (info.cidx : Int), (info.size : Int), (info.ssize : Int), (info.tid : Int)]
+  | some (.boxedScalar ty) => [3, ty]
+  | some (.scalarCtor info) =>
+    [4, (info.cidx : Int), (info.size : Int), (info.ssize : Int), (info.tid : Int)]
+  | some .litStr => [5]
+  | some (.litObj tag) => [6, (tag : Int)]
+  | some .arr => [7]
+  | some .clo => [8]
+  | some .other => [9]
+
+def owEncPairs : List (Nat × Nat) → List Int
+  | [] => []
+  | (x, c) :: rest => (x : Int) :: (c : Int) :: owEncPairs rest
+
+def owParentKidSummary (p : Nat) : List (Nat × Nat) → Option Nat → Int × Int
+  | [], none => (0, -1)
+  | [], some q => (1, (q : Int))
+  | (q, a) :: rest, seen =>
+    if a != p then owParentKidSummary p rest seen
+    else
+      match seen with
+      | none => owParentKidSummary p rest (some q)
+      | some q0 => if q == q0 then owParentKidSummary p rest seen else (2, -1)
+
+def owParentWalkFinishes (parentsMap : IMap) : Nat → Nat → Bool
+  | 0, _ => false
+  | k + 1, x =>
+    let next := imFind parentsMap x
+    if next < 0 then true else owParentWalkFinishes parentsMap k next.toNat
+
+def owAnyParentCycle (parentsMap : IMap) (fuel : Nat) : List Nat → Bool
+  | [] => false
+  | x :: xs => !owParentWalkFinishes parentsMap fuel x || owAnyParentCycle parentsMap fuel xs
+
+def owEncLiveVars (st : LSt) : List Nat → List Int
+  | [] => []
+  | x :: xs =>
+    let tyEnc : List Int := match owIntFind st.tys x with
+      | none => [0]
+      | some t => [1, t]
+    let kid := owParentKidSummary x st.parentsList none
+    let vt := imFind st.tagTests x
+    let vo := imFind st.otherTests x
+    let cloT : Int := if vt >= 0 && vsContains st.cloObjs vt.toNat then 1 else 0
+    let cloO : Int := if vo >= 0 && vsContains st.cloObjs vo.toNat then 1 else 0
+    let here : List Int :=
+      [(x : Int)] ++ tyEnc ++ owEncKind (owKindFind st.kinds x) ++
+      [imFind st.scalarTests x, vt, vo,
+       if vsContains st.cloObjs x then 1 else 0, cloT, cloO,
+       kid.1, kid.2]
+    here ++ owEncLiveVars st xs
+
+def owEncAncVars (st : LSt) : List Nat → List Int
+  | [] => []
+  | u :: us =>
+    (u : Int) :: imFind st.ownMap u :: imFind st.brwMap u :: imFind st.parentsMap u ::
+      (if vsContains st.immediates u then (1 : Int) else 0) :: owEncAncVars st us
+
+def owEncBinderClashes (st : LSt) (jps : List Jp) : List Nat → List Int
+  | [] => []
+  | b :: bs =>
+    let inTys := inScope st b
+    let inJps := (jpAt b jps).isSome
+    if inTys || inJps then
+      (b : Int) :: (if inTys then 1 else 0) :: (if inJps then 1 else 0) :: owEncBinderClashes st jps bs
+    else owEncBinderClashes st jps bs
+
+def owEncTargetJps (jps : List Jp) : List Nat → List Int
+  | [] => []
+  | jid :: jids =>
+    match jpAt jid jps with
+    | none => (jid : Int) :: (-1) :: owEncTargetJps jps jids
+    | some q =>
+      if q.active then
+        [(jid : Int), (q.uid : Int), 1, (q.own.length : Int)] ++ owEncPairs q.own ++
+          [(q.brw.length : Int)] ++ owEncPairs q.brw ++ owEncTargetJps jps jids
+      else
+        (jid : Int) :: (q.uid : Int) :: 0 :: owEncTargetJps jps jids
+
+def owJpEntryKey (jp : Jp) (st : LSt) (jps : List Jp)
+    (own brw : List (Nat × Nat)) : List Int :=
+  let liveList := vsToList jp.live
+  let ancSet := owCloseParents st.parentsList jp.live
+  let ancList := vsToList ancSet
+  let cycLen : Int :=
+    if owAnyParentCycle st.parentsMap (ancList.length + 1) ancList then (st.parentsList.length : Int)
+    else -1
+  let mfEnc : List Int := match st.movedField with
+    | none => [0]
+    | some (p, i) => [1, (p : Int), (i : Int)]
+  let clashes := owEncBinderClashes st jps (vsToList jp.binders)
+  let targets := owEncTargetJps jps (vsToList jp.jmpTargets)
+  [(jp.uid : Int), cycLen, (own.length : Int)] ++ owEncPairs own ++
+    [(brw.length : Int)] ++ owEncPairs brw ++
+    mfEnc ++
+    [(-101 : Int), (liveList.length : Int)] ++ owEncLiveVars st liveList ++
+    [(-102 : Int), (ancList.length : Int)] ++ owEncAncVars st ancList ++
+    [(-103 : Int), (clashes.length : Int)] ++ clashes ++
+    [(-104 : Int), (targets.length : Int)] ++ targets
+
+/-! ### Declaration & body traversal -/
+
+def owMapFst : List (Nat × Int) → List Nat
+  | [] => []
+  | (x, _) :: rest => x :: owMapFst rest
+
+def owFindInScopeOrJp (st : LSt) (jps : List Jp) : List Nat → Option Nat
+  | [] => none
+  | x :: xs =>
+    if inScope st x || (jpAt x jps).isSome then some x
+    else owFindInScopeOrJp st jps xs
+
+def owBindVDeclBinds (unboxed isProj : Bool) (kind : ObjKind) (parent : Option Nat) :
+    LSt → List (Nat × Int) → LSt
+  | st, [] => st
+  | st, (x, ty) :: rest =>
+    let st1 :=
+      if unboxed then { st with tys := owIntPut st.tys x ty, kinds := owKindPut st.kinds x kind }
+      else bindV st x ty isProj kind parent
+    owBindVDeclBinds unboxed isProj kind parent st1 rest
+
+def owParamVars : List Param → List Nat
+  | [] => []
+  | p :: ps => p.x :: owParamVars ps
+
+def owAnyBadBorrowParam : List Param → Bool
+  | [] => false
+  | p :: ps => (p.borrow && !tyIsObj p.ty) || owAnyBadBorrowParam ps
+
+def owMovedEq (mf : Option (Nat × Nat)) (x idx : Nat) : Bool :=
+  match mf with
+  | some (px, pi) => px == x && pi == idx
+  | none => false
+
+def owFindReadResult (x : Nat) : List FieldRead → Option FieldRead
+  | [] => none
+  | r :: rs => if r.result == x then some r else owFindReadResult x rs
+
+def owFilterSameRead (x parent field : Nat) : List FieldRead → List FieldRead
+  | [] => []
+  | q :: qs =>
+    if q.result != x && q.parent == parent && q.field == field then
+      q :: owFilterSameRead x parent field qs
+    else owFilterSameRead x parent field qs
+
+def owFindLiveRead (live : VSet) : List FieldRead → Option FieldRead
+  | [] => none
+  | q :: qs => if vsContains live q.result then some q else owFindLiveRead live qs
+
+def owIncCredit (x : Nat) (reads : List FieldRead) (jps : List Jp) (cont : N) : Nat :=
+  match owFindReadResult x reads with
+  | none => x
+  | some r =>
+    let same := owFilterSameRead x r.parent r.field reads
+    if same.isEmpty then x
+    else
+      let live := owJoinLive cont (owJpLives jps)
+      if vsContains live x then x
+      else
+        match owFindLiveRead live same with
+        | some q => q.result
+        | none => x
+
+def owCheckRetTypes (f : Nat) (st : LSt) : List Int → List Int → Except LrcResidue Unit
+  | [], _ => .ok ()
+  | _, [] => .ok ()
+  | y :: ys, rty :: rtys =>
+    match checkArgType f st y rty with
+    | .error r => .error r
+    | .ok () => owCheckRetTypes f st ys rtys
+
+def owFindLeftover (m : IMap) (imm : VSet) : List Nat → Option Nat
+  | [] => none
+  | x :: xs =>
+    if imFind m x > 0 && !vsContains imm x then some x
+    else owFindLeftover m imm xs
+
+def owFoldAlts (step : OwMemo → LSt → N → Except LrcResidue OwMemo)
+    (memo : OwMemo) (st' : LSt) (before : Recent) (x : Nat) (allAlts : List N) :
+    List N → Except LrcResidue OwMemo
+  | [] => .ok memo
+  | alt :: rest =>
+    let branch := refineClosureCase (refineScalarTest (refineCaseAlt st' x alt) x alt allAlts) x alt
+    let branch1 := { branch with recent := afterBranch before x alt allAlts }
+    match step memo branch1 (altBody alt) with
+    | .error r => .error r
+    | .ok memo1 => owFoldAlts step memo1 st' before x allAlts rest
+
+def body (trie : OwDeclTrie) (ds : List Decl) (f : Nat) (checkRetSig : Bool) (drets : List Int) :
+    Nat → OwMemo → LSt → List Jp → N → Except LrcResidue OwMemo
+  | 0, _, _, _, _ => .error (.badShape f)
+  | k + 1, memo, entered, jps, n =>
+    let before := entered.recent
+    let st := { entered with recent := .none }
+    if n.op == opVDecl then
+      let e := vdeclExpr n
+      let bs := pairs (vdeclBinds n)
+      if (vdeclBinds n).length % 2 != 0 then .error (.badShape f)
+      else if e.op != opFap && bs.length != 1 then .error (.badShape f)
+      else if unfinishedLwCloCtor e bs (bodyOf n) then .error (.badShape f)
+      else
+        match expr trie ds f st e bs with
+        | .error r => .error r
+        | .ok st' =>
+          let bvars := owMapFst bs
+          if !nodupNats bvars then
+            .error (.dupVar f (match bvars with | v :: _ => v | [] => 0))
+          else
+            match owFindInScopeOrJp st' jps bvars with
+            | some x => .error (.dupVar f x)
+            | none =>
+              let isProj := e.op == opProj
+              let unboxed := isUnboxedObjExpr e
+              let kind := exprObjKind st e
+              let parent := if isProj then some (projVar e) else none
+              let st1 := owBindVDeclBinds unboxed isProj kind parent st' bs
+              let st2 := rememberObjectTest (rememberScalarTest st1 e bs) e bs
+              let st3 := moveBeforeCall before st st2 e bs k (bodyOf n)
+              body trie ds f checkRetSig drets k memo
+                { st3 with recent := afterBinding before e bs } jps (bodyOf n)
+    else if n.op == opJDecl then
+      let jid := jdeclId n
+      let ps := jdeclParams n
+      let pvars := owParamVars ps
+      if inScope st jid || (jpAt jid jps).isSome || owNatMem jid pvars then
+        .error (.dupVar f jid)
+      else if !nodupNats pvars then
+        .error (.dupVar f (match pvars with | v :: _ => v | [] => 0))
+      else
+        match owFindInScopeOrJp st jps pvars with
+        | some x => .error (.dupVar f x)
+        | none =>
+          if owAnyBadBorrowParam ps then .error (.borrowNonObject f 0)
+          else
+            let jb := jdeclBody n
+            let cont := bodyOf n
+            let uid := memo.nextUid
+            let memo1 : OwMemo := { memo with nextUid := uid + 1 }
+            let live := joinCaptures st jps ps jb
+            let metaR := owJoinMeta jb jps
+            let jp : Jp :=
+              { uid := uid, id := jid, xs := ps, live := live
+                binders := vsInsertAll metaR.1 pvars
+                jmpTargets := metaR.2
+                own := owJpCaptures live st.ownMap st.ownKeys
+                brw := owJpCaptures live st.brwMap st.brwKeys
+                body := jb, active := false }
+            let referenced := owHasJmp jid jb || owHasJmp jid cont
+            if referenced then
+              body trie ds f checkRetSig drets k memo1 { st with recent := before } (jp :: jps) cont
+            else
+              let entry : LSt :=
+                { st with
+                  ownMap := owJoinAllowancesGo live st.ownMap st.ownKeys imEmpty
+                  brwMap := owJoinAllowancesGo live st.brwMap st.brwKeys imEmpty }
+              let stj := owBindParams entry ps
+              match body trie ds f checkRetSig drets k memo1 stj jps jb with
+              | .error r => .error r
+              | .ok memo2 =>
+                body trie ds f checkRetSig drets k memo2 { st with recent := before } (jp :: jps) cont
+    else if n.op == opSet then
+      let x := setVar n
+      let y := setArg n
+      if y == (x : Int) then .error (.leftoverOwn f x)
+      else if isLoweredClosure st x then .error (.objExpected f x)
+      else
+        match (if setIsAt n then checkDestinationObj f st x else checkExclusiveObj f st x) with
+        | .error r => .error r
+        | .ok () =>
+          let argIsObj := isArgHeapObj st y
+          let moved := !setIsAt n && owMovedEq st.movedField x (setIdx n)
+          let old := if moved then none else takeField? st before n
+          let kindRes : Except LrcResidue OwKindTree :=
+            match owKindFind st.kinds x with
+            | some (.ctor info usize objFields) =>
+              if setIsAt n then
+                if owAllTrue objFields then .error (.leftoverOwn f x)
+                else
+                  let objFields' := if argIsObj then owFillBools true objFields else objFields
+                  .ok (owKindPut st.kinds x (.ctor info usize objFields'))
+              else
+                let idx := setIdx n
+                if idx >= info.size then .error (.badShape f)
+                else if owGetBoolD objFields idx && old.isNone && !moved then .error (.leftoverOwn f x)
+                else .ok (owKindPut st.kinds x (.ctor info usize (owSetBool objFields idx argIsObj)))
+            | _ =>
+              if setIsAt n then .ok st.kinds
+              else if moved || old.isSome then .ok st.kinds else .error (.leftoverOwn f x)
+          match kindRes with
+          | .error r => .error r
+          | .ok kinds' =>
+            match consume f { st with kinds := kinds' } y with
+            | .error r => .error r
+            | .ok st2 =>
+              if setIsAt n then
+                match readScalarV f st2 (setAtVar n : Int) with
+                | .error r => .error r
+                | .ok st3 =>
+                  body trie ds f checkRetSig drets k memo (adoptHoleObject st3 x y) jps (bodyOf n)
+              else
+                let next := if moved then { st2 with movedField := none } else detachField st2 old
+                body trie ds f checkRetSig drets k memo { next with recent := afterTake old n } jps (bodyOf n)
+    else if n.op == opSetTag then
+      let x := n.a.toNat
+      if isLoweredClosure st x then .error (.objExpected f x)
+      else
+        match checkExclusiveObj f st x with
+        | .error r => .error r
+        | .ok () => body trie ds f checkRetSig drets k memo st jps (bodyOf n)
+    else if n.op == opSSet then
+      let x := ssetVar n
+      match checkExclusiveObj f st x with
+      | .error r => .error r
+      | .ok () =>
+        if !tyIsScalar n.d then .error (.badShape f)
+        else
+          let layoutOk := match owKindFind st.kinds x with
+            | some (.ctor info _ _) => ssetN n == info.size && ssetOff n < info.ssize
+            | _ => true
+          if !layoutOk then .error (.badShape f)
+          else
+            match readScalarV f st (ssetArg n : Int) with
+            | .error r => .error r
+            | .ok st' => body trie ds f checkRetSig drets k memo st' jps (bodyOf n)
+    else if n.op == opUSet then
+      let x := usetVar n
+      if isLoweredClosure st x then .error (.objExpected f x)
+      else
+        match checkExclusiveObj f st x with
+        | .error r => .error r
+        | .ok () =>
+          let layoutOk := match owKindFind st.kinds x with
+            | some (.ctor _ usize _) => usetIdx n < usize
+            | _ => true
+          if !layoutOk then .error (.badShape f)
+          else
+            match readScalarV f st (usetArg n : Int) with
+            | .error r => .error r
+            | .ok st' => body trie ds f checkRetSig drets k memo st' jps (bodyOf n)
+    else if n.op == opInc then
+      let x := rcVar n
+      let (credit, recent) := match before with
+        | .projections reads _ =>
+          (owIncCredit x reads jps (bodyOf n), Recent.projections reads none)
+        | _ => (x, Recent.none)
+      match incV f st credit (rcN n) with
+      | .error r => .error r
+      | .ok st' => body trie ds f checkRetSig drets k memo { st' with recent := recent } jps (bodyOf n)
+    else if n.op == opDec then
+      match decV f st (rcVar n) (rcN n) (rcCheck n) with
+      | .error r => .error r
+      | .ok st' => body trie ds f checkRetSig drets k memo st' jps (bodyOf n)
+    else if n.op == opDel then
+      let x := rcVar n
+      let unique := match before with
+        | .exclusive p => p == x
+        | .projections _ (some p) => p == x
+        | _ => false
+      let st1 := if unique && imFind st.brwMap x == 1 then detachField st (some x) else st
+      let needLive := match before with
+        | .projections _ (some uniqueP) => uniqueP == x
+        | _ => false
+      let live := if needLive then owJoinLive (bodyOf n) (owJpLives jps) else vsEmpty
+      let pm := prepareDelMoves st1 x before live
+      match delV f pm.1 x with
+      | .error r => .error r
+      | .ok st2 =>
+        let st3 := creditDelMoves st2 pm.2
+        body trie ds f checkRetSig drets k memo st3 jps (bodyOf n)
+    else if n.op == opMData then
+      body trie ds f checkRetSig drets k memo st jps (bodyOf n)
+    else if n.op == opCase then
+      let x := caseVar n
+      let alts := caseAlts n
+      if alts.isEmpty then .error (.badShape f)
+      else if isLoweredClosure st x then .error (.objExpected f x)
+      else
+        let badKind := match owKindFind st.kinds x with
+          | some .clo => true
+          | some .arr => true
+          | some .litStr => true
+          | some (.resetTok _) => true
+          | _ => false
+        if badKind then .error (.objExpected f x)
+        else
+          match readV f st (x : Int) with
+          | .error r => .error r
+          | .ok st' =>
+            owFoldAlts (fun m br b => body trie ds f checkRetSig drets k m br jps b)
+              memo st' before x alts alts
+    else if n.op == opRet then
+      let rargs := retArgs n
+      if rargs.isEmpty && !drets.isEmpty then .error (.badShape f)
+      else if checkRetSig && rargs.length != drets.length then
+        .error (.arityMismatch f f)
+      else
+        let tyRes := if checkRetSig then owCheckRetTypes f st rargs drets else .ok ()
+        match tyRes with
+        | .error r => .error r
+        | .ok () =>
+          match consumeArgs f st rargs with
+          | .error r => .error r
+          | .ok st' =>
+            match owFindLeftover st'.ownMap st'.immediates st'.ownKeys with
+            | some x => .error (.leftoverOwn f x)
+            | none =>
+              match owFindLeftover st'.brwMap st'.immediates st'.brwKeys with
+              | some x => .error (.borrowedSpare f x)
+              | none => .ok memo
+    else if n.op == opJmp then
+      let jid := jmpId n
+      match jpAt jid jps with
+      | none => .error (.jpUnknown f jid)
+      | some jp =>
+        match callArgs f st jp.xs (jmpArgs n) with
+        | .error r => .error r
+        | .ok st' =>
+          match checkJpDeadZero f jid jp st' with
+          | .error r => .error r
+          | .ok () =>
+            if jp.active then
+              match checkJpContext f jid jp st' with
+              | .error r => .error r
+              | .ok () => .ok memo
+            else
+              let own := owJpCaptures jp.live st'.ownMap st'.ownKeys
+              let brw := owJpCaptures jp.live st'.brwMap st'.brwKeys
+              let key := owJpEntryKey jp st' jps own brw
+              if owMemoHas memo.seen key then .ok memo
+              else
+                let ownMR := owPairsToMap own
+                let brwMR := owPairsToMap brw
+                let entry : LSt :=
+                  { st' with
+                    ownMap := ownMR.1, ownKeys := ownMR.2
+                    brwMap := brwMR.1, brwKeys := brwMR.2
+                    recent := .none }
+                let stj := owBindParams entry jp.xs
+                let active : Jp := { jp with own := own, brw := brw, active := true }
+                match body trie ds f checkRetSig drets k memo stj (jpPut active jps) jp.body with
+                | .error r => .error r
+                | .ok memoAfter => .ok { memoAfter with seen := owMemoIns memoAfter.seen key }
+    else if n.op == opUnreachable then .ok memo
+    else .error (.badShape f)
+
+/-! ### Module-level `lrcWf` and `lrcLinkWf` -/
+
+mutual
+def owCollectCalledNode : N → VSet → VSet
+  | ⟨op, fa, _, _, _, _, _, kids⟩, acc =>
+    let acc1 :=
+      if op == opFap || op == opPap then vsInsert acc fa.toNat
+      else acc
+    owCollectCalledKids kids acc1
+
+def owCollectCalledKids : List N → VSet → VSet
+  | [], acc => acc
+  | m :: ms, acc => owCollectCalledKids ms (owCollectCalledNode m acc)
+end
+
+def owCollectCalledDecls : List Decl → VSet → VSet
+  | [], acc => acc
+  | d :: ds, acc => owCollectCalledDecls ds (owCollectCalledNode d.body acc)
+
+def owIsSingleObj : List Int → Bool
+  | [t] => t == tyObj
+  | _ => false
+
+def declWith (trie : OwDeclTrie) (calledFns : VSet) (ds : List Decl) (d : Decl) :
+    Except LrcResidue Unit :=
+  let pvars := owParamVars d.xs
+  if !nodupNats pvars then
+    .error (.dupVar d.f (match pvars with | v :: _ => v | [] => 0))
+  else if owAnyBadBorrowParam d.xs then
+    .error (.borrowNonObject d.f 0)
+  else if d.ext then .ok ()
+  else
+    let st := owBindParams LSt.empty d.xs
+    let checkRetSig := d.f != 0 || !owIsSingleObj d.rets || vsContains calledFns d.f
+    let nf := nodeFuel d.body
+    let fuel := nf * nf
+    match body trie ds d.f checkRetSig d.rets fuel {} st [] d.body with
+    | .error r => .error r
+    | .ok _ => .ok ()
+
+def decl (ds : List Decl) (d : Decl) : Except LrcResidue Unit :=
+  declWith (owBuildTrieGo ds .leaf) (owCollectCalledDecls ds vsEmpty) ds d
+
+def linkResultWords : Nat := 27
+
+mutual
+def owRetArityOk (expect : Nat) : N → Bool
+  | ⟨op, _, _, _, _, ys, _, kids⟩ =>
+    (op != opRet || ys.length == expect) && owRetArityOkKids expect kids
+
+def owRetArityOkKids (expect : Nat) : List N → Bool
+  | [] => true
+  | m :: ms => owRetArityOk expect m && owRetArityOkKids expect ms
+end
+
+def linkResultBoundsDecl (d : Decl) : Except LrcResidue Unit :=
+  if linkResultWords < d.rets.length then
+    .error (.resultTooWide d.f)
+  else if owRetArityOk d.rets.length d.body then
+    .ok ()
+  else
+    .error (.arityMismatch d.f d.f)
+
+def linkResultBounds : List Decl → Option LrcResidue
+  | [] => none
+  | d :: ds =>
+    match linkResultBoundsDecl d with
+    | .error r => some r
+    | .ok () => linkResultBounds ds
+
+def owCheckDecls (trie : OwDeclTrie) (calledFns : VSet) (allDs : List Decl) :
+    List Decl → Option LrcResidue
+  | [] => none
+  | d :: ds =>
+    match declWith trie calledFns allDs d with
+    | .error r => some r
+    | .ok () => owCheckDecls trie calledFns allDs ds
+
+end OW
+
+def paramOrderError (f : Nat) : List Param → Nat → Option LrcResidue
+  | [], _ => none
+  | p :: ps, i =>
+    if p.x == i then paramOrderError f ps (i + 1) else some (.paramOrder f p.x)
+
+def linkParamOrderError : List Decl → Option LrcResidue
+  | [] => none
+  | d :: ds =>
+    match paramOrderError d.f d.xs 1 with
+    | some r => some r
+    | none => linkParamOrderError ds
+
+/-- Canonical computable static IR and counted-ownership well-formedness judgment:
+    every declaration checks, first refusal named (`O(|IR| log |IR|)` with join memoization). -/
+def lrcWf (ds : List Decl) : Option LrcResidue :=
+  if tvsNoFakeCloDecls true .leaf [] ds then
+    let trie := OW.owBuildTrieGo ds .leaf
+    let calledFns := OW.owCollectCalledDecls ds vsEmpty
+    OW.owCheckDecls trie calledFns ds ds
+  else some (.badShape 0)
+
+/-- Admission for positional Wasm linking: source ownership checks, dense module slots,
+    canonical parameter numbering `x1, x2, ...`, and flat result-block arity bounds. -/
+def lrcLinkWf (ds : List Decl) : Option LrcResidue :=
+  match lrcWf ds with
+  | some r => some r
+  | none =>
+    if !declsDense 0 ds then some .linkOrder
+    else
+      match linkParamOrderError ds with
+      | some r => some r
+      | none => OW.linkResultBounds ds
 
 end Lrc

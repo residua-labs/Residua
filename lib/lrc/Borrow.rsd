@@ -267,6 +267,13 @@ structure BwCtx where
   order : List Int
   currFn : Nat
   paramSet : VSet
+  -- each function's component of several, by number (lib/lrc/CallGraph.rsd `CallScc.compOf`); empty where the
+  -- rule "Tail calls inside a component" below is off
+  compOf : ITree := it0
+  -- the same for the rule "A loop of tail calls that goes through a closure"
+  lastOf : ITree := it0
+  -- "An element read out of an array" below: is the rule on
+  reads : Bool := false
   deriving Inhabited
 
 -- Borrow:144 BorrowInfState
@@ -274,6 +281,9 @@ structure BwState where
   owned : VSet
   modified : Bool
   paramMap : BwMap
+  -- the functions that another function's walk gave an owned parameter, since the work list last read this
+  -- ("Tail calls inside a component" below)
+  woke : List Nat := []
   deriving Inhabited
 
 -- Borrow:156 markModified
@@ -361,6 +371,20 @@ def bwOwnVars (ctx : BwCtx) : BwState → List Nat → BwState
   | s, [] => s
   | s, z :: zs => bwOwnVars ctx (bwOwnVar ctx s z) zs
 
+/-! ## An element read out of an array
+
+Lean 4.36 (`Lean/Compiler/LCNF/InferBorrow.lean` `collectLetValue`) takes the element that `Array.getInternal`,
+`Array.get!Internal` and `Array.uget` read as it takes a field: owned where the array is. There is no way back, as there
+is for a field: an owned element does not make its array owned, for the count pass gives the element a count of its own
+where one is needed. The port of 4.14 owns the result of every primitive, so a parameter of a join point that such an
+element reaches was owned, and the element counted for it. The count pass has the same rule (lib/lrc/RC.rsd "An element
+read from an array that is not owned"), and the two agree: where this one leaves the element unowned its array is not
+consumed there either, so no release of the element stands behind a call in tail position. -/
+
+-- is e the read of an object out of an array
+def bwIsObjRead (e : N) : Bool :=
+  e.op == opPrim && primOp e == primArrGetW && e.b == 0 && e.c == 0 && e.ys.length == 2
+
 -- Borrow:243 collectExpr
 def bwCollectExpr (ctx : BwCtx) (s : BwState) (z : Nat) (zs : List Nat) (v : N) : BwState :=
   if v.op == opReset then bwOwnVar ctx (bwOwnVar ctx s z) (resetVar v)
@@ -375,6 +399,10 @@ def bwCollectExpr (ctx : BwCtx) (s : BwState) (z : Nat) (zs : List Nat) (v : N) 
     bwOwnArgsUsingParams ctx (bwOwnVars ctx (bwOwnVar ctx s z) zs) (fapArgs v) ps
   else if v.op == opCInd then
     bwOwnArgsUsingParams ctx (bwOwnVars ctx (bwOwnVar ctx s z) zs) v.ys (cindParams v.ys.length)
+  -- "An element read out of an array" above: the primitive consumes neither argument
+  else if ctx.reads && bwIsObjRead v then
+    let a := intAt 0 v.ys
+    if argIsVar a && bwIsOwned ctx s a.toNat then bwOwnVar ctx s z else s
   else if v.op == opPrim then
     -- an argument that a primitive consumes is owned, as an argument of an owned parameter is (lib/lrc/Prim.rsd `primParams`)
     bwOwnArgsUsingParams ctx (bwOwnVars ctx (bwOwnVar ctx s z) zs) v.ys (primParams (primOp v) v.ys.length)
@@ -384,11 +412,141 @@ def bwBindArgs : List Int → List Int
   | x :: _ :: rest => x :: bwBindArgs rest
   | _ => []
 
+/-! ## Tail calls inside a component
+
+Borrow:257 keeps a call of the function itself that is the last thing the function does: where an argument is
+owned the parameter becomes owned, so no release stands between the call and the return, and the call is a jump.
+Lean's note at that place (4.36, Lean/Compiler/LCNF/InferBorrow.lean `preserveTailCall`): "we currently support
+TCO for self-calls only, once we do mutual TCO this needs to be expanded". This is that rule for the functions
+that call each other, a component of several (lib/lrc/CallGraph.rsd `callScc`). A cycle of calls, each the last
+thing its function does, is a loop; with a release after one of them every round of the loop keeps a frame. A
+call out of the component is on no cycle of direct calls; a cycle that goes through a closure is the next
+section's.
+
+Read 2026-12-20 in the compiler compiled by itself (SELF1.wasm 079f00dd76be, 21,090 functions): 3,102 calls had
+only releases between the call and the return, 1,499 of them inside a component; and where that image ran out of
+a stack of 1 MB, compiling one bound pair of the page, the stack held the frames of one such cycle of eight
+functions (lib/lrc/Emit.rsd "Tail calls" has the numbers of both rules together).
+
+The parameter is a variable of the callee, so the fact is written under the callee's key, and the callee is
+walked again: its own walk writes its parameter map, and what follows from an owned parameter. The work list
+reads `BwState.woke` for that; the rounds walk every declaration again while a walk changes a fact.
+
+`BwCtx.compOf` is empty unless the caller of `bwInferBy` asks for the rule (`tailComp`), and then the rule reads
+only declarations in the order of their numbers, as the components do. -/
+
+-- is g another function of the component of the function being walked
+def bwSameComp (ctx : BwCtx) (g : Nat) : Bool :=
+  let q := itFind ctx.compOf (ctx.currFn : Int)
+  q >= 0 && g != ctx.currFn && itFind ctx.compOf (g : Int) == q
+
+/-! ## A loop of tail calls that goes through a closure
+
+A loop goes round through a closure as well: a function leaves its last step to a helper, the helper's last step
+applies a closure, and that closure is the function again. No cycle of direct calls goes through the helper, so
+the rule above left its parameters borrowed, the caller released them behind the call, and every round kept a
+frame.
+
+Read 2026-12-24 in the image of a front end whose recursion over a list is such a closure (99,304,918 bytes,
+4c9f0256a52a): the step for one byte of the text hands a depth and an index to a helper that only reads them, and
+197 of the 200 frames at the end of the stack were that step.
+
+So the rule has a second graph. Its edges are only the calls that are the last thing a function does, and one
+vertex stands for the application of a closure: the functions that apply one lead to it, and it leads to every
+function that a closure names. Two functions of one component of this graph lie on a loop in which every step is a
+tail call, and a call between them keeps its place. A loop with any other call in it needs a frame for each round
+in any case; its last calls are left to the rule above.
+
+Where the pipeline infers borrows, a function that applies a closure is a signature: its body has its own counts and
+comes back behind them (lib/lrc/Closures.rsd `lwWorkerSignatures`). A function that a closure names has its
+`cloSlot`, and owns its parameters from the start.
+
+Both rules ask whether an argument is owned, and an argument is often such a parameter. A parameter that is owned from
+the start has to be among the owned variables before the first walk (Lean 4.36, Lean/Compiler/LCNF/InferBorrow.lean
+`infer.go`, reason `ownedAnnotation`); the inference of 4.14, which this file follows, starts from no owned variable,
+and the step above handed its own depth on as if it were borrowed. `bwOwnStart` is that beginning. With it no release
+stands behind a last call of any loop in that image, of 6,852 last calls with a release behind them. -/
+
+-- is d the signature of a function that applies a closure: it takes all that it is given (the other signature that
+-- the lowering makes, `lwReadWordWorker`, only reads its object)
+def bwAppliesClosure (d : Decl) : Bool :=
+  d.ext && d.body.op == opUnreachable && !d.xs.isEmpty && d.xs.all fun p => !p.borrow
+
+mutual
+-- the functions that a body calls as the last thing it does
+partial def bwLastCalls (n : N) (acc : List Int) : List Int :=
+  if n.op == opVDecl then
+    let v := vdeclExpr n
+    let b := bodyOf n
+    if v.op == opFap && b.op == opRet && retArgs b == bwBindArgs (vdeclBinds n) then
+      if acc.contains (fapFn v : Int) then acc else (fapFn v : Int) :: acc
+    else bwLastCalls b acc
+  else if n.op == opJDecl then bwLastCalls (bodyOf n) (bwLastCalls (jdeclBody n) acc)
+  else if n.op == opCase then bwLastCallsAlts (caseAlts n) acc
+  else if isTerminal n then acc
+  else bwLastCalls (bodyOf n) acc
+partial def bwLastCallsAlts : List N → List Int → List Int
+  | [], acc => acc
+  | alt :: alts, acc => bwLastCallsAlts alts (bwLastCalls (altBody alt) acc)
+end
+
+-- the edges of the declarations; `hub`, the number behind the last function, is the application of a closure
+def bwLastAdj (hub : Nat) : List Decl → Map → Map
+  | [], m => m
+  | d :: ds, m =>
+    bwLastAdj hub ds
+      (if bwAppliesClosure d then mapPut m (d.f : Int) 1 0 0 [(hub : Int)]
+       else if d.ext || declIsClosed d then m
+       else mapPut m (d.f : Int) 1 0 0 ((bwLastCalls d.body []).filter (fun g => g < (hub : Int))))
+
+-- the functions that a closure names
+def bwNamed : List Decl → List Int → List Int
+  | [], acc => acc
+  | d :: ds, acc => bwNamed ds (if d.cloSlot.isSome then (d.f : Int) :: acc else acc)
+
+-- each function's component of several in that graph; empty where no closure is named, for then every cycle is one
+-- of direct calls
+def bwLastComps (decls : List Decl) : ITree :=
+  let named := bwNamed decls []
+  if named.isEmpty then it0
+  else
+    let hub := decls.length
+    let adj := mapPut (bwLastAdj hub decls (map0 0)) (hub : Int) 1 0 0 named
+    (sccMark adj (tjfFrom adj 0 (hub + 1) tjfInit).groups
+      { adj := adj, groups := [], recs := vsEmpty, comps := map0 0, compOf := it0, nextComp := 0 }).compOf
+
+-- are the function being walked and g on one loop of tail calls through a closure
+def bwSameLoop (ctx : BwCtx) (g : Nat) : Bool :=
+  let q := itFind ctx.lastOf (ctx.currFn : Int)
+  q >= 0 && g != ctx.currFn && itFind ctx.lastOf (g : Int) == q
+
+-- the parameters of f that are objects and owned, into the owned set
+def bwOwnStartParams (f : Nat) : List Param → VSet → VSet
+  | [], s => s
+  | p :: ps, s => bwOwnStartParams f ps (if tyIsObj p.ty && !p.borrow then bwOwnedInsert s { f := f, x := p.x } else s)
+
+-- what is owned before any walk: the parameters of the functions that a closure names
+def bwOwnStart : List Decl → VSet → VSet
+  | [], s => s
+  | d :: ds, s => bwOwnStart ds (if d.ext || d.cloSlot.isNone then s else bwOwnStartParams d.f d.xs s)
+
+-- Borrow:218 ownParamsUsingArgs for the parameters of another function g
+def bwOwnParamsOf (ctx : BwCtx) (g : Nat) : BwState → List Int → List Param → BwState
+  | s, x :: xs, p :: ps =>
+    let k : BwKey := { f := g, x := p.x }
+    let s := if argIsVar x && bwIsOwned ctx s x.toNat && !bwOwnedContains s.owned k
+      then { s with owned := bwOwnedInsert s.owned k, modified := true, woke := g :: s.woke } else s
+    bwOwnParamsOf ctx g s xs ps
+  | s, _, _ => s
+
 -- Borrow:257 preserveTailCall
 def bwPreserveTailCall (ctx : BwCtx) (s : BwState) (xs : List Int) (v : N) (b : N) : BwState :=
   if v.op == opFap && b.op == opRet && ctx.currFn == fapFn v && retArgs b == xs then
     let ps := bwGetParamInfo ctx s (bwParamKeyDecl (fapFn v))
     bwOwnParamsUsingArgs ctx s (fapArgs v) ps
+  -- "Tail calls inside a component" and "A loop of tail calls that goes through a closure" above
+  else if v.op == opFap && b.op == opRet && retArgs b == xs && (bwSameComp ctx (fapFn v) || bwSameLoop ctx (fapFn v)) then
+    bwOwnParamsOf ctx (fapFn v) s (fapArgs v) (bwGetParamInfo ctx s (bwParamKeyDecl (fapFn v)))
   else s
 
 def bwInsertParams : VSet → List Param → VSet
@@ -455,15 +613,105 @@ partial def bwWhileModifing (ctx : BwCtx) (s : BwState) : BwState :=
 def bwCollectDecls (ctx : BwCtx) (s : BwState) : BwMap :=
   (bwWhileModifing ctx s).paramMap
 
--- Borrow:307 infer
-def bwInfer (decls : List Decl) : BwMap :=
-  let order := if declsDense 0 decls then cgOrder (callScc decls).groups else bwListOrder decls
-  let ctx : BwCtx := { decls := decls, tab := dtOfList decls, order := order, currFn := 0, paramSet := vsEmpty }
-  let s : BwState := { owned := vsEmpty, modified := false, paramMap := bwMkInitParamMap decls }
-  bwCollectDecls ctx s
+/-! ## The fixed point by a work list
+
+Borrow:293 walks every declaration of its list again until a walk changes nothing. Lean hands it one group of
+mutually recursive declarations at a time; here the list is the whole program, so every declaration is walked as
+often as the one that needs most walks. The rules only add: a variable becomes owned, a parameter stops being
+borrowed, each because of facts that are already there. So the least set of facts is the same in whatever order
+the declarations are walked, and a declaration's walk reads, besides its own facts (its owned variables, its
+parameters and those of its join points), only the parameters of the functions it calls. The work list walks a
+declaration until its own walk changes nothing, and walks it again only when a function it calls has had a
+parameter changed. Where the declarations are not in the order of their numbers the rounds stay. -/
+
+-- for each function the declarations that call it (a caller once: `cgCallees` names a callee once)
+def bwCallersAdd (f : Nat) (size : Nat) : List Int → Array (List Nat) → Array (List Nat)
+  | [], a => a
+  | g :: gs, a =>
+    bwCallersAdd f size gs (if g >= 0 && g.toNat < size then a.set! g.toNat (f :: a.getD g.toNat []) else a)
+
+def bwCallers (size : Nat) : List Decl → Array (List Nat) → Array (List Nat)
+  | [], a => a
+  | d :: ds, a => bwCallers size ds (if d.ext then a else bwCallersAdd d.f size (cgCallees d.body []) a)
+
+-- Borrow:293 for one declaration: walked until a walk changes nothing
+partial def bwSettle (ctx : BwCtx) (d : Decl) (s : BwState) : BwState :=
+  let s := bwCollectDecl ctx d { s with modified := false }
+  if s.modified then bwSettle ctx d s else s
+
+-- The queue is two values the loop holds itself: `waiting`, 1 for a function that waits, and `back`, the back of
+-- the queue with the last one first. They are not fields of one structure. Measured on main 8f49f4e60dd with
+-- the stack: the guest's compile of the frozen input takes 0.74% fewer instructions with the two values than
+-- with the structure (run of 2026-12-07, run of 2026-12-07); natively +0.02%.
+
+-- these functions onto the back of the queue, but for `self` and those that wait already
+def bwWake (self : Nat) : List Nat → Array Nat → List Nat → Array Nat × List Nat
+  | [], waiting, back => (waiting, back)
+  | f :: fs, waiting, back =>
+    if f == self || waiting.getD f 0 != 0 then bwWake self fs waiting back
+    else bwWake self fs (waiting.set! f 1) (f :: back)
+
+def bwWaitAll : List Nat → Array Nat → Array Nat
+  | [], a => a
+  | f :: fs, a => bwWaitAll fs (if f < a.size then a.set! f 1 else a)
+
+def bwNats : List Int → List Nat
+  | [] => []
+  | f :: fs => f.toNat :: bwNats fs
+
+-- have two entries of the parameter map the same borrowed parameters
+def bwSameBorrows : List Param → List Param → Bool
+  | [], [] => true
+  | p :: ps, q :: qs => p.borrow == q.borrow && bwSameBorrows ps qs
+  | _, _ => false
+
+def bwSameEntry : Option (List Param) → Option (List Param) → Bool
+  | none, none => true
+  | some ps, some qs => bwSameBorrows ps qs
+  | _, _ => false
+
+partial def bwWork (ctx : BwCtx) (callers : Array (List Nat)) : List Nat → Array Nat → List Nat → BwState → BwState
+  | [], waiting, back, s => if back.isEmpty then s else bwWork ctx callers back.reverse waiting [] s
+  | f :: fs, waiting, back, s =>
+    let waiting := if f < waiting.size then waiting.set! f 0 else waiting
+    match dtFind ctx.tab f with
+    | none => bwWork ctx callers fs waiting back s
+    | some d =>
+      let before := bwPMFind (bwParamKeyDecl f) s.paramMap
+      let s := bwSettle ctx d s
+      -- a function that this walk gave an owned parameter is walked again ("Tail calls inside a component")
+      let (waiting, back) := if s.woke.isEmpty then (waiting, back) else bwWake f s.woke waiting back
+      let s := if s.woke.isEmpty then s else { s with woke := [] }
+      -- a parameter of f changed: the declarations that call f read it
+      if bwSameEntry (bwPMFind (bwParamKeyDecl f) s.paramMap) before then bwWork ctx callers fs waiting back s
+      else
+        let (waiting, back) := bwWake f (callers.getD f []) waiting back
+        bwWork ctx callers fs waiting back s
+
+-- Borrow:307 infer. `rounds`: Borrow:293 over the whole program, as before the work list.
+-- (`tailComp`: "Tail calls inside a component" and the section behind it; `reads`: "An element read out of an array")
+def bwInferBy (rounds : Bool) (decls : List Decl) (tailComp : Bool := false) (reads : Bool := false) : BwMap :=
+  let dense := declsDense 0 decls
+  let scc : CallScc := if dense then callScc decls else default
+  let order := if dense then cgOrder scc.groups else bwListOrder decls
+  let ctx : BwCtx := { decls := decls, tab := dtOfList decls, order := order, currFn := 0, paramSet := vsEmpty,
+                       reads := reads,
+                       compOf := if tailComp && dense then scc.compOf else it0,
+                       lastOf := if tailComp && dense then bwLastComps decls else it0 }
+  let s : BwState := { owned := if tailComp && dense then bwOwnStart decls vsEmpty else vsEmpty, modified := false,
+                       paramMap := bwMkInitParamMap decls }
+  if rounds || !dense then bwCollectDecls ctx s
+  else
+    let size := decls.length
+    let queue := bwNats order
+    (bwWork ctx (bwCallers size decls ((List.replicate size []).toArray)) queue (bwWaitAll queue ((List.replicate size 0).toArray)) [] s).paramMap
+
+def bwInfer (decls : List Decl) : BwMap := bwInferBy false decls
 
 -- Borrow:312 inferBorrow
-def inferBorrow (decls : List Decl) : List Decl :=
-  bwApplyParamMap decls (bwInfer decls)
+def inferBorrowBy (rounds : Bool) (decls : List Decl) (tailComp : Bool := false) (reads : Bool := false) : List Decl :=
+  bwApplyParamMap decls (bwInferBy rounds decls tailComp reads)
+
+def inferBorrow (decls : List Decl) : List Decl := inferBorrowBy false decls
 
 end Lrc

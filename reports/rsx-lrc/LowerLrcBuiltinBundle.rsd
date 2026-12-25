@@ -1,0 +1,380 @@
+-- provenance: W11 array selection by Residua Labs follows the UInt8
+-- carrier of ByteArray.set! and uset in Lean 4.14 Init/Data/ByteArray/Basic.lean
+-- and the extern-call dispatch in Lean/Compiler/IR/EmitC.lean.
+import Rsx.LowerLrcArrayLinks
+import Rsx.LowerLrcByteGetLinks
+import Rsx.LowerLrcIntLinks
+import Rsx.LowerLrcNatLinks
+import Rsx.LowerLrcScalarLinks
+import Rsx.LowerLrcStringLinks
+
+namespace Rsx.LowerLrc
+
+structure ArrayGetSpec where
+  ref : Nat
+  index : ByteGetIndex
+  scalar : Option ScalarKind -- none selects the object array carrier.
+
+structure ArraySetSpec where
+  ref : Nat
+  index : ArraySetIndex
+  scalar : Option ScalarKind
+
+structure ArrayListSpec where
+  ref : Nat
+  nilRef : Nat
+  consRef : Nat
+  toList : Bool
+
+structure ArrayBuilderSpec where
+  ref : Nat
+  fill : Bool
+  scalar : Option ScalarKind
+
+inductive BoxedArrayABI where
+  | lean414
+  | lean436
+
+structure BoxedArrayCtors where
+  listNil : Nat
+  listCons : Nat
+  inhabited : Nat
+
+structure BoxedArraySelection where
+  abi : BoxedArrayABI
+  ctors : BoxedArrayCtors
+  -- These member refs belong to object-carrier call sites only. Array
+  -- size and usize work on every carrier and use the common resolver.
+  objectRef : String → Option Nat
+
+structure FlatArraySelection where
+  abi : BoxedArrayABI
+  ctors : BoxedArrayCtors
+  -- A reference belongs to exactly one specialized element carrier.
+  ref : ScalarKind → String → Option Nat
+
+private structure ArrayLane where
+  legacy : Bool
+  ctors : BoxedArrayCtors
+  kind : Option ScalarKind
+  resolve : String → Option Nat
+
+private def BoxedArrayABI.legacy : BoxedArrayABI → Bool
+  | .lean414 => true
+  | .lean436 => false
+
+private def flatKinds : List ScalarKind := [.u8, .u16, .u32, .u64]
+
+structure BuiltinSelection where
+  -- Only constants with a binding validated for this closure and carrier.
+  nativeRef : List String → Option Nat
+  scalarKeys : List (List String)
+  scalarCtors : ScalarRefs
+  stringPos : Nat
+  natBits : Bool := false
+  arrayIndex : Option ByteGetIndex := none
+  -- W11 may contain both Fin- and Nat-indexed declarations in one image.
+  natArrayRefs : List Nat := []
+  wordArrayPush : Option Nat := none
+  flatArrayPush : List (Nat × ScalarKind) := []
+  flatArrayUSet : List (Nat × ScalarKind) := []
+  arrayGets : List ArrayGetSpec := []
+  arraySets : List ArraySetSpec := []
+  objectArrayLists : List ArrayListSpec := []
+  flatArrayLists : List (ArrayListSpec × ScalarKind) := []
+  arrayBuilders : List ArrayBuilderSpec := []
+  utf8 : Bool := false
+  boxedArrays : Option BoxedArraySelection := none
+  flatArrays : Option FlatArraySelection := none
+  -- the scalar library's limbWord as a loop (semantics/Rsx/LowerLrcScalars.rsd `ScalarCfg.limbLoop`)
+  limbLoop : Bool := false
+  -- the scalar library's 2^64 as a chain of limbs (semantics/Rsx/LowerLrcScalars.rsd `ScalarCfg.limbLits`)
+  limbLits : Bool := false
+
+def w11BuiltinSelection (live : List String → Option Nat)
+    (scalarKeys : List (List String)) (scalarCtors : ScalarRefs)
+    (boxedArrays : BoxedArraySelection) (objectArrayLists : List ArrayListSpec)
+    (natArrayRefs : List Nat := []) : BuiltinSelection :=
+  let natByteSet := (live ["ByteArray", "set"]).any natArrayRefs.contains
+  let byteSet : ArraySetIndex := if boxedArrays.abi.legacy && !natByteSet then .fin else .nat
+  { nativeRef := fun key =>
+      if key == ["ByteArray", "mk"] || key == ["ByteArray", "data"] then none else live key
+    scalarKeys, scalarCtors, stringPos := 0, natBits := true, boxedArrays := some boxedArrays
+    objectArrayLists, natArrayRefs
+    -- the route's module has no pool of number literals (rsc/LrcAssembly.rsd `lrcModulePlan`)
+    limbLits := true
+    arraySets := [("set", byteSet), ("set!", .natDefault), ("uset", .usize)].filterMap
+      fun (name, index) => (live ["ByteArray", name]).map fun ref => ⟨ref, index, some .u8⟩ }
+
+private def flatWidth (kind : ScalarKind) (site : String) : Except String Nat :=
+  if flatKinds.contains kind then .ok (kind.width / 8) else .error s!"rsx_lrc:{site}"
+
+private structure ArrayPlan where
+  arrayIndex : Option ByteGetIndex
+  gets : List ArrayGetSpec
+  sets : List ArraySetSpec
+  builders : List ArrayBuilderSpec
+  lists : List ArrayListSpec
+  flatLists : List (ArrayListSpec × ScalarKind)
+  flatPushes : List (Nat × ScalarKind)
+  extra : List (ArrayLane × String × Nat)
+
+private def planArrays (sel : BuiltinSelection) : ArrayPlan := Id.run do
+  let cs := sel.scalarCtors
+  let boxedLanes : List ArrayLane := sel.boxedArrays.toList.map fun cfg =>
+    ⟨cfg.abi.legacy, cfg.ctors, none, cfg.objectRef⟩
+  let flatLanes : List ArrayLane := sel.flatArrays.toList.flatMap fun cfg =>
+    flatKinds.map fun kind => ⟨cfg.abi.legacy, cfg.ctors, some kind, cfg.ref kind⟩
+  let lanes := boxedLanes ++ flatLanes
+  let arrayIndex : Option ByteGetIndex :=
+    match lanes with
+    | lane :: _ =>
+      let natGet := (sel.nativeRef ["ByteArray", "get"]).any sel.natArrayRefs.contains
+      some (if lane.legacy && !natGet then .fin else .nat)
+    | [] => sel.arrayIndex
+  let gets := sel.arrayGets ++ lanes.flatMap fun lane =>
+    let get : ByteGetIndex := if lane.legacy then .fin else .nat
+    [("get", get), ("getInternal", .nat), ("uget", .usize cs.usizeMk)].filterMap
+      fun (name, index) => (lane.resolve name).map fun ref => ⟨ref, index, lane.kind⟩
+  let sets := sel.arraySets ++ lanes.flatMap fun lane =>
+    let natSet := (lane.resolve "set").any sel.natArrayRefs.contains
+    let set : ArraySetIndex := if lane.legacy && !natSet then .fin else .nat
+    [("set", set), ("set!", .natDefault), ("uset", .usize)].filterMap
+      fun (name, index) => (lane.resolve name).map fun ref => ⟨ref, index, lane.kind⟩
+  let builders := sel.arrayBuilders ++ lanes.flatMap fun lane =>
+    [("mkEmpty", false), ("emptyWithCapacity", false), ("mkArray", true),
+      ("replicate", true)].filterMap fun (name, fill) =>
+        (lane.resolve name).map fun ref => ⟨ref, fill, lane.kind⟩
+  let crossings := fun lane : ArrayLane =>
+    [("mk", false), ("toList", true)].filterMap fun (name, toList) =>
+      (lane.resolve name).map fun ref =>
+        ({ ref, nilRef := lane.ctors.listNil, consRef := lane.ctors.listCons, toList } : ArrayListSpec)
+  let lists := sel.objectArrayLists ++ boxedLanes.flatMap crossings
+  let flatLists := sel.flatArrayLists ++ flatLanes.flatMap fun lane =>
+    lane.kind.toList.flatMap fun kind => (crossings lane).map fun spec => (spec, kind)
+  let flatPushes := sel.flatArrayPush ++ flatLanes.filterMap fun lane =>
+    lane.kind.bind fun kind => (lane.resolve "push").map fun ref => (ref, kind)
+  let extra := lanes.flatMap fun lane =>
+    let names := ["get!", "get!Internal", "pop", "swap", "append", "extract"]
+    let names := if lane.kind.isNone then "push" :: names else names
+    names.filterMap fun name => (lane.resolve name).map fun ref =>
+      ({ lane with legacy := lane.legacy && !sel.natArrayRefs.contains ref }, name, ref)
+  return { arrayIndex, gets, sets, builders, lists, flatLists, flatPushes, extra }
+
+private abbrev NativeGroup :=
+  Nat → Layout → Except String (List Lrc.Decl × List (Nat × Nat))
+
+private def appendNativeGroup (first : Nat) (layout : Layout)
+    (acc : List Lrc.Decl × List (Nat × Nat)) (group : NativeGroup) :
+    Except String (List Lrc.Decl × List (Nat × Nat)) := do
+  let next := first + acc.1.length
+  let (decls, links) ← group next layout
+  unless decls.enum.all (fun (i, d) => d.f == next + i && !d.ext) do
+    throw "rsx_lrc:builtin_decl_ordinals"
+  let refs := (acc.2 ++ links).map Prod.fst
+  unless refs.eraseDups == refs do throw "rsx_lrc:builtin_duplicate_ref"
+  for (_, fn) in links do
+    let some d := (acc.1 ++ decls).find? (·.f == fn)
+      | throw "rsx_lrc:builtin_link_target"
+    unless d.xs.all (·.ty == Lrc.tyTObj) && d.rets == [Lrc.tyTObj] do
+      throw "rsx_lrc:builtin_unboxed_edge"
+  return (acc.1 ++ decls, acc.2 ++ links)
+
+-- Lean 4.14 Lean/Compiler/IR/EmitC.lean (emitFullApp) invokes Nat's comparison
+-- primitives directly. Here their typed worker indices come from the Nat image.
+private def scalarNatPredicates (lib : NatLibrary) : Except String (Nat × Nat) := do
+  let some (_, beqFn) := lib.preds.find? (fun (op, _) => op == .beq)
+    | throw "rsx_lrc:builtin_nat_beq"
+  let some (_, bleFn) := lib.preds.find? (fun (op, _) => op == .ble)
+    | throw "rsx_lrc:builtin_nat_ble"
+  return (beqFn, bleFn)
+
+-- The third list is the scalar library's `carriers` under `Layout.words` (empty otherwise).
+private def scalarGroup (lib : NatLibrary) (ctors : ScalarRefs)
+    (binds : List (Nat × List String)) (wordReader : Bool) (first : Nat) (layout : Layout) (limbLoop : Bool := false)
+    (limbLits : Bool := false) :
+    Except String (List Lrc.Decl × List (Nat × Nat) × List (Nat × Nat)) := do
+  if binds.isEmpty && !wordReader && layout.wordFns.isNone then return ([], [], [])
+  let some digits := lib.wordDigits | throw "rsx_lrc:builtin_word_digits"
+  let (beqFn, bleFn) ← scalarNatPredicates lib
+  let cfg : ScalarCfg := { first, digits, beqFn, bleFn, refs := ctors, limbLoop, limbLits, words := layout.wordFns
+                           ints := layout.intFns.map fun (_, _, tag, mag) => (tag, mag)
+                           bareBits := layout.oneField.any (·.ctor == ctors.bv)
+                           bareFin := layout.oneField.any (·.ctor == ctors.fin) }
+  let linked ← scalarLibrary cfg (fun ref => layout.ctors.find? (·.ref == ref)) binds sourceScalarRows
+  unless linked.unbound.isEmpty do throw "rsx_lrc:builtin_scalar_unbound"
+  return (linked.decls, linked.links, linked.carriers)
+
+private def usizeKey : List String := ["USize", "ofNat"]
+
+private def uint64Key : List String := ["UInt64", "ofNat"]
+
+private def arrayScalarKeys (sizes : List Nat) (gets : List ArrayGetSpec)
+    (flatLists : List (ArrayListSpec × ScalarKind))
+    (arrayExtras : List (ArrayLane × String × Nat)) : List (List String) :=
+  let needsU64 := (gets.any fun get => get.scalar == some .u64) ||
+    flatLists.any (fun (c, k) => c.toList && k == .u64) ||
+    arrayExtras.any (fun (lane, name, _) =>
+      lane.kind == some .u64 && (name == "get!" || name == "get!Internal"))
+  (if sizes.isEmpty then [] else [usizeKey]) ++ (if needsU64 then [uint64Key] else [])
+
+private def scalarArrayBindings (binds : List (Nat × List String)) (keys : List (List String)) :
+    List (Nat × List String) :=
+  -- A carrier conversion can be needed inside the bundle without a source reference.
+  let privateKeys := keys.filter fun key => !(binds.any (·.2 == key))
+  binds ++ privateKeys.map (fun key => (0, key))
+
+private def scalarWorkers (binds : List (Nat × List String)) (links : List (Nat × Nat)) :
+    List String → Option Nat :=
+  let workers := (binds.map Prod.snd).zip (links.map Prod.snd)
+  fun key => (workers.find? (·.1 == key)).map Prod.snd
+
+private def scalarArrayNativeGroups (ctors : ScalarRefs) (gets : List ArrayGetSpec)
+    (flatLists : List (ArrayListSpec × ScalarKind)) (builders : List ArrayBuilderSpec)
+    (sets : List ArraySetSpec) (arrayExtras : List (ArrayLane × String × Nat))
+    (first index : Nat) (worker : List String → Option Nat) : List NativeGroup :=
+  let readers : List NativeGroup := gets.map fun get => fun next layout => do
+    let (width, word) ← match get.scalar with
+      | none => pure (0, 0)
+      | some kind => do
+          pure (← flatWidth kind "array_get_scalar_kind", ctors.mkOf kind)
+    arrayGetLinks get.ref get.index width word ctors.bv ctors.fin (first + 2) (worker uint64Key)
+      next layout
+  let crossings : List NativeGroup := flatLists.map fun (c, kind) => fun next layout => do
+    let width ← flatWidth kind "array_list_scalar_kind"
+    let words ← builtinWordCtors layout (ctors.mkOf kind) ctors.bv ctors.fin
+    if !c.toList then
+      flatArrayListMkLinks c.ref c.nilRef c.consRef width (first + 1) next layout
+    else
+      let box ← if kind == .u64 then
+          let some fromNat := worker uint64Key | throw "rsx_lrc:builtin_uint64_worker"
+          pure (builtinBoxUInt64 (first + 2) fromNat)
+        else pure (builtinBoxWord words kind.width)
+      flatArrayToListLinks c.ref c.nilRef c.consRef width box next layout
+  let allocators : List NativeGroup := builders.map fun builder => fun next layout => do
+    let width ← match builder.scalar with
+      | none => pure 0
+      | some kind => do
+        let width ← flatWidth kind "array_builder_scalar_kind"
+        if builder.fill then
+          let _ ← builtinWordCtors layout (ctors.mkOf kind) ctors.bv ctors.fin
+          pure ()
+        pure width
+    pure (arrayBuilderLinks builder.ref width index (first + 1) builder.fill next (layout.wordFns.map (·.1)))
+  let updates : List NativeGroup := sets.map fun set => fun next layout => do
+    let width ← match set.scalar with
+      | none => pure 0
+      | some kind => do
+        let width ← flatWidth kind "array_set_scalar_kind"
+        let _ ← builtinWordCtors layout (ctors.mkOf kind) ctors.bv ctors.fin
+        pure width
+    match set.index with
+    | .fin =>
+      let _ ← builtinCtor layout ctors.fin [true, true, false]
+      pure ()
+    | .usize =>
+      let _ ← builtinWordCtors layout ctors.usizeMk ctors.bv ctors.fin
+      pure ()
+    | .nat | .natDefault => pure ()
+    pure (arraySetLinks set.ref width index (first + 1) set.index next (layout.wordFns.map (·.1)))
+  let extra : List NativeGroup := arrayExtras.map fun (lane, name, ref) => fun next layout => do
+    let width := (lane.kind.map (fun kind => kind.width / 8)).getD 0
+    let finish ← if name == "get!" || name == "get!Internal" then
+        let word := (lane.kind.map ctors.mkOf).getD 0
+        arrayReadFinish width word ctors.bv ctors.fin (first + 2) (worker uint64Key) layout
+      else pure fun value => Lrc.mkRet [Int.ofNat value]
+    arrayExtraLinks name ref lane.legacy (Int.ofNat width) finish
+      ctors.fin lane.ctors.inhabited next layout
+  readers ++ crossings ++ allocators ++ updates ++ extra
+
+private def scalarAndArrayGroup (lib : NatLibrary) (ctors : ScalarRefs)
+    (binds : List (Nat × List String)) (sizes : List Nat) (gets : List ArrayGetSpec)
+    (flatLists : List (ArrayListSpec × ScalarKind)) (builders : List ArrayBuilderSpec)
+    (sets : List ArraySetSpec) (arrayExtras : List (ArrayLane × String × Nat))
+    (wordReader : Bool) (limbLoop : Bool := false) (limbLits : Bool := false) : NativeGroup :=
+  fun first layout => do
+    let all := scalarArrayBindings binds (arrayScalarKeys sizes gets flatLists arrayExtras)
+    let needsReader := wordReader || flatLists.any (fun (crossing, _) => !crossing.toList) ||
+      builders.any (fun builder => builder.fill && builder.scalar.isSome) ||
+      sets.any (·.scalar.isSome)
+    let (decls, links, carriers) ← scalarGroup lib ctors all needsReader first layout limbLoop limbLits
+    let worker := scalarWorkers all links
+    let links := links.take binds.length
+    let (ds, ls) ← if sizes.isEmpty then pure ([], []) else
+      let some fromNat := worker usizeKey | throw "rsx_lrc:builtin_usize_worker"
+      pure (arrayUSizeLinks fromNat sizes (first + decls.length))
+    let index := first + decls.length + ds.length
+    let indexDecl := if builders.isEmpty && sets.isEmpty then [] else [builtinIndexDecl index]
+    let groups := scalarArrayNativeGroups ctors gets flatLists builders sets arrayExtras first index worker
+    groups.foldlM (appendNativeGroup first layout) (decls ++ ds ++ indexDecl, links ++ carriers ++ ls)
+
+private def builtinNativeGroups (lib : NatLibrary) (sel : BuiltinSelection)
+    (first : Nat) (plan : ArrayPlan) : List NativeGroup :=
+  let r := sel.nativeRef
+  let cs := sel.scalarCtors
+  let ⟨arrayIndex, gets, sets, builders, lists, flatLists, flatPushes, extra⟩ := plan
+  let validate : List NativeGroup := sel.boxedArrays.toList.map fun _ =>
+    let refs := [r ["String", "validateUTF8"], r ["ByteArray", "validateUTF8"]].filterMap id
+    byteValidateLinks refs cs.boolFalse cs.boolTrue
+  let binds := sel.scalarKeys.filterMap fun key => (r key).map fun ref => (ref, key)
+  let sized := if arrayIndex.isSome then
+      [r ["Array", "usize"], r ["ByteArray", "usize"]].filterMap id
+    else []
+  let byteGets : List NativeGroup := arrayIndex.toList.flatMap fun get =>
+    [("get", get), ("get!", .natDefault), ("uget", .usize cs.usizeMk)].filterMap fun (name, kind) =>
+      (r ["ByteArray", name]).map fun ref => byteGetLinks ref cs.u8Mk cs.bv cs.fin kind
+  let byteExtra : List NativeGroup := if arrayIndex.isSome then
+      ["emptyWithCapacity", "mkEmpty", "append", "fastAppend", "copySlice", "extract"].filterMap fun name =>
+        (r ["ByteArray", name]).map fun ref => byteArrayExtraLinks name ref
+    else []
+  let strings : List NativeGroup := if sel.utf8 then
+      let sc : StringLinkCtors := {
+        pos := sel.stringPos, char := cs.charMk, uint32 := cs.u32Mk, bits := cs.bv, fin := cs.fin,
+        isFalse := cs.decFalse, isTrue := cs.decTrue, intro := cs.decIntro,
+        boolFalse := cs.boolFalse, boolTrue := cs.boolTrue }
+      [stringNativeLinks (fun leaf => r ("String" :: leaf.splitOn ".")) sc] ++
+        ((r ["String", "next"]).map fun ref => stringNextLinks lib ref sel.stringPos).toList
+    else []
+  let arrays := if arrayIndex.isSome then [arrayNativeLinks r] else []
+  -- The scalar library places its Nat-to-word worker after its limb reader.
+  let wordPush := sel.wordArrayPush.toList.map fun ref =>
+    wordArrayPushLinks ref (first + 1) cs.u64Mk cs.bv cs.fin
+  let flatPush : List NativeGroup := flatPushes.map fun (ref, kind) =>
+    fun next layout => do
+      let width ← flatWidth kind "array_push_scalar_kind"
+      flatArrayPushLinks ref width (first + 1) (cs.mkOf kind) cs.bv cs.fin next layout
+  let wordSets : List NativeGroup := sel.flatArrayUSet.map fun (ref, kind) =>
+    fun next layout => do
+      let width ← flatWidth kind "array_uset_scalar_kind"
+      flatArrayUSetLinks ref width (first + 1) (cs.mkOf kind) cs.usizeMk cs.bv cs.fin next layout
+  let arrayLists : List NativeGroup := lists.map fun c =>
+    objectArrayListLinks c.ref c.nilRef c.consRef c.toList
+  let intRef := fun name => r ["Int", name]
+  let intCompareRef := fun name =>
+    if name == "decNonneg" then
+      (intRef name).orElse (fun _ => r ["_private", "Init", "Data", "Int", "Basic", "0", "Int", name])
+    else intRef name
+  let wordReader := sel.wordArrayPush.isSome || !flatPushes.isEmpty || !sel.flatArrayUSet.isEmpty
+  let groups := [scalarAndArrayGroup lib cs binds sized gets flatLists builders sets extra wordReader sel.limbLoop
+        sel.limbLits,
+      intUnaryLinks lib cs.intOfNat cs.intNegSucc intRef,
+      intArithmeticLinks lib cs.intOfNat cs.intNegSucc intRef,
+      intCompareLinks lib cs.intOfNat cs.intNegSucc cs.decFalse cs.decTrue intCompareRef] ++
+    arrays ++ wordPush ++ flatPush ++ wordSets ++ arrayLists ++ byteGets ++ byteExtra ++ validate ++ strings
+  let natPred := ((r ["Nat", "pred"]).map (natPredLinks lib)).toList
+  groups ++ natPred
+
+-- Use as the natives argument of W1 lowerEntries. Nat bits use the
+-- combined Nat image's existing roots. W1 handles mixHash, platform bits
+-- and constructor allocation through its existing layout hooks.
+def builtinBundle (lib : NatLibrary) (sel : BuiltinSelection) : NativeGroup :=
+  fun first layout => do
+    -- The string links read a Char through its constructors; under `Layout.words` a Char is its word.
+    if sel.utf8 && layout.wordFns.isSome then throw "rsx_lrc:words:string_links"
+    let r := sel.nativeRef
+    let natLinks ← if sel.natBits then natBitwiseLinks lib (fun name => r ["Nat", name]) else pure []
+    let modCore ← natModCoreLinks lib (r ["Nat", "modCore"])
+    (builtinNativeGroups lib sel first (planArrays sel)).foldlM (appendNativeGroup first layout)
+      ([], natLinks ++ modCore)
+
+end Rsx.LowerLrc

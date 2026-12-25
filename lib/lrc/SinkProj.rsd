@@ -17,7 +17,9 @@
 -- It runs where Lean runs its second pushProj, after the counting is explicit and the reuse
 -- expanded: on the unique path the fields that the rebuilt cell took over from the old one are
 -- no longer stored, so their reads are needed on no path and vanish.
+import Lib.Lrc.Prim
 import Lib.Lrc.PushProj
+import Lib.Lrc.ResetReuse
 
 namespace Lrc
 
@@ -80,13 +82,27 @@ That is sound when b does nothing but read: bindings of projections, literals an
 guards, cases, jumps and returns. Then memory at the head of v is what it was above the `jdecl`
 on every path that reaches v. A path of b that never jumps to j skips the read, which had no
 effect. A store, a count, a release, an allocation or a call anywhere in b keeps the read where
-it is. -/
+it is.
+
+An operator that takes an argument (lib/lrc/Prim.rsd `primConsumes`: a push, a store into an array, a
+conversion that takes its object) keeps the read where it is too. For what the program returns such an operator
+reads like any other; the reason is what the counting writes afterwards, and this step runs before the
+counting. A read of y that goes below the operator keeps y alive across it, so the release or the reset of y is
+written behind the operator, and whatever y still holds has two holders when the operator runs. The array
+link's push is a `case` on the size around two primitives (reports/rsx-lrc/LowerLrcArrayLinks.rsd
+`objectPushBody`); inlined, it is such a b, and v rebuilds the records. In
+`{ s with sub := { s.sub with arr := s.sub.arr.push v } }` the reads of s and of s.sub went into v, both
+records lived across the push, and each update copied the array and took two new records
+(reports/rsx-lrc/W11SpecializeRows.lean `push_reads`: 9 cells for two updates where 3 are enough). Lean's
+reset of a record stands in front of its push, which then finds the array with one holder
+(ExpandResetReuse.lean `eraseProjIncFor`); with the reads left above so does this stage's. -/
 
 mutual
 partial def sjReadOnly (n : N) : Bool :=
   if n.op == opVDecl then
     let e := vdeclExpr n
-    (e.op == opProj || e.op == opSProj || e.op == opLit || e.op == opPrim || e.op == opIsShared) && sjReadOnly (bodyOf n)
+    (e.op == opProj || e.op == opSProj || e.op == opLit || (e.op == opPrim && !primConsumes (primOp e))
+      || e.op == opIsShared) && sjReadOnly (bodyOf n)
   else if n.op == opJDecl then sjReadOnly (jdeclBody n) && sjReadOnly (bodyOf n)
   else if n.op == opCase then sjReadOnlyAlts (caseAlts n)
   else if n.op == opMData then sjReadOnly (bodyOf n)
@@ -177,5 +193,714 @@ def sinkProjGo : List Decl → List Decl → List Decl
 
 def sinkProj (decls : List Decl) : List Decl :=
   sinkProjGo decls []
+
+/-! ## A constructor in front of a `case` whose alternative can give it the matched cell
+
+Lean's reuse gives a constructor the cell of a matched variable when the constructor stands below the variable's
+last use in the alternative (lib/lrc/ResetReuse.rsd `rrD`, `rrS`). A constructor built in front of the `case` is
+never below it. The stage's programs have that form where a match's alternative arrives as a function of its own
+and the function that calls it goes into it: the loop of a list's reversal runs in its cons alternative,
+`f l x acc := let c := x :: acc; match l with | [] => c | y :: ys => f ys y c`, and every step releases the cell
+of `l` and takes a new one for `c` (in the compiler as a guest that function alone is 3.3% of the instructions of
+a compile: run of 2026-12-07, function 7519; its code by run of 2026-12-07).
+
+Here such a constructor goes into the alternatives that read it, in each to the place in front of its first
+reader, when
+  * only bindings that do not read it, and guards, stand between it and the `case` (a join point between them
+    may read it in its body, so it stays);
+  * the `case`'s variable is not one of the constructor's fields (a cell that the new cell holds does not die);
+  * one of the alternatives that read it matches a constructor whose cell the new one may take (`rrMayReuse`, of
+    any type, as the second run of the reuse), and in that alternative the matched variable is not read at or
+    below the constructor's new place.
+An alternative that does not read it does not build it. On every path the constructor is built at most once and
+before its first reader, from the same variables, so no value changes; it moves only below bindings and guards,
+and none of them reads the memory it writes. -/
+
+-- the binding `c` of x in front of its first reader in n
+partial def skcPlace (c : N) (x : Nat) (n : N) : N :=
+  if (n.op == opVDecl && !exprHasVar (vdeclExpr n) x) || n.op == opMData then setBody n (skcPlace c x (bodyOf n))
+  else setBody c n
+
+-- where `skcPlace` puts the binding of x in n: is s read at or below that place
+partial def skcReadBelow (x s : Nat) (n : N) : Bool :=
+  if (n.op == opVDecl && !exprHasVar (vdeclExpr n) x) || n.op == opMData then skcReadBelow x s (bodyOf n)
+  else hasFreeVar n s
+
+-- can the alternative give the constructor of `ci`, bound to x, the cell of the matched variable s
+def skcTakes (ci : CtorInfo) (x s : Nat) (alt : N) : Bool :=
+  alt.op == opAltCtor && !(infoOf alt).isScalar && !(infoOf alt).sizeOpen && rrMayReuse (infoOf alt) ci true
+    && hasFreeVar (altBody alt) x && !skcReadBelow x s (altBody alt)
+
+def skcAlts (c : N) (x : Nat) : List N → List N
+  | [] => []
+  | alt :: alts =>
+    (if hasFreeVar (altBody alt) x then altSetBody alt (skcPlace c x (altBody alt)) else alt) :: skcAlts c x alts
+
+-- `rest` with the binding `c` of x in the alternatives of the `case` it leads to; none: `c` stays in front of it
+partial def skcTry (c : N) (x : Nat) (ci : CtorInfo) (fields : List Int) (rest : N) : Option N :=
+  if (rest.op == opVDecl && !exprHasVar (vdeclExpr rest) x) || rest.op == opMData then
+    (skcTry c x ci fields (bodyOf rest)).map (setBody rest)
+  else if rest.op == opCase then
+    let s := caseVar rest
+    -- (a `case` on the constructor itself reads it in every alternative that could take it: `skcReadBelow`)
+    if !fields.contains (Int.ofNat s) && (caseAlts rest).any (skcTakes ci x s) then
+      some { rest with kids := skcAlts c x (caseAlts rest) }
+    else none
+  else none
+
+mutual
+-- none: nothing moves in n
+partial def skcBody (n : N) : Option N :=
+  if n.op == opVDecl then
+    let e := vdeclExpr n
+    let below := skcBody (bodyOf n)
+    let rest := below.getD (bodyOf n)
+    -- (a constructor without fields has no cell to take; the test only saves the walk)
+    if e.op == opCtor && n.ys.isEmpty && !(infoOf e).isScalar then
+      match skcTry (setBody n mkUnreachable) (vdeclVar n) (infoOf e) (ctorArgs e) rest with
+      | some moved => some moved
+      | none => below.map (setBody n)
+    else below.map (setBody n)
+  else if n.op == opJDecl then
+    let v := skcBody (jdeclBody n)
+    let b := skcBody (bodyOf n)
+    if v.isNone && b.isNone then none else some { n with kids := [v.getD (jdeclBody n), b.getD (bodyOf n)] }
+  else if n.op == opCase then (skcBodyAlts (caseAlts n)).map fun alts => { n with kids := alts }
+  else if isTerminal n then none
+  else (skcBody (bodyOf n)).map (setBody n)
+partial def skcBodyAlts : List N → Option (List N)
+  | [] => none
+  | alt :: alts =>
+    let a := skcBody (altBody alt)
+    let rest := skcBodyAlts alts
+    if a.isNone && rest.isNone then none
+    else some ((match a with | some b => altSetBody alt b | none => alt) :: rest.getD alts)
+end
+
+-- none: nothing moves in d. A declaration in which something moves gets its numbers anew (a binding now stands in
+-- several alternatives)
+def declSinkCtorMoved (d : Decl) : Option Decl :=
+  if d.ext || declIsClosed d then none
+  else (skcBody d.body).map fun body => declNormalizeIds { d with body := body }
+
+-- a declaration that nothing moves in is itself
+def declSinkCtor (d : Decl) : Decl := (declSinkCtorMoved d).getD d
+
+def sinkCtorGo : List Decl → List Decl → List Decl
+  | [], acc => revSpDecls acc []
+  | d :: ds, acc => sinkCtorGo ds (declSinkCtor d :: acc)
+
+-- the step alone, as the rows of reports/rsx-lrc/W11SpecializeRows.lean read it; the pipeline takes `sinkCtorChecked`
+def sinkCtor (decls : List Decl) : List Decl :=
+  sinkCtorGo decls []
+
+/-! ## The check of a constructor's move
+
+The step above is not trusted: the pipeline takes a declaration that the step changed only where `skcAccepts`
+holds (`sinkCtorChecked`), and a declaration that is refused stays as it was given. The check uses the IR's
+readers and nothing of the step's search.
+
+`skcAccepts d d'` walks the body of d (as given) and the body of d' (the step's result) side by side. `rho` gives
+every variable that d has bound on the path its name in d', `jrho` the same for join points; `seen` and `jseen`
+hold the names d' has bound. A constructor binding of d that d' has not built yet is pending. A pending variable
+has no name in `rho`, and a variable without a name equals nothing, so no instruction that reads it passes
+before d' builds it.
+  * A binding of d' with a pending constructor's type, information and fields (under `rho`) builds it: the
+    variable gets its name there.
+  * A binding of d of one result whose expression is a constructor, with no equal binding at its place in d',
+    goes pending. Its fields have names or are pending themselves.
+  * While something is pending d passes bindings and marks that d' has too, and the head of a `case`. A `ret`,
+    a `jmp` or `unreachable` ends the path; what is pending there was not read. In front of any other
+    instruction what is pending is dropped: it gets no name any more, so nothing below reads it.
+  * A name is bound once on a path, in d and in d' (`skcBind`): a name means one value on both sides, and the
+    fields of a pending constructor are the same values where d' builds it.
+  * The bodies are of the time before the counts and of the forms after the closures' lowering: `reset`,
+    `reuse`, `isShared`, `ap`, `inc`, `dec` and `del` in d are refused.
+The statement the rule is written for (not proved here; closure_claim = 0): on every path d' runs the
+instructions of d in d's order, apart from constructor bindings, which d' runs later from the same fields and
+before their first reader, or not at all where nothing reads them. -/
+
+structure SkcPend where
+  x : Nat
+  ty : Int
+  e : N
+  deriving Inhabited
+
+structure SkcSt where
+  rho : IMap
+  jrho : IMap
+  seen : VSet
+  jseen : VSet
+  pend : List SkcPend
+  deriving Inhabited
+
+-- a variable of d against one of d': equal when d''s is the name `rho` gives d's. A variable without a name
+-- (never bound, or pending) equals nothing; an irrelevant argument equals only itself.
+def skcVar (rho : IMap) (v1 v2 : Int) : Bool :=
+  if v1 < 0 || v2 < 0 then v1 == v2 else imFind rho v1.toNat == v2
+
+def skcVars (rho : IMap) : List Int → List Int → Bool
+  | [], [] => true
+  | v1 :: r1, v2 :: r2 => skcVar rho v1 v2 && skcVars rho r1 r2
+  | _, _ => false
+
+-- a node's own fields, where they hold no variable: a mark, the head of an alternative
+def skcSameIns (n1 n2 : N) : Bool :=
+  n1.op == n2.op && n1.a == n2.a && n1.b == n2.b && n1.c == n2.c && n1.d == n2.d && n1.ys == n2.ys && n1.s == n2.s
+
+-- the nodes under a literal hold numbers
+def skcLits : List N → List N → Bool
+  | [], [] => true
+  | k1 :: r1, k2 :: r2 => skcSameIns k1 k2 && k1.kids.isEmpty && k2.kids.isEmpty && skcLits r1 r2
+  | _, _ => false
+
+-- an expression of d against one of d'. Its variables are its arguments (lib/lrc/FreeVars.rsd `exprArgs`); the
+-- forms that read a count, and the application of a closure value, whose variable is not an argument, are refused
+def skcExpr (rho : IMap) (e1 e2 : N) : Bool :=
+  e1.op == e2.op && e1.s == e2.s && e1.a == e2.a && e1.b == e2.b && e1.c == e2.c && e1.d == e2.d
+    && e1.op != opReset && e1.op != opReuse && e1.op != opIsShared && e1.op != opAp
+    && (if e1.op == opLit || e1.op == opLitStr then e1.ys == e2.ys && skcLits e1.kids e2.kids
+        else e1.kids.isEmpty && e2.kids.isEmpty && skcVars rho e1.ys e2.ys)
+
+def skcIsPending (pend : List SkcPend) (x : Nat) : Bool := pend.any (fun p => p.x == x)
+
+-- x1 of d gets the name x2 of d': x1 has no name and is not pending, and d' has not bound x2 on the path
+def skcBind (st : SkcSt) (x1 x2 : Nat) : Option SkcSt :=
+  match st with
+  | ⟨rho, jrho, seen, jseen, pend⟩ =>
+    if imFind rho x1 >= 0 || skcIsPending pend x1 || vsContains seen x2 then none
+    else some ⟨imInsert rho x1 x2, jrho, vsInsert seen x2, jseen, pend⟩
+
+-- the same for a join point; nothing is pending where one is declared
+def skcBindJoin (st : SkcSt) (j1 j2 : Nat) : Option SkcSt :=
+  match st with
+  | ⟨rho, jrho, seen, jseen, pend⟩ =>
+    if imFind jrho j1 >= 0 || vsContains jseen j2 then none
+    else some ⟨rho, imInsert jrho j1 j2, seen, vsInsert jseen j2, pend⟩
+
+-- binder lists x, ty, x, ty, ...: the same types, each variable bound once
+def skcBinds : List Int → List Int → SkcSt → Option SkcSt
+  | [], [], st => some st
+  | x1 :: t1 :: r1, x2 :: t2 :: r2, st =>
+    if t1 != t2 || x1 < 0 || x2 < 0 then none
+    else match skcBind st x1.toNat x2.toNat with
+      | some st1 => skcBinds r1 r2 st1
+      | none => none
+  | _, _, _ => none
+
+def skcParams : List Param → List Param → SkcSt → Option SkcSt
+  | [], [], st => some st
+  | p1 :: r1, p2 :: r2, st =>
+    if p1.ty != p2.ty || p1.borrow != p2.borrow then none
+    else match skcBind st p1.x p2.x with
+      | some st1 => skcParams r1 r2 st1
+      | none => none
+  | _, _, _ => none
+
+-- the pending constructor that the binding b of d' builds, and the others in their order
+def skcTake (rho : IMap) (b : N) : List SkcPend → List SkcPend → Option (SkcPend × List SkcPend)
+  | [], _ => none
+  | p :: ps, rev =>
+    if p.ty == b.b && skcExpr rho p.e (vdeclExpr b) then some (p, rev.reverse ++ ps)
+    else skcTake rho b ps (p :: rev)
+
+-- a field of a constructor that goes pending is a variable of d's path
+def skcFieldsKnown (st : SkcSt) : List Int → Bool
+  | [] => true
+  | v :: vs => (v < 0 || imFind st.rho v.toNat >= 0 || skcIsPending st.pend v.toNat) && skcFieldsKnown st vs
+
+mutual
+partial def skcChk (st : SkcSt) (a b : N) : Bool :=
+  -- the same binding in both
+  let same : Option SkcSt :=
+    if a.op == opVDecl && b.op == opVDecl && skcExpr st.rho (vdeclExpr a) (vdeclExpr b) then
+      skcBinds (vdeclBinds a) (vdeclBinds b) st
+    else none
+  match same with
+  | some st1 => skcChk st1 (bodyOf a) (bodyOf b)
+  | none =>
+    -- d' builds a pending constructor here
+    let built := if b.op == opVDecl && b.ys.isEmpty && b.a >= 0 then skcTake st.rho b st.pend [] else none
+    match built with
+    | some (p, rest) =>
+      (match skcBind ⟨st.rho, st.jrho, st.seen, st.jseen, rest⟩ p.x b.a.toNat with
+       | some st1 => skcChk st1 a (bodyOf b)
+       | none => false)
+    | none =>
+      if a.op == opVDecl then
+        -- a constructor of d that d' builds later on the path, or not at all
+        let e := vdeclExpr a
+        a.ys.isEmpty && a.a >= 0 && e.op == opCtor && e.kids.isEmpty && imFind st.rho a.a.toNat < 0
+          && !skcIsPending st.pend a.a.toNat && skcFieldsKnown st e.ys
+          && skcChk ⟨st.rho, st.jrho, st.seen, st.jseen, st.pend ++ [{ x := a.a.toNat, ty := a.b, e := e }]⟩ (bodyOf a) b
+      else if a.op == opMData then b.op == opMData && skcSameIns a b && skcChk st (bodyOf a) (bodyOf b)
+      else if a.op == opCase then
+        b.op == opCase && a.a >= 0 && skcVar st.rho a.a b.a && a.b == b.b && a.c == b.c && a.d == b.d && a.ys == b.ys
+          && a.s == b.s && skcChkAlts st (caseAlts a) (caseAlts b)
+      else if a.op == opRet then b.op == opRet && skcVars st.rho a.ys b.ys
+      else if a.op == opJmp then b.op == opJmp && a.a >= 0 && skcVar st.jrho a.a b.a && skcVars st.rho a.ys b.ys
+      else if a.op == opUnreachable then b.op == opUnreachable
+      else
+        -- any other instruction: what is pending is dropped
+        let st0 : SkcSt := ⟨st.rho, st.jrho, st.seen, st.jseen, []⟩
+        if a.op == opJDecl then
+          b.op == opJDecl && a.b == b.b && a.c == b.c && a.d == b.d && a.s == b.s && a.ys.length == b.ys.length
+            && (match skcParams (jdeclParams a) (jdeclParams b) st0 with
+                | some stv => skcChk stv (jdeclBody a) (jdeclBody b)
+                | none => false)
+            && (match skcBindJoin st0 (jdeclId a) (jdeclId b) with
+                | some stb => skcChk stb (bodyOf a) (bodyOf b)
+                | none => false)
+        else if a.op == opSet || a.op == opSSet || a.op == opUSet || a.op == opSetTag then
+          b.op == a.op && a.a >= 0 && skcVar st.rho a.a b.a && a.b == b.b && a.c == b.c && a.d == b.d && a.s == b.s
+            && (if a.op == opSetTag then a.ys == b.ys else skcVars st.rho a.ys b.ys)
+            && skcChk st0 (bodyOf a) (bodyOf b)
+        else false
+partial def skcChkAlts (st : SkcSt) : List N → List N → Bool
+  | [], [] => true
+  | x :: xs, y :: ys =>
+    (x.op == opAltCtor || x.op == opAltDefault) && skcSameIns x y && skcChk st (altBody x) (altBody y)
+      && skcChkAlts st xs ys
+  | _, _ => false
+end
+
+def skcAccepts (d d' : Decl) : Bool :=
+  d.f == d'.f && d.rets == d'.rets && d.ext == d'.ext && d.cloSlot == d'.cloSlot && d.fuelFree == d'.fuelFree
+    && (match skcParams d.xs d'.xs ⟨imEmpty, imEmpty, vsEmpty, vsEmpty, []⟩ with
+        | some st => skcChk st d.body d'.body
+        | none => false)
+
+-- the step's result for d where the check accepts it; d as given where nothing moved or the check refuses
+def declSinkCtorChecked (d : Decl) : Decl :=
+  match declSinkCtorMoved d with
+  | some moved => if skcAccepts d moved then moved else d
+  | none => d
+
+def sinkCtorCheckedGo : List Decl → List Decl → List Decl
+  | [], acc => revSpDecls acc []
+  | d :: ds, acc => sinkCtorCheckedGo ds (declSinkCtorChecked d :: acc)
+
+def sinkCtorChecked (decls : List Decl) : List Decl :=
+  sinkCtorCheckedGo decls []
+
+/-! ## One match on a cell, where every way on makes it
+
+The lowering matches a structure again at each of its projections. The simplifier folds a match that stands inside
+another match on the same variable. Those on two paths that meet again, or behind a call that was given the whole
+structure, stay apart, each around the reads of its own piece of the code. The passes below ask an enclosing match
+for the fields a variable has (`RecordFields` in this file) and for the cell that a new constructor may take
+(lib/lrc/ResetReuse.rsd), so between two such pieces they saw a variable nobody knew anything about.
+
+This step puts the match where the ways part: a variable that every way on from a place takes for a cell of one and
+the same constructor is matched there, at the earliest such place, and the matches behind it go. Such a match has
+one alternative that can run. It tests nothing, and lib/lrc/SimpCase.rsd takes it out when the last pass that asks
+it is done, so its place costs nothing at run time.
+
+Why the variable is that cell in front, too: its value does not change on the way, and the way that is taken ends
+at the match. A way that ends elsewhere, in a result or a refusal, makes no match and so keeps the place behind
+the branch: there a value of another type may be on its way (`match b, x with` on a type computed from `b`). An
+alternative that is `unreachable` is no way on.
+
+`accepts` checks every declaration the step changes: without the matches of one alternative the two bodies are the
+same, and each match of the new body stands where every way on in the old one makes it. -/
+
+namespace MatchUp
+
+/-- the alternative fixes the constructor of a cell, and the fields it says are those of the cell -/
+def fixes (alt : N) : Bool := alt.op == opAltCtor && (infoOf alt).isRef && !(infoOf alt).sizeOpen
+
+/-- the one alternative of a `case` that can run, where it fixes the constructor of a cell -/
+def only (n : N) : Option N :=
+  if n.op != opCase then none
+  else match n.kids.filter (fun alt => (altBody alt).op != opUnreachable) with
+    | [alt] => if fixes alt then some alt else none
+    | _ => none
+
+/-- A match ahead: the `case` with its one alternative, both without their code. `here`: the code itself makes it,
+not only the body of a join point it jumps to. -/
+structure Match where
+  c : N
+  alt : N
+  here : Bool := true
+  deriving Inhabited
+
+def sameMatch (p q : Match) : Bool :=
+  p.c.a == q.c.a && p.alt.a == q.alt.a && p.alt.b == q.alt.b && p.alt.c == q.alt.c && p.alt.d == q.alt.d
+
+/-- the matches that every way on makes; `none`: there is no way on -/
+abbrev Ahead := Option (List Match)
+
+def has (ms : List Match) (m : Match) : Bool := ms.any (sameMatch m)
+
+def both : Ahead → Ahead → Ahead
+  | none, q => q
+  | p, none => p
+  | some ps, some qs => some (ps.filterMap fun m =>
+      match qs.find? (sameMatch m) with
+      | some m' => some { m with here := m.here || m'.here }
+      | none => none)
+
+/-- the matches of a list in front of a body -/
+def wrap (ms : List Match) (k : N) : N :=
+  ms.foldl (fun k m => if m.here then { m.c with kids := [altSetBody m.alt k] } else k) k
+
+/-- behind the binding of `xs`, or a store into one of them: their matches go in front of the body, the others go on
+up -/
+def behind (xs : List Int) (r : N × Ahead) : N × Ahead :=
+  match r.2 with
+  | none => (r.1, some [])
+  | some ms =>
+    if ms.any (fun m => xs.contains m.c.a) then
+      (wrap (ms.filter fun m => xs.contains m.c.a) r.1, some (ms.filter fun m => !xs.contains m.c.a))
+    else r
+
+partial def go (joins : List (Int × Ahead)) (n : N) : N × Ahead :=
+  if n.op == opVDecl then
+    let (k, a) := behind (n.a :: (bindVars n.ys).map Int.ofNat) (go joins (bodyOf n))
+    ({ n with kids := [vdeclExpr n, k] }, a)
+  else if n.op == opJDecl then
+    let (v, av) := behind ((paramVars (jdeclParams n)).map Int.ofNat) (go joins (jdeclBody n))
+    let (b, ab) := go ((n.a, av) :: joins) (bodyOf n)
+    let front := ab.getD []
+    let v := wrap ((av.getD []).filter fun m => !has front m) v
+    ({ n with kids := [v, b] }, ab.map fun ms => ms.map fun m =>
+      { m with here := m.here || (av.getD []).any (fun m' => m'.here && sameMatch m m') })
+  else if n.op == opCase then
+    match only n with
+    | some alt =>
+      let (k, a) := go joins (altBody alt)
+      let m : Match := { c := { n with kids := [] }, alt := altSetBody alt mkUnreachable }
+      let ms := a.getD []
+      let k := wrap (ms.filter fun m' => m'.c.a == n.a && !sameMatch m m') k
+      (k, some (m :: ms.filter fun m' => m'.c.a != n.a))
+    | none =>
+      let rs := n.kids.map fun alt => (alt, if (altBody alt).op == opUnreachable then (altBody alt, none) else go joins (altBody alt))
+      let all := (rs.foldl (fun a r => both a r.2.2) none).map fun ms => ms.filter fun m => m.c.a != n.a
+      let front := all.getD []
+      ({ n with kids := rs.map fun r => altSetBody r.1 (wrap ((r.2.2.getD []).filter fun m => !has front m) r.2.1) }, all)
+  else if n.op == opJmp then
+    (n, (((joins.find? fun j => j.1 == n.a).map (·.2)).getD (some [])).map fun ms => ms.map fun m => { m with here := false })
+  else if n.kids.isEmpty then (n, some [])
+  else
+    let (k, a) := behind (insUses n) (go joins (bodyOf n))
+    (setBody n k, a)
+
+/-! ### The check -/
+
+/-- the matches of one alternative at the head of a body, and the code behind them -/
+partial def heads (n : N) (ms : List Match) : List Match × N :=
+  match only n with
+  | some alt => heads (altBody alt) ({ c := { n with kids := [] }, alt := altSetBody alt mkUnreachable } :: ms)
+  | none => (ms, n)
+
+/-- What every way on in `was` matches, where `now` is `was` with its matches of one alternative at places where
+every way on makes them; `none`: it is not. -/
+partial def accepts (joins : List (Int × Ahead)) (was now : N) : Option Ahead := do
+  let (old, w) := heads was []
+  let (new, n) := heads now []
+  guard (w.op == n.op && w.a == n.a && w.b == n.b && w.c == n.c && w.d == n.d && w.ys == n.ys && w.s == n.s
+    && w.kids.length == n.kids.length)
+  let without := fun (xs : List Int) (a : Ahead) => some ((a.getD []).filter fun m => !xs.contains m.c.a)
+  let a ← (do
+    if w.op == opVDecl then
+      let (e, e') := (vdeclExpr w, vdeclExpr n)
+      guard (e.op == e'.op && e.a == e'.a && e.b == e'.b && e.c == e'.c && e.d == e'.d && e.ys == e'.ys && e.s == e'.s
+        && e.kids.isEmpty && e'.kids.isEmpty)
+      let a ← accepts joins (bodyOf w) (bodyOf n)
+      return without (w.a :: (bindVars w.ys).map Int.ofNat) a
+    else if w.op == opJDecl then
+      let av ← accepts joins (jdeclBody w) (jdeclBody n)
+      accepts ((w.a, without ((paramVars (jdeclParams w)).map Int.ofNat) av) :: joins) (bodyOf w) (bodyOf n)
+    else if w.op == opCase then
+      let mut all : Ahead := none
+      for (alt, alt') in w.kids.zip n.kids do
+        guard (alt.op == alt'.op && alt.a == alt'.a && alt.b == alt'.b && alt.c == alt'.c && alt.d == alt'.d && alt.ys == alt'.ys
+          && alt.kids.length == alt'.kids.length)
+        if (altBody alt).op == opUnreachable then guard ((altBody alt').op == opUnreachable)
+        else all := both all (some ((← accepts joins (altBody alt) (altBody alt')).getD []))
+      return all
+    else if w.op == opJmp then return ((joins.find? fun j => j.1 == w.a).map (·.2)).getD (some [])
+    else if w.op == opUnreachable then return none
+    else if w.kids.isEmpty then return some []
+    else return without (insUses w) (← accepts joins (bodyOf w) (bodyOf n)))
+  let ms := old ++ ((a.getD []).filter fun m => !old.any fun m' => m'.c.a == m.c.a)
+  guard (a.isNone && new.isEmpty || new.all (has ms))
+  return if a.isNone && old.isEmpty then none else some ms
+
+/-- the step on a declaration, where the check accepts it -/
+def declRun (d : Decl) : Decl :=
+  if d.ext || declIsClosed d then d
+  else
+    let (k, a) := go [] d.body
+    let body := wrap (a.getD []) k
+    if (accepts [] d.body body).isSome then { d with body := body } else d
+
+end MatchUp
+
+/-! ## The fields of a record in front of a call
+
+A program updates one field of a record as `{ s with f := g s.f }`. That is the constructor applied to all the
+fields in their order, and each of them is read where it stands as an argument: the fields behind `f` are read
+after `g` has run. Until its last field is read the record is alive, and it holds the argument of `g` as well. So
+an array or a table in `f` has two holders while `g` runs, the first write of `g` copies all of it, and the update
+costs the size of the table instead of the size of the change. A parser that enters a name in the table of its
+state did that at every name; in the checker of Lean4Lean, on church-numerals, the copies of one array of the
+state were 32 percent of all instructions, and the release of the old ones came on top.
+
+Lean's compiler has no such reads. A match binds the fields of its constructor in one place, and a projection of
+a structure is made a match on it, which serves the projections behind it (Lean 4.36
+src/lean/Lean/Compiler/LCNF/StructProjCases.lean). The lowering of this route writes each projection as a match
+too, but the simplifier removes the fields that one match does not read before it meets the next match.
+
+What this step does: where a call is given a part of a record, and the code behind the call wants nothing of the
+record but fields, these fields are read in front of the call. It adds the reads and changes nothing else; the
+pass for common subexpressions (lib/lrc/Cse.rsd `cseWholeWith`), which runs next, gives the later reads the value read
+here. Then the call is behind the last use of the record, and the count of the record goes down in front of it, or
+its cell is reset there for the constructor that builds the new record (lib/lrc/ResetReuse.rsd).
+
+A record that a later instruction names as itself stays alive over the call whatever is read, so nothing is read
+earlier for it; that holds for each path by itself. A call that is given no part of the record leaves its reads
+where they are: nothing it does can meet the record as a second holder. The body of a join point is behind the
+calls on the way to its jumps, but no value of theirs reaches it, so its reads go in front of the join point.
+
+Why a read may stand there. Its record is one that an enclosing alternative of a `case` has matched, so the cell
+is there and has the fields the alternative says. A read has no other effect than its value, and the value has a
+new name that nothing uses. `accepts` checks this on every declaration the step changes: the new body is the old one
+with reads added, each of a field that the matched constructor has, each bound to a name the old body does not
+have. -/
+
+namespace RecordFields
+
+/-- The records an enclosing alternative has matched, with their constructors. -/
+abbrev Known := List (Int × CtorInfo)
+
+def infoAt (x : Int) : Known → Option CtorInfo
+  | [] => none
+  | (y, i) :: rest => if y == x then some i else infoAt x rest
+
+def forget (xs : List Int) (known : Known) : Known :=
+  if known.any (fun p => xs.contains p.1) then known.filter (fun p => !xs.contains p.1) else known
+
+open MatchUp (fixes)
+
+/-- the records known in an alternative of a `case` on `x` -/
+def enter (x : Int) (alt : N) (known : Known) : Known :=
+  if fixes alt then (x, infoOf alt) :: forget [x] known else known
+
+/-- `e` reads a field that the cell of a known record has -/
+def readsField (known : Known) (e : N) : Bool :=
+  match infoAt (intAt 0 e.ys) known with
+  | none => false
+  | some i =>
+    e.ys.length == 1 && e.kids.isEmpty && e.a >= 0 &&
+      ((e.op == opProj && e.a < i.size)
+        || (e.op == opSProj && e.a == i.size && e.b >= 0 && e.b.toNat + sprojWidth e <= i.ssize))
+
+/-! ### The check -/
+
+/-- two right sides of a binding are one; none that this step meets has a child -/
+def sameExpr (e e' : N) : Bool :=
+  e.op == e'.op && e.a == e'.a && e.b == e'.b && e.c == e'.c && e.d == e'.d && e.ys == e'.ys && e.s == e'.s
+    && e.kids.isEmpty && e'.kids.isEmpty
+
+mutual
+/-- `now` is `was` with reads added (the section's head); `top` is the largest index of `was` -/
+def accepts (top : Int) (known : Known) (was : N) : N → Bool
+  | ⟨op, a, b, c, d, ys, s, kids⟩ =>
+    if op == opVDecl && a > top then
+      match kids with
+      | [e, k] => ys.isEmpty && readsField known e && accepts top known was k
+      | _ => false
+    else if !(was.op == op && was.a == a && was.b == b && was.c == c && was.d == d && was.ys == ys && was.s == s)
+      then false
+    else if op == opVDecl then
+      match was.kids, kids with
+      | [e0, k0], [e, k] => sameExpr e0 e && accepts top (forget (a :: (bindVars ys).map Int.ofNat) known) k0 k
+      | _, _ => false
+    else if op == opJDecl then
+      match was.kids, kids with
+      | [v0, k0], [v, k] =>
+        accepts top (forget ((paramVars (paramsOf ys)).map Int.ofNat) known) v0 v && accepts top known k0 k
+      | _, _ => false
+    else if op == opCase then acceptsAlts top known a was.kids kids
+    else
+      match was.kids, kids with
+      | [], [] => true
+      | [k0], [k] => accepts top known k0 k
+      | _, _ => false
+def acceptsAlts (top : Int) (known : Known) (x : Int) (was : List N) : List N → Bool
+  | [] => was.isEmpty
+  | ⟨op, a, b, c, d, ys, s, kids⟩ :: alts =>
+    match was, kids with
+    | w :: ws, [k] =>
+      w.op == op && w.a == a && w.b == b && w.c == c && w.d == d && w.ys == ys && w.s == s && w.kids.length == 1
+        && accepts top (enter x w known) (altBody w) k && acceptsAlts top known x ws alts
+    | _, _ => false
+end
+
+/-! ### What a call is given a part of -/
+
+def addInts (xs ys : List Int) : List Int := xs.foldl (fun acc x => if acc.contains x then acc else x :: acc) ys
+
+def partsOf (t : LTree) (ys : List Int) : List Int :=
+  ys.foldl (fun acc y => if y < 0 then acc else addInts (ltFind t y) acc) []
+
+def addParts (t : LTree) (xs : List Int) (y : Int) : LTree :=
+  if xs.isEmpty || y < 0 then t else ltPut t y (addInts xs (ltFind t y))
+
+def exprNames (e : N) : List Int := if e.op == opAp then e.a :: e.ys else exprArgs e
+
+/-- For each variable the records its value is, is read from or is made with. The result of a call has none: the
+records the call was given a part of have been dealt with there. -/
+partial def parts (joins : List (Int × List Param)) (n : N) (t : LTree) : LTree :=
+  if n.op == opVDecl then
+    let e := vdeclExpr n
+    let t := if tyIsObj n.b && (e.op == opProj || e.op == opCtor || e.op == opPap)
+      then addParts t (partsOf t (exprArgs e)) n.a else t
+    parts joins (bodyOf n) t
+  else if n.op == opJDecl then
+    parts joins (jdeclBody n) (parts ((n.a, jdeclParams n) :: joins) (bodyOf n) t)
+  else if n.op == opCase then
+    n.kids.foldl (fun t alt => parts joins (altBody alt) (if fixes alt then addParts t [n.a] n.a else t)) t
+  else if n.op == opJmp then
+    let ps := ((joins.find? (fun j => j.1 == n.a)).map (·.2)).getD []
+    (ps.zip n.ys).foldl (fun t p => addParts t (partsOf t [p.2]) (p.1.x : Int)) t
+  else if n.kids.isEmpty then t
+  else parts joins (bodyOf n) t
+
+/-- the arguments that the code of `e` may take apart, or write where nothing else holds them -/
+def given (e : N) : List Int :=
+  if e.op == opFap || e.op == opCInd then e.ys
+  else if e.op == opAp then e.a :: e.ys
+  else if e.op == opPrim && primConsumes (primOp e) then
+    (e.ys.zip (List.range e.ys.length)).filterMap (fun p => if primOwned (primOp e) p.2 then some p.1 else none)
+  else []
+
+/-! ### The step -/
+
+/-- What the code from a place on does with a known record `x`: it names the record as itself (`whole`), or else it
+reads the fields that `reads` names, each by the binding of one such read. -/
+structure Later where
+  x : Int
+  whole : Bool := false
+  reads : List N := []
+  deriving Inhabited
+
+def sameRead (m n : N) : Bool :=
+  let e := vdeclExpr m
+  let e' := vdeclExpr n
+  m.b == n.b && e.op == e'.op && e.a == e'.a && e.b == e'.b && e.c == e'.c && e.d == e'.d
+
+def addReads (rs qs : List N) : List N :=
+  rs.foldl (fun acc r => if acc.any (sameRead r) then acc else r :: acc) qs
+
+def laterOf (x : Int) : List Later → Later
+  | [] => { x := x }
+  | s :: ss => if s.x == x then s else laterOf x ss
+
+/-- the entries stand in the order of their records -/
+def setLater (t : Later) : List Later → List Later
+  | [] => [t]
+  | s :: ss => if s.x < t.x then s :: setLater t ss else if s.x == t.x then t :: ss else t :: s :: ss
+
+def dropLater (xs : List Int) (ss : List Later) : List Later :=
+  if ss.any (fun s => xs.contains s.x) then ss.filter (fun s => !xs.contains s.x) else ss
+
+partial def mergeLater : List Later → List Later → List Later
+  | [], qs => qs
+  | ps, [] => ps
+  | p :: ps, q :: qs =>
+    if p.x < q.x then p :: mergeLater ps (q :: qs)
+    else if q.x < p.x then q :: mergeLater (p :: ps) qs
+    else (if p.whole || q.whole then { x := p.x, whole := true } else { x := p.x, reads := addReads p.reads q.reads })
+      :: mergeLater ps qs
+
+/-- the join points that a jump behind this place goes to, each with the records that a call on the way is given a
+part of and that no code behind that call names as themselves -/
+abbrev Jumps := List (Int × List Int)
+
+def mergeJumps (ps qs : Jumps) : Jumps :=
+  ps.foldl (fun qs p =>
+    if qs.any (fun q => q.1 == p.1) then qs.map (fun q => if q.1 == p.1 then (q.1, addInts p.2 q.2) else q)
+    else p :: qs) qs
+
+structure Out where
+  n : N
+  later : List Later
+  jumps : Jumps
+  next : Nat
+  deriving Inhabited
+
+/-- the reads in front of the body, each under a new name -/
+def place : List N → Out → Out
+  | [], o => o
+  | r :: rs, o => place rs { o with n := { r with a := (o.next : Int), kids := [vdeclExpr r, o.n] }, next := o.next + 1 }
+
+/-- the body's first instruction is a call that is given a part of the records `xs` -/
+def call (known : Known) (xs : List Int) (o : Out) : Out :=
+  xs.foldl (fun o x =>
+    let s := laterOf x o.later
+    if s.whole || (infoAt x known).isNone then o
+    else place s.reads { o with jumps := o.jumps.map (fun p => (p.1, addInts [x] p.2)) }) o
+
+/-- the body's first instruction names the records `xs` as themselves -/
+def names (known : Known) (xs : List Int) (o : Out) : Out :=
+  xs.foldl (fun o x =>
+    if (infoAt x known).isNone then o else { o with later := setLater { x := x, whole := true } o.later }) o
+
+/-- The walk, from the end of the code to its start. `joins` gives for each join point in scope the records its body
+names as themselves, and the jumps of the body. -/
+partial def go (t : LTree) (known : Known) (joins : List (Int × List Later × Jumps)) (n : N) (next : Nat) : Out :=
+  if n.op == opVDecl then
+    let e := vdeclExpr n
+    let bound := n.a :: (bindVars n.ys).map Int.ofNat
+    let o := go t (forget bound known) joins (bodyOf n) next
+    let o := { o with n := { n with kids := [e, o.n] }, later := dropLater bound o.later }
+    if n.ys.isEmpty && readsField known e then
+      let s := laterOf (intAt 0 e.ys) o.later
+      if s.whole then o
+      else { o with later := setLater { s with reads := addReads [{ n with kids := [e, mkUnreachable] }] s.reads } o.later }
+    else names known (exprNames e) (call known (partsOf t (given e)) o)
+  else if n.op == opJDecl then
+    let ps := (paramVars (jdeclParams n)).map Int.ofNat
+    let v := go t (forget ps known) joins (jdeclBody n) next
+    let later := dropLater ps v.later
+    let b := go t known ((n.a, later.filter (·.whole), v.jumps) :: joins) (bodyOf n) v.next
+    let crossed := ((b.jumps.find? (fun p => p.1 == n.a)).map (·.2)).getD []
+    let o : Out := { n := { n with kids := [v.n, b.n] }, later := mergeLater later b.later,
+                     jumps := b.jumps.filter (fun p => p.1 != n.a), next := b.next }
+    later.foldl (fun o s => if !s.whole && crossed.contains s.x then place s.reads o else o) o
+  else if n.op == opCase then
+    let start : List N × Out := ([], { n := n, later := [], jumps := [], next := next })
+    let (alts, o) := n.kids.foldl (fun (acc : List N × Out) alt =>
+      let o := go t (enter n.a alt known) joins (altBody alt) acc.2.next
+      ({ alt with kids := [o.n] } :: acc.1,
+        { o with later := mergeLater (dropLater [n.a] o.later) acc.2.later, jumps := mergeJumps o.jumps acc.2.jumps })) start
+    names known [n.a] { o with n := { n with kids := alts.reverse } }
+  else if n.op == opRet then names known n.ys { n := n, later := [], jumps := [], next := next }
+  else if n.op == opJmp then
+    let (later, jumps) := ((joins.find? (fun j => j.1 == n.a)).map (·.2)).getD ([], [])
+    names known n.ys { n := n, later := later, jumps := mergeJumps [(n.a, [])] jumps, next := next }
+  else if n.kids.isEmpty then { n := n, later := [], jumps := [], next := next }
+  else
+    let o := go t known joins (bodyOf n) next
+    names known (insUses n) { o with n := setBody n o.n }
+
+/-- the step on a declaration, where the check accepts it; `true`: it has added a read -/
+def declRun (d : Decl) : Decl × Bool :=
+  if d.ext || declIsClosed d then (d, false)
+  else
+    let top := declMaxIndex d
+    let o := go (parts [] d.body lt0) [] [] d.body (top + 1)
+    if o.next == top + 1 then (d, false)
+    else if accepts top [] d.body o.n then ({ d with body := o.n }, true)
+    else (d, false)
+
+end RecordFields
+
+/-- One match on a cell, then its fields in front of the calls that are given a part of it. A record in a record is
+known when the reads of the outer one are merged, so the two are run again behind that
+(lib/lrc/Cse.rsd `cseWholeWith`), a depth of records at a time. -/
+def recordFieldsStep (d : Decl) : Decl × Bool := RecordFields.declRun (MatchUp.declRun d)
 
 end Lrc

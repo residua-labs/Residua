@@ -1,0 +1,1332 @@
+-- provenance: ours over lib/lrc/Inline.rsd `ilGo` and lib/lrc/KnownApply.rsd (searched: leanprover/lean4@v4.14.0 src/Lean/Compiler/LCNF/Simp/ConstantFold.lean, LCNF/Simp/JpCases.lean, LCNF/JoinPoints.lean, IR/Boxing.lean; llvm lib/Transforms/Scalar/JumpThreading.cpp, lib/Transforms/Utils/Evaluator.cpp): there a word has a type of its own and the C compiler folds it, here the region's passes see objects.
+-- LRC: the numbers that one function has in sight (PERF-PLAN P2 "boxes"). closure_claim = 0.
+import Lib.Lrc.KnownApply
+import Lib.Lrc.JoinOnce
+import Lib.Lrc.ResultParts
+
+namespace Lrc.LocalWords
+
+open Lrc.KnownApply
+
+/-! ## Numbers in sight
+
+A fixed-width number, a small Nat and a truth value are objects in the lowered declarations: the box of a word, a
+cell that holds a word (semantics/Rsx/LowerLrc.rsd `wordBoxDecl`), a constructor without fields. The region's
+simplifier cancels the reader of a box it sees written (lib/lrc/KnownApply.rsd `Region.boxUnboxPairs`), and
+lib/lrc/ResultParts.rsd `WordForms` carries the word across a call. What is left stands inside one function, and
+much of it comes in sight only behind the layout of the scalar fields (lib/lrc/ScalarFields.rsd), after which the
+simplifier's size-driven part does not run again. This pass runs there, in rounds, on one declaration at a time:
+
+1. `Table.leaves`: a function that only computes with words, in one line of at most `leafLimit` instructions
+   (`UInt64.toUInt32`, the bucket of a hash), goes to its calls. Its body costs about what the call does, and the
+   call hides the boxes on its two sides.
+2. `go`: what a binding says of its variable is used where the variable is read. The reader of a box is the box's
+   word, and the box of the word read from an object is the object; a word operator on two literals is its value; a
+   mask that keeps every bit a word can have is the word; a word below 2^63 is boxed without the writer's test; a
+   Nat that is computed from literals has its value, so its word is a literal; a function without parameters whose
+   value is a number (`evalGo`) is that number; a `case` on a literal is its alternative; a `case` whose every
+   alternative gives its own number (`Bool.toUInt64`) is the number. The order of a sum with one, `ble (p + 1) b`
+   (so Lean decides `p < b`: `Nat.decLt`, `Nat.blt`), where that call is the sum's one reader, is the comparison of
+   two words where p and b are immediates; elsewhere the two calls stand, marked cold (`strictOrder`).
+3. `Way`: a parameter of a join point that every jump brings just built in the same way (a box, the writer's result,
+   one literal, the cell of one constructor) comes as what it was built from, and the body builds it again, where
+   step 2 finds it.
+4. `Plan.apply`, `Plan.closures`: a parameter that the body only applies, and that every jump brings as a closure of
+   a function in sight (`dite` with its two alternatives, `Decidable.decide` of a written instance). The jump applies
+   it where the body begins with the application; otherwise the parameter is a number that says which function, and
+   the closure's fields (defunctionalization: Reynolds, Definitional interpreters for higher-order programming
+   languages, 1972).
+5. `Plan.split`: where the body of a join point is a `case` on a parameter and some jump brings that parameter
+   known, the alternative such a jump takes is a join point of its own and the jump goes there (LCNF/Simp/JpCases.lean
+   does this for constructors; LLVM's JumpThreading for every known condition). No code is copied.
+6. At the end each binding goes into the one alternative that reads it (lib/lrc/KnownApply.rsd `floatBody`, the
+   simplifier's own step; the LCNF pipeline runs floatLetIn once more behind its last simplification too): a
+   comparison built the closure for its other way out at every call.
+
+Why the program means the same:
+
+* Every rule of step 2 replaces an expression by one with the same value under semantics/Lrc/Sem.rsd (`execPrim`)
+  and under the bodies of the workers, which the pass reads itself (`readerOf`, `writerOf`); the two laws it takes
+  from the region are its pair (the reader of the writer's result is the word) and the region's Nat functions.
+* `p + 1 <= b` says `p < b`. Where p and b are immediates their words are their values, the region's addition gives
+  the Nat p + 1 and its order says whether that is at most b: the comparison of the two words gives that answer and
+  calls nothing. Elsewhere the call that made the sum and the call of the order stand behind the test, with the
+  arguments and at the fuel they had. The sum's call in front goes as an unread call goes.
+* A jump that brings `F w` for x, and a join point that begins with `x := F w` and gets w, give the body the same x.
+  F is total and runs once either way: a cell is taken apart so only where the jump is its one reader.
+* The application of a closure of f to the arguments it still needs is the call of f on its fields and them. Where the
+  body's line reaches the application, every run of the body makes that call: made in front of the jump it is the same
+  call, at the same fuel. `Plan.closures` leaves it where it stood.
+* A jump whose argument decides the body's `case` runs the alternative that the `case` would have chosen, under the
+  same arguments.
+* A call that nothing reads any more goes (`Region.dropDeadCalls`), and a call of a worker that the pass writes runs
+  at its caller's own fuel (lib/lrc/Ir.rsd `mkFapSame`): what a run returned it returns, at the same fuel, and a
+  refusal for fuel can only go. -/
+
+/-- The most instructions of a function that goes to all its calls. -/
+def leafLimit : Nat := 24
+
+/-- The most rounds on one declaration. -/
+def roundLimit : Nat := 8
+
+/-- The most instructions the value of a function without parameters may take. -/
+def valueSteps : Nat := 400
+
+-- A Nat from here on is no immediate (semantics/Rsx/LowerLrc.rsd `natImmediateLimit`).
+private def natImmediate : Nat := 72057594037927936
+
+/-! ### Words -/
+
+private def two64 : Int := 18446744073709551616
+
+/-- The word of a number: the signed representative of its residue modulo 2^64 (semantics/Lrc/Sem.rsd `wordInt`). -/
+def wordOf (v : Int) : Int :=
+  let r := v % two64
+  if r >= 9223372036854775808 then r - two64 else r
+
+/-- A word without its sign (semantics/Lrc/Sem.rsd `wordNat`). -/
+def unsigned (w : Int) : Nat := (w % two64).toNat
+
+private def bit (c : Bool) : Option Int := some (if c then 1 else 0)
+
+/-- A primitive of two words on two words (semantics/Lrc/Sem.rsd `execPrim`). -/
+def evalWord (p : Nat) (a b : Int) : Option Int :=
+  let u := unsigned a
+  let v := unsigned b
+  if p == primWAdd then some (wordOf (a + b))
+  else if p == primWSub then some (wordOf (a - b))
+  else if p == primWMul then some (wordOf (a * b))
+  else if p == primWAnd then some (wordOf (Int.ofNat (u &&& v)))
+  else if p == primWOr then some (wordOf (Int.ofNat (u ||| v)))
+  else if p == primWXor then some (wordOf (Int.ofNat (u ^^^ v)))
+  else if p == primWShl then some (wordOf (Int.ofNat (u <<< (v % 64))))
+  else if p == primWShr then some (wordOf (Int.ofNat (u >>> (v % 64))))
+  else if p == primWLt then bit (u < v)
+  else if p == primWLe then bit (u <= v)
+  else if p == primLt then bit (a < b)
+  else if p == primGt then bit (a > b)
+  else if p == primEq then bit (a == b)
+  else none
+
+-- how many bits a number has
+private def bitLength (v : Nat) : Nat := if v == 0 then 0 else Nat.log2 v + 1
+
+/-! ### What the pass reads of the program -/
+
+/-- A value the pass computes. -/
+inductive Value where
+  -- the box of a number
+  | box (v : Nat)
+  -- a constructor without fields
+  | enum (i : CtorInfo)
+  -- the cell of a word below zero
+  | cell (w : Int)
+  -- a Nat that is no immediate
+  | nat (v : Nat)
+  -- a word itself
+  | word (w : Int)
+  deriving Inhabited
+
+/-- The functions of the Nat library that the pass knows beside the region's (`Region.natFold`): a Nat's word
+    (semantics/Rsx/LowerLrc.rsd `Program.natWordFn`), and equality and order, whose result is 0 or 1. -/
+structure NatFns where
+  word : Option Nat := none
+  beq : Option Nat := none
+  ble : Option Nat := none
+  deriving Inhabited
+
+structure Table where
+  -- the region's pair: `box w` is the object of the word w, `unbox x` the word of the object x
+  box : Option Nat := none
+  unbox : Option Nat := none
+  -- the Nat library's functions: arithmetic; a Nat's residue modulo 2^64, equality and order
+  ops : NatFoldOps := {}
+  nat : NatFns := {}
+  -- a function that takes the number out of a box, and what it gives for a cell where that is one literal
+  readers : Std.HashMap Nat (Option Int) := {}
+  -- a function that gives the box of a word below 2 ^ n, and n
+  writers : Std.HashMap Nat Nat := {}
+  leaves : VSet := vsEmpty
+  -- the functions without parameters whose value is a number
+  values : Std.HashMap Nat Value := {}
+  tab : DeclTab
+  -- the functions whose unread calls stay
+  kept : Nat → Bool
+  -- a join point's parameter that its body does not read goes with its argument at every jump: the region's
+  -- switch (lib/lrc/KnownApply.rsd `Region.unreadJoinParams`), which this pass's sweep follows as the simplifier's does
+  joinParams : Bool := true
+  -- the order of a sum with one is the comparison of two words (lib/lrc/KnownApply.rsd `Region.strictOrder`)
+  strict : Bool := true
+
+private partial def skipGuards (n : N) : N :=
+  if n.op == opMData && n.a == 1 then skipGuards (bodyOf n) else n
+
+-- the place of the alternative that a `case` takes for a tag
+private def altIdx (v : Int) (alts : List N) : Option Nat :=
+  (alts.findIdx? fun a => a.op == opAltCtor && ((infoOf a).cidx : Int) == v).orElse fun _ => alts.findIdx? altIsDefault
+
+private def altAt (v : Int) (alts : List N) : Option N := (altIdx v alts).bind fun i => alts[i]?
+
+-- a binding of one variable by the primitive p of these arguments
+private def bindsPrim (n : N) (p : Nat) (ys : List Int) : Bool :=
+  let e := vdeclExpr n
+  n.op == opVDecl && n.ys.isEmpty && e.op == opPrim && primOp e == p && e.b == 0 && e.c == 0 && e.ys == ys
+
+private def returns (n : N) (x : Int) : Bool := n.op == opRet && n.ys == [x]
+
+/-- `s := isScalar x; case s [1: v := unbox x; ret v | 0: ..]`: the number of a box. The result is what a cell gives,
+    where that is one literal. -/
+def readerOf (d : Decl) : Option (Option Int) := do
+  let [p] := d.xs | none
+  let x : Int := p.x
+  let s := skipGuards d.body
+  let c := bodyOf s
+  if d.ext || !tyIsObj p.ty || d.rets != [tyI64] || !bindsPrim s primIsScalar [x] || c.op != opCase || c.a != s.a then none
+  else
+    let small := altBody (← altAt 1 (caseAlts c))
+    let large := altBody (← altAt 0 (caseAlts c))
+    if !bindsPrim small primUnbox [x] || !returns (bodyOf small) small.a then none
+    else if large.op == opVDecl && large.ys.isEmpty && (vdeclExpr large).op == opLit && returns (bodyOf large) large.a then
+      some (some (vdeclExpr large).a)
+    else some none
+
+-- one line that returns the cell of a constructor built in it
+private partial def givesCell (cells : List Nat) (n : N) : Bool :=
+  if n.op == opVDecl then
+    let e := vdeclExpr n
+    let i := infoOf e
+    givesCell (if n.ys.isEmpty && e.op == opCtor && i.isRef then vdeclVar n :: cells else cells) (bodyOf n)
+  else if n.op == opSSet then givesCell cells (bodyOf n)
+  else match n.ys with
+    | [y] => n.op == opRet && y >= 0 && cells.contains y.toNat
+    | _ => false
+
+/-- `l := lit; c := w < l; case c [..]` whose alternative for the words below 2 ^ n is `x := box w; ret x`, and whose
+    other alternative gives a cell: the object of a word. The result is n. -/
+def writerOf (d : Decl) : Option Nat := do
+  let [p] := d.xs | none
+  let w : Int := p.x
+  let l := skipGuards d.body
+  let t := bodyOf l
+  let c := bodyOf t
+  let el := vdeclExpr l
+  if d.ext || p.ty != tyI64 || d.rets != [tyTObj] || l.op != opVDecl || !l.ys.isEmpty || el.op != opLit
+      || c.op != opCase || c.a != t.a then none
+  else
+    let (n, tag) ← (if bindsPrim t primLt [w, l.a] && el.a == 0 then some (63, (0 : Int))
+      else if bindsPrim t primWLt [w, l.a] && el.a == Int.ofNat natImmediate then some (56, 1) else none)
+    let small := altBody (← altAt tag (caseAlts c))
+    let large := altBody (← altAt (1 - tag) (caseAlts c))
+    if bindsPrim small primBox [w] && returns (bodyOf small) small.a && givesCell [] large then some n else none
+
+-- the primitives that compute a word from words, or look at one object without taking it
+private def wordPrim (p : Nat) : Bool :=
+  (p >= primLt && p <= primNot) || (p >= primWAdd && p <= primWShr) || p == primTagOf || p == primMask
+    || p == primIsScalar || p == primBox || p == primUnbox || p == primBoxS || p == primUnboxS || p == primOther
+    || p == primLd8At
+
+private def withoutFields (i : CtorInfo) (e : N) : Bool := !i.isRef && ctorUsize e == 0 && e.ys.isEmpty && i.cidx < 244
+
+-- one line of at most `left` instructions that compute with words, and a return
+private partial def oneLine (worker : Nat → Bool) (left : Nat) (n : N) : Bool :=
+  if n.op == opVDecl then
+    let e := vdeclExpr n
+    left > 0 && n.ys.isEmpty && (e.op == opLit || e.op == opSProj || (e.op == opPrim && wordPrim (primOp e))
+      || (e.op == opCtor && withoutFields (infoOf e) e) || (e.op == opFap && e.d == 0 && worker (fapFn e)))
+      && oneLine worker (left - 1) (bodyOf n)
+  else if n.op == opMData then n.a == 1 && oneLine worker left (bodyOf n)
+  else n.op == opRet
+
+/-! ### The value of a function without parameters
+
+LLVM evaluates a global's initializer so (lib/Transforms/Utils/Evaluator.cpp): the body runs with the values it has,
+and where something is met that has none here, or the steps are used up, the function keeps its calls. -/
+
+private def natOf : Value → Option Nat
+  | .box v => some v
+  | .nat v => some v
+  | _ => none
+
+private def ofNat (v : Nat) : Option Value :=
+  if v < natImmediate then some (.box v) else if Nat.log2 v < 4096 then some (.nat v) else none
+
+/-- One of the region's Nat functions on two known numbers (`NatFoldOps`), up to 2^4096. -/
+def evalNat (ops : NatFoldOps) (f a b : Nat) : Option Nat :=
+  if ops.add == some f then some (a + b)
+  else if ops.sub == some f then some (a - b)
+  else if ops.mul == some f then some (a * b)
+  else if ops.div == some f then some (a / b)
+  else if ops.mod == some f then some (a % b)
+  else if ops.pow == some f then
+    if b * bitLength a <= 4096 then some (a ^ b) else none
+  else none
+
+/-- Equality and order on two known numbers. -/
+def evalOrder (fns : NatFns) (f a b : Nat) : Option Int :=
+  if fns.beq == some f then some (if a == b then 1 else 0)
+  else if fns.ble == some f then some (if a <= b then 1 else 0)
+  else none
+
+private def evalPrim (e : N) (vs : List Value) : Option Value :=
+  let p := primOp e
+  match vs with
+  | [.word w] =>
+    if p == primBox then (if w >= 0 then some (.box w.toNat) else none)
+    else if p == primNot then some (.word (if w == 0 then 1 else 0))
+    else if p == primWNot then some (.word (wordOf (-1 - w)))
+    else none
+  | [.box v] =>
+    if p == primUnbox || p == primTagOf then some (.word v) else if p == primIsScalar then some (.word 1) else none
+  | [.enum i] =>
+    if p == primUnbox || p == primTagOf then some (.word i.cidx) else if p == primIsScalar then some (.word 1) else none
+  | [.cell _] | [.nat _] => if p == primIsScalar then some (.word 0) else none
+  | [.word a, .word b] => (evalWord p a b).map .word
+  | _ => none
+
+-- what the workers and the region's Nat functions give
+private def evalWorker (t : Table) (f : Nat) (vs : List Value) : Option Value :=
+  match vs with
+  | [] => t.values[f]?
+  | [.word w] =>
+    if t.box == some f then some (if w < 0 then .cell w else .box w.toNat) else none
+  | [v] =>
+    if t.unbox == some f then (match v with
+      | .cell w => some (.word w)
+      | .box n => some (.word n)
+      | _ => none)
+    else if t.nat.word == some f then (natOf v).map fun n => .word (wordOf n)
+    else if t.ops.succ == some f then (natOf v).bind fun n => ofNat (n + 1)
+    else none
+  | [a, b] => do
+    let a ← natOf a
+    let b ← natOf b
+    match evalOrder t.nat f a b with
+    | some w => some (.word w)
+    | none => ofNat (← evalNat t.ops f a b)
+  | _ => none
+
+private abbrev Values := List (Nat × Value)
+
+private def look (vals : Values) (y : Int) : Option Value := if y < 0 then none else vals.lookup y.toNat
+
+mutual
+private partial def evalGo (t : Table) (depth : Nat) (vals : Values) (joins : List (Nat × List Param × N)) (n : N)
+    (left : Nat) : Option (Value × Nat) :=
+  if left == 0 then none
+  else if n.op == opVDecl then
+    if !n.ys.isEmpty then none
+    else match evalExpr t depth vals (vdeclExpr n) (left - 1) with
+      | some (v, left) => evalGo t depth ((vdeclVar n, v) :: vals) joins (bodyOf n) left
+      | none => none
+  else if n.op == opMData then if n.a == 1 then evalGo t depth vals joins (bodyOf n) left else none
+  else if n.op == opJDecl then
+    evalGo t depth vals ((jdeclId n, jdeclParams n, jdeclBody n) :: joins) (bodyOf n) (left - 1)
+  else if n.op == opJmp then do
+    let (ps, b) ← joins.lookup (jmpId n)
+    let vs ← (jmpArgs n).mapM (look vals)
+    if ps.length != vs.length then none else evalGo t depth ((ps.map (·.x)).zip vs ++ vals) joins b (left - 1)
+  else if n.op == opCase then do
+    let tag : Int ← match ← look vals n.a with
+      | .word w => some w
+      | .box v => some v
+      | .enum i => some i.cidx
+      | _ => none
+    evalGo t depth vals joins (altBody (← altAt tag (caseAlts n))) (left - 1)
+  else if n.op == opRet then
+    match n.ys with
+    | [y] => (look vals y).map fun v => (v, left)
+    | _ => none
+  else none
+private partial def evalExpr (t : Table) (depth : Nat) (vals : Values) (e : N) (left : Nat) : Option (Value × Nat) :=
+  if e.op == opLit then some (.word e.a, left)
+  else if e.op == opCtor then if withoutFields (infoOf e) e then some (.enum (infoOf e), left) else none
+  else if e.op == opPrim then do
+    let vs ← e.ys.mapM (look vals)
+    return (← evalPrim e vs, left)
+  else if e.op == opFap then do
+    let vs ← e.ys.mapM (look vals)
+    match evalWorker t (fapFn e) vs with
+    | some v => some (v, left)
+    | none =>
+      let d ← dtFind t.tab (fapFn e)
+      if depth == 0 || d.ext || d.xs.length != vs.length then none
+      else evalGo t (depth - 1) ((d.xs.map (·.x)).zip vs) [] d.body left
+  else none
+end
+
+private def Table.isWorker (t : Table) (f : Nat) : Bool :=
+  t.readers.contains f || t.writers.contains f || t.box == some f || t.unbox == some f || t.nat.word == some f
+
+/-- What the pass reads of the program: the workers by their bodies, the functions of one line, the values. -/
+def tableOf (region : Region) (nat : NatFns) (decls : List Decl) : Table :=
+  let pair := region.boxUnboxPairs.head?
+  let exts := decls.foldl (fun s d => if d.ext then vsInsert s d.f else s) vsEmpty
+  let kept := fun f => !region.dropDeadCalls || vsContains exts f
+  let t : Table := {
+    box := pair.map (·.1), unbox := pair.map (·.2), nat, ops := region.natFold, tab := dtOfList decls, kept,
+    joinParams := region.unreadJoinParams, strict := region.strictOrder }
+  let t := decls.foldl (fun (t : Table) d =>
+    match readerOf d, writerOf d with
+    | some cell, _ => { t with readers := t.readers.insert d.f cell }
+    | _, some n => { t with writers := t.writers.insert d.f n }
+    | _, _ => t) t
+  let worker := t.isWorker
+  let leaves := decls.foldl (fun s d =>
+    if !d.ext && !d.xs.isEmpty && !worker d.f && oneLine worker leafLimit d.body then vsInsert s d.f else s) vsEmpty
+  decls.foldl (fun (t : Table) d =>
+    if d.ext || !d.xs.isEmpty then t
+    else match evalGo t 8 [] [] d.body valueSteps with
+      | some (v, _) => { t with values := t.values.insert d.f v }
+      | none => t) { t with leaves }
+
+/-! ### What is known on the way -/
+
+-- a literal in a tree that says -1 for "none"
+private def code (v : Int) : Int := if v >= 0 then 2 * v else -2 * v - 1
+private def decode (c : Int) : Option Int :=
+  if c < 0 then none else some (if c % 2 == 0 then c / 2 else -((c + 1) / 2))
+
+private structure Env where
+  -- a variable that is another one
+  ren : IMap := imEmpty
+  -- a word: its type; its value; the number of its low bits that can be set
+  ty : IMap := imEmpty
+  lit : ITree := it0
+  bits : IMap := imEmpty
+  -- a word that was read from an object, by the reader (`source`) or from a box (`unboxed`): the object
+  source : IMap := imEmpty
+  unboxed : IMap := imEmpty
+  -- an object: the word it is the box of (`primBox`; `primBoxS`); its word, read or written on the way
+  box : IMap := imEmpty
+  boxS : IMap := imEmpty
+  word : IMap := imEmpty
+  -- an object that a writer made: the word, and the writer
+  made : IMap := imEmpty
+  by_ : IMap := imEmpty
+  -- an object: a constructor without fields, its number; the value of its word; the place of its value as a Nat
+  enum : IMap := imEmpty
+  cell : ITree := it0
+  nat : IMap := imEmpty
+  -- an object that a call of the Nat library made as another's sum with one: the place of the call (`St.sums`)
+  sum : IMap := imEmpty
+  deriving Inhabited
+
+private structure St where
+  next : Nat
+  changed : Bool := false
+  nats : Array Nat := #[]
+  -- the calls that made a sum with one, each with the type of its variable
+  sums : Array (Int × N) := #[]
+  -- how often each variable is read
+  uses : Array Nat
+  deriving Inhabited
+
+private def Env.litOf (env : Env) (y : Int) : Option Int := if y < 0 then none else decode (itFind env.lit y)
+private def Env.bitsOf (env : Env) (y : Int) : Nat :=
+  if y < 0 then 64 else let b := imFind env.bits y.toNat; if b < 0 then 64 else b.toNat
+
+private def natAt (env : Env) (nats : Array Nat) (y : Int) : Option Nat :=
+  if y < 0 then none
+  else
+    let i := imFind env.nat y.toNat
+    if i >= 0 then nats[i.toNat]?
+    else
+      let r := imFind env.box y.toNat
+      if r < 0 then none else (env.litOf r).bind fun v => if v < 0 then none else some v.toNat
+
+private def Env.withWord (env : Env) (x : Nat) (ty : Int) (v : Int) : Env :=
+  { env with ty := imInsert env.ty x ty.toNat, lit := itPut env.lit x (code v)
+             bits := imInsert env.bits x (if v < 0 then 64 else bitLength v.toNat) }
+
+-- the number of low bits that the value of an expression can have
+private def bitsAfter (env : Env) (e : N) : Nat :=
+  if e.op != opPrim then 64
+  else
+    let p := primOp e
+    let a := env.bitsOf (intAt 0 e.ys)
+    let b := env.bitsOf (intAt 1 e.ys)
+    let shift := (env.litOf (intAt 1 e.ys)).map fun v => unsigned v % 64
+    if (p >= primLt && p <= primNot) || p == primIsScalar || p == primWLt || p == primWLe then 1
+    else if p == primUnbox then 63
+    -- (lib/lrc/Range.rsd takes the same bound for an array's size)
+    else if p == primArrSize || p == primArrUSize then 32
+    else if p == primWAnd then min a b
+    else if p == primWOr || p == primWXor then max a b
+    else if p == primWAdd then min 64 (max a b + 1)
+    else if p == primWMul then min 64 (a + b)
+    else if p == primWShr then match shift with
+      | some k => a - k
+      | none => a
+    else if p == primWShl then match shift with
+      | some k => min 64 (a + k)
+      | none => 64
+    else 64
+
+-- what a binding says of its variable
+private def after (t : Table) (env : Env) (x : Nat) (ty : Int) (e : N) : Env :=
+  let env := if tyIsScalar ty then { env with ty := imInsert env.ty x ty.toNat, bits := imInsert env.bits x (bitsAfter env e) } else env
+  let y := intAt 0 e.ys
+  if e.op == opPrim && y >= 0 && e.ys.length == 1 then
+    let p := primOp e
+    if p == primBox then { env with box := imInsert env.box x y.toNat }
+    else if p == primBoxS then { env with boxS := imInsert env.boxS x y.toNat }
+    else if p == primUnbox then { env with unboxed := imInsert env.unboxed x y.toNat }
+    else env
+  else if e.op == opFap && e.ys.length == 1 && y >= 0 then
+    let f := fapFn e
+    let env := if t.writers.contains f then { env with made := imInsert env.made x y.toNat, by_ := imInsert env.by_ x f } else env
+    if t.box == some f then { env with word := imInsert env.word x y.toNat }
+    else if t.unbox == some f then
+      { env with source := imInsert env.source x y.toNat, word := imInsert env.word y.toNat x }
+    else env
+  else if e.op == opFap && e.ys.isEmpty then
+    match t.values[fapFn e]? with
+    | some (.cell w) => { env with cell := itPut env.cell x (code w) }
+    | _ => env
+  else if e.op == opCtor && withoutFields (infoOf e) e then { env with enum := imInsert env.enum x (infoOf e).cidx }
+  else env
+
+private inductive Known where
+  -- the variable y; the word v; the box of the number v; a constructor without fields
+  | var (y : Nat)
+  | word (v : Int)
+  | num (v : Nat)
+  | enum (i : CtorInfo)
+  -- another expression with the same value
+  | expr (e : N)
+  -- the word r where it is below 2 ^ n, and -1 elsewhere
+  | index (r n : Nat)
+  -- nothing shorter, but the value as a Nat
+  | nat (v : Nat)
+  | rest
+  deriving Inhabited
+
+private def found (y : Int) : Option Nat := if y < 0 then none else some y.toNat
+
+-- the word that a reader of a number gives for the object y; `cell`: what it gives for a cell where that is one literal
+private def readBox (t : Table) (env : Env) (nats : Array Nat) (ty : Int) (f y : Nat) : Known :=
+  let same := fun (r : Nat) => if imFind env.ty r == ty then Known.var r else .rest
+  match found (imFind env.box y) with
+  | some r => same r
+  | none =>
+    if t.unbox == some f then
+      match decode (itFind env.cell y), found (imFind env.word y) with
+      | some w, _ => .word w
+      | none, some r => same r
+      | none, none => .rest
+    else if t.nat.word == some f then
+      match natAt env nats y with
+      | some v => .word (wordOf v)
+      | none => .rest
+    else match t.readers[f]? with
+      | some (some k) =>
+        if (natAt env nats y).isSome || itFind env.cell y >= 0 then .word k
+        else match found (imFind env.made y), found (imFind env.by_ y) with
+          | some r, some g => match t.writers[g]? with
+            | some n => if k == -1 && imFind env.ty r == ty then .index r n else .rest
+            | none => .rest
+          | _, _ => .rest
+      | _ => .rest
+
+private def fold (t : Table) (env : Env) (nats : Array Nat) (ty : Int) (e : N) : Known :=
+  if e.op == opFap then
+    let f := fapFn e
+    match e.ys with
+    | [] => match t.values[f]? with
+      | some (.box v) => .num v
+      | some (.enum i) => .enum i
+      | some (.word w) => .word w
+      | some (.nat v) => .nat v
+      | _ => .rest
+    | [y] =>
+      if y < 0 then .rest
+      else if t.unbox == some f || t.nat.word == some f || t.readers.contains f then readBox t env nats ty f y.toNat
+      else if t.ops.succ == some f then
+        match natAt env nats y with
+        | some v => if v + 1 < natImmediate then .num (v + 1) else .nat (v + 1)
+        | none => .rest
+      else match t.writers[f]? with
+        | none => .rest
+        | some n =>
+          -- the object that the word was read from
+          match (if t.box == some f then found (imFind env.source y.toNat) else none) with
+          | some x => .var x
+          | none => if env.bitsOf y <= n then .expr (mkPrim primBox 0 0 [y]) else .rest
+    | [a, b] =>
+      match natAt env nats a, natAt env nats b with
+      | some va, some vb => match evalOrder t.nat f va vb, evalNat t.ops f va vb with
+        | some w, _ => .word w
+        | none, some v => if v < natImmediate then .num v else if Nat.log2 v < 4096 then .nat v else .rest
+        | none, none => .rest
+      | _, _ => .rest
+    | _ => .rest
+  else if e.op == opPrim && e.b == 0 && e.c == 0 then
+    let p := primOp e
+    match e.ys with
+    | [y] =>
+      if y < 0 then .rest
+      else
+        let i := y.toNat
+        if p == primUnbox || p == primTagOf then
+          match found (imFind env.box i), found (imFind env.enum i) with
+          | some r, _ => if imFind env.ty r == ty then .var r else .rest
+          | none, some c => .word c
+          | none, none => .rest
+        else if p == primUnboxS then
+          match found (imFind env.boxS i) with
+          | some r => if imFind env.ty r == ty then .var r else .rest
+          | none => match (found (imFind env.box i)).bind fun r => env.litOf r with
+            | some v => if v >= 0 && v < 4611686018427387904 then .word v else .rest
+            | none => .rest
+        else if p == primBox then
+          match found (imFind env.unboxed i) with
+          | some x => .var x
+          | none => .rest
+        else if p == primIsScalar then
+          if imFind env.box i >= 0 || imFind env.boxS i >= 0 || imFind env.enum i >= 0 then .word 1
+          else if itFind env.cell i >= 0 || imFind env.nat i >= 0 then .word 0
+          else .rest
+        else if p == primNot then match env.litOf y with
+          | some v => .word (if v == 0 then 1 else 0)
+          | none => .rest
+        else if p == primWNot then match env.litOf y with
+          | some v => .word (wordOf (-1 - v))
+          | none => .rest
+        else .rest
+    | [a, b] =>
+      match env.litOf a, env.litOf b with
+      | some va, some vb => match evalWord p va vb with
+        | some v => .word v
+        | none => .rest
+      | _, some vb =>
+        let small := env.bitsOf a
+        if p == primWAnd then
+          -- a mask of the low bits that keeps every bit a can have
+          let m := unsigned vb
+          if small <= 63 && (m + 1) &&& m == 0 && small <= bitLength m && a >= 0 && imFind env.ty a.toNat == ty then .var a.toNat
+          else .rest
+        else if p == primLt && vb == 0 && small <= 63 then .word 0
+        else if p == primWLt && small <= 63 && (1 <<< small) <= unsigned vb then .word 1
+        else .rest
+      | _, _ => .rest
+    | _ => .rest
+  else .rest
+
+-- a call of the Nat library that gives p + 1, and that goes where nothing reads it: p
+private def sumWithOne (t : Table) (env : Env) (nats : Array Nat) (e : N) : Option Int :=
+  if e.op != opFap || !e.kids.isEmpty || e.d != 0 || t.kept (fapFn e) then none
+  else match e.ys with
+    | [p] => if t.ops.succ == some (fapFn e) && p >= 0 then some p else none
+    | [a, b] =>
+      if t.ops.add != some (fapFn e) || a < 0 || b < 0 then none
+      else if natAt env nats b == some 1 then some a
+      else if natAt env nats a == some 1 then some b
+      else none
+    | _ => none
+
+-- `ble (s, b)` where s is such a sum and this call its one reader, and neither p nor b is a Nat in sight that is no
+-- immediate: the type and the call of the sum, p and b
+private def strictOrder (t : Table) (env : Env) (st : St) (ty : Int) (e : N) : Option (Int × N × Int × Int) :=
+  if !t.strict || e.op != opFap || !e.kids.isEmpty || e.d != 0 || t.nat.ble != some (fapFn e) || !tyIsScalar ty then none
+  else match e.ys with
+    | [s, b] =>
+      if s < 0 || b < 0 || st.uses.getD s.toNat 2 != 1 || imFind env.nat b.toNat >= 0 then none
+      else match (found (imFind env.sum s.toNat)).bind fun i => st.sums[i]? with
+        | some (sty, add) =>
+          let add := renExpr env.ren add
+          (sumWithOne t env st.nats add).bind fun p => if imFind env.nat p.toNat >= 0 then none else some (sty, add, p, b)
+        | none => none
+    | _ => none
+
+-- does the body read x
+private partial def reads (x : Int) (n : N) : Bool :=
+  if n.op == opVDecl then (exprArgs (vdeclExpr n)).contains x || reads x (bodyOf n)
+  else if n.op == opJDecl then reads x (jdeclBody n) || reads x (bodyOf n)
+  else if n.op == opCase then n.a == x || (caseAlts n).any fun a => reads x (altBody a)
+  else if n.op == opRet || n.op == opJmp then n.ys.contains x
+  else if isTerminal n then false
+  else n.a == x || n.ys.contains x || reads x (bodyOf n)
+
+private def binding (x : Nat) (ty : Int) (e : N) : N := mkVDecl x ty e mkUnreachable
+
+-- Every alternative binds its own number and ends the same way with it (`Bool.toUInt64`): the variable, its type and
+-- the end, as the first alternative writes them.
+private def ownNumber (alts : List N) : Option (Nat × Int × N) := do
+  let alts := alts.filter fun a => (altBody a).op != opUnreachable
+  if alts.length < 2 then none
+  let ends ← alts.mapM fun a => do
+    let b := altBody a
+    let k := bodyOf b
+    if a.op == opAltCtor && !(infoOf a).isRef && b.op == opVDecl && b.ys.isEmpty && (vdeclExpr b).op == opLit
+        && (vdeclExpr b).a == ((infoOf a).cidx : Int) && (k.op == opRet || k.op == opJmp) then
+      some (b.a, b.b, k)
+    else none
+  let (x, ty, k) ← ends.head?
+  let read := fun (x : Int) (k : N) => k.ys.map fun y => if y == x then -2 else y
+  if ends.all fun (y, ty', k') => ty' == ty && k'.op == k.op && k'.a == k.a && read y k' == read x k then some (x.toNat, ty, k)
+  else none
+
+private partial def go (t : Table) (env : Env) (n : N) (rev : List N) (st : St) : N × St :=
+  if n.op == opVDecl then
+    let e := renExpr env.ren (vdeclExpr n)
+    let x := vdeclVar n
+    let ty := vdeclTy n
+    let k := bodyOf n
+    if !n.ys.isEmpty then
+      let env := (vdeclBindsOf (vdeclBinds n)).foldl (fun env (x, ty) =>
+        if tyIsScalar ty then { env with ty := imInsert env.ty x ty.toNat } else env) env
+      go t env k ({ n with kids := [e, mkUnreachable] } :: rev) st
+    else if e.op == opLit then go t (env.withWord x ty e.a) k ({ n with kids := [e, mkUnreachable] } :: rev) st
+    else match fold t env st.nats ty e with
+      | .var y => go t { env with ren := imInsert env.ren x y } k rev { st with changed := true }
+      | .word v => go t (env.withWord x ty v) k (binding x ty (mkLit v) :: rev) { st with changed := true }
+      | .num v =>
+        let r := st.next
+        let env := env.withWord r tyI64 v
+        go t { env with box := imInsert env.box x r } k
+          (binding x ty (mkPrim primBox 0 0 [Int.ofNat r]) :: binding r tyI64 (mkLit v) :: rev)
+          { st with next := r + 1, changed := true }
+      | .enum i =>
+        go t { env with enum := imInsert env.enum x i.cidx } k (binding x ty (mkCtor i []) :: rev) { st with changed := true }
+      | .expr e => go t (after t env x ty e) k (binding x ty e :: rev) { st with changed := true }
+      | .index r bits =>
+        -- c is 1 where r is below 2 ^ bits, so c - 1 has no bit there and every bit elsewhere
+        let i := st.next
+        let var := fun (j : Nat) => Int.ofNat (i + j)
+        go t { env with ty := imInsert env.ty x ty.toNat } k
+          (binding x ty (mkPrim primWOr 0 0 [Int.ofNat r, var 3]) ::
+            binding (i + 3) tyI64 (mkPrim primWSub 0 0 [var 1, var 2]) :: binding (i + 2) tyI64 (mkLit 1) ::
+            binding (i + 1) tyI64 (mkPrim primWLt 0 0 [Int.ofNat r, var 0]) ::
+            binding i tyI64 (mkLit (wordOf (Int.ofNat (1 <<< bits)))) :: rev)
+          { st with next := i + 4, changed := true }
+      | .nat v =>
+        go t { after t env x ty e with nat := imInsert env.nat x st.nats.size } k ({ n with kids := [e, mkUnreachable] } :: rev)
+          { st with nats := st.nats.push v }
+      | .rest =>
+        match strictOrder t env st ty e with
+        | some (sty, add, p, b) =>
+          let j := st.next
+          let var := fun (i : Nat) => Int.ofNat (j + i)
+          let (rest, st) := go t { env with ty := imInsert env.ty x ty.toNat } k [] { st with next := j + 9, changed := true }
+          -- The rest is one join point that takes the answer, and a `case` on the answer stays the `case` it is. (A
+          -- first form made each alternative a join point of its own, so that each comparison went to it directly.
+          -- The reset of a cell closes an alternative and no join point's body, lib/lrc/ResetReuse.rsd `rrDMain`
+          -- after Lean's: a loop whose state is dead in the alternative that builds the next one, and returned in
+          -- the other, then allocated a cell every round.)
+          let ends := fun (r : Int) => mkJmp j [r]
+          let fast := mkVDecl (j + 4) tyI64 (mkPrim primUnbox 0 0 [p]) (mkVDecl (j + 5) tyI64 (mkPrim primUnbox 0 0 [b])
+            (mkVDecl (j + 6) ty (mkPrim primLt 0 0 [var 4, var 5]) (ends (var 6))))
+          let slow := mkVDecl (j + 7) sty { add with d := 1 }
+            (mkVDecl (j + 8) ty { e with ys := [var 7, b], d := 1 } (ends (var 8)))
+          -- an operand that is a box in sight is an immediate, and is not asked
+          let test := match [p, b].filter fun y => imFind env.box y.toNat < 0 with
+            | [] => fast
+            | [y] => mkVDecl (j + 3) tyI64 (mkPrim primIsScalar 0 0 [y]) (mkIfW (j + 3) fast slow)
+            | _ => mkVDecl (j + 1) tyI64 (mkPrim primIsScalar 0 0 [p]) (mkVDecl (j + 2) tyI64 (mkPrim primIsScalar 0 0 [b])
+              (mkVDecl (j + 3) tyI64 (mkPrim primAnd 0 0 [var 1, var 2]) (mkIfW (j + 3) fast slow)))
+          (reshapeRev rev (mkJDecl j [{ x, borrow := false, ty }] rest test), st)
+        | none =>
+          let env := after t env x ty e
+          if !tyIsScalar ty && (sumWithOne t env st.nats e).isSome then
+            go t { env with sum := imInsert env.sum x st.sums.size } k ({ n with kids := [e, mkUnreachable] } :: rev)
+              { st with sums := st.sums.push (ty, e) }
+          else go t env k ({ n with kids := [e, mkUnreachable] } :: rev) st
+  else if n.op == opJDecl then
+    let inner := (jdeclParams n).foldl (fun env p =>
+      if tyIsScalar p.ty then { env with ty := imInsert env.ty p.x p.ty.toNat } else env) env
+    let (v, st) := go t inner (jdeclBody n) [] st
+    go t env (bodyOf n) ({ n with kids := [v, mkUnreachable] } :: rev) st
+  else if n.op == opCase then
+    let x := renIdx env.ren n.a
+    let scalar := !tyIsObj n.b
+    let known := if scalar then env.litOf x else if x < 0 then none
+      else match found (imFind env.enum x.toNat), found (imFind env.box x.toNat) with
+        | some c, _ => some (c : Int)
+        | none, some r => (env.litOf r).bind fun v => if v < 0 then none else some v
+        | none, none => none
+    let own : Option (Env × N) := (ownNumber (caseAlts n)).bind fun (r, ty, k) =>
+      if !scalar then if ty == tyI64 then some (env, mkVDecl r ty (mkPrim primUnbox 0 0 [x]) k) else none
+      else if x >= 0 && imFind env.ty x.toNat == ty then some ({ env with ren := imInsert env.ren r x.toNat }, k)
+      else none
+    match known.bind fun v => altAt v (caseAlts n), own with
+    | some alt, _ => go t env (altBody alt) rev { st with changed := true }
+    | none, some (env, k) => go t env k rev { st with changed := true }
+    | none, none =>
+      let (alts, st) := (caseAlts n).foldl (fun (acc, st) alt =>
+        let v : Int := (infoOf alt).cidx
+        -- where the tested word is read again under its alternative, that reading is a literal
+        if scalar && x >= 0 && alt.op == opAltCtor && st.uses.getD x.toNat 2 > 1 && (reads n.a (altBody alt) || reads x (altBody alt)) then
+          let r := st.next
+          let ty := let ty := imFind env.ty x.toNat; if ty < 0 then n.b else ty
+          let env := env.withWord r ty v
+          let ren := imInsert (imInsert env.ren x.toNat r) n.a.toNat r
+          let (b, st) := go t { env with ren } (altBody alt) [binding r ty (mkLit v)] { st with next := r + 1, changed := true }
+          (altSetBody alt b :: acc, st)
+        else
+          let (b, st) := go t env (altBody alt) [] st
+          (altSetBody alt b :: acc, st)) ([], st)
+      (reshapeRev rev { n with a := x, kids := alts.reverse }, st)
+  else if n.op == opRet || n.op == opJmp then (reshapeRev rev { n with ys := renArgs env.ren n.ys }, st)
+  else if isTerminal n then (reshapeRev rev n, st)
+  else go t env (bodyOf n) (setBody (renIns env.ren n) mkUnreachable :: rev) st
+where
+  vdeclBindsOf : List Int → List (Nat × Int)
+    | x :: ty :: rest => if x >= 0 then (x.toNat, ty) :: vdeclBindsOf rest else vdeclBindsOf rest
+    | _ => []
+
+/-! ### Join points -/
+
+private structure Sight where
+  -- by variable: the expression that binds it (`mkUnreachable`: none), its type, how often it is read
+  defs : Array N
+  tys : Array Int
+  uses : Array Nat
+  -- by variable: 1 where it is projected or asked for its constructor
+  apart : Array Nat
+  jumps : List (Nat × List Int) := []
+
+private def Sight.read (s : Sight) (ys : List Int) : Sight :=
+  { s with uses := ys.foldl (fun u y => if y < 0 || y.toNat >= u.size then u else u.set! y.toNat (u.getD y.toNat 0 + 1)) s.uses }
+
+private def Sight.bind (s : Sight) (x : Nat) (ty : Int) (e : N) : Sight :=
+  match s with
+  | ⟨defs, tys, uses, apart, jumps⟩ => ⟨defs.set! x e, tys.set! x ty, uses, apart, jumps⟩
+
+private def Sight.takes (s : Sight) (y : Int) : Sight :=
+  if y < 0 then s else { s with apart := s.apart.set! y.toNat 1 }
+
+private partial def scan (n : N) (s : Sight) : Sight :=
+  if n.op == opVDecl then
+    let e := vdeclExpr n
+    let s := s.read (exprArgs e)
+    let s := if e.op == opProj then s.takes (intAt 0 e.ys) else s
+    scan (bodyOf n) (if n.ys.isEmpty then s.bind (vdeclVar n) (vdeclTy n) e else s)
+  else if n.op == opJDecl then
+    scan (bodyOf n) (scan (jdeclBody n) ((jdeclParams n).foldl (fun s p => s.bind p.x p.ty mkUnreachable) s))
+  else if n.op == opCase then
+    (caseAlts n).foldl (fun s a => scan (altBody a) s) ((s.read [n.a]).takes n.a)
+  else if n.op == opJmp then { s.read n.ys with jumps := (jmpId n, n.ys) :: s.jumps }
+  else if n.op == opRet then s.read n.ys
+  else if isTerminal n then s
+  else scan (bodyOf n) (s.read (insUses n))
+
+private def sightOf (d : Decl) (size : Nat) : Sight :=
+  scan d.body (d.xs.foldl (fun s p => s.bind p.x p.ty mkUnreachable)
+    { defs := arrFill size mkUnreachable, tys := arrFill size (-1 : Int), uses := arrFill size 0, apart := arrFill size 0 })
+
+/-- How a jump's argument was built. -/
+private inductive Way where
+  | unset
+  -- the word v; the box of the literal v; a constructor without fields
+  | word (v : Int)
+  | num (v : Int)
+  | enum (i : CtorInfo)
+  -- a word's box, by `primBox` or `primBoxS`; a writer's result; a constructor's cell
+  | box (p : Nat)
+  | made (f : Nat)
+  | cell (i : CtorInfo) (fields : Nat)
+  | any
+  deriving Inhabited
+
+private def Way.meet (t : Table) : Way → Way → Way
+  | .unset, w => w
+  | w, .unset => w
+  | .word a, .word b => if a == b then .word a else .any
+  | .num a, .num b => if a == b then .num a else .box primBox
+  | .num _, .box p => if p == primBox then .box p else .any
+  | .box p, .num _ => if p == primBox then .box p else .any
+  | .box p, .box q => if p == q then .box p else .any
+  | .num a, .made f => if a >= 0 && bitLength a.toNat <= t.writers.getD f 0 then .made f else .any
+  | .made f, .num a => if a >= 0 && bitLength a.toNat <= t.writers.getD f 0 then .made f else .any
+  | .made f, .made g => if f == g then .made f else .any
+  | .enum i, .enum j => if i == j then .enum i else .any
+  | .cell i k, .cell j l => if i == j && k == l then .cell i k else .any
+  | _, _ => .any
+
+private def wayOf (t : Table) (s : Sight) (y : Int) : Way :=
+  if y < 0 then .any
+  else
+    let e := s.defs.getD y.toNat mkUnreachable
+    let r := intAt 0 e.ys
+    let once := s.uses.getD y.toNat 2 <= 1
+    let isWord := e.ys.length == 1 && r >= 0 && s.tys.getD r.toNat (-1) == tyI64
+    if e.op == opLit then .word e.a
+    else if e.op == opPrim && (primOp e == primBox || primOp e == primBoxS) && isWord then
+      let er := s.defs.getD r.toNat mkUnreachable
+      if er.op == opLit && primOp e == primBox then .num er.a else .box (primOp e)
+    else if e.op == opFap && e.d == 0 && t.writers.contains (fapFn e) && isWord && once then .made (fapFn e)
+    else if e.op == opCtor then
+      let i := infoOf e
+      if withoutFields i e then .enum i
+      else if i.ssize == 0 && ctorUsize e == 0 && once && i.cidx < 244 && !e.ys.isEmpty && e.ys.all (· >= 0) then .cell i e.ys.length
+      else .any
+    else .any
+
+-- the tag that a jump's argument has
+private def tagOf (s : Sight) (y : Int) : Option Int :=
+  if y < 0 then none
+  else
+    let e := s.defs.getD y.toNat mkUnreachable
+    if e.op == opLit then some e.a
+    else if e.op == opCtor && (infoOf e).cidx < 244 then some (infoOf e).cidx
+    else if e.op == opPrim && primOp e == primBox && intAt 0 e.ys >= 0 then
+      -- (`primBox` takes no word below zero)
+      let l := s.defs.getD (intAt 0 e.ys).toNat mkUnreachable
+      if l.op == opLit then some l.a else none
+    else none
+
+/-- Where an argument of an application comes from, seen from a jump. -/
+private inductive Source where
+  | var (y : Int)
+  | param (place : Nat)
+  -- a literal, a box of one, a constructor without fields
+  | closed (ins : List (Int × N))
+  deriving Inhabited
+
+private inductive Plan where
+  -- each parameter as what the jumps built it from
+  | parts (ways : List Way)
+  -- the parameter at this place is a closure whose application to these arguments, `depth` calls below, is y : ty
+  | apply (place y : Nat) (ty : Int) (args : List Source) (depth : Nat)
+  -- the parameter at this place is a closure of one of these functions with so many fields, and the body only
+  -- applies it; `width`: the most fields
+  | closures (place : Nat) (fns : List (Nat × Nat)) (width : Nat)
+  -- the parameter that the body's `case` asks, that `case`'s alternatives by tag, and the join points of those that
+  -- a jump goes to
+  | split (place : Nat) (alts : List N) (to : List (Nat × Nat))
+
+private def isPart : Way → Bool
+  | .any | .unset => false
+  | _ => true
+
+-- `y := apply p args`
+private def appliesTo (region : Region) (p : Nat) (n : N) : Bool :=
+  let e := vdeclExpr n
+  n.op == opVDecl && n.ys.isEmpty && e.op == opFap && e.d == 0 && region.isApplyFn (fapFn e) && e.ys.head? == some (p : Int)
+    && !(e.ys.drop 1).contains (p : Int) && n.b == tyTObj
+
+-- the applications of p in a body, each by the number of its arguments
+private partial def widthsOf (region : Region) (p : Nat) (n : N) (acc : List Nat) : List Nat :=
+  if n.op == opVDecl then widthsOf region p (bodyOf n) (if appliesTo region p n then ((vdeclExpr n).ys.length - 1) :: acc else acc)
+  else if n.op == opJDecl then widthsOf region p (bodyOf n) (widthsOf region p (jdeclBody n) acc)
+  else if n.op == opCase then (caseAlts n).foldl (fun acc a => widthsOf region p (altBody a) acc) acc
+  else if isTerminal n then acc
+  else widthsOf region p (bodyOf n) acc
+
+-- the application of p that every run of a body reaches: the binding, and what is bound in front of it
+private partial def onLine (region : Region) (p : Nat) (n : N) (bound : List (Nat × N)) : Option (N × List (Nat × N)) :=
+  if appliesTo region p n then some (n, bound)
+  else if n.op == opVDecl then
+    onLine region p (bodyOf n) ((vdeclVar n, if n.ys.isEmpty then vdeclExpr n else mkUnreachable) ::
+      (bindVars n.ys).map (·, mkUnreachable) ++ bound)
+  else if isTerminal n then none
+  else onLine region p (bodyOf n) bound
+
+private def sourceOf (ps : List Param) (bound : List (Nat × N)) (y : Int) : Option Source :=
+  if y < 0 then some (.var y)
+  else match ps.findIdx? (fun p => (p.x : Int) == y), bound.lookup y.toNat with
+    | some i, _ => some (.param i)
+    | none, none => some (.var y)
+    | none, some e =>
+      if e.op == opLit then some (.closed [(tyI64, e)])
+      else if e.op == opCtor && withoutFields (infoOf e) e then some (.closed [(tyTObj, e)])
+      else if e.op == opPrim && primOp e == primBox then
+        match bound.lookup (intAt 0 e.ys).toNat with
+        | some l => if l.op == opLit then some (.closed [(tyI64, l), (tyTObj, e)]) else none
+        | none => none
+      else none
+
+-- the functions of the closures that the jumps bring at a place, each with the number of its fields: where every
+-- jump brings one, and one of `width` arguments fewer than its function takes
+private def closuresOf (t : Table) (region : Region) (s : Sight) (jumps : List (List Int)) (place width : Nat) :
+    Option (List (Nat × Nat)) :=
+  jumps.foldlM (fun (fns : List (Nat × Nat)) ys =>
+    let y := intAt place ys
+    let e := if y < 0 then mkUnreachable else s.defs.getD y.toNat mkUnreachable
+    let f := papFn e
+    match (if e.op == opPap && !(region.imageFns > 0 && isOwnFn region.imageFns f) then dtFind t.tab f else none) with
+    | some d =>
+      if d.ext || d.xs.length != e.ys.length + width || d.rets != [tyTObj] || !(d.xs.all fun p => tyIsObj p.ty) then none
+      else some (if fns.contains (f, e.ys.length) then fns else fns ++ [(f, e.ys.length)])
+    | none => none) []
+
+-- what is done about a parameter that the body only applies
+private def closurePlan (t : Table) (region : Region) (s : Sight) (jumps : List (List Int)) (ps : List Param) (body : N) :
+    Option Plan :=
+  (enumL ps).findSome? fun (place, p) =>
+    if !tyIsObj p.ty || jumps.isEmpty || !(jumps.all fun ys =>
+        let y := intAt place ys
+        y >= 0 && (s.defs.getD y.toNat mkUnreachable).op == opPap) then none
+    else match widthsOf region p.x body [] with
+      | [] => none
+      | width :: rest =>
+        if rest.length > 3 || rest.any (· != width) || s.uses.getD p.x 0 != rest.length + 1 then none
+        else do
+          let fns ← closuresOf t region s jumps place width
+          -- (in a program with host effects a call keeps its place)
+          let front := if fns.length < 2 || !rest.isEmpty || !region.floatLets then none else do
+            let (n, bound) ← onLine region p.x body []
+            let args ← ((vdeclExpr n).ys.drop 1).mapM (sourceOf ps bound)
+            some (Plan.apply place (vdeclVar n) n.b args (fapDepth (vdeclExpr n)))
+          match front with
+          | some plan => some plan
+          | none => if fns.length > 4 then none else some (.closures place fns (fns.foldl (fun m f => max m f.2) 0))
+
+-- each join point's jumps
+private def jumpsOf (s : Sight) : Std.HashMap Nat (List (List Int)) :=
+  s.jumps.foldl (fun m (j, ys) => m.insert j (ys :: m.getD j [])) {}
+
+-- the arguments of a join point's jumps, met
+private def waysOf (t : Table) (s : Sight) (jumps : List (List Int)) : List Way :=
+  match jumps.map (·.map (wayOf t s)) with
+  | [] => []
+  | ways :: rest => rest.foldl (fun old ways => (old.zip ways).map fun (a, b) => a.meet t b) ways
+
+-- the join points of a body, each with its plan. A join point's parameters are taken as parts first; its `case` is
+-- looked at in the round after.
+private partial def plansOf (t : Table) (region : Region) (s : Sight) (jumps : Std.HashMap Nat (List (List Int))) (n : N)
+    (plans : Std.HashMap Nat Plan) (next : Nat) : Std.HashMap Nat Plan × Nat :=
+  let again := plansOf t region s jumps
+  if n.op == opJDecl then
+    let j := jdeclId n
+    let ps := jdeclParams n
+    let (plans, next) := again (jdeclBody n) plans next
+    let to := jumps.getD j []
+    let ws := waysOf t s to
+    -- a cell is taken apart where the body takes it apart
+    let ws := (ws.zip ps).map fun (w, p) => match w with
+      | .cell i k => if s.apart.getD p.x 0 == 1 then .cell i k else .any
+      | w => w
+    if ws.length == ps.length && ws.any isPart then again (bodyOf n) (plans.insert j (.parts ws)) next
+    else
+      let c := skipGuards (jdeclBody n)
+      let alts := caseAlts c
+      match closurePlan t region s to ps (jdeclBody n),
+          (if c.op == opCase && alts.length > 1 then ps.findIdx? fun p => (p.x : Int) == c.a else none) with
+      | some plan, _ => again (bodyOf n) (plans.insert j plan) next
+      | none, none => again (bodyOf n) plans next
+      | none, some place =>
+        let hit := to.foldl (fun (hit : List Nat) ys =>
+          match (tagOf s (intAt place ys)).bind fun v => altIdx v alts with
+            | some i => if hit.contains i then hit else i :: hit
+            | none => hit) []
+        if hit.isEmpty then again (bodyOf n) plans next
+        else
+          let to := (enumL hit).map fun (k, i) => (i, next + k)
+          again (bodyOf n) (plans.insert j (.split place (alts.map fun a => altSetBody a mkUnreachable) to)) (next + hit.length)
+  else if n.op == opCase then
+    (caseAlts n).foldl (fun (plans, next) a => again (altBody a) plans next) (plans, next)
+  else if isTerminal n then (plans, next)
+  else again (bodyOf n) plans next
+
+private def partArgs (s : Sight) : List Way → List Int → List Int
+  | w :: ws, y :: ys =>
+    let rest := partArgs s ws ys
+    let e := s.defs.getD y.toNat mkUnreachable
+    match w with
+    | .word _ | .num _ | .enum _ => rest
+    | .box _ | .made _ => intAt 0 e.ys :: rest
+    | .cell _ _ => e.ys ++ rest
+    | .any | .unset => y :: rest
+  | _, ys => ys
+
+-- the parameters, and the bindings the body begins with (the last one first)
+private def partParams : List Way → List Param → Nat → List N → List Param × List N × Nat
+  | w :: ws, p :: ps, next, rev =>
+    match w with
+    | .word v => partParams ws ps next (binding p.x p.ty (mkLit v) :: rev)
+    | .num v =>
+      partParams ws ps (next + 1) (binding p.x p.ty (mkPrim primBox 0 0 [Int.ofNat next]) :: binding next tyI64 (mkLit v) :: rev)
+    | .enum i => partParams ws ps next (binding p.x p.ty (mkCtor i []) :: rev)
+    | .box q =>
+      let (xs, rev, next') := partParams ws ps (next + 1) (binding p.x p.ty (mkPrim q 0 0 [Int.ofNat next]) :: rev)
+      ({ x := next, borrow := false, ty := tyI64 } :: xs, rev, next')
+    | .made f =>
+      let (xs, rev, next') := partParams ws ps (next + 1) (binding p.x p.ty (mkFapSame f [Int.ofNat next]) :: rev)
+      ({ x := next, borrow := false, ty := tyI64 } :: xs, rev, next')
+    | .cell i k =>
+      let fields := (List.range k).map (next + ·)
+      let (xs, rev, next') := partParams ws ps (next + k) (binding p.x p.ty (mkCtor i (fields.map Int.ofNat)) :: rev)
+      (fields.map (fun x => { x, borrow := false, ty := tyTObj : Param }) ++ xs, rev, next')
+    | .any | .unset =>
+      let (xs, rev, next') := partParams ws ps next rev
+      (p :: xs, rev, next')
+  | _, ps, next, rev => (ps, rev, next)
+
+private partial def guardsOf (n : N) : List N :=
+  if n.op == opMData && n.a == 1 then setBody n mkUnreachable :: guardsOf (bodyOf n) else []
+
+-- a line without the binding of y
+private partial def without (y : Nat) (n : N) (rev : List N) : N :=
+  if n.op == opVDecl && vdeclVar n == y then reshapeRev rev (bodyOf n)
+  else if isTerminal n then reshapeRev rev n
+  else without y (bodyOf n) (setBody n mkUnreachable :: rev)
+
+-- the body with a call at each application of p: of the one function, or of the one that the number `tag` says
+private partial def callKnown (region : Region) (p : Nat) (tag : Option Nat) (fns : List (Nat × Nat)) (fields : List Int)
+    (n : N) (rev : List N) (next : Nat) : N × Nat :=
+  let again := callKnown region p tag fns fields
+  if appliesTo region p n then
+    let e := vdeclExpr n
+    let call := fun ((f, k) : Nat × Nat) => mkFapAt (fapDepth e) f (fields.take k ++ e.ys.drop 1)
+    let (rest, next) := again (bodyOf n) [] next
+    match tag, fns with
+    | some g, _ =>
+      let alts := (enumL fns).map fun (i, fn) =>
+        let r := next + 1 + i
+        let b := mkVDecl r n.b (call fn) (mkJmp next [Int.ofNat r])
+        if i + 1 == fns.length then mkAltDefault b else mkAltCtor (boolInfo i) b
+      (reshapeRev rev (mkJDecl next [{ x := vdeclVar n, borrow := false, ty := n.b }] rest (mkCase g tyI64 alts)),
+        next + 1 + fns.length)
+    | none, fn :: _ => (reshapeRev rev (mkVDecl (vdeclVar n) n.b (call fn) rest), next)
+    | none, [] => (reshapeRev rev n, next)
+  else if n.op == opJDecl then
+    let (b, next) := again (jdeclBody n) [] next
+    again (bodyOf n) ({ n with kids := [b, mkUnreachable] } :: rev) next
+  else if n.op == opCase then
+    let (alts, next) := (caseAlts n).foldl (fun (acc, next) a =>
+      let (b, next) := again (altBody a) [] next
+      (altSetBody a b :: acc, next)) ([], next)
+    (reshapeRev rev { n with kids := alts.reverse }, next)
+  else if isTerminal n then (reshapeRev rev n, next)
+  else again (bodyOf n) (setBody n mkUnreachable :: rev) next
+
+-- the arguments of an application, written in front of a jump: the variables, their bindings (the last one first)
+private def argsAt (ys : List Int) : List Source → Nat → List N → List Int × List N × Nat
+  | [], next, rev => ([], rev, next)
+  | a :: rest, next, rev =>
+    let (y, rev, next) := match a with
+      | .var y => (y, rev, next)
+      | .param i => (intAt i ys, rev, next)
+      | .closed ins =>
+        let (rev, next) := ins.foldl (fun (rev, next) (ty, e) =>
+          (binding next ty (if e.op == opPrim then { e with ys := [Int.ofNat (next - 1)] } else e) :: rev, next + 1)) (rev, next)
+        (Int.ofNat (next - 1), rev, next)
+    let (more, rev, next) := argsAt ys rest next rev
+    (y :: more, rev, next)
+
+private partial def joinGo (region : Region) (s : Sight) (plans : Std.HashMap Nat Plan) (n : N) (rev : List N) (next : Nat) : N × Nat :=
+  if n.op == opJDecl then
+    let j := jdeclId n
+    let ps := jdeclParams n
+    let (body, next) := joinGo region s plans (jdeclBody n) [] next
+    match plans[j]? with
+    | some (.parts ways) =>
+      let (xs, first, next) := partParams ways ps next []
+      joinGo region s plans (bodyOf n) (mkJDecl j xs (reshapeRev first body) mkUnreachable :: rev) next
+    | some (.apply place y ty _ _) =>
+      let xs := (enumL ps).map fun (i, p) => if i == place then { x := y, borrow := false, ty } else p
+      joinGo region s plans (bodyOf n) (mkJDecl j xs (without y body []) mkUnreachable :: rev) next
+    | some (.closures place fns width) =>
+      let tag := if fns.length < 2 then none else some next
+      let first := next + 1
+      let fields := (List.range width).map (first + ·)
+      let made := (tag.toList.map fun x => { x, borrow := false, ty := tyI64 : Param }) ++
+        fields.map fun x => { x, borrow := false, ty := tyTObj : Param }
+      let p := (ps[place]?.getD { x := 0, borrow := false, ty := tyTObj }).x
+      let (body, next) := callKnown region p tag fns (fields.map Int.ofNat) body [] (first + width)
+      joinGo region s plans (bodyOf n) (mkJDecl j (ps.take place ++ made ++ ps.drop (place + 1)) body mkUnreachable :: rev) next
+    | some (.split _ _ to) =>
+      let guards := guardsOf body
+      let c := skipGuards body
+      -- each alternative that a jump goes to: a join point with the same parameters, renamed
+      let (alts, joins, next) := (enumL (caseAlts c)).foldl (fun (alts, joins, next) (i, alt) =>
+        match to.lookup i with
+        | none => (alt :: alts, joins, next)
+        | some id =>
+          let raw := !tyIsObj c.b
+          -- the constructor that the alternative stands for stays in sight of the passes behind
+          let inner := if !raw && alt.op == opAltCtor && (infoOf alt).isRef then { c with kids := [alt] } else altBody alt
+          let xs := (enumL ps).map fun (k, p) => { p with x := next + k }
+          let names := (ps.zip xs).foldl (fun m (p, x) => imInsert m p.x x.x) imEmpty
+          let r := normGo (reshape guards inner) names (next + ps.length)
+          let join := mkJDecl id xs r.node mkUnreachable
+          let args := ps.map fun p => Int.ofNat p.x
+          let jump :=
+            if raw && alt.op == opAltCtor then
+              -- the tested word is the alternative's number there
+              let v := r.next
+              mkVDecl v c.b (mkLit (infoOf alt).cidx) (mkJmp id (args.map fun y => if y == c.a then Int.ofNat v else y))
+            else mkJmp id args
+          (altSetBody alt jump :: alts, join :: joins, r.next + 1)) ([], [], next)
+      let main := mkJDecl j ps (reshape guards { c with kids := alts.reverse }) mkUnreachable
+      joinGo region s plans (bodyOf n) (main :: joins ++ rev) next
+    | none => joinGo region s plans (bodyOf n) ({ n with kids := [body, mkUnreachable] } :: rev) next
+  else if n.op == opJmp then
+    let j := jmpId n
+    let closure := fun (place : Nat) => s.defs.getD (intAt place n.ys).toNat mkUnreachable
+    match plans[j]? with
+    | some (.parts ways) => (reshapeRev rev (mkJmp j (partArgs s ways n.ys)), next)
+    | some (.apply place _ ty args depth) =>
+      let e := closure place
+      let (args, rev, next) := argsAt n.ys args next rev
+      (reshapeRev (binding next ty (mkFapAt depth (papFn e) (papArgs e ++ args)) :: rev)
+        (mkJmp j (n.ys.set place (Int.ofNat next))), next + 1)
+    | some (.closures place fns width) =>
+      let e := closure place
+      let fields := papArgs e ++ List.replicate (width - (papArgs e).length) (-1)
+      let which := (fns.findIdx? (· == (papFn e, (papArgs e).length))).getD 0
+      let (tag, rev, next) := if fns.length < 2 then ([], rev, next)
+        else ([Int.ofNat next], binding next tyI64 (mkLit (Int.ofNat which)) :: rev, next + 1)
+      (reshapeRev rev (mkJmp j (n.ys.take place ++ tag ++ fields ++ n.ys.drop (place + 1))), next)
+    | some (.split place alts to) =>
+      match ((tagOf s (intAt place n.ys)).bind fun v => altIdx v alts).bind fun i => to.lookup i with
+      | some id => (reshapeRev rev (mkJmp id n.ys), next)
+      | none => (reshapeRev rev n, next)
+    | none => (reshapeRev rev n, next)
+  else if n.op == opCase then
+    let (alts, next) := (caseAlts n).foldl (fun (acc, next) a =>
+      let (b, next) := joinGo region s plans (altBody a) [] next
+      (altSetBody a b :: acc, next)) ([], next)
+    (reshapeRev rev { n with kids := alts.reverse }, next)
+  else if isTerminal n then (reshapeRev rev n, next)
+  else joinGo region s plans (bodyOf n) (setBody n mkUnreachable :: rev) next
+
+/-! ### The pass -/
+
+private partial def hasAp (n : N) : Bool :=
+  if n.op == opVDecl then (vdeclExpr n).op == opAp || hasAp (bodyOf n)
+  else if n.op == opJDecl then hasAp (jdeclBody n) || hasAp (bodyOf n)
+  else if n.op == opCase then (caseAlts n).any fun a => hasAp (altBody a)
+  else if isTerminal n then false
+  else hasAp (bodyOf n)
+
+private def scalarParams (ps : List Param) : Env :=
+  ps.foldl (fun env p => if tyIsScalar p.ty then { env with ty := imInsert env.ty p.x p.ty.toNat } else env) {}
+
+-- the bindings that nothing reads any more, an unread call among them
+private def dropDead (t : Table) (d : Decl) : Decl :=
+  declElimDeadKeep { d with body := deadCalls true (fun f => !t.kept f) d.body t.joinParams }
+
+-- a function of one line at its calls
+private def expandLeaves (t : Table) (nImg : Nat) (d : Decl) : Decl :=
+  if (ilCallList d.body [] true).any fun f => f >= 0 && vsContains t.leaves f.toNat then
+    { d with body := (ilGo t.leaves t.tab nImg d.body (declMaxIndex d + 1)).node }
+  else d
+
+-- a round: the functions of one line; a join point with one jump goes in its place and a known cell is taken apart
+-- (`constructors`); what is known on the way; the join points. `true`: there was something to do in the last two
+private def round (t : Table) (region : Region) (d : Decl) : Decl × Bool :=
+  let d := (constructors region [expandLeaves t region.imageFns d]).headD d
+  let next := declMaxIndex d + 1
+  let (body, st) := go t (scalarParams d.xs) d.body [] { next, uses := (sightOf d next).uses }
+  let d := dropDead t (if st.changed then { d with body } else d)
+  let next := declMaxIndex d + 1
+  let s := sightOf d next
+  if s.jumps.isEmpty then (d, st.changed)
+  else
+    let (plans, next) := plansOf t region s (jumpsOf s) d.body {} next
+    if plans.isEmpty then (d, st.changed)
+    else (dropDead t { d with body := (joinGo region s plans d.body [] next).1 }, true)
+
+private def rounds (t : Table) (region : Region) : Nat → Decl → Decl
+  | 0, d => dropDead t ((constructors region [d]).headD d)
+  | left + 1, d =>
+    let (d, more) := round t region d
+    if more then rounds t region left d else d
+
+private def takesPart (t : Table) (region : Region) (d : Decl) : Bool :=
+  !d.ext && d.f >= region.first && !region.isApplyFn d.f && !t.isWorker d.f && !hasAp d.body
+
+private def intoAlternatives (region : Region) (hold : HoldCtx) (d : Decl) : Decl :=
+  if region.floatLets then
+    let bound := declMaxIndex d + 1
+    { d with body := floatBody region.primReadsAboveJoins region.readsAboveCases region.floatTable hold bound d.body }
+  else d
+
+/-- One declaration. -/
+def onDecl (t : Table) (region : Region) (hold : HoldCtx) (d : Decl) : Decl :=
+  if takesPart t region d then
+    intoAlternatives region hold (rounds t region roundLimit (if declUniqueIds d then d else declNormalizeIds d))
+  else d
+
+/-- The pass on a program. -/
+def run (region : Region) (nat : NatFns) (decls : List Decl) (maps : Maps := {}) : List Decl :=
+  let t := tableOf region nat decls
+  let hold := holdOf region decls
+  maps.decl (onDecl t region hold) decls
+
+/-! ### The results of a function, by one writer
+
+`WordForms` gives a function a second form that returns a word where each of its results is a box that the pair's
+writer made. A result whose word is a literal, or below 2^63 on the way, is a plain box here (`Lean.Expr.mkData` has
+one: the value of its `panic`), and one such result keeps every caller at the object, a cell for each second hash.
+So where a function's results are fixed-width numbers they are all written by the writer in front of that step: the
+box of a word that is not below zero is what the writer gives for it. Behind the step `go` takes the writer's test out
+again where no form was made. -/
+
+private structure Results where
+  -- the functions whose result the pair's reader reads somewhere, or that return the writer's result
+  fixed : List Nat := []
+  -- a function, and one whose result it returns
+  returned : List (Nat × Nat) := []
+
+private partial def resultsGo (box unbox f : Nat) (n : N) (from_ : IMap) (acc : Results) : Results :=
+  if n.op == opVDecl then
+    let e := vdeclExpr n
+    let y := intAt 0 e.ys
+    let g := if e.op == opFap && fapFn e == unbox && y >= 0 then imFind from_ y.toNat else -1
+    let acc := if g >= 0 then { acc with fixed := g.toNat :: acc.fixed } else acc
+    resultsGo box unbox f (bodyOf n) (if e.op == opFap && n.ys.isEmpty then imInsert from_ (vdeclVar n) (fapFn e) else from_) acc
+  else if n.op == opJDecl then resultsGo box unbox f (bodyOf n) from_ (resultsGo box unbox f (jdeclBody n) from_ acc)
+  else if n.op == opCase then (caseAlts n).foldl (fun acc a => resultsGo box unbox f (altBody a) from_ acc) acc
+  else if n.op == opRet then
+    match n.ys with
+    | [y] =>
+      let g := if y < 0 then -1 else imFind from_ y.toNat
+      if g < 0 then acc
+      else if g.toNat == box then { acc with fixed := f :: acc.fixed }
+      else { acc with returned := (f, g.toNat) :: acc.returned }
+    | _ => acc
+  else if isTerminal n then acc
+  else resultsGo box unbox f (bodyOf n) from_ acc
+
+private partial def closeOver (next : Std.HashMap Nat (List Nat)) : List Nat → VSet → VSet
+  | [], seen => seen
+  | f :: work, seen =>
+    if vsContains seen f then closeOver next work seen
+    else closeOver next (next.getD f [] ++ work) (vsInsert seen f)
+
+private partial def writeResults (t : Table) (box : Nat) (env : Env) (n : N) (rev : List N) (next : Nat) : N × Nat :=
+  if n.op == opVDecl then
+    let e := vdeclExpr n
+    let env := if !n.ys.isEmpty then env else if e.op == opLit then env.withWord (vdeclVar n) (vdeclTy n) e.a
+      else after t env (vdeclVar n) (vdeclTy n) e
+    writeResults t box env (bodyOf n) (setBody n mkUnreachable :: rev) next
+  else if n.op == opJDecl then
+    let (b, next) := writeResults t box env (jdeclBody n) [] next
+    writeResults t box env (bodyOf n) ({ n with kids := [b, mkUnreachable] } :: rev) next
+  else if n.op == opCase then
+    let (alts, next) := (caseAlts n).foldl (fun (acc, next) a =>
+      let (b, next) := writeResults t box env (altBody a) [] next
+      (altSetBody a b :: acc, next)) ([], next)
+    (reshapeRev rev { n with kids := alts.reverse }, next)
+  else if n.op == opRet then
+    match (match n.ys with | [y] => found (if y < 0 then -1 else imFind env.box y.toNat) | _ => none) with
+    | some r =>
+      if imFind env.ty r == tyI64 && env.bitsOf r <= t.writers.getD box 0 then
+        (reshapeRev (binding next tyTObj (mkFapSame box [Int.ofNat r]) :: rev) (mkRet [Int.ofNat next]), next + 1)
+      else (reshapeRev rev n, next)
+    | none => (reshapeRev rev n, next)
+  else if isTerminal n then (reshapeRev rev n, next)
+  else writeResults t box env (bodyOf n) (setBody n mkUnreachable :: rev) next
+
+/-- Each fixed-width result as the writer's. -/
+def writers (region : Region) (nat : NatFns) (decls : List Decl) : List Decl :=
+  match region.boxUnboxPairs.head? with
+  | none => decls
+  | some (box, unbox) =>
+    let t := tableOf region nat decls
+    let r := decls.foldl (fun acc d => if d.ext then acc else resultsGo box unbox d.f d.body imEmpty acc) {}
+    let fixed := closeOver (r.returned.foldl (fun m (f, g) => m.insert f (g :: m.getD f [])) {}) r.fixed vsEmpty
+    decls.map fun d =>
+      if takesPart t region d && d.rets == [tyTObj] && vsContains fixed d.f then
+        { d with body := (writeResults t box (scalarParams d.xs) d.body [] (declMaxIndex d + 1)).1 }
+      else d
+
+/-- The pass, the forms that carry a word across a call, and the pass on what they bring in sight. -/
+def optimize (region : Region) (nat : NatFns) (decls : List Decl) (maps : Maps := {}) : WordForms.Result :=
+  let r := WordForms.run region (writers region nat (run region nat decls maps))
+  if r.ok then { r with decls := run region nat r.decls maps } else r
+
+end Lrc.LocalWords

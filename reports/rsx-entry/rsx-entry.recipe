@@ -1,0 +1,667 @@
+#!/bin/sh
+# provenance: ours (searched: reports/rsx-lrc/w11-tracked-fixpoint.recipe, reports/rsx-lrc/w11-values.recipe and
+# reports/frontend-boot/direct-native-tools.recipe build and run the rsx compiler on the compiler's own closure and on
+# Lean-exported value rows; none takes another elaborator's export as its input or records what a compile reads)
+#
+# The rsx entry (plan/Closure.lean open.rsx_entry): the compiler's only program input is the program's rsx, the RSXB2
+# kernel environment and its execution bindings (n_stripped.rsxb2, n_bindings.rsxb2), whoever produced the kernel terms
+# (Lean's elaborator through LiexportMain, or the rsd038 elaborator's candidate.liexport). The compiler is
+# Rsx.LowerCode.compileRsxWasm (semantics/Rsx/CompileWasm.rsd): natively the Lean-built out/rsx-lrc/w11/w11-compile,
+# as a guest SELF1.wasm, the same definition compiled by itself (reports/frontend-boot/E4-DIRECT-STATUS.md).
+#
+#   rsx-entry.recipe tools WORK                       build the compiler, the Lean -> rsx hop, the binder and the host
+#   rsx-entry.recipe self WORK                        build SELF1.wasm (the compiler compiled from its own rsx)
+#   rsx-entry.recipe one WORK INPUT ROOT INPUTS ARGS OUT [ORACLE [ADMISSION]]
+#                                                     one root: compare native bind and compile, then run. INPUT is a
+#                                                     .liexport (kernel declarations, e.g. an elaborator's export, which
+#                                                     the Lean -> rsx hop turns into rsx r1), or an rsx tree (.rsx text
+#                                                     or RSXB2) in the binder's forms. R-CIC's canonical .rsx keeps rsx
+#                                                     r2's proj and lit, which the binder's reader refuses today
+#                                                     ([rsx_read_expr], semantics/Rsx/FromLean/Emit.rsd readExpr).
+#                                                     W11 requires checked admission. Use ADMISSION, INPUT.blocks.tsv,
+#                                                     or set RSX_REPLAY_INPUT_DIR for checked replay of the kernel wire.
+#   rsx-entry.recipe rows WORK SPEC FIXTURES OUT [liexport|rsx]
+#                                                     every line of SPEC through `one` (default liexport); OUT/summary.tsv
+#   rsx-entry.recipe mutants WORK FIXTURES OUT        planted mutants of the entry and of its checks
+#   rsx-entry.recipe checked-native WORK COMBINED KERNEL EXECUTION ADMISSION ROOT ARITY OUT [BINDER_INPUTS...]
+#                                                     checked bind and compile with declared-input comparisons
+#   rsx-entry.recipe guest WORK OUT                   recompile every row of OUT with SELF1 under the host, traced
+#   rsx-entry.recipe trace-check TRACE_PREFIX CLASSES OUT
+#                                                     classify every file a traced compile opened
+#
+# Linux x86_64 and Lean 4.14. Native comparisons need Landlock ABI 3, cc, readelf and ldd.
+# The historical guest trace still needs strace. Run from the tree's root.
+set -eu
+entry_dir=$(CDPATH= cd "$(dirname "$0")" && pwd -P)
+export ELAN_TOOLCHAIN=leanprover/lean4:v4.14.0 LC_ALL=C
+ulimit -S -s 524288 2>/dev/null || true
+ulimit -c 0 2>/dev/null || true
+tab=$(printf '\t')
+compiler=out/rsx-lrc/w11/w11-compile
+fuel=65536
+run_fuel=10000000
+# The guest's own call fuel when SELF1 compiles (reports/rsx-lrc/w11-self.recipe W11_GUEST_FUEL); the compile's
+# erase fuel travels in SELF1.abi's first word (65536, as the native compile above).
+guest_fuel=9223372036854775807
+
+die() { printf 'rsx_entry_refusal=%s\n' "$1" >&2; exit 1; }
+
+# A root name as e2-bind's JSON name key: Lean's dotted name split into string components.
+rootkey() {
+  printf '%s\n' "$1" | awk -F. '{ printf "["; for (i = 1; i <= NF; i++) printf "%s\"%s\"", (i > 1 ? "," : ""), $i; print "]" }'
+}
+
+w11_receipt() {
+  python3 - "$1" "$2" "$3" <<'PYEOF'
+import hashlib
+import sys
+
+def blob_q(path):
+    data = open(path, 'rb').read()
+    preimage = b'blob ' + str(len(data)).encode('ascii') + b'\0' + data
+    return hashlib.sha256(preimage).hexdigest()
+
+with open(sys.argv[3], 'w', encoding='ascii') as out:
+    out.write('w11-checked-pair-v1\n')
+    out.write('sha256:' + blob_q(sys.argv[1]) + '\n')
+    out.write('sha256:' + blob_q(sys.argv[2]) + '\n')
+PYEOF
+}
+
+# The observer runs the same ELF and arguments from two fresh work directories.
+# Inputs are exact absolute files, and outputs are relative to each directory.
+build_declared_reads() (
+  [ "$#" -eq 1 ] || die usage
+  cc -O2 -std=c11 -Wall -Wextra -Werror "$entry_dir/DeclaredReads.c" -o "$1"
+)
+
+native_exec() (
+  pass=$1
+  shift
+  set -- "$binary" "$@"
+  if [ "$pass" = isolated ]; then
+    set -- -- "$@"
+    while IFS= read -r input; do
+      set -- --read "$input" "$@"
+    done < "$stage/allow"
+    set -- "$observer" --output "$stage/$pass" --execute "$loader" "$@"
+  fi
+  while IFS= read -r assignment; do
+    case "$assignment" in
+      FRONTEND_BOOT_*=*) set -- "$assignment" "$@" ;;
+      *) die native_environment ;;
+    esac
+  done < "$stage/environment"
+  cd "$stage/$pass"
+  exec env -i LC_ALL=C "$@" < /dev/null
+)
+
+observe_native() (
+  observer=$1; binary=$2; stage=$3; shift 3
+  case "$observer:$binary:$stage" in
+    /*:/*:/*) ;;
+    *) die native_absolute_paths ;;
+  esac
+  test ! -e "$stage/verified.tsv" || die native_out_exists
+  test -x "$observer" && test -x "$binary" || die native_tools_missing
+  readelf -W -l "$binary" > "$stage/elf" || die native_elf
+  loader=$(sed -n 's/.*Requesting program interpreter: \(.*\)].*/\1/p' "$stage/elf")
+  test -f "$loader" || die native_loader
+  env -i LC_ALL=C "$(command -v ldd)" "$binary" > "$stage/ldd" || die native_libraries
+  awk '
+    $2 == "=>" && $3 == "not" { bad = 1 }
+    $2 == "=>" && $3 ~ /^\// { print $3 }
+    $1 ~ /^\// { print $1 }
+    END { exit bad }
+  ' "$stage/ldd" > "$stage/runtime" || die native_libraries
+  # Lean initializes its native runtime from this device. It is an explicit
+  # runtime dependency and has no file contents to hash.
+  test -c /dev/urandom || die native_entropy
+  printf '%s\n' /dev/urandom >> "$stage/runtime" || die native_read_set
+  sort -u "$stage/inputs" "$stage/runtime" > "$stage/allow" || die native_read_set
+  {
+    sha256sum "$observer" "$binary" "$loader" || die native_tool_hash
+    while IFS= read -r input; do
+      [ "$input" = /dev/urandom ] && continue
+      test -f "$input" || die native_input
+      sha256sum "$input" || die native_input_hash
+    done < "$stage/allow"
+  } > "$stage/inputs.sha256" || die native_hash_manifest
+  native_exec normal "$@" > "$stage/normal.log" 2>&1 || die native_normal
+  native_exec isolated "$@" > "$stage/isolated.log" 2>&1 || die native_isolated
+  sha256sum --status -c "$stage/inputs.sha256" || die native_inputs_changed
+  while IFS= read -r product; do
+    test -f "$stage/normal/$product" && test -f "$stage/isolated/$product" ||
+      die "native_missing_output:$product"
+    cmp -s "$stage/normal/$product" "$stage/isolated/$product" ||
+      die "native_output_difference:$product"
+    (cd "$stage/normal" && sha256sum "$product") || die "native_output_hash:$product"
+  done < "$stage/outputs" > "$stage/compared.sha256" || die native_output_manifest
+  test -s "$stage/compared.sha256" || die native_no_outputs
+  printf 'declared_reads\tequal\n' > "$stage/verified.tsv"
+)
+
+prepare_observation() (
+  mkdir -p "$1" && mkdir "$1/normal" "$1/isolated" && : > "$1/environment" || die native_out_exists
+)
+
+compile_checked_pair() (
+  launcher=$1; stage=$2; pair=$3
+  receipt="$pair/w11.receipt"
+  bundle="$pair/n_stripped.rsxb2"
+  bindings="$pair/n_bindings.rsxb2"
+  prepare_observation "$stage"
+  printf '%s\n' "$receipt" "$bundle" "$bindings" > "$stage/inputs"
+  printf '%s\n' image.wasm > "$stage/outputs"
+  observe_native "$launcher" "$(pwd -P)/$compiler" "$stage" \
+    --checked-receipt "$receipt" "$bundle" "$bindings" "$fuel" image.wasm
+)
+
+# Both compiler processes receive the same arguments. An undeclared copy of the
+# genuine receipt succeeds ordinarily and must refuse under declared reads.
+undeclared_receipt() (
+  launcher=$1; stage=$2; pair=$3; image=$4
+  receipt="$pair/w11.receipt"
+  bundle="$pair/n_stripped.rsxb2"
+  bindings="$pair/n_bindings.rsxb2"
+  prepare_observation "$stage"
+  cp "$receipt" "$stage/undeclared.receipt"
+  printf '%s\n' "$receipt" "$bundle" "$bindings" > "$stage/inputs"
+  printf '%s\n' image.wasm > "$stage/outputs"
+  if observe_native "$launcher" "$(pwd -P)/$compiler" "$stage" \
+      --checked-receipt "$stage/undeclared.receipt" "$bundle" "$bindings" "$fuel" image.wasm \
+      > "$stage/refusal" 2>&1; then
+    die undeclared_receipt_accepted
+  fi
+  cmp -s "$image" "$stage/normal/image.wasm" || die undeclared_receipt_normal
+  test ! -e "$stage/isolated/image.wasm" && test ! -e "$stage/verified.tsv" ||
+    die undeclared_receipt_output
+  grep -Fx rsx_entry_refusal=native_isolated "$stage/refusal" &&
+    grep -F "$stage/undeclared.receipt" "$stage/isolated.log"
+)
+
+# The checked hop consumes the previously admitted kernel wire and its exact
+# execution fragments. The native W11 entry consumes the hop-issued receipt.
+checked_native() (
+  c_work=$1; c_combined=$2; c_kernel=$3; c_execution=$4; c_admission=$5
+  c_root=$6; c_arity=$7; c_out=$8; shift 8
+  case "$c_work:$c_combined:$c_kernel:$c_execution:$c_admission:$c_out" in
+    /*:/*:/*:/*:/*:/*) ;;
+    *) die native_absolute_paths ;;
+  esac
+  mkdir "$c_out" || die native_out_exists
+  c_bind="$c_out/bind"
+  prepare_observation "$c_bind"
+  for pass in normal isolated; do
+    mkdir "$c_bind/$pass/hop"
+    ln -s "$c_combined" "$c_bind/$pass/hop/lower.liexport"
+  done
+  printf '%s\n' "FRONTEND_BOOT_HOP_DIR=hop" "FRONTEND_BOOT_HOP_SCOPE=all-expressions" \
+    "FRONTEND_BOOT_KERNEL_WIRE=$c_kernel" "FRONTEND_BOOT_EXECUTION_BINDINGS_DIR=$c_execution" \
+    "FRONTEND_BOOT_CHECKED_BLOCKS=$c_admission" > "$c_bind/environment"
+  awk -F '\t' '
+    NR == 1 {
+      if ($0 != "public_key\texecution_key\tclass\tstatus\tfile") exit 1
+      next
+    }
+    NF {
+      if (NF != 5 || $4 != "present" || $5 !~ /^[0-9]+[.]binding$/) exit 1
+      print $5
+    }
+    END { if (NR == 0) exit 1 }
+  ' "$c_execution/bindings.tsv" > "$c_bind/fragments" || die native_binding_manifest
+  {
+    printf '%s\n' "$c_combined" "$c_kernel" "$c_admission" "$c_execution/bindings.tsv" \
+      "$c_execution/execution-declines.tsv"
+    while IFS= read -r fragment; do printf '%s/%s\n' "$c_execution" "$fragment"; done < "$c_bind/fragments"
+    for extra do
+      case "$extra" in --macro-inline) ;; /*) printf '%s\n' "$extra" ;; *) die native_binding_argument ;; esac
+    done
+  } > "$c_bind/inputs"
+  printf '%s\n' hop/lower.rsxb2 hop/translation.tsv hop/execution.rows \
+    bind/n_stripped.rsxb2 bind/n_bindings.rsxb2 bind/n_bindings_bad.rsxb2 bind/w11.receipt > "$c_bind/outputs"
+  observe_native "$c_work/declared-reads" "$c_work/hop/hop-runner" "$c_bind" \
+    --w11-bind "$(rootkey "$c_root")" "$c_arity" bind "$@" || die checked_bind_observation
+  compile_checked_pair "$c_work/declared-reads" "$c_out/compile" "$c_bind/normal/bind" ||
+    die checked_compile_observation
+)
+
+tools() {
+  work=$1
+  test "$(uname -s)-$(uname -m)" = Linux-x86_64 || die platform
+  test ! -e "$work" || die work_exists
+  mkdir -p "$work/receipt"
+  build_declared_reads "$work/declared-reads"
+  sdk=wasmtime-v50.0.1-x86_64-linux-c-api
+  sdk_q=$(awk -v f="$sdk.tar.xz" '$2 == f { print $1 }' bootstrap/seed/stage-14274/WASMTIME-SHA256SUMS)
+  archive=${RSX_ENTRY_WASMTIME_ARCHIVE:?the path of the file $sdk.tar.xz}
+  printf '%s  %s\n' "$sdk_q" "$archive" | sha256sum -c - > "$work/receipt/wasmtime.check"
+  tar -xf "$archive" -C "$work"
+  cc -O2 -std=c11 -Wall -Wextra -Werror -I"$work/$sdk/include" reports/frontend-boot/SeedWasmtime.c \
+    "$work/$sdk/lib/libwasmtime.a" -pthread -ldl -lm -lrt -o "$work/seed-wasmtime"
+  printf '%s tools_host\n' "$(date -u +%FT%TZ)" >> "$work/receipt/timing.log"
+  sh reports/rsx-lrc/w11-bootstrap.recipe "$work/resources" > "$work/receipt/resources.log" 2>&1
+  W11_BUILD_EXPORT436=1 sh reports/rsx-lrc/w11.recipe "$work/resources/boot" "$work/resources/NatRows.lean" \
+    > "$work/receipt/build.log" 2>&1
+  printf '%s tools_compiler\n' "$(date -u +%FT%TZ)" >> "$work/receipt/timing.log"
+  sh reports/frontend-boot/direct-native-tools.recipe "$work/hop" > "$work/receipt/native-hop.log" 2>&1
+  printf '%s tools_hop\n' "$(date -u +%FT%TZ)" >> "$work/receipt/timing.log"
+  sha256sum "$compiler" "$work/hop/hop-runner" "$work/hop/e2-bind" "$work/seed-wasmtime" \
+    out/rsx-lrc/w11/WasmLrcResources.lean semantics/Rsx/CompileWasm.rsd reports/rsx-lrc/W11Run.lean \
+    > "$work/tools.sha256"
+  cat "$work/tools.sha256"
+}
+
+self() {
+  work=$1
+  test -x "$compiler" && test -x "$work/hop/hop-runner" || die tools_missing
+  closure="$work/closure"
+  sh reports/rsx-lrc/w11-closure.recipe --exact "$work/hop" "$closure" > "$work/receipt/closure.log" 2>&1
+  stripped="$closure/self/n_stripped.rsxb2"
+  bindings="$closure/self/n_bindings.rsxb2"
+  pair_receipt="$closure/self/w11.receipt"
+  test -s "$stripped" && test -s "$bindings" && test -s "$pair_receipt" || die self_closure
+  "$compiler" --checked-receipt "$pair_receipt" "$stripped" "$bindings" "$fuel" \
+    "$work/SELF1.wasm" "$work/SELF1.abi" > "$work/receipt/self1.log" 2>&1
+  printf '%s self1\n' "$(date -u +%FT%TZ)" >> "$work/receipt/timing.log"
+  sha256sum "$stripped" "$bindings" "$pair_receipt" "$work/SELF1.wasm" "$work/SELF1.abi" | tee "$work/self.sha256"
+}
+
+# Classify every path a traced command opened or executed. A path counts as read when its open or execve
+# succeeded. CLASSES holds lines `<class>\t<exact path>`; `system` paths are the dynamic loader's and the kernel's
+# (/lib, /lib64, /usr/lib, /usr/lib64, /proc, /sys, /dev, /etc/ld.so.cache, /etc/ld.so.preload) and the Lean
+# toolchain's library directory; every other path is `other`, and one `other` read refuses the claim that the rsx is
+# the only input. (Shell functions share variables: this one's names start with tc_.)
+trace_check() {
+  tc_prefix=$1; tc_classes=$2; tc_out=$3
+  tc_lib=$(lean --print-prefix)
+  cat "$tc_prefix".* | awk -v classes="$tc_classes" -v tc="$tc_lib/lib" '
+    BEGIN {
+      while ((getline line < classes) > 0) {
+        split(line, f, "\t"); cls[f[2]] = f[1]
+      }
+    }
+    /^(open|openat|openat2|creat|execve)\(/ {
+      if (!match($0, /"[^"]*"/)) next
+      path = substr($0, RSTART + 1, RLENGTH - 2)
+      ret = $0; sub(/^.* = /, "", ret)
+      if (ret ~ /^-1/) next
+      syscall = $0; sub(/\(.*/, "", syscall)
+      if (path in cls) c = cls[path]
+      else if (path ~ /^\/(lib|lib64|usr\/lib|usr\/lib64|proc|sys|dev)\// || path == "/etc/ld.so.cache" || path == "/etc/ld.so.preload") c = "system"
+      else if (index(path, tc "/") == 1) c = "system"
+      else c = "other"
+      key = c "\t" syscall "\t" path
+      if (!(key in seen)) { seen[key] = 1; order[++n] = key }
+      count[c]++
+    }
+    END {
+      for (i = 1; i <= n; i++) print order[i]
+      printf "trace_summary rsx=%d output=%d compiler=%d system=%d other=%d\n", count["rsx"], count["output"], count["compiler"], count["system"], count["other"]
+    }
+  ' > "$tc_out"
+  if grep -q "^other${tab}" "$tc_out"; then
+    printf 'trace_verdict=other_input\n' >> "$tc_out"
+    return 1
+  fi
+  grep -q "^rsx${tab}" "$tc_out" || { printf 'trace_verdict=no_rsx_read\n' >> "$tc_out"; return 1; }
+  printf 'trace_verdict=rsx_only\n' >> "$tc_out"
+}
+
+# Stock Lean's value of ROOT ARGS in the oracle source, as the host prints a Nat (lower-case hexadecimal).
+lean_reference() {
+  oracle=$1; root=$2; args=$3; d=$4
+  { cat "$oracle"; printf '\ndef main : IO Unit := IO.println (String.mk (Nat.toDigits 16 (%s %s)))\n' "$root" "$args"; } \
+    > "$d/Reference.lean"
+  lean --run "$d/Reference.lean" < /dev/null > "$d/lean.out" 2> "$d/lean.err" || return 1
+  # Lean prints its warnings on stdout too; the value is the last line and is hexadecimal.
+  tail -n 1 "$d/lean.out" | grep -E '^[0-9a-f]+$' > "$d/lean.hex"
+}
+
+# The binder binds Nat to the compiler's native representation and operations only when the environment also names
+# Bool, Bool.false and Bool.true (reports/frontend-boot/DirectBind.rsd buildLitRefs). Without them Nat is an ordinary
+# inductive: its arithmetic refuses `rsx_lrc:unbound_rigid:Nat.rec` at compile time (J1: A80, A78, A116) and a Nat
+# result is a chain of constructor cells the host refuses `direct_entry_constructor` (J4: A186, A81). A program whose
+# environment declares Nat and does not name Bool gets Lean's four Bool declarations appended, as the same producer
+# exported them (copied from an admitted rsd038 statement, A212-pure-type-comparison canonical.rsx members 44-47, refs
+# renumbered); the program's members stay its prefix.
+bool_basis() {
+  bb_in=$1; bb_out=$2
+  if grep -q '(str anon Bool)' "$bb_in" || ! grep -q ' ity (str anon Nat) ()' "$bb_in"; then
+    return 1
+  fi
+  [ "$(tail -c 1 "$bb_in")" = ")" ] || die basis_shape
+  bb_n=$(grep -o '(member ' "$bb_in" | wc -l | tr -d ' ')
+  grep -q "(member $((bb_n - 1)) " "$bb_in" || die basis_refs
+  bb_id=$(grep -o '(identity [^ ]* [0-9a-f]* [0-9.]* ' "$bb_in" | head -1)
+  [ -n "$bb_id" ] || die basis_identity
+  bb_f=$((bb_n + 1)); bb_t=$((bb_n + 2)); bb_r=$((bb_n + 3))
+  { head -c "$(( $(wc -c < "$bb_in") - 1 ))" "$bb_in"
+    printf ' (member %s inductive 0 %sity (str anon Bool) ()) (sort (succ zero)))' "$bb_n" "$bb_id"
+    printf ' (member %s constructor 0 %sict (str (str anon Bool) false) ()) (const %s ()))' "$bb_f" "$bb_id" "$bb_n"
+    printf ' (member %s constructor 0 %sict (str (str anon Bool) true) ()) (const %s ()))' "$bb_t" "$bb_id" "$bb_n"
+    printf ' (member %s recursor 1 %sirc (str (str anon Bool) rec) ((str anon u))) (pi (pi (const %s ()) (sort (param 0))) (pi (app (bvar 0) (const %s ())) (pi (app (bvar 1) (const %s ())) (pi (const %s ()) (app (bvar 3) (bvar 0)))))))' \
+      "$bb_r" "$bb_id" "$bb_n" "$bb_f" "$bb_t" "$bb_n"
+    printf ')'
+  } > "$bb_out"
+}
+
+# The same basis in the wire: Lean 4.14's export of Bool (`liexport1`, the kernel declarations with their recursor),
+# appended behind the program's declarations with its names, levels and expressions interned into the program's.
+# The checked replay then admits the four declarations with the program's.
+bool_basis_wire() {
+  if grep -q '^[0-9]* #NS 0 Bool$' "$1" || ! grep -q '^[0-9]* #NS 0 Nat$' "$1"; then return 1; fi
+  awk '
+    function space(k) { return k ~ /^#N/ ? "n" : k ~ /^#U/ ? "u" : k ~ /^#E/ ? "e" : "" }
+    function id(s, old) { return old == 0 && s != "e" ? 0 : map[s, old] }
+    { sub(/\r$/, "") }
+    FNR == NR {
+      print; s = space($2)
+      if (s != "") { key = $0; sub(/^[0-9]+ /, "", key); at[s, key] = $1; if ($1 + 0 > top[s]) top[s] = $1 + 0 }
+      next
+    }
+    space($2) != "" {
+      s = space($2); k = $2
+      if (k == "#NS") $3 = id("n", $3)
+      else if (k == "#US") $3 = id("u", $3)
+      else if (k == "#UP") $3 = id("n", $3)
+      else if (k == "#ES") $3 = id("u", $3)
+      else if (k == "#EC") $3 = id("n", $3)
+      else if (k == "#EA") { $3 = id("e", $3); $4 = id("e", $4) }
+      else if (k == "#EP" || k == "#EL") { $4 = id("n", $4); $5 = id("e", $5); $6 = id("e", $6) }
+      old = $1; key = $0; sub(/^[0-9]+ /, "", key)
+      if ((s, key) in at) map[s, old] = at[s, key]
+      else { map[s, old] = ++top[s]; at[s, key] = top[s]; print top[s] " " key }
+      next
+    }
+    $1 == "#INDG" { print }
+    $1 == "#ITY" { $2 = id("n", $2); $4 = id("e", $4); $12 = id("n", $12); $14 = id("n", $14); $15 = id("n", $15); print }
+    $1 == "#ICT" { $2 = id("n", $2); $4 = id("e", $4); $5 = id("n", $5); print }
+    $1 == "#IRC" { $2 = id("n", $2); $4 = id("n", $4); $5 = id("e", $5); $13 = id("n", $13); $15 = id("n", $15); $17 = id("e", $17); $18 = id("n", $18); $20 = id("e", $20); print }
+  ' "$1" - > "$2" <<'BOOL'
+1 #NS 0 Bool
+2 #NS 1 false
+3 #NS 1 true
+4 #NS 1 rec
+5 #NS 0 u
+6 #NS 0 motive
+7 #NS 0 t
+1 #US 0
+2 #UP 5
+0 #ES 1
+1 #EC 1
+2 #ES 2
+3 #EP d 7 1 2
+4 #EV 0
+5 #EC 2
+6 #EA 4 5
+7 #EV 1
+8 #EC 3
+9 #EA 7 8
+10 #EV 3
+11 #EA 10 4
+12 #EP d 7 1 11
+13 #EP d 3 9 12
+14 #EP d 2 6 13
+15 #EP d 6 3 14
+16 #EL d 3 9 7
+17 #EL d 2 6 16
+18 #EL d 6 3 17
+19 #EL d 3 9 4
+20 #EL d 2 6 19
+21 #EL d 6 3 20
+#INDG 1 2 1
+#ITY 1 0 0 0 0 0 0 0 0 1 1 2 2 3
+#ICT 2 0 1 1 0 0 0 0
+#ICT 3 0 1 1 1 0 0 0
+#IRC 4 1 5 15 0 0 1 2 0 0 1 1 2 2 0 18 3 0 21
+BOOL
+}
+
+one() {
+  work=$(cd "$1" && pwd -P); input=$2; root=$3; inputs=$4; args=$5; d=$6; oracle=${7:-}; admission=${8:-}
+  test ! -e "$d" || die out_exists
+  mkdir -p "$d"
+  d=$(cd "$d" && pwd -P)
+  input=$(cd "$(dirname "$input")" && pwd -P)/$(basename "$input")
+  status=ok
+  image="$d/image.wasm"
+  bind_reads=unverified
+  compile_reads=unverified
+  printf 'basis=none\n' > "$d/basis"
+  given=$input
+  if [ -z "$admission" ] && [ -f "$input.blocks.tsv" ]; then
+    admission="$input.blocks.tsv"
+  fi
+  case "$input" in
+    *.liexport)
+      if [ -z "$admission" ] && [ -n "${RSX_REPLAY_INPUT_DIR:-}" ]; then
+        # The replay admits the program with its basis; an admission that was given covers the input as it stands.
+        mkdir "$d/in"
+        if bool_basis_wire "$input" "$d/in/program.liexport"; then
+          input="$d/in/program.liexport"
+          printf 'basis=Bool\n' > "$d/basis"
+        fi
+        # the replay mode follows the wire: a liexport whose #META line names Lean 4.14.0 is admitted with --lean-414
+        replay_mode=
+        case "$(sed -n 1p "$input")" in "#META "*" 4.14.0") replay_mode=--lean-414 ;; esac
+        if sh "$entry_dir/../rsx-totality/checked-replay.recipe" $replay_mode --kernel-wire "$input" "$d/admission.tsv" \
+            > "$d/admission.log" 2>&1; then
+          admission="$d/admission.tsv"
+        else
+          status=refused:admission
+        fi
+      fi ;;
+  esac
+  if [ "$status" = ok ] && [ -n "$admission" ]; then
+    case "$input" in *.liexport) ;; *) die checked_kernel_wire ;; esac
+    admission=$(cd "$(dirname "$admission")" && pwd -P)/$(basename "$admission")
+    mkdir "$d/execution"
+    printf 'public_key\texecution_key\tclass\tstatus\tfile\n' > "$d/execution/bindings.tsv"
+    printf 'member_name\tmember_key\tpublic_name\tpublic_key\timplementation_name\timplementation_key\n' \
+      > "$d/execution/execution-declines.tsv"
+    if ! checked_native "$work" "$input" "$input" "$d/execution" "$admission" "$root" "$inputs" \
+        "$d/checked" > "$d/checked.log" 2>&1; then
+      status=refused:checked
+    fi
+    if [ -f "$d/checked/bind/verified.tsv" ]; then
+      ln -s checked/bind/normal/bind "$d/bind"
+      ln -s checked/bind/normal/hop "$d/hop"
+      bind_reads=equal
+    fi
+    if [ -f "$d/checked/compile/verified.tsv" ]; then
+      ln -s checked/compile/normal/image.wasm "$image"
+      compile_reads=equal
+    fi
+  elif [ "$status" = ok ]; then
+    case "$input" in
+      *.liexport)
+        mkdir "$d/hop"
+        cp "$input" "$d/hop/lower.liexport"
+        program="$d/hop/lower.rsxb2"
+        if ! FRONTEND_BOOT_HOP_DIR="$d/hop" FRONTEND_BOOT_HOP_SCOPE=member-roots FRONTEND_BOOT_PRINT_TEXT=1 \
+            "$work/hop/hop-runner" < /dev/null > "$d/hop.log" 2>&1; then
+          status=refused:hop
+        elif bool_basis "$d/hop/lower.rsx" "$d/hop/program.rsx"; then
+          program="$d/hop/program.rsx"
+          printf 'basis=Bool\n' > "$d/basis"
+        fi ;;
+      *)
+        mkdir -p "$d/in"
+        program="$d/in/program.rsx"
+        if bool_basis "$input" "$program"; then
+          printf 'basis=Bool\n' > "$d/basis"
+        else
+          cp "$input" "$program"
+        fi ;;
+    esac
+    if [ "$status" = ok ]; then
+      raw="$d/raw-bind"
+      program_rows="$(dirname "$program")/execution.rows"
+      test -f "$program_rows" || : > "$program_rows"
+      prepare_observation "$raw"
+      printf '%s\n' "$program" "$program_rows" > "$raw/inputs"
+      printf '%s\n' bind/n_stripped.rsxb2 bind/n_bindings.rsxb2 bind/n_bindings_bad.rsxb2 > "$raw/outputs"
+      if observe_native "$work/declared-reads" "$work/hop/e2-bind" "$raw" \
+          e4-bind "$program" "$program_rows" "$(rootkey "$root")" "$inputs" bind > "$d/bind-observer.log" 2>&1; then
+        ln -s raw-bind/normal/bind "$d/bind"
+        bind_reads=equal
+        status=refused:compile
+        printf '[w11_receipt_missing]\n' > "$d/compile.log"
+      else
+        status=refused:bind
+      fi
+      if [ -f "$raw/normal.log" ]; then cp "$raw/normal.log" "$d/bind.log"; fi
+    fi
+  fi
+  if [ "$status" = ok ]; then
+    printf '%s %s %s\n' "$inputs" "$run_fuel" "$args" > "$d/requests"
+    if ! "$work/seed-wasmtime" direct-values "$image" "$d/requests" < /dev/null > "$d/wasm.hex" 2> "$d/run.err"; then
+      status=refused:run
+    fi
+  fi
+  verdict=$status
+  if [ -n "$oracle" ]; then
+    if ! lean_reference "$oracle" "$root" "$args" "$d"; then
+      verdict="$status;lean_refused"
+    elif [ "$status" = ok ]; then
+      if cmp -s "$d/lean.hex" "$d/wasm.hex"; then verdict=equal; else verdict=differ; fi
+    fi
+  fi
+  printf '%s\n' "$verdict" > "$d/verdict"
+  q() { if [ -s "$1" ]; then sha256sum "$1" | cut -c1-64; else printf -; fi; }
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$root" "$args" \
+    "$(cat "$d/lean.hex" 2>/dev/null | tr '\n' ' ' | sed 's/ $//')" \
+    "$(cat "$d/wasm.hex" 2>/dev/null | tr '\n' ' ' | sed 's/ $//')" "$verdict" \
+    "$(q "$given")" "$(q "$d/bind/n_stripped.rsxb2")" "$(q "$d/bind/n_bindings.rsxb2")" "$(q "$d/image.wasm")" \
+    "bind=$bind_reads,compile=$compile_reads,$(cat "$d/basis")" > "$d/row.tsv"
+  cat "$d/row.tsv"
+}
+
+rows() {
+  work=$1; spec=$2; fixtures=$3; out=$4; form=${5:-liexport}
+  case "$form" in rsx|liexport) ;; *) die form ;; esac
+  test ! -e "$out" || die out_exists
+  mkdir -p "$out"
+  printf 'n\trow\troot\targs\tlean\twasm\tverdict\tinput_sha256\trsx_sha256\tbindings_sha256\timage_sha256\tdeclared_reads\n' \
+    > "$out/summary.tsv"
+  n=0
+  grep -v '^#' "$spec" | while IFS="$tab" read -r row fixture root inputs args; do
+    [ -n "$row" ] || continue
+    n=$((n + 1))
+    d="$out/$n-$row-$root"
+    line=$(one "$work" "$fixtures/$fixture.$form" "$root" "$inputs" "${args:-}" "$d" "$fixtures/$fixture.oracle.rsd") || line="$root	${args:-}	-	-	recipe_failed"
+    printf '%s\t%s\t%s\n' "$n" "$row" "$line" >> "$out/summary.tsv"
+  done
+  total=$(awk 'NR > 1' "$out/summary.tsv" | wc -l)
+  equal=$(awk -F '\t' 'NR > 1 && $7 == "equal"' "$out/summary.tsv" | wc -l)
+  clean=$(awk -F '\t' 'NR > 1 && $12 ~ /^bind=equal,compile=equal,/' "$out/summary.tsv" | wc -l)
+  printf 'rsx_entry_rows equal=%s/%s declared_reads=%s/%s\n' "$equal" "$total" "$clean" "$total" | tee "$out/verdict.txt"
+}
+
+mutants() {
+  work=$1; fixtures=$2; out=$3
+  test ! -e "$out" || die out_exists
+  mkdir -p "$out"
+  caught=0; planted=0
+  record() { planted=$((planted + 1)); if [ "$2" = caught ]; then caught=$((caught + 1)); fi
+    printf '%s\t%s\t%s\n' "$1" "$2" "$3" >> "$out/mutants.tsv"; }
+  printf 'mutant\tverdict\tobservation\n' > "$out/mutants.tsv"
+  # m1: runNatHigher's literal 7 changed to 8 in the elaborator's export; the reference stays Lean's value of the
+  # unchanged source, so the differential must say `differ`.
+  sed 's/^145 #ELN 7$/145 #ELN 8/' "$fixtures/A186-higher-order.liexport" > "$out/m1.liexport"
+  test "$(diff "$fixtures/A186-higher-order.liexport" "$out/m1.liexport" | grep -c '^>')" -eq 1 || die m1_plant
+  ( one "$work" "$out/m1.liexport" runNatHigher 0 "" "$out/m1" "$fixtures/A186-higher-order.oracle.rsd" > /dev/null ) || true
+  v=$(cat "$out/m1/verdict" 2>/dev/null || printf missing); if [ "$v" = differ ]; then record m1_export_literal caught "verdict=$v wasm=$(cat "$out/m1/wasm.hex")"; else record m1_export_literal missed "verdict=$v"; fi
+  # m1c: the admitted canonical tree with its rsx r2 forms: refused by name at the binder, never compiled.
+  ( one "$work" "$fixtures/A186-higher-order.rsx" runNatHigher 0 "" "$out/m1c" "$fixtures/A186-higher-order.oracle.rsd" > /dev/null ) || true
+  v=$(cat "$out/m1c/verdict" 2>/dev/null || printf missing)
+  if [ "$v" = refused:bind ] && grep -q 'rsx_read_expr' "$out/m1c/bind.log" && [ ! -e "$out/m1c/image.wasm" ]; then
+    record c1_r2_forms_refused caught "verdict=$v $(grep -o '\[rsx_read_expr\]' "$out/m1c/bind.log" | head -1)"
+  else record c1_r2_forms_refused missed "verdict=$v"; fi
+  # m2: the genuine compiler attempts to open a receipt omitted from the declared set.
+  base="$out/base"
+  ( one "$work" "$fixtures/A186-higher-order.liexport" runNatHigher 0 "" "$base" "$fixtures/A186-higher-order.oracle.rsd" > /dev/null ) || true
+  m2=$(cd "$out" && pwd -P)/m2
+  base_dir=$(cd "$base" && pwd -P)
+  launch=$(cd "$work" && pwd -P)/declared-reads
+  if undeclared_receipt "$launch" "$m2" "$base_dir/bind" "$base_dir/image.wasm"; then
+    record m2_extra_input caught 'undeclared_receipt=refused'
+  else
+    record m2_extra_input missed 'undeclared_receipt=unverified'
+  fi
+  # m3: a root the environment does not define; the binder must refuse by name.
+  rc=0; "$work/hop/e2-bind" e4-bind "$base/hop/lower.rsxb2" "$base/hop/execution.rows" "$(rootkey runNatHigherAbsent)" 0 \
+    "$out/m3" < /dev/null > "$out/m3.log" 2>&1 || rc=$?
+  if [ "$rc" -ne 0 ] && grep -q 'e4_root_missing' "$out/m3.log"; then record m3_absent_root caught "rc=$rc $(grep -o '\[e4_root_missing\][^"]*' "$out/m3.log" | head -1)"
+  else record m3_absent_root missed "rc=$rc"; fi
+  # m4: A186's rsx with A81's bindings (another program's root binding); the compiler must refuse, never emit.
+  other="$out/other"
+  ( one "$work" "$fixtures/A081-sort-identity.liexport" threeIdentity 0 "" "$other" "$fixtures/A081-sort-identity.oracle.rsd" > /dev/null ) || true
+  w11_receipt "$base/bind/n_stripped.rsxb2" "$other/bind/n_bindings.rsxb2" "$out/m4.receipt" || die m4_receipt
+  rc=0; "$compiler" --checked-receipt "$out/m4.receipt" "$base/bind/n_stripped.rsxb2" "$other/bind/n_bindings.rsxb2" "$fuel" "$out/m4.wasm" < /dev/null > "$out/m4.log" 2>&1 || rc=$?
+  if [ "$rc" -ne 0 ] && [ ! -e "$out/m4.wasm" ] && grep -Fq "[canonical_exec_identity_mismatch]" "$out/m4.log"; then record m4_foreign_bindings caught "rc=$rc $(tail -1 "$out/m4.log")"
+  else record m4_foreign_bindings missed "rc=$rc"; fi
+  # m5: the binder's own same-type root negative (n_bindings_bad.rsxb2: the root's identity replaced).
+  w11_receipt "$base/bind/n_stripped.rsxb2" "$base/bind/n_bindings_bad.rsxb2" "$out/m5.receipt" || die m5_receipt
+  rc=0; "$compiler" --checked-receipt "$out/m5.receipt" "$base/bind/n_stripped.rsxb2" "$base/bind/n_bindings_bad.rsxb2" "$fuel" "$out/m5.wasm" < /dev/null > "$out/m5.log" 2>&1 || rc=$?
+  if [ "$rc" -ne 0 ] && [ ! -e "$out/m5.wasm" ] && grep -Fq "[canonical_exec_identity_mismatch]" "$out/m5.log"; then record m5_root_identity caught "rc=$rc $(tail -1 "$out/m5.log")"
+  else record m5_root_identity missed "rc=$rc"; fi
+  # Determinism: the same rsx compiled again gives the same bytes.
+  "$compiler" --checked-receipt "$base/bind/w11.receipt" "$base/bind/n_stripped.rsxb2" "$base/bind/n_bindings.rsxb2" "$fuel" "$out/again.wasm" < /dev/null > "$out/again.log" 2>&1 || true
+  if cmp -s "$base/image.wasm" "$out/again.wasm"; then det=1; else det=0; fi
+  printf 'rsx_entry_mutants caught=%s/%s deterministic=%s\n' "$caught" "$planted" "$det" | tee "$out/verdict.txt"
+}
+
+guest() {
+  work=$1; out=$2
+  test -s "$work/SELF1.wasm" && test -s "$work/SELF1.abi" || die self1_missing
+  here=$(pwd)
+  self1="$here/$work/SELF1.wasm"; abi="$here/$work/SELF1.abi"
+  printf 'n_root\tnative_image\tguest_image\tsame\tguest_values\ttrace\n' > "$out/guest.tsv"
+  for d in "$out"/[0-9]*-*; do
+    [ -s "$d/image.wasm" ] || continue
+    g="$d/guest"; mkdir -p "$g"
+    rsx="$here/$d/bind/n_stripped.rsxb2"; bind="$here/$d/bind/n_bindings.rsxb2"; image="$here/$g/image.wasm"
+    receipt="$here/$d/bind/w11.receipt"
+    [ -s "$receipt" ] || die checked_receipt_missing
+    rc=0
+    strace -ff -qq -s 4096 -e trace=%file,%process -o "$g/compile.trace" "$here/$work/seed-wasmtime" direct-entry "$self1" "$abi" "$guest_fuel" \
+      "$rsx" "$bind" "$image" --checked-receipt "$receipt" < /dev/null > "$g/compile.log" 2>&1 || rc=$?
+    printf 'rsx\t%s\nrsx\t%s\nreceipt\t%s\noutput\t%s\ncompiler\t%s\ncompiler\t%s\ncompiler\t%s.cwasm\ncompiler\t%s.cwasm.tmp\ncompiler\t%s\n' \
+      "$rsx" "$bind" "$receipt" "$image" "$here/$work/seed-wasmtime" "$self1" "$self1" "$self1" "$abi" > "$g/trace.classes"
+    tv=refused:compile
+    if [ "$rc" -eq 0 ]; then
+      if trace_check "$g/compile.trace" "$g/trace.classes" "$g/trace.tsv"; then tv=rsx_only; else tv=other_input; fi
+    fi
+    same=0; cmp -s "$d/image.wasm" "$g/image.wasm" && same=1
+    vals=-
+    if [ "$rc" -eq 0 ] && "$work/seed-wasmtime" direct-values "$image" "$d/requests" < /dev/null > "$g/wasm.hex" 2> "$g/run.err"; then
+      if cmp -s "$g/wasm.hex" "$d/wasm.hex"; then vals=equal; else vals=differ; fi
+    fi
+    printf '%s\t%s\t%s\t%s\t%s\t%s\n' "${d##*/}" "$(sha256sum "$d/image.wasm" | cut -c1-16)" \
+      "$( [ -s "$g/image.wasm" ] && sha256sum "$g/image.wasm" | cut -c1-16 || printf -)" "$same" "$vals" "$tv" >> "$out/guest.tsv"
+  done
+  cat "$out/guest.tsv"
+  total=$(awk 'NR > 1' "$out/guest.tsv" | wc -l)
+  same=$(awk -F '\t' 'NR > 1 && $4 == 1' "$out/guest.tsv" | wc -l)
+  clean=$(awk -F '\t' 'NR > 1 && $6 == "rsx_only"' "$out/guest.tsv" | wc -l)
+  printf 'rsx_entry_guest same_image=%s/%s trace_rsx_only=%s/%s\n' "$same" "$total" "$clean" "$total" | tee "$out/guest-verdict.txt"
+}
+
+mode=${1:-}
+[ "$#" -gt 0 ] && shift
+case "$mode" in
+  tools) [ "$#" -eq 1 ] || die usage; tools "$1" ;;
+  declared-reads) build_declared_reads "$@" ;;
+  observe-native) [ "$#" -ge 3 ] || die usage; observe_native "$@" ;;
+  checked-native) [ "$#" -ge 8 ] || die usage; checked_native "$@" ;;
+  undeclared-receipt) [ "$#" -eq 4 ] || die usage; undeclared_receipt "$@" ;;
+  self) [ "$#" -eq 1 ] || die usage; self "$1" ;;
+  one) [ "$#" -ge 6 ] && [ "$#" -le 8 ] || die usage; one "$@" ;;
+  rows) [ "$#" -ge 4 ] && [ "$#" -le 5 ] || die usage; rows "$@" ;;
+  mutants) [ "$#" -eq 3 ] || die usage; mutants "$@" ;;
+  guest) [ "$#" -eq 2 ] || die usage; guest "$@" ;;
+  trace-check) [ "$#" -eq 3 ] || die usage; trace_check "$@" ;;
+  *) die usage ;;
+esac

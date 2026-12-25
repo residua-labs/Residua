@@ -7,13 +7,13 @@ and compiling and running `Proc` programs through `glue/host/procwt.c`
 
 ## What the archive provides
 
-- `bootstrap/seed/stage-14274/` — the 0.4 committed seed pair:
-  `rsdc.wasm` (`845b99ef…`, entry `f896`) and `rsc.wasm` (`b52b07d1…`,
-  entry `f2615` at construction word `14274`), the whole-module sources
+- `bootstrap/seed/stage-14274/` — the seed pair committed since 0.4.2:
+  `rsdc.wasm` (`3416ce6a…`, entry `f933`) and `rsc.wasm` (`dc1d828e…`,
+  entry `f3395` at construction word `14274`), the whole-module sources
   `sources/{rsdc,rsc}.rsd`, the C11 seed host `seed-host.c`
-  (`ea7a4e2e…`), the SHA-256 sum files, and `README.md`.
-- The 54 compiler source members pinned in
-  `bootstrap/seed/stage-14274/SOURCE-MEMBERS-SHA256SUMS`.
+  (`273a09f7…`), the SHA-256 sum files, and `README.md`.
+- `bootstrap/seed/stage-14274/SOURCE-MEMBERS-SHA256SUMS` — the list of the
+  compiler sources as they were when this seed was cut.
 - `glue/host/{procwt.c,proc9core.h,proc9.c}` — the C11 `Proc` execution
   hosts (`procwt.c` links against the same pinned `wasmtime` v50.0.1 C
   API as `seed-host.c` and includes an in-process POSIX responder for

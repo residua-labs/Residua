@@ -76,6 +76,18 @@
 -- remain W9's and have no arm here. The batch sits behind `nat0Prim` in the mode-aware primitive
 -- interpreter: the three consuming Int conversions release their argument only in counted mode.
 
+-- Revision 2026-12-18 (opt, P13 stage 3): give semantics to the emitted unique array primitives
+-- 221 (`primArrSetWUniq`) and 222 (`primArrSwapUniq`) matching `instruments/lrc-host/Interp.rsd:1039-1061`
+-- (and `lib/lrc/Emit.rsd:2686-2700`), adding them to `isArrOp` and `consumes`; add the missing counted-mode
+-- checks to `opSetTag`, `opDec` and `opDel` matching `lib/lrc/Emit.rsd:4329-4349` (`setTag`'s closure check
+-- is counted-only: the pure run is λpure; Emit's write is the counted run's); counted mode: a closed
+-- call's value (`Lrc.fapClosed`) is a constant (persistent, count 0), matching `clGround`
+-- (`lib/lrc/Emit.rsd:2170-2190`, `:2790-2792`), via `freezeV`. Pure-mode arms of `exec` are byte-identical
+-- to the base (`Mode.casesOn`).
+
+-- WAIST-0, 2026-12-04, lambda-RC r4: OBJECT-ABI revision 2's kind 0 is a
+-- signed, checked 64-bit scalar. The r4 entry selects these rules for every
+-- recursive call. Clients pinned to the preceding revision keep their evaluator.
 namespace Lrc.Sem
 
 theorem cloDeclAt_cons (slot : Nat) (d : Decl) (ds : List Decl) :
@@ -230,6 +242,18 @@ def decV (mode : Mode) : Nat → V → M Unit
         else setObj a { o with rc := o.rc - 1 }
       | _ => pure ()
 
+-- lib/lrc/Emit.rsd `clGround` (:2170-2190) and the `opFap` case (:2790-2792): a closed call's value is static data
+-- the module builds once, with count 0, which no dup or drop changes (lean.h persistent objects); the
+-- counted run makes the graph its constant's body built here such an object
+def freezeV : Nat → V → M Unit
+  | 0, _ => pure ()
+  | n + 1, .ptr a => do
+    let o ← objAt a
+    if o.persistent then return
+    setObj a { o with rc := 0, persistent := true }
+    o.objs.forM (freezeV n)
+  | _, _ => pure ()
+
 -- An array (instruments/lrc-host/Interp.rsd "Arrays"; lean.h `lean_array_object`): tag 246 holds
 -- elements that are objects, 248 one-word scalars; the elements are the object's fields.
 def isArrTag (t : Nat) : Bool := t == 246 || t == 248
@@ -264,6 +288,326 @@ private def boxScalar (n : Int) : M V :=
 
 def i64Min : Int := -9223372036854775808
 def i64Max : Int := 9223372036854775807
+
+def i64InRange (n : Int) : Bool := !(n < i64Min || n > i64Max)
+
+def i64RangeResidue : String := "residue:i64Range"
+
+/-- The historical rule is selected by existing r3 clients. The r4 public
+    entry binds this parameter explicitly throughout the evaluation. -/
+class ScalarRules where
+  checkI64 : Bool
+
+instance historicalScalarRules : ScalarRules := ⟨false⟩
+def checkedScalarRules : ScalarRules := ⟨true⟩
+
+def typedI64InRange (ty : Int) (v : V) : Bool :=
+  if ty != Lrc.tyI64 then true else
+    match v with
+    | .int n => i64InRange n
+    | _ => false
+
+/-- Each local result binder carries a variable and its type. Shape and
+    omitted erased values are handled by bindAll as in the original evaluator. -/
+def bindersInRange : List Int → List V → Bool
+  | _ :: ty :: rest, v :: vs => typedI64InRange ty v && bindersInRange rest vs
+  | _, _ => true
+
+def resultsInRange : List Int → List V → Bool
+  | ty :: rest, v :: vs => typedI64InRange ty v && resultsInRange rest vs
+  | _, _ => true
+
+def paramsInRange : List Lrc.Param → List V → Bool
+  | p :: ps, v :: vs => typedI64InRange p.ty v && paramsInRange ps vs
+  | _, _ => true
+
+def literalFieldsInRange : List Int → Bool
+  | _ :: ty :: n :: rest => typedI64InRange ty (.int n) && literalFieldsInRange rest
+  | _ => true
+
+/-- The bit width and external range diagnostic for each narrow scalar kind. -/
+def unsignedWidth (ty : Int) : Option (Nat × String) :=
+  if ty == Lrc.tyU8 then some (8, "residue:u8Range")
+  else if ty == Lrc.tyU16C then some (16, "residue:u16Range")
+  else if ty == Lrc.tyU32C then some (32, "residue:u32Range")
+  else none
+
+def scalarWord [rules : ScalarRules] (ty n : Int) : Int :=
+  if rules.checkI64 then
+    match unsignedWidth ty with
+    | some (bits, _) => n % (2 ^ bits)
+    | none => n
+  else n
+
+/-- OBJECT-ABI revision 2 uses one tag bit for immediate objects. USize
+    and Float arguments occupy the entire unsigned 64-bit slot. -/
+def entryUnsignedWidth (ty : Int) : Option (Nat × String) :=
+  if Lrc.tyIsObj ty then some (63, "residue:objectImmediateRange")
+  else if ty == Lrc.tyUSizeC then some (64, "residue:usizeRange")
+  else if ty == Lrc.tyFloatC then some (64, "residue:floatBitsRange")
+  else unsignedWidth ty
+
+def entryArityResidue : String := "residue:entryArity"
+
+def entryWordRangeError : List Lrc.Param → List Int → Option String
+  | [], _ => none
+  | p :: ps, args =>
+    if Lrc.tyIsIrr p.ty then entryWordRangeError ps args
+    else match args with
+      | [] => some entryArityResidue
+      | n :: rest =>
+        if !typedI64InRange p.ty (.int n) then some i64RangeResidue
+        else match entryUnsignedWidth p.ty with
+          | some (bits, reason) =>
+            if 0 ≤ n && n < (2 ^ bits : Int) then entryWordRangeError ps rest else some reason
+          | none => entryWordRangeError ps rest
+
+/-- A raw entry supplies one word per non-erased parameter. Check the
+    count before inspecting word ranges or constructing any entry values. -/
+def entryRangeError (xs : List Lrc.Param) (args : List Int) : Option String :=
+  if args.length = Lrc.liveCount (xs.map (·.ty)) then entryWordRangeError xs args
+  else some entryArityResidue
+
+private theorem entryWordRangeError_congr :
+    ∀ (xs ys : List Lrc.Param) (args : List Int),
+      xs.map (·.ty) = ys.map (·.ty) →
+      entryWordRangeError xs args = entryWordRangeError ys args
+  | [], [], _, _ => rfl
+  | [], _ :: _, _, h => by simp at h
+  | _ :: _, [], _, h => by simp at h
+  | x :: xs, y :: ys, args, h => by
+    simp only [List.map_cons] at h
+    injection h with hty hrest
+    cases args with
+    | nil => simp only [entryWordRangeError, hty, entryWordRangeError_congr xs ys [] hrest]
+    | cons n ns =>
+      simp only [entryWordRangeError, hty, entryWordRangeError_congr xs ys (n :: ns) hrest,
+        entryWordRangeError_congr xs ys ns hrest]
+
+theorem entryRangeError_congr {xs ys : List Lrc.Param} (args : List Int)
+    (h : xs.map (·.ty) = ys.map (·.ty)) :
+    entryRangeError xs args = entryRangeError ys args := by
+  simp only [entryRangeError, h, entryWordRangeError_congr xs ys args h]
+
+private def checkedValue (ty : Int) (v : V) : M V := do
+  if !typedI64InRange ty v then refuse i64RangeResidue
+  match unsignedWidth ty with
+  | none => return v
+  | some (bits, _) =>
+    match v with
+    | .int n => return .int (n % (2 ^ bits))
+    | _ => refuse "stuck:typeMismatch"
+
+private def checkedValues : List Int → List V → M (List V)
+  | t :: ts, v :: vs => do return (← checkedValue t v) :: (← checkedValues ts vs)
+  | _, vs => pure vs
+
+inductive CheckedValueSpec (ty : Int) : V → V → Prop
+  | unchanged (v : V) :
+      typedI64InRange ty v = true → unsignedWidth ty = none →
+      CheckedValueSpec ty v v
+  | narrow (bits : Nat) (reason : String) (n : Int) :
+      typedI64InRange ty (.int n) = true → unsignedWidth ty = some (bits, reason) →
+      CheckedValueSpec ty (.int n) (.int (n % (2 ^ bits)))
+
+inductive CheckedValuesSpec : List Int → List V → List V → Prop
+  | typesNil (vs : List V) : CheckedValuesSpec [] vs vs
+  | valuesNil (ts : List Int) : CheckedValuesSpec ts [] []
+  | cons {t : Int} {ts : List Int} {v v' : V} {vs vs' : List V} :
+      CheckedValueSpec t v v' → CheckedValuesSpec ts vs vs' →
+      CheckedValuesSpec (t :: ts) (v :: vs) (v' :: vs')
+
+private theorem checkedM_run_throw {α : Type} (e : String) (st : St) :
+    (throw e : M α) st = .error e := rfl
+
+private theorem checkedM_run_bind {α β : Type} (x : M α) (f : α → M β) (st : St) :
+    (x >>= f) st = match x st with
+      | .error e => .error e
+      | .ok (a, st') => f a st' := by
+  change (x st).bind (fun p => f p.1 p.2) = _
+  cases x st <;> rfl
+
+private theorem checkedM_bind_ok {α β : Type} {x : M α} {f : α → M β} {st st' : St} {b : β}
+    (h : (x >>= f) st = .ok (b, st')) :
+    ∃ a st1, x st = .ok (a, st1) ∧ f a st1 = .ok (b, st') := by
+  rw [checkedM_run_bind] at h
+  cases hx : x st with
+  | error e => rw [hx] at h; cases h
+  | ok result =>
+    rw [hx] at h
+    exact ⟨result.1, result.2, rfl, h⟩
+
+theorem checkedValue_spec {ty : Int} {v v' : V} {σ σ' : St}
+    (h : checkedValue ty v σ = .ok (v', σ')) :
+    CheckedValueSpec ty v v' ∧ σ' = σ := by
+  unfold checkedValue at h
+  by_cases hrange : typedI64InRange ty v = true
+  · have hpass : (!typedI64InRange ty v) = false := by simp [hrange]
+    simp [hrange] at h
+    cases hw : unsignedWidth ty with
+    | none =>
+      simp only [hw] at h
+      change (pure v : M V) σ = .ok (v', σ') at h
+      cases h
+      exact ⟨CheckedValueSpec.unchanged v hrange hw, rfl⟩
+    | some row =>
+      obtain ⟨bits, reason⟩ := row
+      cases v with
+      | int n =>
+        simp only [hw] at h
+        change (pure (.int (n % (2 ^ bits))) : M V) σ = .ok (v', σ') at h
+        cases h
+        exact ⟨CheckedValueSpec.narrow bits reason n hrange hw, rfl⟩
+      | ptr _ | str _ | irr | box _ =>
+        simp only [hw] at h
+        unfold refuse at h
+        rw [checkedM_run_throw] at h
+        cases h
+  · have hpass : (!typedI64InRange ty v) = true := by
+      cases hb : typedI64InRange ty v <;> simp [hb] at hrange ⊢
+    simp only [hpass, ↓reduceIte, checkedM_run_bind] at h
+    unfold refuse at h
+    rw [checkedM_run_throw] at h
+    cases h
+
+theorem checkedValues_spec :
+    ∀ (ts : List Int) (vs : List V) {out : List V} {σ σ' : St},
+      checkedValues ts vs σ = .ok (out, σ') →
+      CheckedValuesSpec ts vs out ∧ σ' = σ
+  | [], vs, out, σ, σ', h => by
+      change (pure vs : M (List V)) σ = .ok (out, σ') at h
+      cases h
+      exact ⟨CheckedValuesSpec.typesNil vs, rfl⟩
+  | t :: ts, [], out, σ, σ', h => by
+      change (pure ([] : List V) : M (List V)) σ = .ok (out, σ') at h
+      cases h
+      exact ⟨CheckedValuesSpec.valuesNil (t :: ts), rfl⟩
+  | t :: ts, v :: vs, out, σ, σ', h => by
+      change ((checkedValue t v >>= fun x =>
+        checkedValues ts vs >>= fun xs => pure (x :: xs)) : M (List V)) σ = .ok (out, σ') at h
+      obtain ⟨x, σ1, hx, htail⟩ := checkedM_bind_ok h
+      obtain ⟨xs, σ2, hxs, hpure⟩ := checkedM_bind_ok htail
+      change (pure (x :: xs) : M (List V)) σ2 = .ok (out, σ') at hpure
+      cases hpure
+      have hsx := checkedValue_spec hx
+      have hsxs := checkedValues_spec ts vs hxs
+      exact ⟨CheckedValuesSpec.cons hsx.1 hsxs.1, hsxs.2.trans hsx.2⟩
+
+/-- The value specification is complete: its uniquely determined normalized
+    value is exactly what the checker returns. -/
+theorem checkedValue_spec_complete {ty : Int} {v v' : V}
+    (hs : CheckedValueSpec ty v v') :
+    ∀ σ : St, checkedValue ty v σ = .ok (v', σ) := by
+  cases hs with
+  | unchanged v hrange hw =>
+      intro σ
+      unfold checkedValue
+      have hpass : (!typedI64InRange ty v) = false := by simp [hrange]
+      simp [hpass, hw]
+      rfl
+  | narrow bits reason n hrange hw =>
+      intro σ
+      unfold checkedValue
+      have hpass : (!typedI64InRange ty (.int n)) = false := by simp [hrange]
+      simp [hpass, hw]
+      rfl
+
+/-- List-level completeness of the checked-value specification. -/
+theorem checkedValues_spec_complete {ts : List Int} {vs out : List V}
+    (hs : CheckedValuesSpec ts vs out) :
+    ∀ σ : St, checkedValues ts vs σ = .ok (out, σ) := by
+  induction hs with
+  | typesNil vs =>
+      intro σ
+      rfl
+  | valuesNil ts =>
+      intro σ
+      cases ts <;> rfl
+  | cons hv hvs ih =>
+      intro σ
+      change ((checkedValue _ _ >>= fun x =>
+        checkedValues _ _ >>= fun xs => pure (x :: xs)) : M (List V)) σ = .ok (_, σ)
+      rw [checkedM_run_bind]
+      rw [checkedValue_spec_complete hv σ]
+      change ((checkedValues _ _ >>= fun xs => pure (_ :: xs)) : M (List V)) σ = .ok (_, σ)
+      rw [checkedM_run_bind]
+      rw [ih σ]
+      rfl
+
+def binderTypes : List Int → List Int
+  | _ :: t :: rest => t :: binderTypes rest
+  | _ => []
+
+/-- One variable/type binder pair contributes its type. -/
+theorem binderTypes_pair (x ty : Int) : binderTypes [x, ty] = [ty] := rfl
+
+def withValues [rules : ScalarRules] (ts : List Int) (vs : List V)
+    (act : List V → M α) : M α :=
+  if rules.checkI64 then do act (← checkedValues ts vs) else act vs
+
+/-- A checked i64 value already in range passes the binder check unchanged. -/
+theorem withValues_i64_in_range {α : Type} (u : Int) (act : List V → M α)
+    (hu : typedI64InRange Lrc.tyI64 (.int u) = true) :
+    withValues (rules := checkedScalarRules) [Lrc.tyI64] [.int u] act = act [.int u] := by
+  have hw : unsignedWidth Lrc.tyI64 = none := by
+    simp (decide := true) [unsignedWidth, Lrc.tyI64, Lrc.tyU8, Lrc.tyU16C, Lrc.tyU32C]
+  simp [withValues, checkedScalarRules, checkedValues, checkedValue, hw, hu]
+
+def withResults [rules : ScalarRules] (ts : List Int) (act : M (List V)) : M (List V) :=
+  if rules.checkI64 then do checkedValues ts (← act) else act
+
+/-- Identity input normalization on a list of already canonical values.  This
+    is the input half of the exact-canonical agreement domain: the emitted code
+    receives the unnormalized activation values, so the wrapper must disappear. -/
+theorem withValues_checked_id_of_spec {α : Type} {ts : List Int} {vs : List V}
+    {act : List V → M α} {σ : St}
+    (hs : CheckedValuesSpec ts vs vs) :
+    withValues (rules := checkedScalarRules) ts vs act σ = act vs σ := by
+  unfold withValues
+  simp only [checkedScalarRules, ↓reduceIte]
+  change ((checkedValues ts vs >>= act) : M α) σ = act vs σ
+  rw [checkedM_run_bind]
+  rw [checkedValues_spec_complete hs σ]
+
+/-- Identity output normalization when every successful raw result of this
+    action is already canonical.  Errors are unchanged; successful results are
+    rebuilt through `checkedValues`, hence the successful-case hypothesis. -/
+theorem withResults_checked_id_of_complete {ts : List Int} {act : M (List V)} {σ : St}
+    (hcomplete : ∀ out σ', act σ = .ok (out, σ') → CheckedValuesSpec ts out out) :
+    withResults (rules := checkedScalarRules) ts act σ = act σ := by
+  unfold withResults
+  simp only [checkedScalarRules, ↓reduceIte]
+  change ((act >>= fun raw => checkedValues ts raw) : M (List V)) σ = act σ
+  rw [checkedM_run_bind]
+  cases hrun : act σ with
+  | error e =>
+      rfl
+  | ok res =>
+      obtain ⟨out, σ1⟩ := res
+      change checkedValues ts out σ1 = .ok (out, σ1)
+      exact checkedValues_spec_complete (hcomplete out σ1 hrun) σ1
+
+theorem withValues_checked_spec {α : Type} {ts : List Int} {vs : List V}
+    {act : List V → M α} {result : α} {σ σ' : St}
+    (h : withValues (rules := checkedScalarRules) ts vs act σ = .ok (result, σ')) :
+    ∃ out, CheckedValuesSpec ts vs out ∧ act out σ = .ok (result, σ') := by
+  unfold withValues at h
+  simp only [checkedScalarRules, ↓reduceIte] at h
+  obtain ⟨out, σ1, hvals, hact⟩ := checkedM_bind_ok h
+  have hs := checkedValues_spec ts vs hvals
+  rw [hs.2] at hact
+  exact ⟨out, hs.1, hact⟩
+
+theorem withResults_checked_spec {ts : List Int} {act : M (List V)}
+    {out : List V} {σ σ' : St}
+    (h : withResults (rules := checkedScalarRules) ts act σ = .ok (out, σ')) :
+    ∃ raw σ1, act σ = .ok (raw, σ1) ∧ CheckedValuesSpec ts raw out ∧ σ' = σ1 := by
+  unfold withResults at h
+  simp only [checkedScalarRules, ↓reduceIte] at h
+  obtain ⟨raw, σ1, hact, hvals⟩ := checkedM_bind_ok h
+  have hs := checkedValues_spec ts raw hvals
+  exact ⟨raw, σ1, hact, hs.1, hs.2⟩
+
 
 def checked (n : Int) : M V :=
   if n < i64Min || n > i64Max then refuse "stuck:checkedArithmetic" else pure (.int n)
@@ -340,7 +684,6 @@ def numberLiteral (kind : Int) (hex : String) : M V := do
   match litHexGo hex.data 0 with
   | none => throw "invalid number literal hex"
   | some n =>
-    if n.log2 >= 262144 then throw "number literal exceeds 4096 limbs"
     allocNumber (kind != 0) (if kind == 2 then -(n : Int) else n) true
 
 /-- the NAT-0 primitive codes: Nat 146-164, Int 170-186; 165-166 are W9's and stay out -/
@@ -546,10 +889,13 @@ def prim (op : Nat) (args : List V) : M V := do
   | 56, [a] => return .int (wordNat (← asInt a))
   | _, _ => throw s!"primitive {op} on {args.length} arguments has no meaning"
 
-def proved (n : Int) : M V :=
-  if n < i64Min || n > i64Max then throw "an operator written as proved in range left i64" else pure (.int n)
+def proved [rules : ScalarRules] (n : Int) : M V :=
+  if n < i64Min || n > i64Max then
+    if rules.checkI64 then refuse i64RangeResidue
+    else throw "an operator written as proved in range left i64"
+  else pure (.int n)
 
-def primFact (op : Nat) (imm : Int) (args : List V) : M V := do
+def primFact [ScalarRules] (op : Nat) (imm : Int) (args : List V) : M V := do
   if op == 101 && imm == 13 then refuse "stuck:negativeFixBound"
   match op, args with
   -- arrays, the two that only read (`primIsArr`, `primArrSize`)
@@ -586,7 +932,14 @@ def primFact (op : Nat) (imm : Int) (args : List V) : M V := do
       if off < 0 then throw s!"ld8At of field index {k} of object {a} with {o.objs.length} fields"
       else return .int ((o.scalars.lookup off.toNat).getD 0)
     | _ => throw "ld8At of a value that is not an object"
-  | _, _ => prim op args
+  -- identity reads (lib/lrc/Prim.rsd `primSameWord`, `primWordOf`): which object a value is, is no observation of
+  -- this semantics. The two answer "not the same" and the word 0, in both modes: what is left of the bodies that
+  -- write them is then the body Lean gives the function (`k ()`, `k 0`).
+  | _, _ =>
+    match op, args with
+    | 225, [_, _] => return .int 0
+    | 226, [_] => return .int 0
+    | _, _ => prim op args
 
 /-! ### The array primitives that count or allocate (lib/lrc/Prim.rsd `primArrGet` .. `primArrSlice`)
 
@@ -758,6 +1111,30 @@ def aElem (imm : Int) (v : V) : V :=
     | .int n => wordInt (wordNat n % Lib.Limb.pow2 (8 * Lrc.tyWidth imm))
     | _ => v
 
+-- The wire byte-width immediate is distinct from the ARRAY-0 element type code.
+-- Zero selects object cells; the other widths select scalar cells and byte truncation.
+def aByteTy (w : Int) : M Int :=
+  if w == 0 then pure Lrc.tyTObj
+  else if w == 1 then pure Lrc.tyU8
+  else if w == 2 then pure 11
+  else if w == 4 then pure 12
+  else if w == 8 then pure Lrc.tyI64
+  else throw s!"unsupported array byte width {w}"
+
+-- The width, rather than the array tag, selects the list cell layout in the wire primitive.
+def arrToListW (mode : Mode) (k : Nat) (shape : Int) (v : V) : M V := do
+  match v with
+  | .ptr a =>
+    let o ← objAt a
+    if !isArrTag o.tag then return v
+    let unique := inPlace mode o
+    if mode == .counted && !unique then o.objs.forM (fun x => incV mode x 1)
+    let acc ← o.objs.reverse.foldlM (fun acc e => consCell (if shape == 1 then 1 else 0) e acc) (V.box 0)
+    if unique then freeCell a o
+    else if mode == .counted then decV mode k v
+    return acc
+  | _ => return v
+
 -- the elements of a seq value: the array object's fields, none of a `[]`
 def arrElems (v : V) : M (List V) := do
   match v with
@@ -910,7 +1287,9 @@ def arrAppend (mode : Mode) (k : Nat) (shape : Int) (a b : V) : M V := do
 -- the primitives of this section; NAT-0 shares this mode-aware entry because its number objects
 -- allocate and three Int conversions consume their argument
 def isArrOp (op : Nat) : Bool :=
-  (op >= 121 && op <= 126) || (op >= 57 && op <= 63) || (op >= 95 && op <= 98) || op == 55 || nat0Prim op
+  (op >= 121 && op <= 126) || (op >= 57 && op <= 63) || (op >= 95 && op <= 98) ||
+  op == 55 || op == 129 || op == 130 || op == 131 || op == 134 || op == 135 ||
+  (op >= 136 && op <= 139) || op == 221 || op == 222 || nat0Prim op
 
 def primArr (mode : Mode) (k : Nat) (op : Nat) (imm : Int) (args : List V) : M V := do
   if op = 121 then match args with
@@ -969,6 +1348,80 @@ def primArr (mode : Mode) (k : Nat) (op : Nat) (imm : Int) (args : List V) : M V
   else if op = 55 then match args with
     | [a] => aUSize a
     | _ => throw s!"primitive {op} on {args.length} arguments has no meaning"
+  -- Wire array primitives: the immediate is a byte width, not an IR type code.
+  else if op = 129 then match args with
+    | [a] => aUSize a
+    | _ => throw s!"primitive {op} on {args.length} arguments has no meaning"
+  else if op = 130 then match args with
+    | [capacity] =>
+      let ty ← aByteTy imm
+      aEmpty (aShape ty) capacity
+    | _ => throw s!"primitive {op} on {args.length} arguments has no meaning"
+  else if op = 131 then match args with
+    | [n, v] =>
+      let ty ← aByteTy imm
+      arrMk mode k (aShape ty) ty n v
+    | _ => throw s!"primitive {op} on {args.length} arguments has no meaning"
+  else if op = 134 then match args with
+    | [a, i] =>
+      let _ ← aByteTy imm
+      aGetOp mode a (wordNat (← asInt i))
+    | _ => throw s!"primitive {op} on {args.length} arguments has no meaning"
+  else if op = 135 then match args with
+    | [a, i, v] =>
+      let ty ← aByteTy imm
+      aSetOp mode k ty a (wordNat (← asInt i)) v
+    | _ => throw s!"primitive {op} on {args.length} arguments has no meaning"
+  else if op = 136 then match args with
+    | [a, v] =>
+      let ty ← aByteTy imm
+      arrPushA mode k (aShape ty) ty a v
+    | _ => throw s!"primitive {op} on {args.length} arguments has no meaning"
+  else if op = 137 then match args with
+    | [a, lo, hi] =>
+      let ty ← aByteTy imm
+      aSliceOp mode (aShape ty) a (wordNat (← asInt lo)) (wordNat (← asInt hi))
+    | _ => throw s!"primitive {op} on {args.length} arguments has no meaning"
+  else if op = 138 then match args with
+    | [xs] =>
+      let ty ← aByteTy imm
+      arrOfListA mode k (aShape ty) ty xs
+    | _ => throw s!"primitive {op} on {args.length} arguments has no meaning"
+  else if op = 139 then match args with
+    | [a] =>
+      let ty ← aByteTy imm
+      arrToListW mode k (aShape ty) a
+    | _ => throw s!"primitive {op} on {args.length} arguments has no meaning"
+  -- `primArrSetWUniq` / `primArrSwapUniq` (`instruments/lrc-host/Interp.rsd:1039-1061`, `lib/lrc/Emit.rsd:2686-2700`).
+  else if op = 221 then match args with
+    | [a, i, v] => do
+      if mode == .counted then
+        match a with
+        | .ptr p =>
+          let o ← objAt p
+          if o.rc != 1 then throw s!"primArrSetWUniq on shared array {p} with count {o.rc}"
+        | _ => pure ()
+      let ty ← aByteTy imm
+      aSetOp mode k ty a (wordNat (← asInt i)) v
+    | _ => throw s!"primitive {op} on {args.length} arguments has no meaning"
+  else if op = 222 then match args with
+    | [a, i, j] => do
+      match a with
+      | .ptr p =>
+        let o ← objAt p
+        if !isArrTag o.tag then throw s!"primArrSwapUniq on object {p}, which is no array"
+        if mode == .counted && o.rc != 1 then throw s!"primArrSwapUniq on shared array {p} with count {o.rc}"
+        let ki := wordNat (← asInt i)
+        let kj := wordNat (← asInt j)
+        if ki >= o.objs.length || kj >= o.objs.length then
+          throw s!"primArrSwapUniq out of bounds ({ki}, {kj}) on size {o.objs.length}"
+        let objs' := listSet (listSet o.objs ki (o.objs.getD kj default)) kj (o.objs.getD ki default)
+        if mode == .counted then
+          setObj p { o with objs := objs' }
+          return a
+        else alloc o.tag objs'
+      | _ => throw "primArrSwapUniq on a value that is no array"
+    | _ => throw s!"primitive {op} on {args.length} arguments has no meaning"
   else if nat0Prim op then primNat0 mode k op imm args
   else throw s!"primitive {op} on {args.length} arguments has no meaning"
 
@@ -1011,8 +1464,114 @@ def findAlt (t : Int) (alts : List Lrc.N) : Option Lrc.N :=
   | some alt => some alt
   | none => alts.find? Lrc.altIsDefault
 
+def unsignedPrim (bits op : Nat) (args : List V) : Option (M (List V)) :=
+  match op, args with
+  | 6, [a, b] | 103, [a, b] => some (do return [.int ((← asInt a) + (← asInt b))])
+  | 7, [a, b] | 104, [a, b] => some (do return [.int ((← asInt a) - (← asInt b))])
+  | 8, [a, b] | 105, [a, b] => some (do return [.int ((← asInt a) * (← asInt b))])
+  | 9, [a] => some (do return [.int (-(← asInt a))])
+  | 76, [a, b] | 77, [a, b] => some (do
+      let x := ((← asInt a) % (2 ^ bits : Int)).toNat
+      let count := wordNat (← asInt b) % bits
+      return [.int (Int.ofNat (if op == 76 then x <<< count else x >>> count))])
+  | _, _ => none
+
+/-- Checked signed arithmetic and word shifts have different overflow and
+    shift-count rules when the result binder declares a narrow unsigned kind. -/
+def typedExpr [rules : ScalarRules] (ty : Int) (steps : Nat) (fr : Frame)
+    (e : Lrc.N) (eval : M (List V)) : M (List V) :=
+  if rules.checkI64 && e.op == Lrc.opPrim then
+    match unsignedWidth ty with
+    | some (bits, _) =>
+      let op := Lrc.primOp e
+      if [6, 7, 8, 9, 76, 77, 103, 104, 105].contains op then
+        if steps == 0 then throw "steps"
+        else do
+          let args ← e.ys.mapM fr.get
+          (unsignedPrim bits op args).getD eval
+      else eval
+    | none => eval
+  else eval
+
+/-- Non-primitive typed RHSs are the underlying evaluation under every scalar rule. -/
+theorem typedExpr_of_ne_prim [rules : ScalarRules] (ty : Int) (steps : Nat) (fr : Frame)
+    (e : Lrc.N) (eval : M (List V)) (h : (e.op == Lrc.opPrim) = false) :
+    typedExpr ty steps fr e eval = eval := by
+  simp [typedExpr, h]
+
+/-- A successful typed RHS remains successful when its step budget grows and
+    its fallback evaluation preserves completed results. -/
+theorem typedExpr_success_mono [rules : ScalarRules] {ty : Int} {steps steps' : Nat}
+    {fr : Frame} {e : Lrc.N} {eval eval' : M (List V)}
+    (hsteps : steps ≤ steps')
+    (heval : ∀ st st' vs, eval st = .ok (vs, st') → eval' st = .ok (vs, st'))
+    {st st' : St} {vs : List V} (h : typedExpr ty steps fr e eval st = .ok (vs, st')) :
+    typedExpr ty steps' fr e eval' st = .ok (vs, st') := by
+  have runBind {α β : Type} (act : M α) (next : α → M β) (s : St) :
+      (act >>= next) s = match act s with
+        | .error err => .error err
+        | .ok (a, s') => next a s' := by
+    change (act s).bind (fun p => next p.1 p.2) = _
+    cases act s <;> rfl
+  unfold typedExpr at h ⊢
+  by_cases hprim : (rules.checkI64 && e.op == Lrc.opPrim) = true
+  · rw [if_pos hprim] at h ⊢
+    cases hwidth : unsignedWidth ty with
+    | none =>
+      simp only [hwidth] at h ⊢
+      exact heval _ _ _ h
+    | some width =>
+      obtain ⟨bits, limit⟩ := width
+      simp only [hwidth] at h ⊢
+      by_cases hop : [6, 7, 8, 9, 76, 77, 103, 104, 105].contains (Lrc.primOp e) = true
+      · rw [if_pos hop] at h ⊢
+        cases steps with
+        | zero =>
+          rw [if_pos (show ((0 : Nat) == 0) = true from rfl)] at h
+          change Except.error "steps" = .ok (vs, st') at h
+          cases h
+        | succ steps =>
+          cases steps' with
+          | zero => exact (Nat.not_succ_le_zero steps hsteps).elim
+          | succ steps' =>
+            have hzero : ¬ (steps.succ == 0) = true := by simp
+            have hzero' : ¬ (steps'.succ == 0) = true := by simp
+            rw [if_neg hzero, runBind] at h
+            rw [if_neg hzero', runBind]
+            cases hargs : e.ys.mapM fr.get st with
+            | error err =>
+              simp only [hargs] at h
+              cases h
+            | ok p =>
+              obtain ⟨args, afterArgs⟩ := p
+              simp only [hargs] at h ⊢
+              change (unsignedPrim bits (Lrc.primOp e) args).getD eval afterArgs = _ at h
+              change (unsignedPrim bits (Lrc.primOp e) args).getD eval' afterArgs = _
+              cases hresult : unsignedPrim bits (Lrc.primOp e) args with
+              | none =>
+                simp only [hresult, Option.getD_none] at h ⊢
+                exact heval _ _ _ h
+              | some result =>
+                simpa only [hresult, Option.getD_some] using h
+      · rw [if_neg hop] at h ⊢
+        exact heval _ _ _ h
+  · rw [if_neg hprim] at h ⊢
+    exact heval _ _ _ h
+
+/-- Historical scalar rules evaluate a declaration's RHS directly. -/
+@[simp] theorem typedExpr_historical (ty : Int) (steps : Nat) (fr : Frame)
+    (e : Lrc.N) (eval : M (List V)) :
+    @typedExpr historicalScalarRules ty steps fr e eval = eval := rfl
+
+theorem typedExpr_congr [rules : ScalarRules] {ty : Int} {steps : Nat}
+    {fr₁ fr₂ : Frame} {e : Lrc.N} {eval₁ eval₂ : M (List V)}
+    (hget : fr₁.get = fr₂.get) (heval : eval₁ = eval₂) :
+    typedExpr ty steps fr₁ e eval₁ = typedExpr ty steps fr₂ e eval₂ := by
+  unfold typedExpr
+  rw [hget, heval]
+
 -- The semantics. `steps` bounds the work; `fuel` is the wire's fuel (the depth of source calls).
-def exec (ds : List Lrc.Decl) (mode : Mode) : Nat → Task → M (List V)
+def exec (ds : List Lrc.Decl) (mode : Mode) [rules : ScalarRules] : Nat → Task → M (List V)
   | 0, _ => throw "steps"
   | k + 1, .call fuel f args => do
     let nImg := (← get).nImg
@@ -1021,7 +1580,8 @@ def exec (ds : List Lrc.Decl) (mode : Mode) : Nat → Task → M (List V)
     | some d =>
       if d.ext then throw s!"call of f{f}, which has no body"
       if d.xs.length != args.length then throw s!"call of f{f} with a wrong number of arguments"
-      exec ds mode k (.body fuel (bindParams Frame.empty d.xs args) d.body)
+      withValues (d.xs.map (·.ty)) args fun args => withResults d.rets <|
+        exec ds mode k (.body fuel (bindParams Frame.empty d.xs args) d.body)
     | none => throw s!"call of an unknown function f{f}"
   | k + 1, .expr fuel fr e => do
     if e.op == Lrc.opCtor then
@@ -1072,12 +1632,27 @@ def exec (ds : List Lrc.Decl) (mode : Mode) : Nat → Task → M (List V)
         if o.rawClosure then throw s!"sproj of object {a}, which is a closure"
         if Lrc.sprojN e != o.objs.length then throw s!"sproj with a wrong object-field count on object {a}"
         widthCheck a o (Lrc.sprojOff e) (Lrc.sprojWidth e)
-        return [.int ((o.scalars.lookup (Lrc.sprojOff e)).getD 0)]
+        return [.int (scalarWord (Lrc.tyOfWidth (Lrc.sprojWidth e)) ((o.scalars.lookup (Lrc.sprojOff e)).getD 0))]
       | _ => throw "sproj of a value that is not an object"
     else if e.op == Lrc.opFap then
-      let nImg := (← get).nImg
-      let fuel' := if ownCall nImg e then fuel else fuel - 1 - Lrc.fapDepth e
-      exec ds mode k (.call fuel' (Lrc.fapFn e) (← e.ys.mapM fr.get))
+      Mode.casesOn (motive := fun _ => M (List V)) mode
+        (do
+          let nImg := (← get).nImg
+          let fuel' := if ownCall nImg e then fuel else fuel - 1 - Lrc.fapDepth e
+          exec ds mode k (.call fuel' (Lrc.fapFn e) (← e.ys.mapM fr.get)))
+        (do
+          if Lrc.fapClosed e then
+            -- lib/lrc/Emit.rsd `clGround` (:2170-2190), `opFap` (:2790-2792): the counted run's closed call is a constant
+            let nImg := (← get).nImg
+            let fuel' := if ownCall nImg e then fuel else fuel - 1 - Lrc.fapDepth e
+            let rs ← exec ds mode k (.call fuel' (Lrc.fapFn e) (← e.ys.mapM fr.get))
+            let n := (← get).heap.length
+            rs.forM (freezeV n)
+            return rs
+          else
+            let nImg := (← get).nImg
+            let fuel' := if ownCall nImg e then fuel else fuel - 1 - Lrc.fapDepth e
+            exec ds mode k (.call fuel' (Lrc.fapFn e) (← e.ys.mapM fr.get)))
     else if e.op == Lrc.opCInd then
       -- The packed index selects a declaration and the call checks its arity.
       match ← fr.get (Lrc.cindIdx e) with
@@ -1098,7 +1673,8 @@ def exec (ds : List Lrc.Decl) (mode : Mode) : Nat → Task → M (List V)
     else if Lrc.isLitObj e then
       let s ← get
       let fields := Lrc.litObjFields e
-      let scalars := (List.range (fields.length / 3)).map (fun i => ((fields.getD (3 * i) 0).toNat, fields.getD (3 * i + 2) 0))
+      if rules.checkI64 && !literalFieldsInRange fields then refuse i64RangeResidue
+      let scalars := (List.range (fields.length / 3)).map (fun i => ((fields.getD (3 * i) 0).toNat, scalarWord (fields.getD (3 * i + 1) 0) (fields.getD (3 * i + 2) 0)))
       let widths := (List.range (fields.length / 3)).map (fun i => ((fields.getD (3 * i) 0).toNat, Lrc.tyWidth (fields.getD (3 * i + 1) 0)))
       set { s with heap := s.heap ++ [({ rc := 0, tag := Lrc.litObjTag e, objs := [], usize := [], scalars := scalars, widths := widths, freed := false, persistent := true } : Obj)] }
       return [.ptr s.heap.length]
@@ -1127,9 +1703,11 @@ def exec (ds : List Lrc.Decl) (mode : Mode) : Nat → Task → M (List V)
       let n ← asInt (← fr.get (Lrc.boxVar e))
       let ty := Lrc.boxTy e
       if ty == Lrc.tyUSizeC then return [← allocScalar [n] []]
-      if ty == Lrc.tyI64 then return [← allocScalar [] [(0, n)]]
+      if ty == Lrc.tyI64 then
+        if rules.checkI64 && !i64InRange n then refuse i64RangeResidue
+        return [← allocScalar [] [(0, n)]]
       if ty == Lrc.tyFloatC then return [← allocScalar [] [(0, n)]]
-      return [← boxScalar n]
+      return [← boxScalar (scalarWord ty n)]
     else if e.op == Lrc.opUnbox then
       -- `lean_unbox` and the typed variants; EmitC:515 reads the type off the bound variable,
       -- carried by the node.
@@ -1138,11 +1716,11 @@ def exec (ds : List Lrc.Decl) (mode : Mode) : Nat → Task → M (List V)
       | .box t =>
         if ty == Lrc.tyUSizeC || ty == Lrc.tyI64 || ty == Lrc.tyFloatC then
           throw s!"unbox of a tagged scalar {t} as a boxed {ty}"
-        return [.int t]
+        return [.int (scalarWord ty t)]
       | .int n =>
         if ty == Lrc.tyUSizeC || ty == Lrc.tyI64 || ty == Lrc.tyFloatC then
           throw s!"unbox of a tagged scalar {n} as a boxed {ty}"
-        return [.int ((n - 1) / 2)]
+        return [.int (scalarWord ty ((n - 1) / 2))]
       | .ptr a =>
         let o ← objAt a
         if ty == Lrc.tyUSizeC then
@@ -1153,7 +1731,9 @@ def exec (ds : List Lrc.Decl) (mode : Mode) : Nat → Task → M (List V)
           | none => throw s!"unbox of object {a} with no usize lane"
         else if ty == Lrc.tyI64 || ty == Lrc.tyFloatC then
           match o.scalars.lookup 0 with
-          | some n => return [.int n]
+          | some n =>
+            if rules.checkI64 && !typedI64InRange ty (.int n) then refuse i64RangeResidue
+            return [.int n]
           | none => throw s!"unbox of object {a} with no 8-byte scalar at byte 0"
         else throw s!"unbox of object {a} as the tagged-word type {ty}"
       | _ => throw "unbox of a value that is no scalar or object"
@@ -1173,9 +1753,11 @@ def exec (ds : List Lrc.Decl) (mode : Mode) : Nat → Task → M (List V)
     else throw s!"expression op {e.op}"
   | k + 1, .body fuel fr n => do
     if n.op == Lrc.opVDecl then
-      let vs ← exec ds mode k (.expr fuel fr (Lrc.vdeclExpr n))
-      let fr' ← bindAll fr (Lrc.vdeclBinds n) vs
-      exec ds mode k (.body fuel fr' (Lrc.bodyOf n))
+      let e := Lrc.vdeclExpr n
+      let vs ← typedExpr (Lrc.vdeclTy n) k fr e (exec ds mode k (.expr fuel fr e))
+      withValues (binderTypes (Lrc.vdeclBinds n)) vs fun vs => do
+        let fr' ← bindAll fr (Lrc.vdeclBinds n) vs
+        exec ds mode k (.body fuel fr' (Lrc.bodyOf n))
     else if n.op == Lrc.opJDecl then
       exec ds mode k (.body fuel { fr with jps := (Lrc.jdeclId n, (Lrc.jdeclParams n, Lrc.jdeclBody n)) :: fr.jps } (Lrc.bodyOf n))
     else if n.op == Lrc.opSet then
@@ -1190,12 +1772,24 @@ def exec (ds : List Lrc.Decl) (mode : Mode) : Nat → Task → M (List V)
         exec ds mode k (.body fuel fr (Lrc.bodyOf n))
       | _ => throw "set on a value that is not an object"
     else if n.op == Lrc.opSetTag then
-      match ← fr.get n.a with
-      | .ptr a =>
-        let o ← objAt a
-        setObj a { o with tag := n.b.toNat }
-        exec ds mode k (.body fuel fr (Lrc.bodyOf n))
-      | _ => throw "setTag on a value that is not an object"
+      Mode.casesOn (motive := fun _ => M (List V)) mode
+        (do
+          match ← fr.get n.a with
+          | .ptr a =>
+            let o ← objAt a
+            setObj a { o with tag := n.b.toNat }
+            exec ds mode k (.body fuel fr (Lrc.bodyOf n))
+          | _ => throw "setTag on a value that is not an object")
+        (do
+          -- `lib/lrc/Emit.rsd:4329-4331`: writes tag byte in place with no check; requires exclusive non-closure (counted-only).
+          match ← fr.get n.a with
+          | .ptr a =>
+            let o ← objAt a
+            if o.tag == Lrc.cloTag then throw s!"setTag on object {a}, which is a closure"
+            if o.rc != 1 then throw s!"setTag on object {a} with count {o.rc}"
+            setObj a { o with tag := n.b.toNat }
+            exec ds mode k (.body fuel fr (Lrc.bodyOf n))
+          | _ => throw "setTag on a value that is not an object")
     else if n.op == Lrc.opSSet then
       match ← fr.get n.a with
       | .ptr a =>
@@ -1203,7 +1797,8 @@ def exec (ds : List Lrc.Decl) (mode : Mode) : Nat → Task → M (List V)
         if o.rawClosure then throw s!"sset on object {a}, which is a closure"
         if mode == .counted && o.rc != 1 then throw s!"sset on object {a} with count {o.rc}"
         if Lrc.ssetN n != o.objs.length then throw s!"sset with a wrong object-field count on object {a}"
-        let v ← asInt (← fr.get (Lrc.ssetArg n))
+        let v := scalarWord n.d (← asInt (← fr.get (Lrc.ssetArg n)))
+        if rules.checkI64 && !typedI64InRange n.d (.int v) then refuse i64RangeResidue
         if n.d == Lrc.tyU8 && (v < 0 || v > 255) then throw s!"sset of {v} into a byte field of object {a}"
         if Lrc.tyWidth n.d == 2 && (v < 0 || v > 65535) then throw s!"sset of {v} into a field of 2 bytes of object {a}"
         if Lrc.tyWidth n.d == 4 && (v < 0 || v > 4294967295) then throw s!"sset of {v} into a field of 4 bytes of object {a}"
@@ -1214,13 +1809,33 @@ def exec (ds : List Lrc.Decl) (mode : Mode) : Nat → Task → M (List V)
       incV mode (← fr.get n.a) (Lrc.rcN n)
       exec ds mode k (.body fuel fr (Lrc.bodyOf n))
     else if n.op == Lrc.opDec then
-      decV mode k (← fr.get n.a)
-      exec ds mode k (.body fuel fr (Lrc.bodyOf n))
+      Mode.casesOn (motive := fun _ => M (List V)) mode
+        (do
+          decV mode k (← fr.get n.a)
+          exec ds mode k (.body fuel fr (Lrc.bodyOf n)))
+        (do
+          -- `lib/lrc/Emit.rsd:4341-4344` (`emDecLoc` `:355-364`): emits dec by 1, elides on `rcPersistent`, skips scalar test if `!rcCheck`.
+          let v ← fr.get n.a
+          if Lrc.rcN n != 1 then throw s!"dec by {Lrc.rcN n}, which the emitter writes as a dec by 1"
+          if Lrc.rcPersistent n then
+            match v with
+            | .ptr a => if !(← objAt a).persistent then throw s!"dec marked persistent on counted object {a}"
+            | _ => pure ()
+          if !Lrc.rcCheck n then
+            match v with
+            | .ptr _ => pure ()
+            | .str _ => pure ()
+            | _ => throw "dec without its scalar test on a value that is not an object"
+          decV mode k v
+          exec ds mode k (.body fuel fr (Lrc.bodyOf n)))
     else if n.op == Lrc.opDel then
+      -- `lib/lrc/Emit.rsd:4345-4349`: frees cell directly with no check; requires exclusive non-persistent object.
       if mode == .counted then
         match ← fr.get n.a with
         | .ptr a =>
           let o ← objAt a
+          if o.persistent then throw s!"del of object {a}, which is a constant"
+          if o.rc != 1 then throw s!"del of object {a} with count {o.rc}"
           setObj a { o with rc := 0, freed := true }
         | _ => throw "del of a value that is not an object"
       exec ds mode k (.body fuel fr (Lrc.bodyOf n))
@@ -1239,7 +1854,7 @@ def exec (ds : List Lrc.Decl) (mode : Mode) : Nat → Task → M (List V)
       | some (ps, body) =>
         let vs ← n.ys.mapM fr.get
         if ps.length != vs.length then throw "a jump and its join point differ in arity"
-        exec ds mode k (.body fuel (bindParams fr ps vs) body)
+        withValues (ps.map (·.ty)) vs fun vs => exec ds mode k (.body fuel (bindParams fr ps vs) body)
       | none => throw s!"jump to an unknown join point {Lrc.jmpId n}"
     else if n.op == Lrc.opUSet then
       -- Basic:258 `FnBody.uset` -> lean.h:602 `lean_ctor_set_usize(o, i, y)`; exclusive only, as
@@ -1343,6 +1958,17 @@ def showW : Nat → Bool → V → M (List String)
 def showV (k : Nat) (v : V) : M String := do
   return " ".intercalate (← showW k false v)
 
+/-- Read a USize as unsigned bits and canonicalize a Float at the
+    observation point. The signature includes the erased result slots. -/
+def observedValues : List Int → List V → List V
+  | ty :: tys, .int n :: vs =>
+    let word := if ty == Lrc.tyUSizeC then (wordNat n : Int)
+                else if ty == Lrc.tyFloatC then F64.toBits (F64.bits (F64.ofBits n))
+                else n
+    .int word :: observedValues tys vs
+  | _ :: tys, v :: vs => v :: observedValues tys vs
+  | _, vs => vs
+
 -- The outcome of a run: the observable text of the results, or the refusal or error text.
 inductive Outcome where
   | value (text : String)
@@ -1359,13 +1985,71 @@ def irrelevantFirst (xs : List Lrc.Param) (args : List Int) : List V :=
         (if Lrc.tyIsObj p.ty then V.box a.toNat else V.int a) :: irrelevantFirst ps rest
       | [] => V.irr :: irrelevantFirst ps []
 
+private theorem entryWordRangeError_box_bound :
+    ∀ (xs : List Lrc.Param) (args : List Int) {payload : Nat},
+      entryWordRangeError xs args = none →
+      V.box payload ∈ irrelevantFirst xs args → payload < 2 ^ 63
+  | [], _, _, _, member => by simp [irrelevantFirst] at member
+  | p :: ps, args, payload, accepted, member => by
+    by_cases erased : Lrc.tyIsIrr p.ty
+    · have checkedTail : entryWordRangeError ps args = none := by
+        simpa [entryWordRangeError, erased] using accepted
+      simp only [irrelevantFirst, erased, if_true, List.mem_cons] at member
+      rcases member with first | tail
+      · cases first
+      · exact entryWordRangeError_box_bound ps args checkedTail tail
+    · cases args with
+      | nil => simp [entryWordRangeError, erased] at accepted
+      | cons word rest =>
+        cases signed : typedI64InRange p.ty (.int word) with
+        | false => simp [entryWordRangeError, erased, signed] at accepted
+        | true =>
+          simp only [irrelevantFirst, erased, if_false] at member
+          rcases List.mem_cons.mp member with first | tail
+          · by_cases object : Lrc.tyIsObj p.ty
+            · simp only [object, if_true, V.box.injEq] at first
+              simp [entryWordRangeError, erased, signed, entryUnsignedWidth, object] at accepted
+              split at accepted
+              · subst payload
+                omega
+              · contradiction
+            · simp [object] at first
+          · have checkedTail : entryWordRangeError ps rest = none := by
+              cases width : entryUnsignedWidth p.ty with
+              | none => simpa [entryWordRangeError, erased, signed, width] using accepted
+              | some row =>
+                obtain ⟨bits, reason⟩ := row
+                by_cases lower : 0 ≤ word
+                · by_cases upper : word < (2 ^ bits : Int)
+                  · simpa [entryWordRangeError, erased, signed, width, lower, upper] using accepted
+                  · simp [entryWordRangeError, erased, signed, width, lower, upper] at accepted
+                · simp [entryWordRangeError, erased, signed, width, lower] at accepted
+            exact entryWordRangeError_box_bound ps rest checkedTail tail
+
+/-- A raw entry accepted by the word checks builds only immediate boxes whose
+    tag and payload fit together in one 64-bit word. -/
+theorem entryRangeError_box_bound {xs : List Lrc.Param} {args : List Int} {payload : Nat}
+    (accepted : entryRangeError xs args = none)
+    (member : V.box payload ∈ irrelevantFirst xs args) : payload < 2 ^ 63 := by
+  unfold entryRangeError at accepted
+  split at accepted
+  · exact entryWordRangeError_box_bound xs args accepted member
+  · contradiction
+
+def callEntry [rules : ScalarRules] (ds : List Lrc.Decl) (mode : Mode)
+    (d : Lrc.Decl) (f : Nat) (args : List Int) (fuel steps : Nat) : M (List V) :=
+  match (if rules.checkI64 then entryRangeError d.xs args else none) with
+  | some reason => refuse reason
+  | none => exec ds mode steps (.call fuel f (irrelevantFirst d.xs args))
+
 -- Run function f of the program `ds` on integer arguments.
-def runEntry (ds : List Lrc.Decl) (f : Nat) (args : List Int) (fuel steps : Nat) (mode : Mode) (nImg : Nat := 0) : Outcome :=
+def runEntry [rules : ScalarRules] (ds : List Lrc.Decl) (f : Nat) (args : List Int) (fuel steps : Nat) (mode : Mode) (nImg : Nat := 0) : Outcome :=
   let act : M String := do
     let d ← match Lrc.declAt f ds with
       | some d => pure d
       | none => throw s!"no function f{f}"
-    let rs ← exec ds mode steps (.call fuel f (irrelevantFirst d.xs args))
+    let rs ← callEntry ds mode d f args fuel steps
+    let rs := if rules.checkI64 then observedValues d.rets rs else rs
     let texts ← (rs.filter (· != V.irr)).mapM (showV steps)
     return " ".intercalate texts
   match act.run { heap := [], nImg := nImg } with
@@ -1402,12 +2086,12 @@ def denotedNat (v : V) : M Nat := do
 -- Observer for the Nat oracle. Same `exec` as `runEntry`, then `denotedNat` of the single
 -- non-irrelevant result. Does not change NAT-0 allocation, magnitudes, or primitive arms.
 -- A closure, a `.int`, or several results refuse; they are not rewritten into a Nat.
-def runEntryNat (ds : List Lrc.Decl) (f : Nat) (args : List Int) (fuel steps : Nat) (mode : Mode) (nImg : Nat := 0) : Except String Nat :=
+def runEntryNat [ScalarRules] (ds : List Lrc.Decl) (f : Nat) (args : List Int) (fuel steps : Nat) (mode : Mode) (nImg : Nat := 0) : Except String Nat :=
   let act : M Nat := do
     let d ← match Lrc.declAt f ds with
       | some d => pure d
       | none => throw s!"no function f{f}"
-    let rs ← exec ds mode steps (.call fuel f (irrelevantFirst d.xs args))
+    let rs ← callEntry ds mode d f args fuel steps
     match rs.filter (· != V.irr) with
     | [v] => denotedNat v
     | _ => throw "nat results"
@@ -1434,7 +2118,8 @@ proved per pass after the compiler freezes) and, meanwhile, by the per-hop trans
 of gates/irsem (counted run equal to pure run, per program).
 
 Revision 2026-11-18 (agy-lrcsem). The four consuming array primitives (lib/lrc/Prim.rsd
-`primConsumes`: 122 push, 123 set, 124 ofList, 125 toList) observe the reference count exactly as
+`primConsumes`: 122 push, 123 set, 124 ofList, 125 toList; later joined by the wire/ARRAY-0 consuming
+primitives and, in 2026-12-18, 221 `primArrSetWUniq` and 222 `primArrSwapUniq`) observe the reference count exactly as
 reset and reuse do: in the counted run an array (or a list cell) whose count is 1 is written in
 place, in the pure run the result is fresh. With a count too low the in-place write is seen through
 another reference (`cexArrUndercount` below), so they join the excluded forms. The other twelve new
@@ -1450,14 +2135,21 @@ implies the same pure value). `pap` and `box` only allocate, `unbox` and `uproj`
 `ap`'s exclusive/shared choice (apply.cpp `fix_args`: move the fields vs inc-then-dec) changes the
 heap's counts, never the returned value. `uset`, like `set`/`sset` above, refuses a shared object
 only in counted mode, so its count observation can stop a counted run, never diverge a succeeding
-one. The `Task.ap` task's inc/dec bookkeeping is likewise value-silent. -/
+one. The `Task.ap` task's inc/dec bookkeeping is likewise value-silent.
+
+Revision 2026-12-18 (opt, P13 stage 3). Counted mode: a closed call's value (`Lrc.fapClosed`) is
+a constant (persistent, count 0), matching `clGround` (`lib/lrc/Emit.rsd:2170-2190`, `:2790-2792`),
+marked via `freezeV` using the current heap length as fuel. Pure-mode arms of `exec` are
+byte-identical to the base (`Mode.casesOn`), and `setTag`'s closure check is counted-only (the pure
+run is λpure; Emit's write is the counted run's). -/
 
 /-- the primitives that consume an argument (lib/lrc/Prim.rsd `primConsumes`; reports/lrcsem/HostAgree.rsd
 checks that the two agree on every code below 512) -/
 def consumes (op : Nat) : Bool :=
   op == 122 || op == 123 || op == 124 || op == 125
     || op == 58 || op == 59 || op == 60 || op == 63 || op == 95 || op == 96 || op == 98
-    || op == 182 || op == 183 || op == 184
+    || op == 131 || op == 135 || op == 136 || op == 138 || op == 139
+    || op == 182 || op == 183 || op == 184 || op == 221 || op == 222
 
 /-- the primitive forms the erasure fragment excludes: the consuming ones, and revision 4's
     whole heap-allocating NAT-0 batch pending a separate mode simulation for number objects -/
@@ -1498,13 +2190,13 @@ results. A leak (a missing dec) leaves a live object that nothing reaches; a rel
 use after free and already fails the run. Constant cells (`persistent`) are outside the count. -/
 
 -- the counted run, keeping the final heap
-def runCounted (ds : List Lrc.Decl) (f : Nat) (args : List Int) (fuel steps : Nat) (nImg : Nat := 0) :
+def runCounted [ScalarRules] (ds : List Lrc.Decl) (f : Nat) (args : List Int) (fuel steps : Nat) (nImg : Nat := 0) :
     Except String (List V × St) :=
   let act : M (List V) := do
     let d ← match Lrc.declAt f ds with
       | some d => pure d
       | none => throw s!"no function f{f}"
-    exec ds .counted steps (.call fuel f (irrelevantFirst d.xs args))
+    callEntry ds .counted d f args fuel steps
   act.run { heap := [], nImg := nImg }
 
 -- the addresses reachable from `vs` in `heap`
@@ -2111,6 +2803,51 @@ def cexArrSound : N :=
 #guard Sem.runEntry (progOf cexArrUndercount) 0 [5] 10 100 .counted == .value "2"
 #guard Sem.runEntry (progOf cexArrUndercount) 0 [5] 10 100 .pure == .value "1"
 #guard bothValue (progOf cexArrSound) [5] "1"
+
+/-! ### Controls for 221/222 (`primArrSetWUniq`, `primArrSwapUniq`) and counted `setTag`/`del`/`dec` checks. -/
+def stopContains (needle : String) : Sem.Outcome → Bool
+  | .stop why => (why.splitOn needle).length > 1
+  | .value _ => false
+
+def pSetWUniq : N :=
+  mkVDecl 1 tyObj (mkCtor cNil []) (mkVDecl 2 tyObj (mkPrim 122 0 0 [1, 0])
+    (mkVDecl 3 tyI64 (mkLit 0) (mkVDecl 4 tyI64 (mkLit 9)
+      (mkVDecl 5 tyObj (mkPrim 221 8 0 [2, 3, 4]) (mkRet [5])))))
+def pSetWUniqShared : N :=
+  mkVDecl 1 tyObj (mkCtor cNil []) (mkVDecl 2 tyObj (mkPrim 122 0 0 [1, 0])
+    (mkInc 2 1 false false (mkVDecl 3 tyI64 (mkLit 0) (mkVDecl 4 tyI64 (mkLit 9)
+      (mkVDecl 5 tyObj (mkPrim 221 8 0 [2, 3, 4]) (mkRet [5]))))))
+def pSwapUniq : N :=
+  withArr (mkVDecl 5 tyI64 (mkLit 0) (mkVDecl 6 tyI64 (mkLit 1)
+    (mkVDecl 7 tyObj (mkPrim 222 8 0 [4, 5, 6]) (mkRet [7]))))
+def pSwapUniqAlias : N :=
+  withArr (mkVDecl 5 tyObj (mkCtor cBox [4, 4]) (mkVDecl 6 tyI64 (mkLit 0) (mkVDecl 7 tyI64 (mkLit 1)
+    (mkVDecl 8 tyObj (mkPrim 222 8 0 [4, 6, 7]) (mkVDecl 9 tyObj (mkProj 0 5) (mkRet [9]))))))
+def pSetTagShared : N :=
+  mkVDecl 1 tyObj (mkCtor info1 [0, 0]) (mkInc 1 1 false false (mkSetTag 1 2 (mkRet [0])))
+def pDelShared : N :=
+  mkVDecl 1 tyObj (mkCtor info1 [0, 0]) (mkInc 1 1 false false (mkDel 1 (mkRet [0])))
+def pDecBy2 : N :=
+  mkVDecl 1 tyObj (mkCtor info1 [0, 0]) (mkInc 1 1 false false (mkDec 1 2 false false (mkRet [0])))
+def pDecPersistent : N :=
+  mkVDecl 1 tyObj (mkCtor info1 [0, 0]) (mkDec 1 1 true true (mkRet [0]))
+def progDecPersistentClosed : List Decl :=
+  [{ f := 0, xs := [{ x := 0, borrow := false, ty := tyI64 }], rets := [tyObj],
+     body := mkVDecl 1 tyObj (mkFapClosed 1) (mkDec 1 1 true true (mkRet [0])), ext := false },
+   { f := 1, xs := [], rets := [tyObj],
+     body := mkVDecl 1 tyObj (mkCtor cNil []) (mkVDecl 2 tyObj (mkCtor info1 [1, 1]) (mkRet [2])), ext := false }]
+
+#guard bothValue (progOf pSetWUniq) [5] "#[9]"
+#guard stopContains "primArrSetWUniq on shared" (Sem.runEntry (progOf pSetWUniqShared) 0 [5] 10 1000 .counted)
+#guard Sem.runEntry (progOf pSetWUniqShared) 0 [5] 10 1000 .pure == .value "#[9]"
+#guard bothValue (progOf pSwapUniq) [5] "#[3 5]"
+#guard Sem.runEntry (progOf pSwapUniqAlias) 0 [5] 10 1000 .pure == .value "#[5 3]"
+#guard isStop (Sem.runEntry (progOf pSetTagShared) 0 [5] 10 1000 .counted)
+#guard isStop (Sem.runEntry (progOf pDelShared) 0 [5] 10 1000 .counted)
+#guard isStop (Sem.runEntry (progOf pDecBy2) 0 [5] 10 1000 .counted)
+#guard stopContains "dec marked persistent" (Sem.runEntry (progOf pDecPersistent) 0 [5] 10 1000 .counted)
+#guard bothValue progDecPersistentClosed [5] "5"
+#guard Sem.rcObsFreeDepth 64 pSetWUniq == false
 
 /-! ### The stage's own functions: `Lrc.nHelpers` = 20 of them after the image's take no fuel.
 With one image function, f20 is the last helper (it runs at fuel 0) and f21 is not (it refuses). -/

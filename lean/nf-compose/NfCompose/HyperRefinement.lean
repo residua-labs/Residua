@@ -797,6 +797,13 @@ def edgeJust (e : Lib.Hyper.Edge Bool) (st : Lib.Hyper.St Bool) : Bool :=
 def edgeChanged (e : Lib.Hyper.Edge Bool) (st : Lib.Hyper.St Bool) : Bool :=
   edgeJust e st && !sameBool (edgeOld e st) (edgeNew e st)
 
+/-- A Boolean edge changes only by raising its head from false to true. -/
+theorem edgeChanged_old_false_new_true (e : Lib.Hyper.Edge Bool)
+    (st : Lib.Hyper.St Bool) (hchanged : edgeChanged e st = true) :
+    edgeOld e st = false ∧ edgeNew e st = true := by
+  cases ho : edgeOld e st <;> cases hc : edgeContrib e st <;>
+    simp [edgeChanged, edgeNew, boolSemiring, sameBool, ho, hc] at hchanged ⊢
+
 /-- The exact state after one nontrivial `applyEdges.go` edge application. -/
 def applyOneSt (e : Lib.Hyper.Edge Bool) (st : Lib.Hyper.St Bool) : Lib.Hyper.St Bool :=
   let hk := Lib.Hyper.nqKey e.head
@@ -810,6 +817,26 @@ def applyOneSt (e : Lib.Hyper.Edge Bool) (st : Lib.Hyper.St Bool) : Lib.Hyper.St
     fuel := st.fuel - 1
     work := if push = true then hk :: st.work else st.work
     queued := if push = true then Lib.Hyper.insertS hk st.queued else st.queued }
+
+/-- The executable one-edge state records that strict Boolean progress at
+the same canonical head key. -/
+theorem edgeChanged_head_progress (e : Lib.Hyper.Edge Bool)
+    (st : Lib.Hyper.St Bool) (hchanged : edgeChanged e st = true) :
+    execTruth st.value (Lib.Hyper.nqKey e.head) = false ∧
+      execTruth (applyOneSt e st).value (Lib.Hyper.nqKey e.head) = true := by
+  obtain ⟨hold, hnew⟩ := edgeChanged_old_false_new_true e st hchanged
+  constructor
+  · exact hold
+  · change execTruth
+        (if edgeChanged e st = true then
+          Lib.Hyper.putV (Lib.Hyper.nqKey e.head) { nq := e.head, w := edgeNew e st } st.value
+         else st.value) (Lib.Hyper.nqKey e.head) = true
+    rw [if_pos hchanged]
+    change Lib.Hyper.weightAt false
+      (Lib.Hyper.putV (Lib.Hyper.nqKey e.head) { nq := e.head, w := edgeNew e st } st.value)
+      (Lib.Hyper.nqKey e.head) = true
+    rw [weightAt_putV_same]
+    exact hnew
 
 theorem applyEdges_go_cons (e : Lib.Hyper.Edge Bool) (et : List (Lib.Hyper.Edge Bool))
     (st : Lib.Hyper.St Bool) (hfuel : ¬ st.fuel ≤ 0) :
@@ -5509,13 +5536,24 @@ theorem pinCellsCoherent_bare_roots_output (pins : Array Hyper.Semiring.Pin)
     root fuel p0 (pin_build_seed_nil rowsBare)
     (pin_build_fetch_head_kind rowsBare) hfuel hresrun
 
-/-- Unconditional production insert-only continuation for one root.  The
-production `trueQs` bridge is discharged from `List.mergeSort` membership and
-the coherence invariant of the cached bare-run output. -/
+/-- A successful run cannot have taken the initial nonpositive-fuel refusal. -/
+theorem run_ok_positive_fuel {α : Type} (same : α → α → Bool)
+    (s : Lib.Hyper.Semiring α) (stable : Bool) (m : Lib.Hyper.Mem α)
+    (base : List (KV (Lib.Hyper.Cell α))) (start : Lib.Hyper.Start)
+    (fuel : Int) (p : Lib.Hyper.Pack α)
+    (hres : Lib.Hyper.run same s stable m base start fuel = Lib.Hyper.Ans.ok p) :
+    ¬ fuel ≤ 0 := by
+  intro hzero
+  rw [Lib.Hyper.run.eq_def] at hres
+  simp [hzero] at hres
+
+/-- Production insert-only continuation for one root.  The production
+`trueQs` bridge is discharged from `List.mergeSort` membership and the
+coherence invariant of the cached bare-run output.  Positive fuel follows
+from either successful executable run. -/
 theorem run_delta_insert_only_production
     (pins : Array Hyper.Semiring.Pin) (miss : Std.HashSet String) (root : String)
     (fuel : Int) (p0 p : Lib.Hyper.Pack Bool)
-    (hfuel : ¬ fuel ≤ 0)
     (hresbare : Lib.Hyper.fixpoint Hyper.Semiring.sameB Hyper.Semiring.boolS true
       (Lib.Hyper.memOf (Lib.Hyper.build (Hyper.Semiring.hyperEdges pins miss)))
       [Hyper.Semiring.factB root] (Lib.Hyper.Start.roots [Hyper.Semiring.pq root]) fuel =
@@ -5529,6 +5567,11 @@ theorem run_delta_insert_only_production
         ((pinCensus ((pinRowPairs (rowsOfPins pins)).reverse) root).liftGraph (hyperEdges pins))
         ((pinCensus ((pinRowPairs (rowsOfPins pins)).reverse) root).liftState
           (initialSt (pinBase root) (Lib.Hyper.Start.roots [pinNQ root]) fuel).value) i := by
+  have hfuel : ¬ fuel ≤ 0 := by
+    apply run_ok_positive_fuel Hyper.Semiring.sameB Hyper.Semiring.boolS true
+      (Lib.Hyper.memOf (Lib.Hyper.build (Hyper.Semiring.hyperEdges pins miss)))
+      [Hyper.Semiring.factB root] (Lib.Hyper.Start.roots [Hyper.Semiring.pq root]) fuel p0
+    exact hresbare
   have hcoh : PinCellsCoherent p0.value :=
     pinCellsCoherent_bare_roots_output pins miss root fuel p0 hfuel hresbare
   have tqcomplete : ∀ q, execTruth p0.value (nqKey (pinNQ q)) = true →

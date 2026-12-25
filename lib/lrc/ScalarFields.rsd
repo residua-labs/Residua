@@ -1,0 +1,926 @@
+-- provenance: ours (searched: lib/lrc/Pack.rsd, which gives a node of the wire route narrow scalar fields from the values the program stores in them; semantics/Rsx/LowerLrc.rsd `CtorCache`, the one computed word a constructor of the W11 route can keep in its scalar area, which no production layout sets; lib/lrc/TypeIndex.rsd, which checks and resolves the scalar offsets a typed program already has; lib/lrc/ResultParts.rsd `WordForms`, the word of a fixed-width number across a call. Nothing moves a field of a fixed-width type out of the object fields of a W11 constructor.)
+-- LRC: the fields of a constructor that have a fixed-width type stand in its scalar area
+-- (tasks/LRC-WASM0-REPR-0.md: "scalars unboxed end to end", the fields; "structures of scalar fields packed into
+-- words"). closure_claim = 0.
+--
+-- Lean lays a constructor out by its fields' types (IR/Basic.lean:174 CtorInfo: `size` object fields, `ssize`
+-- bytes of scalars; EmitC `emitSSet`, `emitSProj`): a UInt64 is eight bytes of the scalar area and a UInt8 is
+-- one, written by `sset` and read by `sproj`, and an object field holds only what is an object. The W11 lowering
+-- (semantics/Rsx/LowerLrc.rsd) writes every field it keeps as an object field. Under its word layout
+-- (`Layout.words`) a fixed-width number is then the box of its word, or a cell of its own where the word's top
+-- bit is set (`wordBox`): a second allocation and release for such a node, and a test at every read.
+--
+-- The step is two passes over the declarations, with a table from the lowering (semantics/Rsx/LowerLrc.rsd
+-- `Layout.fieldFamilies`; reports/frontend-boot/LowerLrcNative.lean `scalarFacts` gives the bytes by the families'
+-- names): for a constructor, which of the fields it keeps have a fixed-width type, and how many bytes each takes.
+-- `tag` runs on the lowered declarations, where every read of a field stands under its constructor's alternative,
+-- and writes on each read of a table field the row it reads (see "The row of a read, on the read" below);
+-- `rewrite` runs after the region's passes and lays the cells out as follows.
+--   * `ctor I args` of such a constructor: the word of each such argument is read by the layout's reader
+--     (`wordOf`), the cell is written with its object fields only and a scalar area, and the words are stored by
+--     `sset`. The reader and the writer are called at the caller's own fuel (lib/lrc/Ir.rsd `mkFapSame`, as
+--     lib/lrc/ResultParts.rsd `WordForms` calls them): neither calls anything, so a run stops for fuel where it
+--     did before and nowhere else.
+--   * `proj i x` where the code shows x's constructor (x is the subject of the `case` alternative the read stands
+--     in, or was bound by `ctor`), or the read's tag names it: a scalar field is read by `sproj` and handed on as
+--     the layout's value of the word (`wordBox`); an object field keeps its order among the object fields. A
+--     field at one place in every constructor of its family is read by the family (see "Reads that are the same
+--     in every constructor" below).
+--   * the alternative of a `case` names the constructor with its new sizes.
+-- The scalar area: the fields of eight bytes in their order, then those of four, of two, of one (lean.h: by
+-- decreasing size, so every field stands at a multiple of its size); `ssize` is the bytes, as in Lean.
+--
+-- What the step relies on, and where it stops:
+--   * A field of a constructor of the table is read only where the code shows the constructor. The lowering
+--     writes a field's read in one place, under the constructor's alternative (`caseField`). The functions it
+--     writes for a family of more than 244 constructors read a cell without a `case`; such a family is not in
+--     the table, and neither is one of which a native builds or reads a cell. A `proj` of an object whose
+--     constructor the code does not show, in a declaration of the program's own code (`own`), stops the tag
+--     pass: `Result.refused` names the function and the declarations are returned as they were.
+--   * No name is bound again under its own binding (`bindsOnce`; two alternatives of a `case` may bind one
+--     name, and the lowering's do); a declaration that breaks this stops the step in the same way.
+--   * The value read back is the value stored, not the object stored: wordBox (wordOf x) has x's word. The
+--     layout's own natives build a box anew at every operation, so nothing in a lowered program tells two boxes
+--     of one word apart.
+--   * What it costs where nothing else helps: a read hands on the writer's value, which is a new cell for a word
+--     with its top bit set, where the lowered program handed on the cell that was stored. After the layout the
+--     route runs, on the declarations it wrote, the simplifier's constructor step (the writer's call goes where
+--     the reader follows it, `boxUnboxPairs`, and where the value is not used), the dead bindings and the case
+--     simplifier, and then the word forms again (a function that boxes a word only to return it gets the form
+--     that returns the word): semantics/Rsx/CompileWasm.rsd `scalarFieldsLayout`. A read whose value goes on as
+--     an object keeps the cell.
+-- The passes' own checks: `tagAccepts`, the tag pass's output without its tags is its input; `accepts`, a
+-- rewritten declaration is read back (a `ctor` with its stores to the constructor with its arguments, a `sproj`
+-- or a read through the object count with the writer's call to `proj`) with the scalar fields placed by a second
+-- computation (`placeBack`), and must be the declaration that was given, tags included.
+import Std.Data.HashMap
+import Lib.Lrc.FreeVars
+import Lib.Lrc.Prim
+import Lib.Lrc.SimpCase
+import Lib.Lrc.KnownApply
+
+namespace Lrc.ScalarFields
+
+/-- One constructor of the table. `tid`, `cidx`: as the lowering writes it (`CtorInfo`). `fields`: the fields the
+    lowering keeps, all of them object fields in a lowered program. `scalars`: the kept fields of a fixed-width
+    type, each as its place among the kept fields and its bytes (1, 2, 4 or 8), by place. -/
+structure Row where
+  tid : Nat
+  cidx : Nat
+  fields : Nat
+  scalars : List (Nat × Nat)
+  deriving Inhabited, BEq
+
+/-- The place of a kept field in every constructor of its family (`Table.withUniform`): one object place, or the
+    word at the start of the scalar area. -/
+inductive Slot where
+  | obj (j : Nat)
+  | word
+  deriving BEq, Inhabited
+
+structure Table where
+  rows : Std.HashMap Nat Row := {}
+  -- the word layout's reader and writer (semantics/Rsx/LowerLrc.rsd `wordOfDecl`, `wordBoxDecl`)
+  wordOf : Nat := 0
+  wordBox : Nat := 0
+  -- by `keyOf tid i`: the place of field i in every constructor of family tid; by `keyOf tid j` (an object place)
+  -- or `keyOf tid anyCtor` (the word): the field back; by `keyOf tid i` for the word: the number of object fields
+  -- where every constructor that has field i has that many
+  uniform : Std.HashMap Nat Slot := {}
+  uniformBack : Std.HashMap Nat Nat := {}
+  wordObjects : Std.HashMap Nat Nat := {}
+  deriving Inhabited
+
+-- a constructor's key: its tag is at most 244 (the tags above are closures, arrays and numbers)
+def keyOf (tid cidx : Nat) : Nat := tid * 256 + cidx
+
+def Table.find (t : Table) (i : CtorInfo) : Option Row :=
+  if i.cidx > 244 then none else t.rows[keyOf i.tid i.cidx]?
+
+/-! ## The row of a read, on the read
+
+The route runs `tag` right after the lowering and `rewrite` after the region's passes (semantics/Rsx/CompileWasm.rsd
+`emitRsxWasm`: the simplifier, the specializer, the constants, the word forms, the result parts run between them).
+The region thus runs on the cells as the lowering wrote them, as Lean's simplifier runs before its layout (LCNF
+before IR/ToIR). With the layout in front of the region the region's sizes changed, and with them what it expands:
+con-leche's level comparisons lost the expansions that defer a comparison into the alternative that needs it and
+took their exponential path (run of 2026-12-19: the level case split's function 561 -> 229
+nodes, init-prelude past 45 minutes; the same layout after the region: run of 2026-12-19,
+the base's expansions and 1.9 percent fewer instructions).
+
+After the region a read may no longer stand under its constructor's alternative (the simplifier takes a `case` of
+one alternative away and leaves its reads); the tag says which row it reads. A pass of the region that copies,
+moves or renames a read keeps the read's other fields (lib/lrc/NormIds.rsd `renExpr`), and none writes a read anew
+(lib/lrc/Ir.rsd `mkProj` is called by none of lib/lrc/TotalCases.rsd, KnownApply.rsd, Specialize.rsd,
+ClosedCalls.rsd, ResultParts.rsd; none of them builds a node from another's operation), so every read of a table
+field reaches `rewrite` with its tag. A read's tag: `b` is the row's type id plus one, `c` its constructor
+(`mkProj` writes `a` and `ys` only; neither these passes nor semantics/Lrc/Sem.rsd read a read's `b` or `c`). A
+scalar read that `rewrite` writes keeps its row in `d`, its `b` and `c` being the offset and the width, until its
+declaration passes the check; `rewrite` hands its program on without the tags.
+
+`rewrite` refuses a read that stands in sight of a cell of the table without the cell's row (`untagged:`): `tag`
+gave every read in sight of such a cell its row, so the read is one that was loose where `tag` saw it (outside the
+program's own code) and reads a cell of the table, and its copies elsewhere would read the cell by the lowered
+layout. A read with no row and no constructor in sight stays as it is (see the head of this file: outside the
+program's own code a loose read is no read of a field of the table). -/
+
+def tagRead (r : Row) (e : N) : N := { e with b := ((r.tid + 1 : Nat) : Int), c := (r.cidx : Int) }
+
+def readTag (e : N) : Option (Nat × Nat) :=
+  if e.op == opProj && e.b > 0 then some ((e.b - 1).toNat, e.c.toNat) else none
+
+def sprojTagged (r : Row) (e : N) : N := { e with d := ((r.tid * 256 + r.cidx + 1 : Nat) : Int) }
+
+def sprojTag (e : N) : Option (Nat × Nat) :=
+  if e.op == opSProj && e.d > 0 then some ((e.d - 1).toNat / 256, (e.d - 1).toNat % 256) else none
+
+def Table.row? (t : Table) : Option (Nat × Nat) → Option Row
+  | some (tid, cidx) => if cidx > 244 then none else t.rows[keyOf tid cidx]?
+  | none => none
+
+/-! ## Reads that are the same in every constructor
+
+The lowering writes the computed field of an implementation type (con-leche's and Lean's Expr.data, Level.data,
+Name.hash) as field 0 of every constructor, and its accessor as a `case` whose alternatives all read field 0; the
+region takes such a `case` away and keeps one read (its alternatives are the same). With a constructor's row on
+each read the alternatives differ and stay, and the layout writes a read per number of object fields
+(the accessor of Lean4Lean's Expr.data, 326 -> 1,269 samples of init-prelude). So a read of a
+field that stands at one place in every constructor of its family carries the family as its tag (`c` = `anyCtor`):
+the region sees the reads as it sees them without the layout. `rewrite` places such a read by its constructor
+where that is in sight, and else by the family: an object field at its one object place; the word at the start of
+the scalar area after the cell's object fields, whatever their number, through the cell's object count
+(lib/lrc/Prim.rsd `primOther`, `primLd8At`; lean.h `lean_ctor_get_uint64(o, lean_ctor_num_objs(o) *
+sizeof(void*))`, the accessor Lean writes for Expr.data and Level.data), or with that number where every
+constructor that has the field has the same number of object fields. -/
+
+-- the constructor a family's tag names: none of them (a constructor's tag is at most 244)
+def anyCtor : Nat := 255
+
+def familyRead (tid : Nat) (e : N) : N := { e with b := ((tid + 1 : Nat) : Int), c := (anyCtor : Int) }
+
+def readFamily (e : N) : Option Nat :=
+  if e.op == opProj && e.b > 0 && e.c == (anyCtor : Int) then some (e.b - 1).toNat else none
+
+-- the mark of a scalar read or a read through the object count that `rewrite` writes for a family's read
+def familyMark (tid : Nat) : Int := ((tid * 256 + anyCtor + 1 : Nat) : Int)
+
+def Table.uniformAt (t : Table) (tid i : Nat) : Option Slot :=
+  if i >= anyCtor then none else t.uniform[keyOf tid i]?
+
+-- a constructor of the table as the lowering writes it: every field an object field
+def loweredShape (r : Row) (e : N) : Bool :=
+  let i := infoOf e
+  i.size == r.fields && i.ssize == 0 && e.ys.length == r.fields && e.kids.isEmpty
+
+-- a body without its tags: every read as `Lrc.mkProj` and `Lrc.mkSProjW` write it
+partial def untag (n : N) : N :=
+  let n := if n.op == opProj && n.b > 0 then { n with b := 0, c := 0 }
+    else if n.op == opSProj && n.d > 0 then { n with d := 0 }
+    else if n.op == opPrim && n.a == (primLd8At : Int) && n.d > 0 then { n with d := 0 } else n
+  { n with kids := n.kids.map untag }
+
+private def insertByPlace (x : Nat × Nat) : List (Nat × Nat) → List (Nat × Nat)
+  | [] => [x]
+  | y :: ys => if x.1 < y.1 then x :: y :: ys else y :: insertByPlace x ys
+
+private def distinctPlaces : List (Nat × Nat) → Bool
+  | [] => true
+  | x :: xs => !(xs.any fun y => y.1 == x.1) && distinctPlaces xs
+
+/-- A row the step can use: at least one scalar field, every place below the number of fields and named once,
+    every width one of 1, 2, 4, 8, and a tag of an ordinary constructor. -/
+def Row.usable (r : Row) : Bool :=
+  r.cidx <= 244 && !r.scalars.isEmpty && distinctPlaces r.scalars
+    && r.scalars.all fun (i, w) => i < r.fields && (w == 1 || w == 2 || w == 4 || w == 8)
+
+/-- The table of the usable rows, their scalar fields by place. Two rows of one constructor that differ leave the
+    constructor out: the table does not say how to write it. -/
+def tableOf (rows : List Row) (wordOf wordBox : Nat) : Table :=
+  let rows := (rows.filter Row.usable).map fun r => { r with scalars := r.scalars.foldl (fun acc x => insertByPlace x acc) [] }
+  let (m, twice) := rows.foldl (fun (m, twice) r =>
+      let k := keyOf r.tid r.cidx
+      match m[k]? with
+      | none => (m.insert k r, twice)
+      | some r0 => if r0 == r then (m, twice) else (m, k :: twice))
+    (({} : Std.HashMap Nat Row), ([] : List Nat))
+  { rows := twice.foldl (fun m k => m.erase k) m, wordOf := wordOf, wordBox := wordBox }
+
+/-! ## Where a field stands -/
+
+-- the bytes of the fields of width w at a place below i
+private def bytesBelow (w i : Nat) (scalars : List (Nat × Nat)) : Nat :=
+  w * (scalars.filter fun (j, v) => v == w && j < i).length
+
+private def bytesOf (w : Nat) (scalars : List (Nat × Nat)) : Nat :=
+  w * (scalars.filter fun (_, v) => v == w).length
+
+/-- The offset in the scalar area of the scalar field at place i of width w. -/
+def offsetOf (scalars : List (Nat × Nat)) (i w : Nat) : Nat :=
+  if w == 8 then bytesBelow 8 i scalars
+  else if w == 4 then bytesOf 8 scalars + bytesBelow 4 i scalars
+  else if w == 2 then bytesOf 8 scalars + bytesOf 4 scalars + bytesBelow 2 i scalars
+  else bytesOf 8 scalars + bytesOf 4 scalars + bytesOf 2 scalars + bytesBelow 1 i scalars
+
+def areaBytes (scalars : List (Nat × Nat)) : Nat :=
+  bytesOf 8 scalars + bytesOf 4 scalars + bytesOf 2 scalars + bytesOf 1 scalars
+
+/-- The place among the object fields of the kept field at place i (which is no scalar field). -/
+def objectIndex (scalars : List (Nat × Nat)) (i : Nat) : Nat :=
+  i - (scalars.filter fun (j, _) => j < i).length
+
+def Row.objects (r : Row) : Nat := r.fields - r.scalars.length
+
+/-- The constructor as the step writes it. -/
+def Row.info (r : Row) : CtorInfo :=
+  { cidx := r.cidx, size := r.objects, ssize := areaBytes r.scalars, tid := r.tid }
+
+/-- The constructor as the lowering writes it. -/
+def Row.lowered (r : Row) : CtorInfo := { cidx := r.cidx, size := r.fields, ssize := 0, tid := r.tid }
+
+private def widthOf (scalars : List (Nat × Nat)) (i : Nat) : Option Nat :=
+  (scalars.find? fun (j, _) => j == i).map Prod.snd
+
+-- the place of field i in a constructor as the step writes it: a constructor out of the table keeps its fields as
+-- the lowering writes them; none for a scalar field other than the word at the start of the scalar area
+private def slotOf (r : Option Row) (i : Nat) : Option Slot :=
+  match r with
+  | none => some (Slot.obj i)
+  | some r =>
+    match widthOf r.scalars i with
+    | some w => if w == 8 && offsetOf r.scalars i w == 0 then some Slot.word else none
+    | none => some (Slot.obj (objectIndex r.scalars i))
+
+-- the object fields of a constructor as the step writes it
+private def objectsOf (r : Option Row) (n : Nat) : Nat :=
+  match r with
+  | none => n
+  | some r => r.objects
+
+/-- The table with the places of the fields that stand at one place in every constructor of their family.
+    `ctors`: the constructors of the table's families, each as its type id, its tag and its number of kept fields.
+    A family of which a constructor is missing from `ctors` must be missing whole: its places are not known. -/
+def Table.withUniform (t : Table) (ctors : List (Nat × Nat × Nat)) : Table :=
+  let fams := (t.rows.toList.map fun (_, r) => r.tid).eraseDups
+  let (u, ub, wo) := fams.foldl (fun (u, ub, wo) tid =>
+      let cs := ctors.filter fun (f, _, _) => f == tid
+      let most := cs.foldl (fun m (_, _, n) => max m n) 0
+      (List.range (min most anyCtor)).foldl (fun (u, ub, wo) i =>
+        let has := cs.filter fun (_, _, n) => i < n
+        let slots := has.map fun (_, c, _) => slotOf t.rows[keyOf tid c]? i
+        match slots with
+        | some sl :: rest =>
+          if !rest.all (· == some sl) then (u, ub, wo)
+          else
+            let objs := has.map fun (_, c, n) => objectsOf t.rows[keyOf tid c]? n
+            let wo := match sl, objs with
+              | Slot.word, k :: more => if more.all (· == k) then wo.insert (keyOf tid i) k else wo
+              | _, _ => wo
+            let back := match sl with
+              | Slot.obj j => j
+              | Slot.word => anyCtor
+            if back > anyCtor then (u, ub, wo)
+            else (u.insert (keyOf tid i) sl, ub.insert (keyOf tid back) i, wo)
+        | _ => (u, ub, wo)) (u, ub, wo))
+    (t.uniform, t.uniformBack, t.wordObjects)
+  { t with uniform := u, uniformBack := ub, wordObjects := wo }
+
+/-! ## The step -/
+
+inductive Known where
+  | other
+  | row (r : Row)
+  deriving Inhabited
+
+private def known (x : Nat) : List (Nat × Known) → Option Known
+  | [] => none
+  | (y, k) :: rest => if x == y then some k else known x rest
+
+structure St where
+  next : Nat
+  -- constructions written anew, scalar reads, object reads at a new place
+  ctors : Nat := 0
+  reads : Nat := 0
+  moved : Nat := 0
+  -- reads of an object whose constructor the code does not show
+  loose : Nat := 0
+  -- reads that carry their row (the layout), and reads in sight of a cell of the table that do not
+  tagged : Nat := 0
+  untagged : Nat := 0
+  -- a constructor of the table in a shape the lowering does not write
+  bad : Bool := false
+  deriving Inhabited
+
+-- the arguments at the scalar places, by place, and the others in their order
+private def splitArgs (scalars : List (Nat × Nat)) : Nat → List Int → List (Nat × Nat × Int) × List Int
+  | _, [] => ([], [])
+  | i, a :: as =>
+    let (ss, os) := splitArgs scalars (i + 1) as
+    match widthOf scalars i with
+    | some w => ((i, w, a) :: ss, os)
+    | none => (ss, a :: os)
+
+mutual
+partial def go (t : Table) (ks : List (Nat × Known)) (n : N) (st : St) : N × St :=
+  if n.op == opVDecl then
+    let e := vdeclExpr n
+    let x := vdeclVar n
+    if e.op == opCtor then
+      match t.find (infoOf e) with
+      | none =>
+        let (k, st) := go t ((x, Known.other) :: ks) (bodyOf n) st
+        (setBody n k, st)
+      | some r =>
+        if !loweredShape r e then (n, { st with bad := true })
+        else
+          let (ss, os) := splitArgs r.scalars 0 e.ys
+          if ss.any fun (_, _, a) => !argIsVar a then (n, { st with bad := true })
+          else
+            -- the words, read before the cell is written
+            let first := st.next
+            let st := { st with next := st.next + ss.length, ctors := st.ctors + 1 }
+            let (k, st) := go t ((x, Known.row r) :: ks) (bodyOf n) st
+            let stores := (enumL ss).foldr (fun (j, (place, w, _)) rest =>
+              mkSSet x r.objects (offsetOf r.scalars place w) (first + j) (tyOfWidth w) rest) k
+            let cell := { n with kids := [mkCtor r.info os, stores] }
+            ((enumL ss).foldr (fun (j, (_, _, a)) rest =>
+              mkVDecl (first + j) tyI64 (mkFapSame t.wordOf [a]) rest) cell, st)
+    else if e.op == opProj then
+      let tag := readTag e
+      let fam := readFamily e
+      let byTag := if fam.isSome then none else t.row? tag
+      let inSight := known (projVar e) ks
+      let slot := fam.bind fun tid => t.uniformAt tid (projIdx e)
+      -- a tag that names no row, or another constructor than the one in sight, is none `tag` wrote; so is a
+      -- family's tag on a field without one place, or with another family in sight
+      let conflict := (tag.isSome && fam.isNone && byTag.isNone) || (fam.isSome && slot.isNone) ||
+        (match inSight, byTag, fam with
+        | some (Known.row r), some r', _ => r.tid != r'.tid || r.cidx != r'.cidx
+        | some (Known.row r), none, some tid => r.tid != tid
+        | some Known.other, some _, _ => true
+        | some Known.other, none, some _ => true
+        | _, _, _ => false)
+      let untagged := match inSight, tag with
+        | some (Known.row _), none => true
+        | _, _ => false
+      let row? : Option Row := match inSight with
+        | some (Known.row r) => some r
+        | _ => byTag
+      let st := if tag.isSome then { st with tagged := st.tagged + 1 } else st
+      if untagged then (n, { st with untagged := st.untagged + 1, bad := true })
+      else if conflict then (n, { st with bad := true })
+      -- a family's read by the family, its constructor in sight or not: the alternatives of an accessor are then
+      -- the same code, as without the layout (the pipeline merges such alternatives, lib/lrc/Pipeline.rsd)
+      else match fam, slot with
+      | some tid, some (Slot.obj j) =>
+        let i := projIdx e
+        let (k, st) := go t ks (bodyOf n) (if j == i then st else { st with moved := st.moved + 1 })
+        ({ n with kids := [familyRead tid (mkProj j (projVar e)), k] }, st)
+      | some tid, some Slot.word =>
+        let x := projVar e
+        match t.wordObjects[keyOf tid (projIdx e)]? with
+        | some objs =>
+          -- every constructor with the field has `objs` object fields
+          let raw := st.next
+          let st := { st with next := st.next + 1, reads := st.reads + 1 }
+          let (k, st) := go t ks (bodyOf n) st
+          (mkVDecl raw tyI64 { mkSProjW objs 0 8 x with d := familyMark tid }
+            { n with kids := [mkFapSame t.wordBox [(raw : Int)], k] }, st)
+        | none =>
+          -- the word after the cell's object fields, through their number in its header
+          let count := st.next
+          let raw := st.next + 1
+          let st := { st with next := st.next + 2, reads := st.reads + 1 }
+          let (k, st) := go t ks (bodyOf n) st
+          (mkVDecl count tyI64 (mkPrim primOther 0 0 [(x : Int)])
+            (mkVDecl raw tyI64 { mkPrim primLd8At 0 0 [(x : Int), (count : Int)] with d := familyMark tid }
+              { n with kids := [mkFapSame t.wordBox [(raw : Int)], k] }), st)
+      | _, _ =>
+      match row? with
+      | some r =>
+        let i := projIdx e
+        if i >= r.fields then (n, { st with bad := true })
+        else
+          match widthOf r.scalars i with
+          | some w =>
+            let raw := st.next
+            let st := { st with next := st.next + 1, reads := st.reads + 1 }
+            let (k, st) := go t ks (bodyOf n) st
+            let sp := mkSProjW r.objects (offsetOf r.scalars i w) w (projVar e)
+            let sp := if fam.isSome then { sp with d := familyMark r.tid } else if tag.isSome then sprojTagged r sp else sp
+            (mkVDecl raw tyI64 sp { n with kids := [mkFapSame t.wordBox [(raw : Int)], k] }, st)
+          | none =>
+            let j := objectIndex r.scalars i
+            let (k, st) := go t ks (bodyOf n) (if j == i then st else { st with moved := st.moved + 1 })
+            let pj := mkProj j (projVar e)
+            ({ n with kids := [if fam.isSome then familyRead r.tid pj else if tag.isSome then tagRead r pj else pj, k] }, st)
+      | none =>
+        -- no row: a read of a cell of no table family (every read of a table field carries its tag here)
+        let (k, st) := go t ks (bodyOf n) st
+        (setBody n k, st)
+    else if e.op == opReuse && (t.find (infoOf e)).isSome then (n, { st with bad := true })
+    else
+      let (k, st) := go t ks (bodyOf n) st
+      (setBody n k, st)
+  else if n.op == opJDecl then
+    let (v, st) := go t ks (jdeclBody n) st
+    let (k, st) := go t ks (bodyOf n) st
+    ({ n with kids := [v, k] }, st)
+  else if n.op == opCase then
+    let (alts, st) := goAlts t ks (caseVar n) (caseAlts n) st st.next
+    ({ n with kids := alts }, st)
+  else if isTerminal n then (n, st)
+  else if (n.op == opSet || n.op == opSetTag || n.op == opUSet || n.op == opSSet)
+      && (match known n.a.toNat ks with | some (Known.row _) => true | _ => false) then
+    (n, { st with bad := true })
+  else
+    let (k, st) := go t ks (bodyOf n) st
+    (setBody n k, st)
+-- every alternative takes its new names from `start` on (two alternatives that are the same code before the layout
+-- are the same after it; alternatives may bind one name, `bindsOnce`)
+partial def goAlts (t : Table) (ks : List (Nat × Known)) (v : Nat) (alts : List N) (st : St) (start : Nat) :
+    List N × St :=
+  match alts with
+  | [] => ([], st)
+  | alt :: rest =>
+    let top := st.next
+    let st := { st with next := start }
+    let (alt, st) :=
+      if alt.op == opAltCtor then
+        match t.find (infoOf alt) with
+        | some r =>
+          let i := infoOf alt
+          if i.size != r.fields || i.ssize != 0 then (alt, { st with bad := true })
+          else
+            let (b, st) := go t ((v, Known.row r) :: ks) (altBody alt) st
+            (altSetBody (withInfo alt r.info) b, st)
+        | none =>
+          let (b, st) := go t ((v, Known.other) :: ks) (altBody alt) st
+          (altSetBody alt b, st)
+      else
+        let (b, st) := go t ks (altBody alt) st
+        (altSetBody alt b, st)
+    let st := { st with next := max top st.next }
+    let (rest, st) := goAlts t ks v rest st start
+    (alt :: rest, st)
+end
+
+/-! ## The tag pass
+
+The walk of `go` with nothing laid out: a read of a table field under its constructor's alternative, or of a cell
+built in sight, gets its row as its tag (`tagRead`). A read in the program's own code whose constructor the code
+does not show stops the step, as the layout would (see the head of this file). -/
+
+mutual
+partial def tagGo (t : Table) (ks : List (Nat × Known)) (n : N) (st : St) : N × St :=
+  if n.op == opVDecl then
+    let e := vdeclExpr n
+    let x := vdeclVar n
+    if e.op == opCtor then
+      match t.find (infoOf e) with
+      | none =>
+        let (k, st) := tagGo t ((x, Known.other) :: ks) (bodyOf n) st
+        (setBody n k, st)
+      | some r =>
+        if !loweredShape r e then (n, { st with bad := true })
+        else
+          let (k, st) := tagGo t ((x, Known.row r) :: ks) (bodyOf n) { st with ctors := st.ctors + 1 }
+          (setBody n k, st)
+    else if e.op == opProj then
+      -- the lowering writes no tag
+      if (readTag e).isSome then (n, { st with bad := true })
+      else match known (projVar e) ks with
+      | some (Known.row r) =>
+        let (k, st) := tagGo t ks (bodyOf n) { st with reads := st.reads + 1 }
+        let tagged := if (t.uniformAt r.tid (projIdx e)).isSome then familyRead r.tid e else tagRead r e
+        ({ n with kids := [tagged, k] }, st)
+      | some Known.other =>
+        let (k, st) := tagGo t ks (bodyOf n) st
+        (setBody n k, st)
+      | none =>
+        let (k, st) := tagGo t ks (bodyOf n) { st with loose := st.loose + 1 }
+        (setBody n k, st)
+    else if e.op == opReuse && (t.find (infoOf e)).isSome then (n, { st with bad := true })
+    else
+      let (k, st) := tagGo t ks (bodyOf n) st
+      (setBody n k, st)
+  else if n.op == opJDecl then
+    let (v, st) := tagGo t ks (jdeclBody n) st
+    let (k, st) := tagGo t ks (bodyOf n) st
+    ({ n with kids := [v, k] }, st)
+  else if n.op == opCase then
+    let (alts, st) := tagAlts t ks (caseVar n) (caseAlts n) st
+    ({ n with kids := alts }, st)
+  else if isTerminal n then (n, st)
+  else if (n.op == opSet || n.op == opSetTag || n.op == opUSet || n.op == opSSet)
+      && (match known n.a.toNat ks with | some (Known.row _) => true | _ => false) then
+    (n, { st with bad := true })
+  else
+    let (k, st) := tagGo t ks (bodyOf n) st
+    (setBody n k, st)
+partial def tagAlts (t : Table) (ks : List (Nat × Known)) (v : Nat) (alts : List N) (st : St) : List N × St :=
+  match alts with
+  | [] => ([], st)
+  | alt :: rest =>
+    let (alt, st) :=
+      if alt.op == opAltCtor then
+        match t.find (infoOf alt) with
+        | some r =>
+          let i := infoOf alt
+          if i.size != r.fields || i.ssize != 0 then (alt, { st with bad := true })
+          else
+            let (b, st) := tagGo t ((v, Known.row r) :: ks) (altBody alt) st
+            (altSetBody alt b, st)
+        | none =>
+          let (b, st) := tagGo t ((v, Known.other) :: ks) (altBody alt) st
+          (altSetBody alt b, st)
+      else
+        let (b, st) := tagGo t ks (altBody alt) st
+        (altSetBody alt b, st)
+    let (rest, st) := tagAlts t ks v rest st
+    (alt :: rest, st)
+end
+
+/-! ## A variable is bound once on its way
+
+Two alternatives of a `case` may bind one name (the lowering numbers each alternative's fields from the same
+start, and its workers do); what the step needs is that no name is bound again under its own binding: what it
+knows of a variable then holds wherever the variable is in sight. -/
+
+private def pairVars : List Int → List Nat
+  | x :: _ :: rest => x.toNat :: pairVars rest
+  | _ => []
+
+private def addAll : List Nat → VSet → Option VSet
+  | [], seen => some seen
+  | x :: xs, seen => if vsContains seen x then none else addAll xs (vsInsert seen x)
+
+mutual
+private partial def onceGo (n : N) (seen : VSet) : Bool :=
+  if n.op == opVDecl then
+    match addAll (vdeclVar n :: pairVars (vdeclExtra n)) seen with
+    | some seen => onceGo (bodyOf n) seen
+    | none => false
+  else if n.op == opJDecl then
+    (match addAll ((jdeclParams n).map (·.x)) seen with
+      | some inner => onceGo (jdeclBody n) inner
+      | none => false) && onceGo (bodyOf n) seen
+  else if n.op == opCase then onceAlts (caseAlts n) seen
+  else if isTerminal n then true
+  else onceGo (bodyOf n) seen
+private partial def onceAlts (alts : List N) (seen : VSet) : Bool :=
+  match alts with
+  | [] => true
+  | alt :: rest => onceGo (altBody alt) seen && onceAlts rest seen
+end
+
+def bindsOnce (d : Decl) : Bool :=
+  match addAll (d.xs.map (·.x)) vsEmpty with
+  | some seen => onceGo d.body seen
+  | none => false
+
+/-! ## The check: the rewritten declaration read back -/
+
+-- the scalar fields as (offset, width, place), placed anew: the widths from eight bytes down, each in the order of
+-- the places, one field after the other
+def placeBack (scalars : List (Nat × Nat)) : List (Nat × Nat × Nat) :=
+  let step := fun (acc : List (Nat × Nat × Nat) × Nat) (w : Nat) =>
+    scalars.foldl (fun (out, pos) (place, v) => if v == w then ((pos, w, place) :: out, pos + w) else (out, pos)) acc
+  ([8, 4, 2, 1].foldl step ([], 0)).1.reverse
+
+private def placeAt (scalars : List (Nat × Nat)) (off w : Nat) : Option Nat :=
+  ((placeBack scalars).find? fun (o, v, _) => o == off && v == w).map fun (_, _, place) => place
+
+-- the kept place of the j-th object field
+private def objectPlace (r : Row) (j : Nat) : Option Nat :=
+  ((List.range r.fields).filter fun i => (widthOf r.scalars i).isNone)[j]?
+
+-- the arguments of the constructor as lowered: the object arguments and the stored words' sources, by place
+private def mergeArgsGo (r : Row) (ss : List (Nat × Int)) : Nat → Nat → List Int → Option (List Int)
+  | 0, _, os => if os.isEmpty then some [] else none
+  | left + 1, i, os =>
+    match widthOf r.scalars i with
+    | some _ =>
+      (match ss.find? (fun (p : Nat × Int) => p.1 == i) with
+        | some (_, a) => (mergeArgsGo r ss left (i + 1) os).map (a :: ·)
+        | none => none)
+    | none =>
+      (match os with
+        | a :: rest => (mergeArgsGo r ss left (i + 1) rest).map (a :: ·)
+        | [] => none)
+
+private def mergeArgs (r : Row) (os : List Int) (ss : List (Nat × Int)) : Option (List Int) :=
+  mergeArgsGo r ss r.fields 0 os
+
+mutual
+partial def same (a b : N) : Bool :=
+  a.op == b.op && a.a == b.a && a.b == b.b && a.c == b.c && a.d == b.d && a.ys == b.ys && a.s == b.s
+    && sameAll a.kids b.kids
+partial def sameAll : List N → List N → Bool
+  | [], [] => true
+  | x :: xs, y :: ys => same x y && sameAll xs ys
+  | _, _ => false
+end
+
+-- the words read in a row at the head of a body: (the variable, the object read), and the body after them
+private partial def rawRun (t : Table) (n : N) (acc : List (Nat × Int)) : List (Nat × Int) × N :=
+  if n.op == opVDecl && vdeclTy n == tyI64 && (vdeclExtra n).isEmpty then
+    let e := vdeclExpr n
+    if e.op == opFap && e.a == (t.wordOf : Int) && e.b == -1 && e.d == 0 && e.ys.length == 1 then
+      rawRun t (bodyOf n) (acc ++ [(vdeclVar n, intAt 0 e.ys)])
+    else (acc, n)
+  else (acc, n)
+
+-- the stores of a cell written anew: each is the next one of x, of the row's object count, of a raw word of the
+-- run; gives (place, the object the word was read from) for each and the body after them (a place stored twice
+-- leaves another without its word, which `mergeArgs` refuses)
+private partial def storeRun (r : Row) (x : Nat) (raws : List (Nat × Int)) (n : N) (left : Nat)
+    (acc : List (Nat × Int)) : Option (List (Nat × Int) × N) :=
+  if left == 0 then some (acc, n)
+  else if n.op == opSSet && ssetVar n == x && ssetN n == r.objects then
+    match placeAt r.scalars (ssetOff n) (tyWidth n.d), raws.find? (fun (v, _) => v == ssetArg n) with
+    | some place, some (_, a) =>
+      if n.d == tyOfWidth (tyWidth n.d) then
+        storeRun r x raws (bodyOf n) (left - 1) (acc ++ [(place, a)])
+      else none
+    | _, _ => none
+  else none
+
+-- `count := primOther x; raw := primLd8At x count` (with a family's mark) `; y := wordBox raw`: the read of the
+-- word of family `tid` at the start of the scalar area as `rewrite` writes it. The binding of `y`, the field, x,
+-- the family and what follows
+private def throughCount (t : Table) (n : N) : Option (N × Nat × Nat × Nat × N) :=
+  let e := vdeclExpr n
+  if n.op != opVDecl || e.op != opPrim || e.a != (primOther : Int) || e.b != 0 || e.c != 0 || e.d != 0
+      || vdeclTy n != tyI64 then none
+  else match e.ys with
+  | [xi] =>
+    let m := bodyOf n
+    let l := vdeclExpr m
+    let count := vdeclVar n
+    if xi < 0 || m.op != opVDecl || vdeclTy m != tyI64 || l.op != opPrim || l.a != (primLd8At : Int) || l.b != 0
+        || l.c != 0 || l.ys != [xi, (count : Int)] || l.d <= 0 || (l.d - 1).toNat % 256 != anyCtor then none
+    else
+      let tid := (l.d - 1).toNat / 256
+      let y := bodyOf m
+      let b := vdeclExpr y
+      if y.op != opVDecl || b.op != opFap || b.a != (t.wordBox : Int) || b.b != -1 || b.d != 0
+          || b.ys != [(vdeclVar m : Int)] then none
+      else match t.uniformBack[keyOf tid anyCtor]? with
+        | some i => if t.uniformAt tid i == some Slot.word then some (y, i, xi.toNat, tid, bodyOf y) else none
+        | none => none
+  | _ => none
+
+mutual
+partial def back (t : Table) (ks : List (Nat × Known)) (n : N) : Option N :=
+  if n.op == opVDecl then
+    let e := vdeclExpr n
+    let x := vdeclVar n
+    let (raws, afterRaws) := rawRun t n []
+    -- a cell written anew stands after the words read for it: the last of the run are its own
+    let cell : Option (N × Row) :=
+      if raws.isEmpty || afterRaws.op != opVDecl then none
+      else
+        let c := vdeclExpr afterRaws
+        if c.op != opCtor then none
+        else match t.find (infoOf c) with
+          | some r => if raws.length >= r.scalars.length then some (afterRaws, r) else none
+          | none => none
+    match cell, throughCount t n with
+    | none, some (y, i, x, tid, rest) => do
+      let k ← back t ks rest
+      some { y with kids := [familyRead tid (mkProj i x), k] }
+    | some (c, r), _ =>
+      let ce := vdeclExpr c
+      let cx := vdeclVar c
+      let i := infoOf ce
+      let m := r.scalars.length
+      let own := raws.drop (raws.length - m)
+      let before := raws.take (raws.length - m)
+      if i.size != r.objects || i.ssize != areaBytes r.scalars || ce.ys.length != r.objects || !ce.kids.isEmpty then none
+      else do
+        let (stored, rest) ← storeRun r cx own (bodyOf c) m []
+        let args ← mergeArgs r ce.ys stored
+        let k ← back t ((cx, Known.row r) :: ks) rest
+        let cellBack := { c with kids := [mkCtor r.lowered args, k] }
+        -- the words of the run that are not the cell's stand as they were
+        some (before.foldr (fun (v, a) acc => mkVDecl v tyI64 (mkFapSame t.wordOf [a]) acc) cellBack)
+    | none, none =>
+      if e.op == opCtor then
+        -- a constructor of the table without the words read for it is none the step wrote
+        if (t.find (infoOf e)).isSome then none
+        else do
+          let k ← back t ((x, Known.other) :: ks) (bodyOf n)
+          some (setBody n k)
+      else if e.op == opSProj then
+        let stag := sprojTag e
+        let sfam := stag.bind fun (tid, c) => if c == anyCtor then some tid else none
+        let row? : Option Row := match known (sprojVar e) ks with
+          | some (Known.row r) =>
+            match sfam, t.row? stag with
+            | some tid, _ => if tid == r.tid then some r else none
+            | none, some r' => if r.tid == r'.tid && r.cidx == r'.cidx then some r else none
+            | none, none => if stag.isSome then none else some r
+          | some Known.other => none
+          | none => if sfam.isSome then none else t.row? stag
+        -- a family's word with the one number of object fields of its constructors, its constructor not in sight
+        let familyWord : Option (Nat × Nat) := match known (sprojVar e) ks, sfam with
+          | none, some tid =>
+            match t.uniformBack[keyOf tid anyCtor]? with
+            | some i =>
+              if t.uniformAt tid i == some Slot.word && t.wordObjects[keyOf tid i]? == some (sprojN e)
+                  && sprojOff e == 0 && sprojWidth e == 8 && e.c == 0 then some (tid, i) else none
+            | none => none
+          | _, _ => none
+        match row?, familyWord with
+        | none, some (tid, i) =>
+          let next := bodyOf n
+          if vdeclTy n != tyI64 || next.op != opVDecl then none
+          else
+            let b := vdeclExpr next
+            if b.op == opFap && b.ys == [(x : Int)] && b.a == (t.wordBox : Int) && b.b == -1 && b.d == 0 then do
+              let k ← back t ks (bodyOf next)
+              some { next with kids := [familyRead tid (mkProj i (sprojVar e)), k] }
+            else none
+        | some r, _ =>
+          -- the read of a scalar field: the word, then the writer's call on it
+          let w := sprojWidth e
+          let next := bodyOf n
+          if vdeclTy n != tyI64 || sprojN e != r.objects || next.op != opVDecl then none
+          else
+            let b := vdeclExpr next
+            if b.op == opFap && b.a == (t.wordBox : Int) && b.b == -1 && b.d == 0 && b.ys == [(x : Int)]
+                && e.c == (if w == 8 then 0 else (w : Int)) then do
+              let place ← placeAt r.scalars (sprojOff e) w
+              let k ← back t ks (bodyOf next)
+              let pj := mkProj place (sprojVar e)
+              some { next with kids := [if sfam.isSome then familyRead r.tid pj else if stag.isSome then tagRead r pj else pj, k] }
+            else none
+        | none, none => do
+          let k ← back t ks (bodyOf n)
+          some (setBody n k)
+      else if e.op == opProj then
+        let tag := readTag e
+        let fam := readFamily e
+        let row? : Option Row := match known (projVar e) ks with
+          | some (Known.row r) => some r
+          | _ => if fam.isSome then none else t.row? tag
+        match row?, fam with
+        | some r, _ => do
+          let place ← objectPlace r (projIdx e)
+          let k ← back t ks (bodyOf n)
+          let pj := mkProj place (projVar e)
+          some { n with kids := [if fam.isSome then familyRead r.tid pj else if tag.isSome then tagRead r pj else pj, k] }
+        | none, some tid => do
+          -- a field's one object place
+          let i ← t.uniformBack[keyOf tid (projIdx e)]?
+          if t.uniformAt tid i != some (Slot.obj (projIdx e)) then none
+          else
+            let k ← back t ks (bodyOf n)
+            some { n with kids := [familyRead tid (mkProj i (projVar e)), k] }
+        | none, none => do
+          let k ← back t ks (bodyOf n)
+          some (setBody n k)
+      else do
+        let k ← back t ks (bodyOf n)
+        some (setBody n k)
+  else if n.op == opJDecl then do
+    let v ← back t ks (jdeclBody n)
+    let k ← back t ks (bodyOf n)
+    some { n with kids := [v, k] }
+  else if n.op == opCase then do
+    let alts ← backAlts t ks (caseVar n) (caseAlts n)
+    some { n with kids := alts }
+  else if isTerminal n then some n
+  else do
+    let k ← back t ks (bodyOf n)
+    some (setBody n k)
+partial def backAlts (t : Table) (ks : List (Nat × Known)) (v : Nat) : List N → Option (List N)
+  | [] => some []
+  | alt :: rest => do
+    let alt ←
+      if alt.op == opAltCtor then
+        match t.find (infoOf alt) with
+        | some r =>
+          let i := infoOf alt
+          if i.size != r.objects || i.ssize != areaBytes r.scalars then none
+          else do
+            let b ← back t ((v, Known.row r) :: ks) (altBody alt)
+            some (altSetBody (withInfo alt r.lowered) b)
+        | none => do
+          let b ← back t ((v, Known.other) :: ks) (altBody alt)
+          some (altSetBody alt b)
+      else do
+        let b ← back t ks (altBody alt)
+        some (altSetBody alt b)
+    let rest ← backAlts t ks v rest
+    some (alt :: rest)
+end
+
+/-- The step's check of one declaration: `out` binds a variable once (so no word the step reads stands under a
+    name the declaration has), and `out` read back is `inp`. -/
+def accepts (t : Table) (inp out : Decl) : Bool :=
+  inp.f == out.f && inp.ext == out.ext && inp.xs.length == out.xs.length
+    && (inp.xs.zip out.xs).all (fun (p, q) => p.x == q.x && p.ty == q.ty && p.borrow == q.borrow)
+    && inp.rets == out.rets
+    && (inp.ext || (bindsOnce out && match back t [] out.body with
+        | some b => same b inp.body
+        | none => false))
+
+/-! ## The declarations -/
+
+structure Result where
+  decls : List Decl
+  -- "" where the step ran; else why it did not, and `decls` are the declarations given
+  refused : String := ""
+  ctors : Nat := 0
+  reads : Nat := 0
+  moved : Nat := 0
+  changed : Nat := 0
+  -- the declarations the layout wrote (`rewrite`), in order
+  written : List Nat := []
+  deriving Inhabited
+
+/-- The tag pass's check: the declaration it wrote is the declaration it was given, but for the tags of its reads. -/
+def tagAccepts (inp out : Decl) : Bool :=
+  inp.f == out.f && inp.ext == out.ext && inp.xs.length == out.xs.length
+    && (inp.xs.zip out.xs).all (fun (p, q) => p.x == q.x && p.ty == q.ty && p.borrow == q.borrow)
+    && inp.rets == out.rets && same (untag out.body) inp.body
+
+private def tagRunGo (t : Table) (own : Nat → Bool) : List Decl → List Decl → Result → Result
+  | [], acc, r => { r with decls := acc.reverse }
+  | d :: ds, acc, r =>
+    if d.ext then tagRunGo t own ds (d :: acc) r
+    else
+      let (body, st) := tagGo t [] d.body { next := 0 }
+      if st.bad then { r with refused := s!"shape:{d.f}" }
+      else if st.loose > 0 && own d.f then { r with refused := s!"reader:{d.f}" }
+      else if st.reads > 0 && !bindsOnce d then { r with refused := s!"binders:{d.f}" }
+      else if st.reads == 0 then tagRunGo t own ds (d :: acc) r
+      else if !tagAccepts d { d with body := body } then { r with refused := s!"check:{d.f}" }
+      else tagRunGo t own ds ({ d with body := body } :: acc)
+        { r with reads := r.reads + st.reads, changed := r.changed + 1 }
+
+/-- The tag pass on a lowered program. `own`: the declarations of the program's own code, where the lowering writes
+    no read of a field outside a `case` (see the head of this file). A refusal gives the declarations back as
+    they were, with its reason. -/
+def tag (t : Table) (own : Nat → Bool) (decls : List Decl) : Result :=
+  if t.rows.isEmpty then { decls := decls }
+  else
+    let r := tagRunGo t own decls [] { decls := [] }
+    if r.refused.isEmpty then r else { decls := decls, refused := r.refused }
+
+-- a declaration without its tags
+def untagDecl (d : Decl) : Decl := { d with body := untag d.body }
+
+private def rewriteGo (t : Table) (keepTags : Bool) : List Decl → List Decl → Result → Result
+  | [], acc, r => { r with decls := acc.reverse }
+  | d :: ds, acc, r =>
+    if d.ext then rewriteGo t keepTags ds (d :: acc) r
+    else
+      let (body, st) := go t [] d.body { next := declMaxIndex d + 1 }
+      let handOn := fun (e : Decl) => if keepTags || st.tagged == 0 then e else untagDecl e
+      if st.untagged > 0 then { r with refused := s!"untagged:{d.f}" }
+      else if st.bad then { r with refused := s!"shape:{d.f}" }
+      else if st.ctors + st.reads + st.moved == 0 && same body d.body then rewriteGo t keepTags ds (handOn d :: acc) r
+      else if !bindsOnce d then { r with refused := s!"binders:{d.f}" }
+      else
+        let out := { d with body := body }
+        if !accepts t d out then { r with refused := s!"check:{d.f}" }
+        else rewriteGo t keepTags ds (handOn out :: acc)
+          { r with ctors := r.ctors + st.ctors, reads := r.reads + st.reads, moved := r.moved + st.moved,
+                   changed := r.changed + 1, written := d.f :: r.written }
+
+/-- The layout, on declarations the tag pass ran on (and the region after it), handed on without the tags
+    (`keepTags`: with them, as the check reads the declarations). A refusal gives the declarations back as they
+    were, with its reason. -/
+def rewrite (t : Table) (decls : List Decl) (keepTags : Bool := false) : Result :=
+  if t.rows.isEmpty then { decls := decls }
+  else
+    let r := rewriteGo t keepTags decls [] { decls := [] }
+    if r.refused.isEmpty then { r with written := r.written.reverse } else { decls := decls, refused := r.refused }
+
+/-- What the route does with a declaration the layout wrote. The simplifier's constructor step
+    (lib/lrc/KnownApply.rsd `constructors`): a word read from a scalar area and boxed by the writer only for the
+    reader, and a word boxed only to be stored in a scalar area, are the word itself under the region's pair of
+    workers, and a box no one reads is gone, as the region finds them in a program that had the layout before it.
+    Then the dead bindings go (lib/lrc/ElimDead.rsd `declElimDeadKeep`), and alike alternatives are one
+    (lib/lrc/SimpCase.rsd `declSimpCaseKeep`): the alternatives of an accessor that reads a family's field through
+    its object count are one code here, and the case goes as it goes without the layout. Left to the pipeline's own
+    run of those passes they stayed apart (108 cases of alike alternatives in the final program,
+    2 without the layout), and with the case simplifier alone the accessor kept apart the
+    alternatives of its constructors of more than one object field.
+
+    The match of a record stays: the pipeline's ResetReuse stands behind this step and asks that match for the
+    record's constructor. -/
+def tidy (region : KnownApply.Region) (d : Decl) : Decl :=
+  declSimpCaseKeep (declElimDeadKeep ((KnownApply.constructors region [d]).headD d))
+
+/-- The two passes in a row, with nothing between them: what the route does where the region changes nothing. -/
+def run (t : Table) (own : Nat → Bool) (decls : List Decl) (keepTags : Bool := false) : Result :=
+  let r := tag t own decls
+  if !r.refused.isEmpty then r
+  else
+    let r2 := rewrite t r.decls keepTags
+    if r2.refused.isEmpty then r2 else { decls := decls, refused := r2.refused }
+
+end Lrc.ScalarFields

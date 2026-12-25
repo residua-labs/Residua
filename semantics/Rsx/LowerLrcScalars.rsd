@@ -1,0 +1,656 @@
+-- RSX-LRC-1 W2 part 2 (RSXLRC-SCALARS-1): the fixed-width and decidable natives, from a table.
+-- closure_claim = 0.
+--
+-- About forty of the SCM-free compiler's unbound natives (reports/rsx-lrc/W11-NATIVES.tsv,
+-- reports/rsx-lrc/BUILTINS.tsv on branch rsxlrc/builtins) are one shape: unbox the arguments to
+-- words, run one word primitive or a short sequence of them, box the result. This file is the
+-- table of those rows (`scalarRows`) and the generator (`scalarLibrary`) that turns a row into a
+-- lambda-RC declaration. What Lean 4.14 says decides the rows (Init/Data/UInt, Prelude), never C:
+-- shifts reduce the count modulo the width (BitVec.shiftLeft is `x <<< (y % w)`), narrow results
+-- are reduced modulo 2^w, division and remainder are the unsigned word operations (x / 0 = 0 and
+-- x % 0 = x, primWDiv and primWMod of lib/lrc/Prim.rsd), and the unsigned comparisons are word
+-- comparisons (primWLt, primWLe; a signed primLt would be wrong at the top bit).
+--
+-- provenance: ours (searched: lib/lrc/Prim.rsd word codes 65-77 and 116-118; the unbox/box chain
+--   is LowerLrc's readBoxedWord/boxUInt64 pattern; the Nat conversions are its limbWord, natWord
+--   and wordNat workers, re-emitted here so the library is self-contained).
+import Semantics.Rsx.Lower
+import Semantics.Rsx.LowerLrc
+import Lib.Lrc.Prim
+
+namespace Rsx.LowerLrc
+
+open Rsx.Lower
+
+/-- The argument or result kind of a scalar row. The fixed widths (`u8` .. `usize`) and `char`
+    unbox through the X { BitVec { w, Fin { modulus, value } } } nest to one word; `nat` unboxes
+    through the stage's natWord worker; `bool` unboxes the `.box` tag; `int` unboxes to the
+    (sign, magnitude-payload) pair of words; `dec` is only a result (a Decidable is its
+    constructor's tag: the proof is erased); `raw` is an object passed through unchanged (the
+    boxed Nat or BitVec of predicate calls, the BitVec argument of `mk`); `erased` contributes
+    nothing. -/
+inductive ScalarKind where
+  | u8 | u16 | u32 | u64 | usize | char | bool | dec | nat | int | erased | raw
+  deriving DecidableEq, Repr, BEq
+
+/-- The operation of a row, on the unboxed words. `prim` is one IR primitive; `shl`/`shr` mask the
+    count to the width first (Lean's modulo-width meaning); `pred` calls a nat-library predicate
+    on the raw boxed arguments, optionally swapped and negated; `ieq`/`ilt`/`ile` compare an Int
+    pair by (sign, payload); `nop` is unbox-mask-rebox only (conversions, ofNat); `wrap` is the
+    X.mk one-level alloc and `unwrap` the X.toBitVec projection. -/
+inductive ScalarOp where
+  | prim (code : Nat)
+  | shl (width : Nat)
+  | shr (width : Nat)
+  | pred (which : Rsx.Lower.NatBinPred) (swap : Bool) (negate : Bool)
+  | ieq | ilt | ile
+  | nop
+  | wrap (k : ScalarKind)
+  | unwrap
+  | charOfNat
+
+structure ScalarRow where
+  key : List String
+  args : List ScalarKind
+  result : ScalarKind
+  op : ScalarOp
+
+private def sRow (key : List String) (args : List ScalarKind) (result : ScalarKind)
+    (op : ScalarOp) : ScalarRow := { key, args, result, op }
+
+/-- The member refs the boxing and Decidable/Int paths need, resolved by the caller against the
+    program's environment. `bv` is the BitVec.ofFin-shaped two-field ctor, `fin` the
+    Fin { modulus, value, erased-proof } ctor. -/
+structure ScalarRefs where
+  u8Mk : Nat
+  u16Mk : Nat
+  u32Mk : Nat
+  u64Mk : Nat
+  usizeMk : Nat
+  bv : Nat
+  fin : Nat
+  charMk : Nat
+  boolFalse : Nat
+  boolTrue : Nat
+  decFalse : Nat
+  decTrue : Nat
+  intOfNat : Nat
+  intNegSucc : Nat
+  -- `Decidable.intro` when `isFalse` / `isTrue` are definitions. Zero keeps
+  -- the nullary constructors.
+  decIntro : Nat := 0
+
+def ScalarKind.width : ScalarKind → Nat
+  | .u8 => 8 | .u16 => 16 | .u32 => 32 | .u64 => 64 | .usize => 64 | .char => 32
+  | _ => 64
+
+def ScalarRefs.mkOf (r : ScalarRefs) : ScalarKind → Nat
+  | .u8 => r.u8Mk | .u16 => r.u16Mk | .u32 => r.u32Mk | .u64 => r.u64Mk | .usize => r.usizeMk
+  | _ => 0
+
+/-- What the caller supplies: where the library's decls start in the fn space, the image slot of
+    the nat digits worker (Lrc.hDigitsGo of the nat library image) and the nat predicate fns, and
+    the ctor member refs. -/
+structure ScalarCfg where
+  first : Nat
+  digits : Nat
+  beqFn : Nat
+  bleFn : Nat
+  refs : ScalarRefs
+  -- limbWord as a loop (`slimWordLoopDecl`); off unless the caller sets it
+  limbLoop : Bool := false
+  -- (wordOf, wordBox) of LowerLrc's `Layout.words`: a fixed-width value and a Char are one word (the box of the
+  -- word for 8, 16 and 32 bits and for a Char; wordBox of it for 64 bits), and the tower X { BitVec { w, Fin } }
+  -- exists only where source code asks for it (the rows `mk`/`ofBitVec` and `toBitVec`, and `carriers` below).
+  -- none is the tower layout.
+  words : Option (Nat × Nat) := none
+  -- (intTag, intMag) of LowerLrc's `Layout.ints`: an Int's constructor tag and its Nat come from these two readers
+  -- (the Int may be an immediate). none reads the constructor cell.
+  ints : Option (Nat × Nat) := none
+  -- The modulus 2^64 of a 64-bit tower as the chain of limbs the library's own workers read and build
+  -- (`slimWordDecl`, `swordNatDecl`), for a route whose module has no pool of number literals
+  -- (rsc/LrcAssembly.rsd `lrcModulePlan`: there a `primNatLit` of 2^56 or more refuses when it runs). false writes
+  -- `primNatLit`.
+  limbLits : Bool := false
+  -- Under `words`: a BitVec is its Fin and a Fin is its value (LowerLrc's `Layout.oneField` has their constructors),
+  -- so the two edges between a fixed-width value and its BitVec read and build no cell of that structure.
+  bareBits : Bool := false
+  bareFin : Bool := false
+
+/-- The generated decls, the link table in natOps form (member ref -> generated fn), and the
+    binds the table does not cover (returned so the caller keeps them on the missing list). -/
+structure ScalarLib where
+  decls : List Lrc.Decl
+  links : List (Nat × Nat)
+  unbound : List (Nat × List String)
+  -- Under `ScalarCfg.words`: for each fixed-width family whose constructor the layout has, the constructor's
+  -- native (member ref of X.mk -> the function that reads the tower's value) unless a bound row is it already,
+  -- and the family's crossing (family ref -> the function that builds the tower: LowerLrc's `carrierCases`);
+  -- for Char the same two, both the identity on the code point's box.
+  carriers : List (Nat × Nat) := []
+
+-- Local copies of LowerLrc's private block helpers (same shapes; that module keeps them private).
+private structure SBlk where
+  next : Nat
+  rev : List Lrc.N := []
+
+private def sbind (ty : Int) (rhs : Lrc.N) (st : SBlk) : Nat × SBlk :=
+  (st.next, { st with next := st.next + 1, rev := Lrc.mkVDecl st.next ty rhs Lrc.mkUnreachable :: st.rev })
+
+private def sobj (rhs : Lrc.N) (st : SBlk) : Nat × SBlk := sbind Lrc.tyTObj rhs st
+
+private def sword (rhs : Lrc.N) (st : SBlk) : Nat × SBlk := sbind Lrc.tyI64 rhs st
+
+private def sret (st : SBlk) (v : Nat) : Lrc.N :=
+  Lrc.reshapeRev st.rev (Lrc.mkRet [Int.ofNat v])
+
+private def sparam (i : Nat) : Lrc.Param := { x := i, ty := Lrc.tyTObj, borrow := false }
+
+private def scall (fn : Nat) (xs : List Nat) : Lrc.N := Lrc.mkFap fn (xs.map Int.ofNat)
+
+private def sinfo (c : CtorLayout) : Lrc.CtorInfo :=
+  { cidx := c.tag, size := (c.keep.filter id).length, ssize := 0, tid := c.family + 16 }
+
+private def salloc (c : CtorLayout) (args : List Nat) : Lrc.N :=
+  Lrc.mkCtor (sinfo c) ((c.keep.zip args).filterMap fun (keep, x) =>
+    if keep then some (Int.ofNat x) else none)
+
+private def schecked (get : Nat → Option CtorLayout) (label : String) (ref : Nat) (mask : List Bool) :
+    Except String CtorLayout := do
+  let some layout := get ref | throw s!"rsx_lrc_scalar:{label}:{ref}"
+  unless layout.keep == mask do throw s!"rsx_lrc_scalar:{label}:{ref}"
+  return layout
+
+-- A constructor none of whose arguments is kept (a Decidable's proposition and proof): its value is its tag.
+private def scheckedErased (get : Nat → Option CtorLayout) (label : String) (ref : Nat) :
+    Except String CtorLayout := do
+  let some layout := get ref | throw s!"rsx_lrc_scalar:{label}:{ref}"
+  unless layout.keep.all (fun keep => !keep) do throw s!"rsx_lrc_scalar:{label}:{ref}"
+  return layout
+
+-- Full-width stage magnitude cells, the same shapes LowerLrc emits (OBJECT-ABI numbers).
+private def slimNil : Lrc.CtorInfo := { cidx := 0, size := 0, ssize := 0, tid := 2 }
+private def slimCons : Lrc.CtorInfo := { cidx := 1, size := 1, ssize := 8, tid := 2 }
+
+private def shighLimbs : Nat → Nat → List Nat → List Nat
+  | 0, _, acc => acc
+  | k + 1, n, acc =>
+    if n == 0 then acc else shighLimbs k (n / 256) (n % 256 :: acc)
+
+private def slit (n : Nat) (st : SBlk) : Nat × SBlk :=
+  if n < natImmediateLimit then
+    let (x, st) := sbind Lrc.tyI64 (Lrc.mkLit (Int.ofNat n)) st
+    sobj (Lrc.mkPrim Lrc.primBox 0 0 [Int.ofNat x]) st
+  else
+    let e := { Lrc.mkPrim Lrc.primNatLit 0 0 [] with s := natHexString n }
+    sobj e st
+
+-- A number of 2^56 or more as its chain of limbs, the lowest first (`ScalarCfg.limbLits`).
+private def slitLimbs (n : Nat) (st : SBlk) : Nat × SBlk :=
+  (shighLimbs (n.log2 / 8 + 1) n []).foldl (fun (tail, st) limb =>
+    let (x, st) := sbind Lrc.tyI64 (Lrc.mkLit (Int.ofNat limb)) st
+    let (head, st) := sobj (Lrc.mkCtor slimCons [Int.ofNat tail]) st
+    (head, { st with rev := Lrc.mkSSet head 1 0 x Lrc.tyI64 Lrc.mkUnreachable :: st.rev }))
+    (sobj (Lrc.mkCtor slimNil []) st)
+
+-- The modulus of a tower of `width` bits.
+private def smodulus (limbs : Bool) (width : Nat) (st : SBlk) : Nat × SBlk :=
+  if limbs && 2 ^ width >= natImmediateLimit then slitLimbs (2 ^ width) st else slit (2 ^ width) st
+
+-- The nat conversion workers, re-emitted so the library is self-contained. limbWord folds a
+-- little-endian byte list into one word; natWord unboxes a small Nat and calls limbWord on a
+-- limb cell; wordNat boxes a small word and splits a large one through the image's digits worker.
+private def slimWordDecl (fn : Nat) : Lrc.Decl :=
+  let (tail, st) := sobj (Lrc.mkProj 0 1) { next := 2 }
+  let (high, st) := sword (scall fn [tail]) st
+  let (shift, st) := sword (Lrc.mkLit 8) st
+  let (high, st) := sword (Lrc.mkPrim Lrc.primWShl 0 0 [Int.ofNat high, Int.ofNat shift]) st
+  let (low, st) := sword (Lrc.mkSProj 1 0 1) st
+  let (res, st) := sword (Lrc.mkPrim Lrc.primWOr 0 0 [Int.ofNat high, Int.ofNat low]) st
+  let zero := Lrc.mkVDecl 2 Lrc.tyI64 (Lrc.mkLit 0) (Lrc.mkRet [2])
+  { f := fn, xs := [sparam 1], rets := [Lrc.tyI64], ext := false
+    body := Lrc.mkCase 1 Lrc.tyTObj [Lrc.mkAltCtor slimNil zero, Lrc.mkAltCtor slimCons (sret st res)] }
+
+-- With `limbLoop` (ScalarCfg) the same word by a loop: limbWord l acc sh puts each limb at its place
+-- (acc | limb << sh) and goes on with the tail at sh + 8, a call of itself in tail position, which the emitter
+-- makes a jump to its start. A limb from bit 64 on adds nothing (the fold shifts it out): there the tail goes to
+-- limbSkip, which walks the rest without adding. Like the fold the two visit every limb, one call each, so they stop
+-- on the same fuel. natWord calls limbWord with the literals acc = 0 and sh = 0, so the forms of a call on literal
+-- arguments (lib/lrc/JoinOnce.rsd `unrollLits`) decide the test sh < 64 in each round and the eight rounds go into
+-- the caller as straight code. The limbs past bit 64 are another function's because a form must not call the
+-- function it is made from (`ulForm`): limbWord calling itself at sh = 64 would leave no form at all.
+private def slimWordLoopDecl (fn skipFn : Nat) : Lrc.Decl :=
+  let more :=
+    Lrc.mkVDecl 6 Lrc.tyI64 (Lrc.mkSProj 1 0 1)
+      (Lrc.mkVDecl 7 Lrc.tyI64 (Lrc.mkPrim Lrc.primWShl 0 0 [6, 3])
+        (Lrc.mkVDecl 8 Lrc.tyI64 (Lrc.mkPrim Lrc.primWOr 0 0 [2, 7])
+          (Lrc.mkVDecl 9 Lrc.tyI64 (Lrc.mkLit 8)
+            (Lrc.mkVDecl 10 Lrc.tyI64 (Lrc.mkPrim Lrc.primWAdd 0 0 [3, 9])
+              (Lrc.mkVDecl 11 Lrc.tyTObj (Lrc.mkProj 0 1)
+                (Lrc.mkVDecl 12 Lrc.tyI64 (scall fn [11, 8, 10]) (Lrc.mkRet [12])))))))
+  let past :=
+    Lrc.mkVDecl 13 Lrc.tyTObj (Lrc.mkProj 0 1)
+      (Lrc.mkVDecl 14 Lrc.tyI64 (scall skipFn [13, 2]) (Lrc.mkRet [14]))
+  let cell :=
+    Lrc.mkVDecl 4 Lrc.tyI64 (Lrc.mkLit 64)
+      (Lrc.mkVDecl 5 Lrc.tyU8 (Lrc.mkPrim Lrc.primWLt 0 0 [3, 4]) (Lrc.mkIfW 5 more past))
+  { f := fn, xs := [sparam 1, { x := 2, ty := Lrc.tyI64, borrow := false }, { x := 3, ty := Lrc.tyI64, borrow := false }],
+    rets := [Lrc.tyI64], ext := false
+    body := Lrc.mkCase 1 Lrc.tyTObj [Lrc.mkAltCtor slimNil (Lrc.mkRet [2]), Lrc.mkAltCtor slimCons cell] }
+
+-- limbSkip l acc: acc after one call per limb of l (the limbs past bit 64 of limbWord's loop)
+private def slimSkipDecl (fn : Nat) : Lrc.Decl :=
+  let cell :=
+    Lrc.mkVDecl 3 Lrc.tyTObj (Lrc.mkProj 0 1)
+      (Lrc.mkVDecl 4 Lrc.tyI64 (scall fn [3, 2]) (Lrc.mkRet [4]))
+  { f := fn, xs := [sparam 1, { x := 2, ty := Lrc.tyI64, borrow := false }], rets := [Lrc.tyI64], ext := false
+    body := Lrc.mkCase 1 Lrc.tyTObj [Lrc.mkAltCtor slimNil (Lrc.mkRet [2]), Lrc.mkAltCtor slimCons cell] }
+
+private def snatWordDecl (fn limbsFn : Nat) (limbLoop : Bool := false) : Lrc.Decl :=
+  let small := Lrc.mkVDecl 3 Lrc.tyI64 (Lrc.mkPrim Lrc.primUnbox 0 0 [1]) (Lrc.mkRet [3])
+  let limbs := if limbLoop then
+      Lrc.mkVDecl 7 Lrc.tyI64 (Lrc.mkLit 0) (Lrc.mkVDecl 6 Lrc.tyI64 (scall limbsFn [1, 7, 7]) (Lrc.mkRet [6]))
+    else Lrc.mkVDecl 6 Lrc.tyI64 (scall limbsFn [1]) (Lrc.mkRet [6])
+  let mpz := Lrc.mkVDecl 6 Lrc.tyI64 (Lrc.mkPrim Lrc.primNatToWord 0 0 [1]) (Lrc.mkRet [6])
+  let large := Lrc.mkVDecl 3 Lrc.tyI64 (Lrc.mkPrim Lrc.primTagOf 0 0 [1])
+    (Lrc.mkVDecl 4 Lrc.tyI64 (Lrc.mkLit 250)
+      (Lrc.mkVDecl 5 Lrc.tyU8 (Lrc.mkPrim Lrc.primEq 0 0 [3, 4])
+        (Lrc.mkIfW 5 mpz limbs)))
+  { f := fn, xs := [sparam 1], rets := [Lrc.tyI64], ext := false
+    body := Lrc.mkVDecl 2 Lrc.tyU8 (Lrc.mkPrim Lrc.primIsScalar 0 0 [1]) (Lrc.mkIfW 2 small large) }
+
+private def swordNatDecl (fn digitsFn : Nat) : Lrc.Decl :=
+  let small := Lrc.mkVDecl 4 Lrc.tyTObj (Lrc.mkPrim Lrc.primBox 0 0 [1]) (Lrc.mkRet [4])
+  -- A positive suffix to the stage's magnitude worker; one logical shift puts it in range even
+  -- when the input's top bit is set.
+  let (shift, st) := sword (Lrc.mkLit 8) { next := 4 }
+  let (high, st) := sword (Lrc.mkPrim Lrc.primWShr 0 0 [1, Int.ofNat shift]) st
+  let (tail, st) := sobj (scall digitsFn [high]) st
+  let (low, st) := sword (Lrc.mkPrim Lrc.primMask 255 0 [1]) st
+  let (head, st) := sobj (Lrc.mkCtor slimCons [Int.ofNat tail]) st
+  let large := sret { st with rev := Lrc.mkSSet head 1 0 low Lrc.tyI64 Lrc.mkUnreachable :: st.rev } head
+  { f := fn, xs := [{ x := 1, ty := Lrc.tyI64, borrow := false }], rets := [Lrc.tyTObj], ext := false
+    body := Lrc.mkVDecl 2 Lrc.tyI64 (Lrc.mkLit (Int.ofNat natImmediateLimit))
+      (Lrc.mkVDecl 3 Lrc.tyU8 (Lrc.mkPrim Lrc.primWLt 0 0 [1, 2]) (Lrc.mkIfW 3 small large)) }
+
+/-- v masked to its low `width` bits, as a word (WAnd is correct on the two's-complement
+    representation; the primMask fmod is not, for a word whose top bit is set). -/
+private def smask (m : Nat) (v : Nat) (st : SBlk) : Nat × SBlk :=
+  let (lit, st) := sword (Lrc.mkLit (Int.ofNat m)) st
+  sword (Lrc.mkPrim Lrc.primWAnd 0 0 [Int.ofNat v, Int.ofNat lit]) st
+
+/-- `c ? t : e` on 0/1 words as one arithmetic value, `e + c * (t - e)` modulo 2^64. -/
+private def ssel (c t e : Nat) (st : SBlk) : Nat × SBlk :=
+  let (d, st) := sword (Lrc.mkPrim Lrc.primWSub 0 0 [Int.ofNat t, Int.ofNat e]) st
+  let (p, st) := sword (Lrc.mkPrim Lrc.primWMul 0 0 [Int.ofNat c, Int.ofNat d]) st
+  sword (Lrc.mkPrim Lrc.primWAdd 0 0 [Int.ofNat e, Int.ofNat p]) st
+
+/-- One argument's words. `int` gives (sign-tag, magnitude-payload); `raw` is the object itself. -/
+private def sunbox (natW : Nat) (words ints : Option (Nat × Nat)) : ScalarKind → Nat → SBlk → List Nat × SBlk
+  | .erased, _, st => ([], st)
+  | .raw, x, st => ([x], st)
+  | .bool, x, st =>
+      let (w, st) := sword (Lrc.mkPrim Lrc.primUnbox 0 0 [Int.ofNat x]) st
+      ([w], st)
+  | .nat, x, st =>
+      let (w, st) := sword (scall natW [x]) st
+      ([w], st)
+  | .int, x, st =>
+      match ints with
+      | some (tag, mag) =>
+          let (s, st) := sword (scall tag [x]) st
+          let (v, st) := sobj (scall mag [x]) st
+          ([s, v], st)
+      | none =>
+          let (s, st) := sword (Lrc.mkPrim Lrc.primTagOf 0 0 [Int.ofNat x]) st
+          let (v, st) := sobj (Lrc.mkProj 0 x) st
+          ([s, v], st)
+  | k, x, st =>
+      match words with
+      | some (wordOf, _) =>
+          -- the value is the word: its box below 64 bits, wordOf of it at 64
+          let (w, st) := if k.width < 64 then sword (Lrc.mkPrim Lrc.primUnbox 0 0 [Int.ofNat x]) st
+            else sword (scall wordOf [x]) st
+          ([w], st)
+      | none =>
+          let (o, st) := if k == .char then sobj (Lrc.mkProj 0 x) st else (x, st)
+          let (b, st) := sobj (Lrc.mkProj 0 o) st
+          let (f, st) := sobj (Lrc.mkProj 1 b) st
+          let (n, st) := sobj (Lrc.mkProj 1 f) st
+          let (w, st) := sword (scall natW [n]) st
+          ([w], st)
+
+private def sunboxes (natW : Nat) (words ints : Option (Nat × Nat)) :
+    List ScalarKind → Nat → SBlk → List Nat × SBlk
+  | [], _, st => ([], st)
+  | k :: ks, i, st =>
+      let (ws, st) := sunbox natW words ints k i st
+      let (rest, st) := sunboxes natW words ints ks (i + 1) st
+      (ws ++ rest, st)
+
+/-- The unboxed value or object the operation produces. -/
+private inductive SVal where
+  | word (v : Nat)
+  | obj (v : Nat)
+
+private def sfour (row : ScalarRow) : List Nat → Except String (Nat × Nat × Nat × Nat)
+  | [a, b, c, d] => return (a, b, c, d)
+  | _ => throw s!"rsx_lrc_scalar:arity:{row.key}"
+
+private def sopShift (op width : Nat) (ws : List Nat) (st : SBlk) :
+    Except String (SVal × SBlk) := do
+  match ws with
+  | [a, b] =>
+      let (b, st) := if width < 64 then smask (width - 1) b st else (b, st)
+      let (r, st) := sword (Lrc.mkPrim op 0 0 [Int.ofNat a, Int.ofNat b]) st
+      return (.word r, st)
+  | _ => throw s!"rsx_lrc_scalar:shift"
+
+/-- `a < b` for the Int pair (sign-tag sa, payload ma) vs (sb, mb), as a 0/1 word. Signs differ:
+    a < b iff a is the negSucc; same sign: compare payloads, reversed when negative
+    (negSucc m < negSucc n iff n < m, the +1 cancels). -/
+private def slt (cfg : ScalarCfg) (get : Nat → Option CtorLayout) (sa ma sb mb : Nat) (st : SBlk) :
+    Except String (Nat × SBlk) := do
+  let negL ← schecked get "int" cfg.refs.intNegSucc [true]
+  let (nL, st) := sword (Lrc.mkLit (Int.ofNat negL.tag)) st
+  let (nsA, st) := sword (Lrc.mkPrim Lrc.primEq 0 0 [Int.ofNat sa, Int.ofNat nL]) st
+  let (nsB, st) := sword (Lrc.mkPrim Lrc.primEq 0 0 [Int.ofNat sb, Int.ofNat nL]) st
+  let (nnB, st) := sword (Lrc.mkPrim Lrc.primNot 0 0 [Int.ofNat nsB]) st
+  let (diff, st) := sword (Lrc.mkPrim Lrc.primWMul 0 0 [Int.ofNat nsA, Int.ofNat nnB]) st
+  let (leAB, st) := sword (scall cfg.bleFn [ma, mb]) st
+  let (leBA, st) := sword (scall cfg.bleFn [mb, ma]) st
+  let (pos, st) := sword (Lrc.mkPrim Lrc.primNot 0 0 [Int.ofNat leBA]) st
+  let (neg, st) := sword (Lrc.mkPrim Lrc.primNot 0 0 [Int.ofNat leAB]) st
+  let (sameMag, st) := ssel nsA neg pos st
+  let (same, st) := sword (Lrc.mkPrim Lrc.primEq 0 0 [Int.ofNat sa, Int.ofNat sb]) st
+  return (ssel same sameMag diff st)
+
+private def sop (cfg : ScalarCfg) (get : Nat → Option CtorLayout) (natW wordN : Nat) (row : ScalarRow)
+    (ws : List Nat) (st : SBlk) : Except String (SVal × SBlk) := do
+  match row.op with
+  | .prim code =>
+      match ws with
+      | [a] =>
+          let (w, st) := sword (Lrc.mkPrim code 0 0 [Int.ofNat a]) st
+          return (.word w, st)
+      | [a, b] =>
+          let (w, st) := sword (Lrc.mkPrim code 0 0 [Int.ofNat a, Int.ofNat b]) st
+          return (.word w, st)
+      | _ => throw s!"rsx_lrc_scalar:arity:{row.key}"
+  | .shl w => sopShift Lrc.primWShl w ws st
+  | .shr w => sopShift Lrc.primWShr w ws st
+  | .pred which swap neg =>
+      let fn := match which with | .beq => cfg.beqFn | .ble => cfg.bleFn
+      let args := if swap then ws.reverse else ws
+      let (u, st) := sword (scall fn args) st
+      if neg then
+        let (r, st) := sword (Lrc.mkPrim Lrc.primNot 0 0 [Int.ofNat u]) st
+        return (.word r, st)
+      return (.word u, st)
+  | .ieq =>
+      let (sa, ma, sb, mb) ← sfour row ws
+      let (a, st) := sword (Lrc.mkPrim Lrc.primEq 0 0 [Int.ofNat sa, Int.ofNat sb]) st
+      let (b, st) := sword (scall cfg.beqFn [ma, mb]) st
+      let (r, st) := sword (Lrc.mkPrim Lrc.primAnd 0 0 [Int.ofNat a, Int.ofNat b]) st
+      return (.word r, st)
+  | .ilt =>
+      let (sa, ma, sb, mb) ← sfour row ws
+      let (r, st) ← slt cfg get sa ma sb mb st
+      return (.word r, st)
+  | .ile =>
+      let (sa, ma, sb, mb) ← sfour row ws
+      let (r, st) ← slt cfg get sb mb sa ma st
+      let (r, st) := sword (Lrc.mkPrim Lrc.primNot 0 0 [Int.ofNat r]) st
+      return (.word r, st)
+  | .nop =>
+      match ws with
+      | [w] => return (.word w, st)
+      | _ => throw s!"rsx_lrc_scalar:arity:{row.key}"
+  | .wrap k =>
+      match cfg.words with
+      | some (_, wordBox) =>
+          -- X.mk of a BitVec: the value is the Nat in its Fin (below 2^w by the BitVec's own bound)
+          let _ ← schecked get "bitvec" cfg.refs.bv [true, true]
+          let _ ← schecked get "fin" cfg.refs.fin [true, true, false]
+          match ws with
+          | [x] =>
+              let (f, st) := if cfg.bareBits then (x, st) else sobj (Lrc.mkProj 1 x) st
+              let (n, st) := if cfg.bareFin then (f, st) else sobj (Lrc.mkProj 1 f) st
+              if k.width < 64 then return (.obj n, st)
+              let (w, st) := sword (scall natW [n]) st
+              let (v, st) := sobj (scall wordBox [w]) st
+              return (.obj v, st)
+          | _ => throw s!"rsx_lrc_scalar:arity:{row.key}"
+      | none =>
+          let xL ← schecked get "mk" (cfg.refs.mkOf k) [true]
+          match ws with
+          | [x] =>
+              let (v, st) := sobj (salloc xL [x]) st
+              return (.obj v, st)
+          | _ => throw s!"rsx_lrc_scalar:arity:{row.key}"
+  | .unwrap =>
+      match cfg.words with
+      | some _ =>
+          -- X.toBitVec: the tower is built here, from the word
+          let bvL ← schecked get "bitvec" cfg.refs.bv [true, true]
+          let finL ← schecked get "fin" cfg.refs.fin [true, true, false]
+          let width := (row.args.headD .u64).width
+          match ws with
+          | [w] =>
+              -- below 64 bits the box of the word is the number: the row's one argument as it came
+              let (n, st) := if cfg.bareFin && width < 64 then (1, st) else sobj (scall wordN [w]) st
+              let (modulus, st) := if cfg.bareFin then (0, st) else smodulus cfg.limbLits width st
+              let (wLit, st) := if cfg.bareBits then (0, st) else slit width st
+              let (f, st) := if cfg.bareFin then (n, st) else sobj (salloc finL [modulus, n, 0]) st
+              let (b, st) := if cfg.bareBits then (f, st) else sobj (salloc bvL [wLit, f]) st
+              return (.obj b, st)
+          | _ => throw s!"rsx_lrc_scalar:arity:{row.key}"
+      | none =>
+          match ws with
+          | [_] =>
+              let (v, st) := sobj (Lrc.mkProj 0 1) st
+              return (.obj v, st)
+          | _ => throw s!"rsx_lrc_scalar:arity:{row.key}"
+  | .charOfNat =>
+      match ws with
+      | [n] =>
+          -- Char.ofNat: the codepoint when valid, the null char otherwise.
+          let (lo, st) := sword (Lrc.mkLit 0xd800) st
+          let (l1, st) := sword (Lrc.mkPrim Lrc.primWLt 0 0 [Int.ofNat n, Int.ofNat lo]) st
+          let (hi, st) := sword (Lrc.mkLit 0xdfff) st
+          let (l2, st) := sword (Lrc.mkPrim Lrc.primWLt 0 0 [Int.ofNat hi, Int.ofNat n]) st
+          let (up, st) := sword (Lrc.mkLit 0x110000) st
+          let (l3, st) := sword (Lrc.mkPrim Lrc.primWLt 0 0 [Int.ofNat n, Int.ofNat up]) st
+          let (a2, st) := sword (Lrc.mkPrim Lrc.primAnd 0 0 [Int.ofNat l2, Int.ofNat l3]) st
+          let (v, st) := sword (Lrc.mkPrim Lrc.primOr 0 0 [Int.ofNat l1, Int.ofNat a2]) st
+          let (z, st) := sword (Lrc.mkLit 0) st
+          let (r, st) := ssel v n z st
+          return (.word r, st)
+      | _ => throw s!"rsx_lrc_scalar:arity:{row.key}"
+
+/-- Word to the boxed nest X { BitVec { w, Fin { 2^w, n } } }, masking first below 64 bits. -/
+private def sboxUint (cfg : ScalarCfg) (get : Nat → Option CtorLayout) (wordN width mkRef : Nat)
+    (w : Nat) (st : SBlk) : Except String (Nat × SBlk) := do
+  if let some (_, wordBox) := cfg.words then
+    if width < 64 then
+      let (w, st) := smask (2 ^ width - 1) w st
+      return sobj (Lrc.mkPrim Lrc.primBox 0 0 [Int.ofNat w]) st
+    return sobj (scall wordBox [w]) st
+  let xL ← schecked get "uint" mkRef [true]
+  let bvL ← schecked get "bitvec" cfg.refs.bv [true, true]
+  let finL ← schecked get "fin" cfg.refs.fin [true, true, false]
+  let (w, st) := if width < 64 then smask (2 ^ width - 1) w st else (w, st)
+  let (n, st) := sobj (scall wordN [w]) st
+  let (modulus, st) := smodulus cfg.limbLits width st
+  let (wLit, st) := slit width st
+  let (f, st) := sobj (salloc finL [modulus, n, 0]) st
+  let (b, st) := sobj (salloc bvL [wLit, f]) st
+  return sobj (salloc xL [b]) st
+
+/-- The operation's value as a `ret` of the result kind. -/
+private def sfinish (cfg : ScalarCfg) (get : Nat → Option CtorLayout) (wordN : Nat)
+    (kind : ScalarKind) (res : SVal) (st : SBlk) : Except String Lrc.N := do
+  match kind, res with
+  | .raw, .obj v => return sret st v
+  | .nat, .word w =>
+      let (n, st) := sobj (scall wordN [w]) st
+      return sret st n
+  | .bool, .word w =>
+      let fL ← schecked get "bool" cfg.refs.boolFalse []
+      let tL ← schecked get "bool" cfg.refs.boolTrue []
+      let (f, st) := sobj (salloc fL []) st
+      let (t, st) := sobj (salloc tL []) st
+      return Lrc.reshapeRev st.rev
+        (Lrc.mkIfW w (Lrc.mkRet [Int.ofNat t]) (Lrc.mkRet [Int.ofNat f]))
+  | .dec, .word w =>
+      if cfg.refs.decIntro == 0 then
+        let fL ← scheckedErased get "dec" cfg.refs.decFalse
+        let tL ← scheckedErased get "dec" cfg.refs.decTrue
+        let (f, st) := sobj (salloc fL []) st
+        let (t, st) := sobj (salloc tL []) st
+        return Lrc.reshapeRev st.rev
+          (Lrc.mkIfW w (Lrc.mkRet [Int.ofNat t]) (Lrc.mkRet [Int.ofNat f]))
+      else
+        -- `intro b h`: the proposition and the `Bool.Reflects` proof are erased.
+        let introL ← schecked get "dec" cfg.refs.decIntro [false, true, false]
+        let fL ← schecked get "bool" cfg.refs.boolFalse []
+        let tL ← schecked get "bool" cfg.refs.boolTrue []
+        let (bf, st) := sobj (salloc fL []) st
+        let (bt, st) := sobj (salloc tL []) st
+        let (f, st) := sobj (salloc introL [0, bf, 0]) st
+        let (t, st) := sobj (salloc introL [0, bt, 0]) st
+        return Lrc.reshapeRev st.rev
+          (Lrc.mkIfW w (Lrc.mkRet [Int.ofNat t]) (Lrc.mkRet [Int.ofNat f]))
+  | .char, .word w =>
+      if cfg.words.isSome then
+        -- a Char is the box of its code point: no cell of its own
+        let (v, st) ← sboxUint cfg get wordN 32 cfg.refs.u32Mk w st
+        return sret st v
+      let charL ← schecked get "char" cfg.refs.charMk [true, false]
+      let (v, st) ← sboxUint cfg get wordN 32 cfg.refs.u32Mk w st
+      let (c, st) := sobj (salloc charL [v, 0]) st
+      return sret st c
+  | k, .word w =>
+      let (v, st) ← sboxUint cfg get wordN k.width (cfg.refs.mkOf k) w st
+      return sret st v
+  | _, .obj v => return sret st v
+
+/-- One row as a declaration: params for the arguments, unbox, operate, box. -/
+private def srowDecl (cfg : ScalarCfg) (get : Nat → Option CtorLayout) (natW wordN fn : Nat)
+    (row : ScalarRow) : Except String Lrc.Decl := do
+  let (ws, st) := sunboxes natW cfg.words cfg.ints row.args 1 { next := row.args.length + 1 }
+  let (res, st) ← sop cfg get natW wordN row ws st
+  let body ← sfinish cfg get wordN row.result res st
+  return { f := fn, xs := (List.range row.args.length).map (fun i => sparam (i + 1)),
+           rets := [Lrc.tyTObj], ext := false, body }
+
+/-- The rows, keyed by the lean constant's name parts. Every listed constant whose name is in the
+    caller's binds gets a declaration; the rest stay unbound. -/
+def scalarRows : List ScalarRow :=
+  let uint (t : String) (k : ScalarKind) (w : Nat) : List ScalarRow :=
+    [ sRow [t, "ofNat"] [.nat] k .nop
+    , sRow [t, "ofNatCore"] [.nat] k .nop
+    , sRow [t, "mk"] [.raw] k (.wrap k)
+    , sRow [t, "ofBitVec"] [.raw] k (.wrap k)
+    , sRow [t, "toNat"] [k] .nat .nop
+    , sRow [t, "toBitVec"] [k] .raw .unwrap
+    , sRow [t, "add"] [k, k] k (.prim Lrc.primWAdd)
+    , sRow [t, "sub"] [k, k] k (.prim Lrc.primWSub)
+    , sRow [t, "mul"] [k, k] k (.prim Lrc.primWMul)
+    , sRow [t, "div"] [k, k] k (.prim Lrc.primWDiv)
+    , sRow [t, "mod"] [k, k] k (.prim Lrc.primWMod)
+    , sRow [t, "land"] [k, k] k (.prim Lrc.primWAnd)
+    , sRow [t, "lor"] [k, k] k (.prim Lrc.primWOr)
+    , sRow [t, "xor"] [k, k] k (.prim Lrc.primWXor)
+    , sRow [t, "complement"] [k] k (.prim Lrc.primWNot)
+    , sRow [t, "shiftLeft"] [k, k] k (.shl w)
+    , sRow [t, "shiftRight"] [k, k] k (.shr w)
+    , sRow [t, "decEq"] [k, k] .dec (.prim Lrc.primEq)
+    , sRow [t, "decLt"] [k, k] .dec (.prim Lrc.primWLt)
+    , sRow [t, "decLe"] [k, k] .dec (.prim Lrc.primWLe) ]
+  let conv (t : String) (k : ScalarKind) : List ScalarRow :=
+    [("toUInt8", .u8), ("toUInt16", .u16), ("toUInt32", .u32), ("toUInt64", .u64), ("toUSize", .usize)]
+      |>.filterMap (fun (name, tgt) =>
+          if tgt == k then none else some (sRow [t, name] [k] tgt .nop))
+  uint "UInt8" .u8 8 ++ uint "UInt16" .u16 16 ++ uint "UInt32" .u32 32
+    ++ uint "UInt64" .u64 64 ++ uint "USize" .usize 64
+    ++ conv "UInt8" .u8 ++ conv "UInt16" .u16 ++ conv "UInt32" .u32
+    ++ conv "UInt64" .u64 ++ conv "USize" .usize
+    ++ [ sRow ["Char", "ofNatAux"] [.nat, .erased] .char .nop
+       , sRow ["Char", "ofNat"] [.nat] .char .charOfNat
+       , sRow ["Char", "toNat"] [.char] .nat .nop
+       , sRow ["Char", "toUInt32"] [.char] .u32 .nop
+       , sRow ["Char", "decEq"] [.char, .char] .dec (.prim Lrc.primEq)
+       , sRow ["Char", "decLt"] [.char, .char] .dec (.prim Lrc.primWLt)
+       , sRow ["Char", "decLe"] [.char, .char] .dec (.prim Lrc.primWLe) ]
+    ++ [ sRow ["Bool", "and"] [.bool, .bool] .bool (.prim Lrc.primAnd)
+       , sRow ["Bool", "or"] [.bool, .bool] .bool (.prim Lrc.primOr)
+       , sRow ["Bool", "not"] [.bool] .bool (.prim Lrc.primNot)
+       , sRow ["Bool", "decEq"] [.bool, .bool] .dec (.prim Lrc.primEq) ]
+    ++ [ sRow ["Nat", "decEq"] [.raw, .raw] .dec (.pred .beq false false)
+       , sRow ["Nat", "decLe"] [.raw, .raw] .dec (.pred .ble false false)
+       , sRow ["Nat", "decLt"] [.raw, .raw] .dec (.pred .ble true true)
+       , sRow ["Nat", "beq"] [.raw, .raw] .bool (.pred .beq false false)
+       , sRow ["Nat", "ble"] [.raw, .raw] .bool (.pred .ble false false) ]
+    ++ [ sRow ["Int", "decEq"] [.int, .int] .dec .ieq
+       , sRow ["Int", "decLt"] [.int, .int] .dec .ilt
+       , sRow ["Int", "decLe"] [.int, .int] .dec .ile ]
+
+private def srows (cfg : ScalarCfg) (get : Nat → Option CtorLayout) (natW wordN fn : Nat)
+    (rows : List ScalarRow)
+    (binds : List (Nat × List String)) (acc : List Lrc.Decl × List (Nat × Nat) × List (Nat × List String)) :
+    Except String (List Lrc.Decl × List (Nat × Nat) × List (Nat × List String)) := do
+  match binds with
+  | [] => return acc
+  | (ref, name) :: rest =>
+      match rows.find? (fun r => r.key == name) with
+      | none => srows cfg get natW wordN fn rows rest (acc.1, acc.2.1, acc.2.2 ++ [(ref, name)])
+      | some row =>
+          let d ← srowDecl cfg get natW wordN fn row
+          srows cfg get natW wordN (fn + 1) rows rest (acc.1 ++ [d], acc.2.1 ++ [(ref, fn)], acc.2.2)
+
+/-- The scalar library: the three conversion workers at `first`, `first+1`, `first+2` (with `limbLoop` limbSkip
+    at `first+3`), then one declaration per bound row. `get` is the program's ctor-layout lookup (member ref -> layout);
+    `binds` are (member ref, name parts) of the natives to bind. Names outside the table come back
+    in `unbound`. `rows` defaults to `scalarRows`; a different table is for planted mutants. -/
+def scalarLibrary (cfg : ScalarCfg) (get : Nat → Option CtorLayout)
+    (binds : List (Nat × List String)) (rows : List ScalarRow := scalarRows) :
+    Except String ScalarLib := do
+  let limbs := cfg.first
+  let natW := cfg.first + 1
+  let wordN := cfg.first + 2
+  let skip := cfg.first + 3
+  let workers := if cfg.limbLoop then
+      [slimWordLoopDecl limbs skip, snatWordDecl natW limbs true, swordNatDecl wordN cfg.digits, slimSkipDecl skip]
+    else [slimWordDecl limbs, snatWordDecl natW limbs, swordNatDecl wordN cfg.digits]
+  let (decls, links, unbound) ←
+    srows cfg get natW wordN (cfg.first + workers.length) rows binds (workers, [], [])
+  if cfg.words.isNone then return { decls, links, unbound }
+  -- The carriers of `words`, after the bound rows: the functions keep their numbers whatever the layout.
+  let mut decls := decls
+  let mut carriers : List (Nat × Nat) := []
+  for k in [ScalarKind.u8, .u16, .u32, .u64, .usize] do
+    let mkRef := cfg.refs.mkOf k
+    if mkRef != 0 then
+      if let some ctor := get mkRef then
+        unless links.any (fun (ref, _) => ref == mkRef) do
+          let fn := cfg.first + decls.length
+          let d ← srowDecl cfg get natW wordN fn (sRow ["word", "mk"] [.raw] k (.wrap k))
+          decls := decls ++ [d]
+          carriers := carriers ++ [(mkRef, fn)]
+        let fn := cfg.first + decls.length
+        let d ← srowDecl cfg get natW wordN fn (sRow ["word", "toBitVec"] [k] .raw .unwrap)
+        decls := decls ++ [d]
+        carriers := carriers ++ [(ctor.family, fn)]
+  if cfg.refs.charMk != 0 then
+    if let some ctor := get cfg.refs.charMk then
+      unless ctor.keep == [true, false] do throw s!"rsx_lrc_scalar:char:{cfg.refs.charMk}"
+      let fn := cfg.first + decls.length
+      -- Char.mk of a UInt32 and its erased proof, and the case's reading of the UInt32: the same box
+      let mk : Lrc.Decl := { f := fn, xs := [sparam 1, sparam 2], rets := [Lrc.tyTObj], ext := false
+                             body := Lrc.mkRet [1] }
+      let val : Lrc.Decl := { f := fn + 1, xs := [sparam 1], rets := [Lrc.tyTObj], ext := false
+                              body := Lrc.mkRet [1] }
+      decls := decls ++ [mk, val]
+      carriers := carriers ++ [(cfg.refs.charMk, fn), (ctor.family, fn + 1)]
+  return { decls, links, unbound, carriers }

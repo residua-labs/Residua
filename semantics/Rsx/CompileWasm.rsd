@@ -1,0 +1,588 @@
+-- provenance: ours (searched: semantics/Rsx/LowerLrc.rsd and lib/lrc/Emit.rsd: the typed lowering and emitter require an adapter for direct RSXB2 inputs)
+import RsxWasmInput
+import WasmLrcResources
+
+namespace Rsx.LowerCode
+
+-- 256 to the power k, for k up to 6
+private def packWasmPow (k : Nat) : Nat :=
+  if k == 0 then 1 else if k == 1 then 256 else if k == 2 then 65536 else if k == 3 then 16777216
+  else if k == 4 then 4294967296 else if k == 5 then 1099511627776 else 281474976710656
+
+-- One chunk of eight bytes: the `used` bytes of `pend` (4 to 7 of them, the first one lowest), then the bytes of
+-- `low`. Put together in UInt64 from numbers below 2^56, as semantics/Rsx/LowerCode.rsd `packChunk8` puts its
+-- eight bytes together: the self-compiled compiler runs exactly these operations there. (The first form of this
+-- function kept the bytes in a UInt64 and shifted them; the compiler compiled by itself refused at this step,
+-- run of 2026-12-05.)
+private def packWasmChunk (pend used low : Nat) : Nat :=
+  let p : UInt64 := UInt64.ofNat pend
+  let l : UInt64 := UInt64.ofNat low
+  if used == 4 then (p + l * 4294967296).toNat
+  else if used == 5 then (p + l * 1099511627776).toNat
+  else if used == 6 then (p + l * 281474976710656).toNat
+  else (p + l * 16777216 * 4294967296).toNat
+
+-- `encodePacked`'s frames (a byte count, then the bytes as little-endian words, the last one filled with zeros;
+-- lib/RscBase.rsd `packChunkU32`) as `PackedBytes`: the bytes of all frames in chunks of eight. A count's bytes
+-- are all that a frame adds to the output. `left`: the bytes of the frame still to come; `len`: the bytes so far;
+-- `pend`: the bytes not yet in a chunk as one number below 2^56, the first one lowest; `used`: how many they are.
+-- `chunks`: the chunks so far, the last one first; they are turned once at the end.
+--
+-- One function whose every branch ends in one call of itself: a loop over the words. Written with the patterns `0`
+-- and `left + 1` on the frame's count it was two functions that called each other, a frame for every word of the
+-- module (11.6 million for the compiler's own image), and with the chunks in an array it allocated the array
+-- again at every doubling and their list once more at the end: the last ten seconds of the compiler's own
+-- compile as a guest took 1.1 GiB that nothing before them had needed (run of 2026-12-06).
+private def packWasmWords : List UInt32 → Nat → Nat → Nat → Nat → List Nat → PackedBytes
+  | [], _, len, used, pend, chunks =>
+      { byteLen := len, chunks := (if used == 0 then chunks else pend :: chunks).reverse }
+  | w :: ws, left, len, used, pend, chunks =>
+      if left == 0 then packWasmWords ws w.toNat (len + w.toNat) used pend chunks
+      else
+        let count := min 4 left
+        let remaining := left - count
+        let filled := used + count
+        let data := w.toNat
+        if filled < 8 then packWasmWords ws remaining len filled (pend + data * packWasmPow used) chunks
+        else
+          -- the word's first 8 - used bytes fill the chunk, the others are pending
+          let cut := packWasmPow (8 - used)
+          packWasmWords ws remaining len (filled - 8) (data / cut)
+            (packWasmChunk pend used (data % cut) :: chunks)
+
+-- The plan's declarations `ds` through the typed emitter. Whatever `ds` is, a declaration's functions are the
+-- same: the emitter reads the declaration and the plan (its one state, the next signature, is a short way to
+-- `sigs` at the declaration's own number).
+def emitPlanDecls (plan : LrcModulePlan) (sigs : List Lrc.EmitSig) (ds : List Lrc.Decl) : Lrc.EmitR :=
+  Lrc.emitFnsTyped plan.inl plan.tab sigs plan.rtBase plan.n plan.heap plan.conv
+    plan.lits plan.addrs plan.staticEnd plan.pubMap plan.fw plan.lay.addr64
+    ds plan.stringEntries plan.indBase plan.indTys
+
+/-! The module's code is never held as a list of bytes. A byte of code in a list is a cell of 24 bytes; the
+functions of the compiler's own image are 44 MB of code, and with every function's bytes in a list and the module's
+bytes in a second one the compiler as a wasm guest ran out of its 4 GiB while it encoded its own image
+(run of 2026-12-05: the allocation that failed was `encode`'s). So a declaration's
+functions are packed in words as soon as they are emitted (lib/RscBase.rsd `packWFn`, 6 bytes of memory a byte),
+before the next declaration is emitted, and the module is encoded from the packed functions (`encodePacked`):
+the wire route's way (rsc/rsc.rsd `emitPackDecls`, `lrcModulePackedWithRt`). The bytes are the ones `encode`
+gives. -/
+
+-- A run of the plan's declarations as its functions, each with the runtime's dup and drop written in and packed
+-- (rsc/LrcAssembly.rsd `lrcPostPackFns`).
+structure EmitP where
+  ok : Bool
+  -- the function that could not be emitted, when not ok
+  fn : Nat
+  publics : List WFnP
+  internals : List WFnP
+  deriving Inhabited
+
+def emitPackedDecls (plan : LrcModulePlan) (sigs : List Lrc.EmitSig) (ds : List Lrc.Decl) : EmitP :=
+  let em := emitPlanDecls plan sigs ds
+  if !em.ok then { ok := false, fn := em.fn, publics := [], internals := [] }
+  else { ok := true, fn := 0, publics := lrcPostPackFns plan em.publics,
+         internals := lrcPostPackFns plan em.internals }
+
+-- `f` on one declaration after another, the results joined in order; the first one that fails is the result. The
+-- accumulators hold the functions so far, the last one first.
+def emitEach (f : List Lrc.Decl → EmitP) : List Lrc.Decl → List WFnP → List WFnP → EmitP
+  | [], pubAcc, intAcc => { ok := true, fn := 0, publics := revWFnsP pubAcc [], internals := revWFnsP intAcc [] }
+  | d :: ds, pubAcc, intAcc =>
+    let r := f [d]
+    if !r.ok then { ok := false, fn := r.fn, publics := [], internals := [] }
+    else emitEach f ds (revWFnsP r.publics pubAcc) (revWFnsP r.internals intAcc)
+
+-- How `emitRsxWasm` runs what it does once for each declaration: as written, on one thread. The native driver's
+-- parallel compile gives the same on several threads (reports/rsx-lrc/W11Par.lean) and runs `emitRsxWasm` itself,
+-- not a copy of its steps.
+-- `ka`: the maps of `Lrc.KnownApply`. `emit`: `emitPackedDecls` on the plan's declarations: one after another
+-- (`emitEach`), or on runs of them; the results are joined in order and the first run that fails is the result.
+structure EmitMaps where
+  ka : Lrc.KnownApply.Maps := {}
+  emit : (List Lrc.Decl → EmitP) → List Lrc.Decl → EmitP := fun f ds => emitEach f ds [] []
+
+/-- The table lib/lrc/ScalarFields.rsd runs with, from what the lowering's entry hands out with the program
+    (`CaseFacts.fields`, `CaseFacts.scalarBytes`). It is empty without the word layout, whose reader and writer
+    the step calls, and where no family has bytes. A constructor has a row when
+    * a field it keeps has a fixed-width family at the head of its type;
+    * no constructor of its family is bound to a function of the stage (`Program.rigidTargets`): a native builds
+      or reads such a cell by the lowered layout;
+    * a constructor of its family holds an object of the family itself, or the family is the implementation
+      type of a type with computed fields (`CaseFacts.nodeFamilies`): the trees a program keeps (an expression,
+      a level, a name). A structure that is built and taken apart in one place (a cursor, a state, a pair of
+      results) is written as its parts by the simplifier and by lib/lrc/ResultParts.rsd, which read a
+      constructor's object fields; a scalar area would take it out of their reach.
+    The table also has the places of the fields that stand at one place in every constructor of their family. -/
+def scalarFieldTable (p : Rsx.LowerLrc.Program) (facts : Rsx.LowerLrc.CaseFacts) : Lrc.ScalarFields.Table :=
+  match p.wordFns with
+  | none => {}
+  | some (wordOf, wordBox) =>
+    let native := facts.fields.filterMap fun row =>
+      if p.rigidTargets.contains row.ref then some row.family else none
+    let trees := facts.nodeFamilies ++ facts.fields.filterMap fun row =>
+      if row.heads.any (· == some row.family) then some row.family else none
+    let rows := facts.fields.filterMap fun row =>
+      if native.contains row.family || !trees.contains row.family then none
+      else
+        let scalars := (Lrc.enumL row.heads).filterMap fun (i, head) =>
+          head.bind fun family => (facts.scalarBytes.lookup family).map fun bytes => (i, bytes)
+        if scalars.isEmpty then none
+        else some { tid := row.tid, cidx := row.cidx, fields := row.heads.length, scalars : Lrc.ScalarFields.Row }
+    -- the places of a field in every constructor of its family (lib/lrc/ScalarFields.rsd `Table.withUniform`): the
+    -- constructors of the families of the table with their kept fields, a family only where every constructor of
+    -- its type (`CaseFacts.table`) has a field row (a constructor with a cache or of a wide family has none)
+    let tids := (rows.map (·.tid)).eraseDups
+    let ctors := tids.flatMap fun tid =>
+      let all := facts.table.filter (·.1 == tid)
+      let known := facts.fields.filter (·.tid == tid)
+      if !all.isEmpty && all.all (fun (_, c) => known.any (·.cidx == c)) then
+        known.map fun row => (tid, row.cidx, row.heads.length)
+      else []
+    (Lrc.ScalarFields.tableOf rows wordOf wordBox).withUniform ctors
+
+/-- The declarations of the program's own code: the lowered definitions and the entries. The others are the
+    stage's library, the constructor and case functions, the workers and the natives, and the functions of an
+    application of several arguments (semantics/Rsx/LowerLrc.rsd `lowerEntries`). -/
+def ownCode (p : Rsx.LowerLrc.Program) (f : Nat) : Bool :=
+  (f >= p.directBase && f < p.applyFn) || (f >= p.entry && (p.firstWideApply == 0 || f < p.firstWideApply))
+
+/-- The layout of the scalar fields after the region (lib/lrc/ScalarFields.rsd `rewrite`), then on each declaration
+    the layout wrote its `tidy`: the simplifier's constructor step, the dead bindings and the alike alternatives.
+    Then the word forms run again (lib/lrc/ResultParts.rsd `WordForms`, as the region runs them): a function that
+    now boxes a word it read from a scalar area only to return it, to callers that take the word out again, gets
+    the form that returns the word. The step changes no declaration the layout left as it was but for those forms
+    and their calls. -/
+def scalarFieldsLayout (region : Lrc.KnownApply.Region) (t : Lrc.ScalarFields.Table) (decls : List Lrc.Decl) :
+    Lrc.ScalarFields.Result :=
+  let r := Lrc.ScalarFields.rewrite t decls
+  if !r.refused.isEmpty || r.written.isEmpty then r
+  else
+    let written := r.written.foldl Lrc.vsInsert Lrc.vsEmpty
+    let ds := r.decls.map fun d =>
+      if Lrc.vsContains written d.f then Lrc.ScalarFields.tidy region d else d
+    let w := Lrc.WordForms.run region ds
+    if w.ok then { r with decls := w.decls } else { r with decls := ds, refused := "word_forms" }
+
+/-- The Nat library's functions that lib/lrc/LocalWords.rsd knows beside the region's arithmetic. -/
+def natFns (p : Rsx.LowerLrc.Program) : Lrc.LocalWords.NatFns :=
+  let pred := fun (q : Rsx.Lower.NatBinPred) => (p.natPreds.find? (fun (o, _) => o == q)).map (·.2)
+  { word := p.natWordFn, beq := pred .beq, ble := pred .ble }
+
+-- The common typed program at the boundary before either backend plans its functions.
+-- Keep the layout and pass settings paired with the declarations they produced.
+structure PreparedLrc where
+  lay : Layers
+  pubs : List Int
+  callerLimit : Option Nat
+  region : Lrc.KnownApply.Region
+  hasScope : Bool
+  decls : List Lrc.Decl
+  internTys : List Nat := []
+  hashFieldTys : List Nat := []
+  -- the compile's option word, after the bits this preparation sets
+  opts : Nat := 0
+
+/- The stage Nat library represents a magnitude from 2^56 on as a least-significant-byte-first
+   list (Lrc.declDigitsGo, full-width layout). A wide numeral in a bundle arrives as a chain
+   of calls to the library's addition. KnownApply folds up to the immediate boundary, leaving
+   the addition that crosses it and every subsequent doubling. Fold such a closed prefix before
+   RC insertion. A numeric-runtime literal would use a different representation here.
+
+   Only a literal word, its box and the registered addition on two known boxes can disappear.
+   At the cut the continuation must read only the final result. In particular an unrecognised
+   call, a second live sum or an effect cannot get dropped. As for KnownApply.foldNatCall this
+   step can remove a refusal by fuel. closure_claim = 0. -/
+namespace LimbLiteral
+open Lrc
+
+structure Binding where
+  x : Nat
+  boxed : Bool
+  value : Nat
+
+def get (env : List Binding) (arg : Int) (boxed : Bool) : Option Nat :=
+  if arg < 0 then none
+  else match env.find? (fun b => b.x == arg.toNat) with
+    | some b => if b.boxed == boxed then some b.value else none
+    | none => none
+
+def read (add : Nat) (env : List Binding) (n e : N) : Option Binding :=
+  let x := n.a.toNat
+  if n.op != opVDecl || n.a < 0 || n.c != 0 || n.d != 0 || !n.s.isEmpty || !n.ys.isEmpty ||
+      env.any (fun b => b.x == x) || !e.kids.isEmpty || !e.s.isEmpty || e.c != 0 then none
+  else if n.b == tyI64 && e.op == opLit && e.a >= 0 && e.a.toNat < LowerLrc.natImmediateLimit &&
+      e.b == 0 && e.d == 0 && e.ys.isEmpty then some ⟨x, false, e.a.toNat⟩
+  else if n.b != tyTObj then none
+  else match e.ys with
+    | [a] =>
+      if e.op == opPrim && e.a == (primBox : Int) && e.b == 0 && e.d == 0 then
+        (get env a false).map fun v => ⟨x, true, v⟩
+      else none
+    | [a,b] =>
+      if e.op == opFap && e.a == (add : Int) && e.b >= 0 && (e.d == 0 || e.d == 1) then
+        match get env a true, get env b true with
+        | some v, some w => some ⟨x, true, v + w⟩
+        | _, _ => none
+      else none
+    | _ => none
+
+/-- Bind the bytes from the most significant down, so the low byte is at the head.
+    Scratch locals are fresh above the result and continuation. -/
+def build : List Nat → Nat → Nat → Nat → N → N
+  | [], _, _, _, k => k
+  | digit :: more, x, tail, next, k =>
+    let head := if more.isEmpty then x else next + 1
+    mkVDecl next tyI64 (mkLit (Int.ofNat digit))
+      (mkVDecl head tyTObj (mkCtor (consInfo lsScalar) [Int.ofNat tail])
+        (mkSSet head 1 0 next tyI64 (build more x head (next + 2) k)))
+
+def digits : Nat → Nat → List Nat → List Nat
+  | 0, _, acc => acc
+  | fuel + 1, n, acc =>
+    if n == 0 then acc else digits fuel (n / 256) (n % 256 :: acc)
+
+def write (x value : Nat) (k : N) : N :=
+  let start := max (maxIndex k) x + 1
+  let limbs := digits (value.log2 / 8 + 1) value []
+  mkVDecl start tyTObj (mkCtor nilInfo []) (build limbs x start (start + 1) k)
+
+/-- The two generated bridges from a Nat to a boxed scalar. Match the
+    complete tail, including the final return. No user call is evaluated. -/
+def unary (n e : N) (ty : Int) (f : Nat) (x : Int) : Bool :=
+  n.op == opVDecl && n.a >= 0 && n.b == ty && n.c == 0 && n.d == 0 && n.s.isEmpty && n.ys.isEmpty &&
+  e.op == opFap && e.a == (f : Int) && e.b >= 0 && e.c == 0 && (e.d == 0 || e.d == 1) &&
+  e.ys == [x] && e.s.isEmpty && e.kids.isEmpty
+
+def returnsWord (toWord box x : Nat) (k : N) : Bool :=
+  match k.kids with
+  | [e,t] =>
+    match t.kids with
+    | [b,r] =>
+      unary k e tyI64 toWord x && unary t b tyTObj box k.a &&
+      k.a != (x : Int) && t.a != k.a && t.a != (x : Int) &&
+      r.op == opRet && r.ys == [t.a] && r.a == 0 && r.b == 0 && r.c == 0 &&
+      r.d == 0 && r.s.isEmpty && r.kids.isEmpty
+    | _ => false
+  | _ => false
+
+/-- natWordDecl truncates to a word. wordBoxDecl boxes a nonnegative
+    signed word directly and writes a negative one to an eight-byte cell. -/
+def word (v : Nat) : N :=
+  let w := v % 18446744073709551616
+  let ret := mkRet [2]
+  if w < 9223372036854775808 then
+    mkVDecl 1 tyI64 (mkLit (Int.ofNat w))
+      (mkVDecl 2 tyTObj (mkPrim primBox 0 0 [1]) ret)
+  else
+    mkVDecl 1 tyI64 (mkLit (Int.ofNat w - 18446744073709551616))
+      (mkVDecl 2 tyTObj (mkCtor LowerLrc.wordCell []) (mkSSet 2 0 0 1 tyI64 ret))
+
+structure Cut where
+  x : Nat
+  value : Nat
+  rest : N
+
+def emit (bridge : Option (Nat × Nat)) (cut : Cut) : N :=
+  match bridge with
+  | some (toWord, box) =>
+    if returnsWord toWord box cut.x cut.rest then word cut.value
+    else write cut.x cut.value cut.rest
+  | none => write cut.x cut.value cut.rest
+
+def finish (env : List Binding) (k : N) : Option Cut :=
+  match env with
+  | [] => none
+  | b :: _ =>
+    if b.boxed && b.value >= LowerLrc.natImmediateLimit && vsToList (freeIndices k) == [b.x] then
+      some ⟨b.x, b.value, k⟩
+    else none
+
+-- Bound compile-time work on long prefixes. If the bound is reached keep the complete body.
+def scan (add : Nat) : Nat → List Binding → N → Option Cut
+  | 0, _, _ => none
+  | fuel + 1, env, n =>
+    match n.kids with
+    | [e,k] =>
+      match read add env n e with
+      | some b => scan add fuel (b :: env) k
+      | none => finish env n
+    | _ => finish env n
+
+def fold (add : Nat) (d : Decl) (bridge : Option (Nat × Nat) := none) : Decl :=
+  if d.ext || !d.xs.isEmpty || d.rets != [tyTObj] then d
+  else match scan add 256 [] d.body with
+    | some cut => { d with body := emit bridge cut }
+    | none => d
+
+end LimbLiteral
+
+def prepareRsxLrc (p : Rsx.LowerLrc.Program) (arities : List Nat)
+    (ioEntry : Bool := false) (maps : EmitMaps := {}) (cases : Option Rsx.LowerLrc.CaseFacts := none)
+    (argvEntry : Bool := false) (extendedIoTable : Bool := false) (internTys : List Nat := [])
+    (strEqLane : Bool := false) :
+    Except String PreparedLrc := do
+  let n := p.imageFns
+  unless arities.length <= n && (p.decls.enum.all fun (i, d) => i == d.f) do
+    throw "rsx_lrc:entry_layout"
+  if ioEntry && arities != [1] then throw "rsx_lrc:io_entry_layout"
+  if argvEntry && arities != [2] then throw "rsx_lrc:argv_entry_layout"
+  let launch := ioEntry || argvEntry
+  let lay := (layersFromBits 14274).getD layersOff
+  let entries := p.entry :: p.moreEntries
+  let pubs := entries.enum.flatMap (fun (i, entry) => [Int.ofNat i, Int.ofNat entry]) ++ W11.natPubs
+  let roots := (List.range (pubs.length / 2)).filterMap fun i =>
+    (pubs.get? (2 * i + 1)).map Int.toNat
+  let callerLimit := some 512
+  -- The simplifier's own bound (`Region.inlineLimit`) is twice the later inliners'. What it expands meets its
+  -- arguments there: a closure is applied, a constructor is matched, and the function that took the callee in is
+  -- often smaller for it. With 512 functions of the Lean4Lean checker's image stood at the bound and the calls that
+  -- hand closures over stayed in them; past 1024 nothing more is gained (run of 2026-12-22 and
+  -- run of 2026-12-22: 12.7 percent fewer instructions over 23 files, and 0.1 percent for 2048).
+  let inlineLimit := some 1024
+  let hasHostIO := Lrc.declsUsePrimRange n Lrc.primIOHost Lrc.primIOHost p.decls
+  if extendedIoTable && (!argvEntry || !hasHostIO) then throw "rsx_lrc:extended_io_table_layout"
+  -- The simplifier evaluates the Nat library's arithmetic on literal operands: a numeral above the bundle's
+  -- literal range arrives as a chain of additions on a small literal. `natFold := {}` is the region without it.
+  let natFn := fun (op : Rsx.Lower.NatBinOp) => (p.natOps.find? (fun (o, _) => o == op)).map (·.2)
+  let region : Lrc.KnownApply.Region := {
+    first := p.directBase, applyFn := p.applyFn, imageFns := n,
+    firstWideApply := p.firstWideApply, endWideApply := p.endWideApply,
+    firstCase := p.firstCase, endCase := p.endCase, roots := some roots, inlineLimit,
+    -- An internal call can reach a host callback even after its caller stops using the result.
+    dropDeadCalls := !hasHostIO, floatLets := !hasHostIO, closedCalls := !hasHostIO, onceConsts := !hasHostIO,
+    natFold := { add := natFn .add, sub := natFn .sub, mul := natFn .mul, div := natFn .div,
+                 succ := p.natSucc, mod := natFn .mod, pow := natFn .pow },
+    -- Under the word layout (semantics/Rsx/LowerLrc.rsd `Layout.words`) wordOf (wordBox w) is w.
+    boxUnboxPairs := (p.wordFns.map fun (wordOf, wordBox) => [(wordBox, wordOf)]).getD [] }
+  let prepared ← Lrc.ApplyResult.validate p.typeIndex p.decls
+  -- the fields of a fixed-width type stand in their constructor's scalar area (lib/lrc/ScalarFields.rsd), for
+  -- the constructors of `scalarFieldTable`, in two passes: here, where every read of a field stands under its
+  -- constructor's alternative as the lowering wrote it, each read of a table field gets its row as its tag
+  -- (`tag`); after the region's passes below, the cells are laid out (`rewrite`), a read whose `case` the
+  -- simplifier took away placed by its tag. The region runs on the cells as the lowering wrote them (the step's
+  -- head says why). The step runs with what the lowering's entry hands out with the program and only with it; an
+  -- image that is entered as an IO action keeps every field an object field (its host builds cells). Where a pass
+  -- does not run as written the compile stops.
+  let fieldTable : Lrc.ScalarFields.Table := match cases with
+    | some facts => if launch then {} else scalarFieldTable p facts
+    | none => {}
+  let hashFieldTys := internTys.filter fun tid =>
+    !lay.narrow && fieldTable.uniformBack.contains (Lrc.ScalarFields.keyOf tid Lrc.ScalarFields.anyCtor)
+  let prepared ← do
+    let r := Lrc.ScalarFields.tag fieldTable (ownCode p) prepared
+    unless r.refused.isEmpty do throw s!"rsx_lrc:scalar_fields:{r.refused}"
+    pure r.decls
+  -- the fallback of a case function that names every constructor of its type is `unreachable`, and each entry
+  -- refuses an argument that is none of its type's constructors (lib/lrc/TotalCases.rsd). The step runs with
+  -- what the lowering's entry hands out with the program (`cases`, semantics/Rsx/LowerLrc.rsd `Layout.caseFacts`:
+  -- the layout's constructors and the kinds of each root's parameters) and only with it: a caller without them
+  -- keeps every refusal, and so does an image that is entered as an IO action, whose host hands it values that
+  -- are no entry's arguments. The region's switch `totalCases` leaves the step out.
+  let prepared := match cases with
+    | some facts =>
+      if launch || facts.entries.length != entries.length then prepared
+      else (Lrc.TotalCases.run region prepared (some (Lrc.TotalCases.tableOfPairs facts.table))
+        (some (entries.zip facts.entries))).decls
+    | none => prepared
+  -- nothing runs behind a refusal (lib/lrc/TotalCases.rsd `endRefusals`), so the code behind a checked read has one way
+  -- in; for every program, behind the step above, which reads a refusal by its return
+  let prepared := Lrc.TotalCases.endRefusals region prepared
+  -- the places of a constructor whose values its other fields determine, for the simplifier's constructor step
+  -- (lib/lrc/KnownApply.rsd "A cell that is built again"). A type that an entry takes from its host has none, and
+  -- without the kinds of the entries' parameters there is no table
+  let handed := match cases with
+    | some facts => if launch || facts.entries.length != entries.length then [0] else facts.entries.flatten
+    | none => [0]
+  let region := if handed.contains 0 then region
+    else { region with computedFields := Lrc.KnownApply.computedFieldsOf region handed prepared }
+  let reduced := Lrc.KnownApply.optimize region prepared maps.ka
+  -- the call of a constructor's function on the fields of the variable that was matched as that constructor is the
+  -- variable (lib/lrc/KnownApply.rsd "The call of a constructor's function"), on the program as the simplifier
+  -- left it and, below, as the specializer left it; the region's switch `rebuiltCalls` leaves both out
+  let reduced := Lrc.KnownApply.rebuiltCalls region reduced maps.ka
+  -- a function whose result is applied at once takes those arguments itself (lib/lrc/ResultArity.rsd), in what the
+  -- simplifier left and in what the specializer left. The region's switch `resultArity` leaves that out
+  let (region, reduced) := Lrc.ResultArity.again region reduced.decls maps.ka
+  -- the rounds run that pass behind each round's simplifier too and hand the region on with its forms
+  -- (lib/lrc/Specialize.rsd `roundsWith`); the region's switch `specForms` leaves that out
+  let (region, direct) := Lrc.Specialize.roundsWith region reduced maps.ka
+  let (region, direct) := Lrc.ResultArity.again region direct maps.ka
+  -- the constructor's function once more: a form that the specializer made for a known function, and a body that it
+  -- wrote where the call stood, call the constructor's function on the fields of a variable matched there
+  let direct := (Lrc.KnownApply.rebuiltCalls region { decls := direct, rounds := 0 } maps.ka).decls
+  -- a call whose arguments are all closed becomes a constant, evaluated once (lib/lrc/ClosedCalls.rsd); the
+  -- region's switch `closedCalls` leaves that out
+  let direct := (Lrc.ClosedCalls.run region direct).decls
+  -- a closed call whose value would stand across many calls runs where the value is read (lib/lrc/ClosedCalls.rsd
+  -- `sink`); the region's switch `closedCalls` leaves that out
+  let direct := Lrc.ClosedCalls.sink region direct
+  -- a declaration without parameters that computes stays a function with a slot: its calls are marked cold
+  -- (lib/lrc/ClosedCalls.rsd `keep`); the region's switch `keepConsts` leaves that out
+  let direct := Lrc.ClosedCalls.keep region direct
+  -- a number of the word layout crosses a call as its word where the caller has the word in sight
+  -- (lib/lrc/ResultParts.rsd `WordForms`); the region's switch `wordForms` leaves that out
+  let direct ← do
+      let r := Lrc.WordForms.run region direct
+      -- the pass checks its output against its input; an output that fails is a fault of the pass, said by name
+      unless r.ok do throw "rsx_lrc:word_forms"
+      pure r.decls
+  -- a constructed result goes to a caller that only takes it apart as its parts (lib/lrc/ResultParts.rsd); the
+  -- region's switch `resultParts` leaves that out
+  let direct ← if region.resultParts then do
+      let r := Lrc.ResultParts.run region direct
+      -- the pass checks the bodies it writes; a body that fails is a fault of the pass, said by name
+      unless r.ok do throw "rsx_lrc:result_parts"
+      pure r.decls
+    else pure direct
+  -- the layout of the scalar fields, on the tagged reads (lib/lrc/ScalarFields.rsd `rewrite`; see `tag` above), then
+  -- the simplifier's constructor step on the declarations the layout wrote (`scalarFieldsLayout`)
+  let direct ← do
+    let r := scalarFieldsLayout region fieldTable direct
+    unless r.refused.isEmpty do throw s!"rsx_lrc:scalar_fields:{r.refused}"
+    pure r.decls
+  -- the numbers that a function now has in sight stay words (lib/lrc/LocalWords.rsd); the region's switch
+  -- `localWords` leaves that out
+  let direct ← if region.localWords then do
+      let r := Lrc.LocalWords.optimize region (natFns p) direct
+      -- the word forms check their output against their input; an output that fails is a fault of that pass
+      unless r.ok do throw "rsx_lrc:local_words"
+      pure r.decls
+    else pure direct
+  -- These cells are for W11's full-width stage library, before pipelineWithLimit assigns ownership.
+  let direct := match region.natFold.add with
+    | some add =>
+      if !lay.narrow && !hasHostIO && W11.natLibrary.ops.contains (.add, add) then
+        -- ClosedCalls appends constants beyond the original image, after the wide dispatchers.
+        let added := p.decls.length
+        let bridge := do
+          let toWord ← p.natWordFn
+          let (_, box) ← p.wordFns
+          pure (toWord, box)
+        direct.map (fun d => if d.f >= added || ownCode p d.f then LimbLiteral.fold add d bridge else d)
+      else direct
+    | none => direct
+  -- the calls on a short form's way for a number that is not small are cold, also where the library's row came without
+  -- the mark (lib/lrc/Pipeline.rsd `limbWaysCold`): the equality of two numbers then goes to its calls as their order
+  -- does. The region's switch `limbWaysCold` leaves that out
+  let direct := if region.limbWaysCold then Lrc.limbWaysCold direct else direct
+  -- The pipeline lowers closures and counts callers against the generated workers' owned
+  -- signatures. Passing pre-lowered workers here would count their explicit releases twice.
+  let erasedTag := if p.firstWideApply < p.endWideApply then some LowerLrc.natImmediateLimit else none
+  let opts := lrcPipelineOptions lay
+  -- Off-bit 4 keeps separate calls with equal arguments separate.
+  let opts := if hasHostIO && opts / 4 % 2 == 0 then opts + 4 else opts
+  -- a call that is the last thing its function does keeps that place where the callee stands on one loop of such calls
+  -- with the caller, of direct calls or through a closure (lib/lrc/Borrow.rsd "Tail calls inside a component", "A loop
+  -- of tail calls that goes through a closure"); the wasm0 emitter then writes every call in that place as a tail call
+  -- (lib/lrc/Emit.rsd "Tail calls", `emitRsxWasm` below). The region's switch `tailCalls` leaves both out.
+  let opts := if region.tailCalls && opts / 9007199254740992 % 2 == 0 then opts + 9007199254740992 else opts
+  -- every route asks for the cells to be written where they stand (lib/lrc/Pipeline.rsd `pipelineCells`); the
+  -- region's switch `cellsInPlace` leaves that out
+  let opts := if !region.cellsInPlace && opts / Lrc.pipelineCells % 2 == 1 then opts - Lrc.pipelineCells else opts
+  -- `strEqLaneBit` is an on-switch. The default word leaves it clear, so the emitter keeps the
+  -- one-byte walk. The same source with the bit set is the lane walk.
+  let opts := if strEqLane && opts / Lrc.strEqLaneBit % 2 == 0 then opts + Lrc.strEqLaneBit else opts
+  let decls := Lrc.pipelineWithLimit opts n direct callerLimit erasedTag internTys
+    (recordReads := !lay.narrow && !hasHostIO)
+  let decls := if lay.alloc && !lay.narrow && region.scopedRegions then Lrc.scopedPlace decls (some n) else decls
+  let hasScope := Lrc.scMarkedDecls decls
+  -- only a function on a cycle of calls takes fuel (lib/lrc/Pipeline.rsd `fuelOnCycles`); the region's switch
+  -- `fuelOnCycles` leaves that out
+  let decls := if region.fuelOnCycles then Lrc.fuelOnCycles n decls else decls
+  let decls := if region.fuelOnCycles && region.structuralCycleFuel then Lrc.structuralCycleFuel n decls else decls
+  let decls := Lrc.inlinePackedApply1 n p.applyFn decls
+  if Lrc.lwAnyR2 decls then throw "rsx_lrc:not_first_order"
+  unless Lrc.declsDense 0 decls do throw "rsx_lrc:link_order"
+  if !internTys.isEmpty then
+    if let some msg := Lrc.checkInternNoWrite internTys decls then throw msg
+  return { lay, pubs, callerLimit, region, hasScope, decls, internTys, hashFieldTys, opts }
+
+def emitRsxWasm (p : Rsx.LowerLrc.Program) (arities : List Nat)
+    (ioEntry : Bool := false) (maps : EmitMaps := {}) (cases : Option Rsx.LowerLrc.CaseFacts := none)
+    (argvEntry : Bool := false) (extendedIoTable : Bool := false) (internTys : List Nat := [])
+    (strEqLane : Bool := false) :
+    Except String PackedBytes := do
+  let prepared ← prepareRsxLrc p arities ioEntry maps cases argvEntry extendedIoTable internTys strEqLane
+  let n := p.imageFns
+  let launch := ioEntry || argvEntry
+  let lay := prepared.lay
+  let pubs := prepared.pubs
+  let callerLimit := prepared.callerLimit
+  let region := prepared.region
+  let hasScope := prepared.hasScope
+  let decls := prepared.decls
+  let sigs := arities.map (fun arity : Nat =>
+    { params := List.replicate arity [Lrc.tyTObj], result := [Lrc.tyTObj],
+      parameterWords := arity, passUnit := false : Lrc.EmitSig }) ++ W11.natSigs.drop arities.length
+  -- The typed backend links no wire string runtime. Check demand on the
+  -- declarations retained by the plan, after preserving emitter error priority.
+  -- a declaration without parameters is evaluated once in an entry (lib/lrc/Emit.rsd "Constants evaluated once");
+  -- the region's switch `onceConsts` leaves that out
+  -- (the plan's functions read the fuel as a signed number whether or not `fuelOnCycles` marked: the pipeline's own
+  -- marks need it too, rsc/LrcAssembly.rsd `signedFuel`; both arguments by name, so that neither depends on the
+  -- plan's defaults or on the other's place)
+  -- the plan takes the guards of expansions out first (lib/lrc/GuardElim.rsd `guardsGone`; it runs that step
+  -- under its own signed test); the region's switch `guardsGone` leaves that out
+  -- a declaration that nothing can run gets no function (lib/lrc/Emit.rsd "Declarations without a function"); the
+  -- region's switch `compactFns` leaves that out
+  let planWith := fun (compactFns : Bool) =>
+    lrcModulePlan W11.runtime lay n pubs decls none callerLimit hasScope region.onceConsts
+      (signedFuel := true) (constBlock := region.constBlock) (guardsGone := region.guardsGone)
+      (compactFns := compactFns) (callQbe := region.callQbe) (hostIo := argvEntry)
+      (tailCalls := region.tailCalls) (internTys := prepared.internTys) (hashFieldTys := prepared.hashFieldTys)
+      (strEqLane := prepared.opts / Lrc.strEqLaneBit % 2 == 1)
+  let first := planWith region.compactFns
+  -- The step's result is used where its emission comes out whole: no call of a declaration without a function
+  -- (the emitter fails at such a call) and as many functions written as the plan counted. `stepEm`: those
+  -- functions. `refused`: the emission did not come out whole; the result is dropped, the module is planned and
+  -- emitted again without the step, and that is the compile's outcome. (A plan in which every declaration has a
+  -- function is the plan without the step, and is emitted below.)
+  let (stepEm, refused) : Option EmitP × Bool := match first.plan with
+    | some plan =>
+      if plan.inl.fnAt.isEmpty then (none, false)
+      else
+        let em := maps.emit (emitPackedDecls plan sigs) plan.emitDecls
+        if em.ok && em.internals.length == plan.inl.fnCount then (some em, false) else (none, true)
+    | none => (none, false)
+  let planned := if refused then planWith false else first
+  let some plan := planned.plan | throw s!"rsx_lrc:emission_function:{planned.fn}"
+  if launch && !plan.ioTable then throw "rsx_lrc:io_entry_layout"
+  let em := match stepEm with
+    | some em => em
+    | none => maps.emit (emitPackedDecls plan sigs) plan.emitDecls
+  if !em.ok then throw s!"rsx_lrc:emission_function:{em.fn}"
+  if plan.heap != 0 && Lrc.declsUseStringRuntime plan.n plan.emitDecls then
+    throw "rsx_lrc:emission_function:0"
+  -- The sole bound root occupies the first public slot in pubs.
+  let ioSlot := if launch then some 0 else none
+  let wasm := encodePacked (lrcModulePacked plan em.publics em.internals ioSlot) extendedIoTable
+  return packWasmWords wasm 0 0 0 0 []
+
+/-- Emit an RSXB2 environment at the roots in its checked binding table. The
+    runtime and arithmetic workers are already in the backend's typed IR. -/
+def compileRsxWasmBy (maps : EmitMaps) (fuel : Nat) (bundle bindings : PackedBytes)
+    (allowProc : Bool := false) (internNames : List String := []) (strEqLane : Bool := false) :
+    Except String PackedBytes := do
+  let lib := W11.natLibrary
+  let admission := validateCanonicalExecInput bundle bindings (w11NativeSelection lib) allowProc
+  let _ ← admission.mapError canonicalExecInputError
+  if internNames.isEmpty then
+    let lowered := compileRsxLrcBoundCases fuel bundle bindings lib (w11NativeSelection lib)
+      (groupedApps := true) (allowProc := allowProc)
+    let (p, arities, cases) ← lowered
+    emitRsxWasm p arities false maps (some cases) (strEqLane := strEqLane)
+  else
+    let (p, arities, cases, internTys) ← compileRsxLrcBoundCasesIntern fuel bundle bindings lib internNames
+      (w11NativeSelection lib) (groupedApps := true) (allowProc := allowProc)
+    emitRsxWasm p arities false maps (some cases) (internTys := internTys) (strEqLane := strEqLane)
+
+-- The root of the self-compiled image (reports/rsx-lrc/w11-closure.recipe): a host enters it with these three
+-- arguments, so it takes no other (with a fourth, the maps, the entry returned an unsaturated function at once:
+-- run of 2026-12-04, values and syntax).
+def compileRsxWasm (fuel : Nat) (bundle bindings : PackedBytes) : Except String PackedBytes :=
+  compileRsxWasmBy {} fuel bundle bindings
+
+-- An argument more or less, a default one too, fails here.
+example : Nat → PackedBytes → PackedBytes → Except String PackedBytes := @compileRsxWasm
+
+end Rsx.LowerCode

@@ -279,19 +279,5 @@ theorem exposing_heap_needs_counts :
   exact (by decide : (0 : Nat) ≠ 1) (h ⟨(), 0, 0, 0⟩ ⟨(), 1, 0, 0⟩ rfl)
 -- ROUND1-CHECK NfCompose.Observation.exposing_heap_needs_counts
 
-#print axioms preorder_laws
-#print axioms coarser_of_factor
-#print axioms quotient_order
-#print axioms coarser_iff_quotient_factor
-#print axioms agrees_ofSetoid
-#print axioms join_lub
-#print axioms meet_glb
-#print axioms pull_mono
-#print axioms compatible_comp
-#print axioms hopCorrect_coarsen
-#print axioms hop_seq_correct_compatible
-#print axioms value_coarsenings
-#print axioms heap_steps_incomparable
-#print axioms exposing_heap_needs_counts
 
 end NfCompose.Observation

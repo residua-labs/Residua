@@ -844,15 +844,3 @@ theorem hopCorrect_iff_obsSeq (M_A M_B : ExecModel) (T : M_A.Rep → M_B.Raw)
       simpa [seqModel, seqEvalOf, hs, hopSeqObs] using hobs
     exact (hop_rho_none_iff_admissible M_A M_B T obs eqA c).mpr hadm
 end NfCompose
-#print axioms NfCompose.hopModel_profile
-#print axioms NfCompose.hop_rho_none_iff_admissible
-#print axioms NfCompose.hopCorrect_iff_exact
-#print axioms NfCompose.seq_residue_none_iff
-#print axioms NfCompose.seq_residue_empty_iff
-#print axioms NfCompose.seq_assoc
-#print axioms NfCompose.modelEquiv_refl
-#print axioms NfCompose.modelEquiv_symm
-#print axioms NfCompose.modelEquiv_trans
-#print axioms NfCompose.seq_congr
-#print axioms NfCompose.hop_eval_eq_obs_seq
-#print axioms NfCompose.hopCorrect_iff_obsSeq

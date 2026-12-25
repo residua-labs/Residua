@@ -7,6 +7,28 @@
 0.2、0.3、…；对已发布版本的补丁版本（文档、署名、打包、随附测试套件；自举配方的输入不变）编号
 0.x.y。已发布的 tag 永不移动。每个版本列出其源码归档的 SHA-256；tag 处的仓库树与归档一致。
 
+## [0.4.6] — 2026-12-25
+
+### 修复
+
+- **原地更新两次的记录**（`lib/lrc/ExpandResetReuse.rsd`）：当第二次更新把某个字段在第一次更新之前的值放回去时，编译器漏掉了这次写入。记录保留第一次更新的值；如果那个值是对象，记录便指向已经释放的内存。0.1 至 0.4.5 各版本都有这个错误。[发布说明](release/notes/0.4.6.zh-CN.md)写明哪些程序可能受影响。
+- **快速开始**：自 0.4.3 起，成员清单 `SOURCE-MEMBERS-SHA256SUMS` 与 `lib/`、`rsc/`、`rsdc/` 下的文件不再一致，所以 0.4.4 和 0.4.5 的快速开始以及 `docs/VERIFY-RELEASE.md` 第 2 节会停在这项检查上。两处都已去掉这项检查。seed 本身及其源码仍照常检查。
+
+### 新增
+
+- **编译器自己的闭包**：`bootstrap/seed/rsx/` 在 `n_stripped.rsxb2` 与 `n_bindings.rsxb2` 之外新增回执 `w11.receipt`，编译器模块以压缩形式 `SELF1.wasm.gz` 存放。`reports/rsx-entry/seed-rsx-entry.recipe` 让该模块编译自己的闭包并比较字节；`reports/frontend-boot/SeedWasmtime.c` 是所用的 C 宿主。[README](README.zh-CN.md) 的快速开始以这次运行开头。
+- **基本数据与官方 Lean 的比较**：`tests/basic-data-wasm/` 存放 `Nat`、`Int`、`UInt8` 至 `UInt64`、`String`、`Array`、`ByteArray` 和哈希表的生成器、行清单、比较用的 recipe，以及编译器较早构建的结果表。用由本版本源码构建的原生命令行编译器重新运行，353 个程序共 26177 行，其中 26177 行与 Lean `4.14.0` 相同。已知这些行之外有七个操作会给出错误结果且没有提示，发行说明列出了它们。归档中没有这个编译器的构建产物，`bootstrap/seed/rsx/` 中的模块没有这样测量过。
+- **编译路线的文本**，即从内核项到 WebAssembly 的部分：`semantics/Rsx/`、`reports/rsx-lrc/` 以及 `lib/lrc/` 下新增的模块。
+
+### 移除
+
+- 移除一个内部工具，本归档中没有任何部分使用它。
+
+### 变更
+
+- `bootstrap/seed/rsx/` 现在存放本版本的编译器。0.4.5 中未压缩的 `SELF1.wasm` 由 `SELF1.wasm.gz` 取代；两种形式的摘要都列在[发布说明](release/notes/0.4.6.zh-CN.md)中。
+- `perf/HISTORY.tsv` 新增标为 0.4.5 和 0.4.6 的行。它们来自由各版本源码构建的原生编译器，每一行的备注写明提交。0.4.5 归档所带的编译器是 0.4.3 的，没有测量。
+
 ## [0.4.5] — 2026-12-17
 
 ### 新增

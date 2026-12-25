@@ -13,7 +13,7 @@
 --   the header's field count stays the object fields.
 -- * `pap f ys`: Reynolds' defunctionalisation (Reynolds 1972; the same as elab/irc.rsd `packClo`). The closure
 --   is a tag-245 object (lean.h:70 `LeanClosure`) with k owned object fields and a packed
---   scalar containing the callee's table slot, arity and number of fixed arguments.
+--   scalar containing the callee's code index, arity and number of fixed arguments.
 -- * `ap x ys` (n arguments): a call of the worker `apply_n` (a function of the program, added at the end), which
 --   follows src/runtime/apply.cpp `lean_apply_n`: a scalar `x` (an erased proof) is returned and the arguments
 --   released; with arity - k = n the call, with n smaller the
@@ -82,6 +82,7 @@ structure ClScan where
   cfs : List Nat
   cw : Nat
   emptyAp : Bool := false
+  wideUnbox : Bool := false
   deriving Inhabited
 
 def lwClR (n : N) (k : Nat) : ClR := { node := n, next := k }
@@ -103,6 +104,7 @@ structure ClScanAcc where
   rev : List Nat
   cw : Nat
   emptyAp : Bool := false
+  wideUnbox : Bool := false
   deriving Inhabited
 
 mutual
@@ -115,7 +117,8 @@ def lwScanGo : N → ClScanAcc → ClScanAcc
         else a
       let w := if e.op == opAp && (apArgs e).length > a1.cw then (apArgs e).length else a1.cw
       let empty := if e.op == opAp && (apArgs e).isEmpty then true else a1.emptyAp
-      let a2 := { a1 with cw := w, emptyAp := empty }
+      let wide := e.op == opUnbox && (unboxTy e == tyI64 || unboxTy e == tyFloatC)
+      let a2 := { a1 with cw := w, emptyAp := empty, wideUnbox := wide || a1.wideUnbox }
       match kids with
       | _ :: b :: _ => lwScanGo b a2
       | _ => a2
@@ -141,7 +144,7 @@ end
 
 def lwScan (n : N) (fs : List Nat) (w : Nat) : ClScan :=
   let a := lwScanGo n { seen := vsOfList fs, rev := fs.reverse, cw := w }
-  { cfs := a.rev.reverse, cw := a.cw, emptyAp := a.emptyAp : ClScan }
+  { cfs := a.rev.reverse, cw := a.cw, emptyAp := a.emptyAp, wideUnbox := a.wideUnbox : ClScan }
 
 def lwScanDeclsGo : List Decl → ClScanAcc → ClScanAcc
   | [], a => a
@@ -149,7 +152,7 @@ def lwScanDeclsGo : List Decl → ClScanAcc → ClScanAcc
 
 def lwScanDecls (ds : List Decl) (fs : List Nat) (w : Nat) : ClScan :=
   let a := lwScanDeclsGo ds { seen := vsOfList fs, rev := fs.reverse, cw := w }
-  { cfs := a.rev.reverse, cw := a.cw, emptyAp := a.emptyAp : ClScan }
+  { cfs := a.rev.reverse, cw := a.cw, emptyAp := a.emptyAp, wideUnbox := a.wideUnbox : ClScan }
 
 def lwMaxFn : List Decl → Nat → Nat
   | [], m => m
@@ -195,15 +198,25 @@ private def lwReleaseClosure (shared : Bool) (k : N) : N :=
 private def lwFixedApply (a j n funV v0 : Nat) (ys : List Int) (shared : Bool) : N :=
   let r := v0 + j
   if j + n == a then
-    mkVDecl r tyObj (mkCInd a ((funV : Int) :: ys))
-      (lwReleaseClosure shared (mkRet [(r : Int)]))
+    if shared then
+      mkVDecl r tyObj (mkCInd a ((funV : Int) :: ys))
+        (lwReleaseClosure true (mkRet [(r : Int)]))
+    else
+      mkDel 1 (mkVDecl r tyObj (mkCInd a ((funV : Int) :: ys)) (mkRet [(r : Int)]))
   else
     let x := r + 1
     let packed := r + 2
-    mkVDecl r tyI64 (mkLit (((a : Nat) * 4294967296 + (j + n) * 281474976710656 : Nat) : Int))
-      (mkVDecl packed tyI64 (mkPrim primWOr 0 0 [(funV : Int), (r : Int)])
-        (mkVDecl x tyObj (mkCtor (lwCloInfo (j + n)) ys)
-          (mkSSet x (j + n) 0 packed tyI64 (lwReleaseClosure shared (mkRet [(x : Int)])))))
+    if shared then
+      mkVDecl r tyI64 (mkLit (((a : Nat) * 4294967296 + (j + n) * 281474976710656 : Nat) : Int))
+        (mkVDecl packed tyI64 (mkPrim primWOr 0 0 [(funV : Int), (r : Int)])
+          (mkVDecl x tyObj (mkCtor (lwCloInfo (j + n)) ys)
+            (mkSSet x (j + n) 0 packed tyI64 (lwReleaseClosure true (mkRet [(x : Int)])))))
+    else
+      mkDel 1
+        (mkVDecl r tyI64 (mkLit (((a : Nat) * 4294967296 + (j + n) * 281474976710656 : Nat) : Int))
+          (mkVDecl packed tyI64 (mkPrim primWOr 0 0 [(funV : Int), (r : Int)])
+            (mkVDecl x tyObj (mkCtor (lwCloInfo (j + n)) ys)
+              (mkSSet x (j + n) 0 packed tyI64 (mkRet [(x : Int)])))))
 
 -- The worker reads exclusivity before entering user code. Over-application always
 -- counts up the fixed fields and releases the old closure before applying the rest.
@@ -244,9 +257,117 @@ def lwArmsArity (dBase n funV v0 : Nat) : List Nat → List N
 def lwWorkerParams (count : Nat) : List Param :=
   (List.range count).map (fun i => { x := i + 1, borrow := false, ty := tyObj })
 
+-- Use one fix_args dispatch per argument width, as in Lean 4.14 runtime/apply.cpp.
+-- The upper 16 bits hold the old fixed count. Keep the arity and table slot.
+private def lwFixArgsArm (n j packedBase v0 : Nat) : N :=
+  let captured := (List.range j).map (fun i => Int.ofNat (v0 + i))
+  let args := captured ++ lwArgVars n
+  let r := v0 + j
+  let result := r + 1
+  let packed := r + 2
+  let shared := r + 3
+  let allocate := fun shared =>
+    if shared then
+      mkVDecl r tyI64 (mkLit (Int.ofNat ((j + n) * 281474976710656)))
+        (mkVDecl packed tyI64 (mkPrim primWOr 0 0 [Int.ofNat packedBase, Int.ofNat r])
+          (mkVDecl result tyObj (mkCtor (lwCloInfo (j + n)) args)
+            (mkSSet result (j + n) 0 packed tyI64 (lwReleaseClosure true (mkRet [Int.ofNat result])))))
+    else
+      mkDel 1
+        (mkVDecl r tyI64 (mkLit (Int.ofNat ((j + n) * 281474976710656)))
+          (mkVDecl packed tyI64 (mkPrim primWOr 0 0 [Int.ofNat packedBase, Int.ofNat r])
+            (mkVDecl result tyObj (mkCtor (lwCloInfo (j + n)) args)
+              (mkSSet result (j + n) 0 packed tyI64 (mkRet [Int.ofNat result])))))
+  let body := if j == 0 then allocate true else
+    mkVDecl shared tyU8 (mkIsShared 1)
+      (mkIf shared (lwCopyFields v0 j (allocate true)) (allocate false))
+  lwProjs v0 j body
+
+private def lwFixArgs (n packedWord fixedLimit v0 : Nat) : N :=
+  let arms := (List.range fixedLimit).map fun j =>
+    mkAltCtor (lwScalar j) (lwFixArgsArm n j v0 (v0 + 1))
+  mkVDecl v0 tyI64 (mkPrim primMask 281474976710655 0 [Int.ofNat packedWord])
+    (mkCase (n + 3) tyI64 (arms ++ [mkAltDefault mkUnreachable]))
+
+-- A Wasm call_indirect still has a fixed signature. Like apply.cpp's curry
+-- followed by lean_apply_n, share the call of the consumed prefix, then give
+-- the suffix to its own worker. The prefix owns the old closure and the new
+-- arguments and increments its captures before entering the user function.
+private def lwConsumingArities (n : Nat) (arities : List Nat) : List Nat :=
+  arities.filter fun a => n <= a && a - n <= 255
+
+private def lwApplyPrefix (f n : Nat) (arities : List Nat) : Decl :=
+  let args := (List.range n).map (fun i => Int.ofNat (i + 4))
+  let first := n + 4
+  let arms := (lwConsumingArities n arities).map fun a =>
+    let j := a - n
+    let captures := (List.range j).map (fun i => Int.ofNat (first + i))
+    let r := first + j
+    let call := mkVDecl r tyObj (mkCInd a ([2] ++ captures ++ args))
+      (mkDec 1 1 false false (mkRet [Int.ofNat r]))
+    mkAltCtor (lwScalar a) (lwProjs first j (lwCopyFields first j call))
+  let xs := (lwWorkerParams (n + 3)).map fun p =>
+    if p.x == 2 || p.x == 3 then { p with ty := tyI64 } else p
+  { f, xs, rets := [tyObj], ext := false,
+    body := mkCase 3 tyI64 (arms ++ [mkAltDefault mkUnreachable]) }
+
+private def lwUnderArgs (n ar packedWord first : Nat) (arities : List Nat) : N :=
+  let fixedLimit := min (256 - n) (arities.foldl max 0 - n)
+  if fixedLimit == 0 then mkUnreachable
+  else
+    let join := first + 260
+    let arms := (arities.filter (fun a => n < a)).map fun a =>
+      mkAltCtor (lwScalar a) (mkJmp join [])
+    mkJDecl join [] (lwFixArgs n packedWord fixedLimit first)
+      (mkCase ar tyI64 (arms ++ [mkAltDefault mkUnreachable]))
+
+private def lwPrefixDispatch (dBase n ar funV packedWord v0 : Nat) (arities : List Nat)
+    (prefixes : List (Nat × Nat)) : N :=
+  let saturated := lwConsumingArities n arities
+  -- Exact arms retain an indirect call. When no exact arm exists, keep the
+  -- largest over-application arity in this worker for the same fuel check.
+  let inlineArity := if saturated.isEmpty then
+    arities.foldl (fun best a => if a < n then max a best else best) 0
+    else 0
+  if n < 2 || prefixes.isEmpty || (saturated.isEmpty && inlineArity == 0) then
+    mkCase ar tyI64 (lwArmsArity dBase n funV v0 arities)
+  else
+    let fixed := n + 3
+    let need := v0
+    let valid := v0 + 1
+    let first := v0 + 2
+    let args := lwArgVars n
+    let exactArms := saturated.map fun a =>
+      mkAltCtor (lwScalar a)
+        (mkCase (n + 3) tyI64
+          [mkAltCtor (lwScalar (a - n)) (lwArmN dBase n a (a - n) funV first),
+           mkAltDefault mkUnreachable])
+    let exact := mkCase ar tyI64 (exactArms ++ [mkAltDefault mkUnreachable])
+    let overArms := (prefixes.filter (fun p => p.1 < n && p.1 != inlineArity)).map fun p =>
+      let (k, fn) := p
+      let call := mkVDecl first tyObj (mkFapApart fn ([1, Int.ofNat funV, Int.ofNat ar] ++ args.take k))
+        (mkVDecl (first + 1) tyObj (mkFapSame (dBase + n - k - 1) (Int.ofNat first :: args.drop k))
+          (mkRet [Int.ofNat (first + 1)]))
+      mkAltCtor (lwScalar k) call
+    -- Any valid target with this consumed width is the inline arity itself:
+    -- a larger usable arity would either supply an exact arm or be selected
+    -- above. Its zero fixed fields still go through the original over arm.
+    let overArms := if inlineArity == 0 then overArms else
+      overArms ++ [mkAltCtor (lwScalar inlineArity) (mkCase ar tyI64
+        [mkAltCtor (lwScalar inlineArity) (lwArmN dBase n inlineArity 0 funV first),
+         mkAltDefault mkUnreachable])]
+    let under := lwUnderArgs n ar packedWord first arities
+    mkVDecl valid tyI64 (mkPrim primWLt 0 0 [Int.ofNat fixed, Int.ofNat ar])
+      (mkIfW valid
+        (mkVDecl need tyI64 (mkPrim primSubW 0 0 [Int.ofNat ar, Int.ofNat fixed])
+          (mkCase need tyI64 (overArms ++ [mkAltCtor (lwScalar n) exact, mkAltDefault under])))
+        mkUnreachable)
+
+
 -- apply_n: scalar first (apply.cpp `lean_is_scalar`), then the tag-245 object's fixed from the
 -- header, the packed word at `8 + fw * fixed`, the arity and the function out of it.
-def lwApplyWorker (dBase : Nat) (arities : List Nat) (n : Nat) : Decl :=
+def lwApplyWorker (dBase : Nat) (arities : List Nat) (n : Nat) (erasedTag : Option Nat := none)
+    (prefixes : List (Nat × Nat) := []) : Decl :=
   let iscal := n + 2
   let nf := n + 3
   let pk := n + 4
@@ -258,18 +379,44 @@ def lwApplyWorker (dBase : Nat) (arities : List Nat) (n : Nat) : Decl :=
   let tag := n + 10
   let chooseArity := mkVDecl funV tyI64 (mkPrim primMask 4294967295 0 [(pk : Int)])
     (mkVDecl ar tyI64 (mkPrim primMask 65535 0 [(hi : Int)])
-      (mkCase ar tyI64 (lwArmsArity dBase n funV (n + 11) arities)))
+      (lwPrefixDispatch dBase n ar funV pk (n + 11) arities prefixes))
+  let readFixed := mkVDecl fixed tyI64 (mkPrim primShrW 16 0 [(hi : Int)])
+    (mkVDecl fixedOk tyI64 (mkPrim primEq 0 0 [(nf : Int), (fixed : Int)])
+      (mkCase fixedOk tyI64 [mkAltCtor (lwScalar 1) chooseArity, mkAltDefault mkUnreachable]))
+  -- Wide arity switches use a decision tree. Keep the saturated binary
+  -- comparison first; only a miss checks the saturated unary word.
+  let dispatch := if n == 1 && arities.length >= 8 && arities.contains 2 then
+    let binary := mkVDecl funV tyI64 (mkPrim primMask 4294967295 0 [(pk : Int)])
+      (lwArmN dBase n 2 1 funV (n + 11))
+    let afterBinary := if arities.contains 1 then
+      let unary := mkVDecl funV tyI64 (mkPrim primMask 4294967295 0 [(pk : Int)])
+        (lwArmN dBase n 1 0 funV (n + 11))
+      mkCase hi tyI64
+        [mkAltCtor (lwScalar 1)
+          (mkCase nf tyI64 [mkAltCtor (lwScalar 0) unary, mkAltDefault mkUnreachable]),
+         mkAltDefault readFixed]
+      else readFixed
+    mkCase hi tyI64
+      [mkAltCtor (lwScalar (2 + lwCodeMul))
+        (mkCase nf tyI64 [mkAltCtor (lwScalar 1) binary, mkAltDefault mkUnreachable]),
+       mkAltDefault afterBinary]
+    else readFixed
   let readHeader := mkVDecl nf tyI64 (mkPrim primOther 0 0 [1])
     (mkVDecl pk tyI64 (mkPrim primLd8At 0 0 [1, (nf : Int)])
-      (mkVDecl hi tyI64 (mkPrim primShrW 32 0 [(pk : Int)])
-        (mkVDecl fixed tyI64 (mkPrim primShrW 16 0 [(hi : Int)])
-          (mkVDecl fixedOk tyI64 (mkPrim primEq 0 0 [(nf : Int), (fixed : Int)])
-            (mkCase fixedOk tyI64 [mkAltCtor (lwScalar 1) chooseArity, mkAltDefault mkUnreachable])))))
+      (mkVDecl hi tyI64 (mkPrim primShrW 32 0 [(pk : Int)]) dispatch))
   let cloCore := mkVDecl tag tyI64 (mkPrim primTagOf 0 0 [1])
     (mkCase tag tyI64 [mkAltCtor (lwScalar cloTag) readHeader, mkAltDefault mkUnreachable])
+  let scalarRet := lwDropCaptures (mkRet [1]) (lwArgVars n)
+  -- A typed application can reach this worker again with the result of an
+  -- over-application. At that point the same erased-head check still applies.
+  let scalarRet := match erasedTag with
+    | none => scalarRet
+    | some erased =>
+      mkVDecl tag tyI64 (mkPrim primTagOf 0 0 [1])
+        (mkCase tag tyI64 [mkAltCtor (lwScalar erased) scalarRet, mkAltDefault mkUnreachable])
   { f := dBase + n - 1, xs := lwWorkerParams (n + 1), rets := [tyObj], ext := false,
     body := mkVDecl iscal tyU8 (mkPrim primIsScalar 0 0 [1])
-      (mkCase iscal tyU8 [mkAltCtor (lwScalar 1) (lwDropCaptures (mkRet [1]) (lwArgVars n)), mkAltDefault cloCore]) }
+      (mkCase iscal tyU8 [mkAltCtor (lwScalar 1) scalarRet, mkAltDefault cloCore]) }
 
 /-! ## The rewrite of a body -/
 
@@ -314,7 +461,7 @@ private def lwPapWithoutSlot (x : Nat) (ty : Int) (args : List Int) (b : N) : N 
   else mkVDecl x ty (mkCtor (lwCloInfo args.length) args) b
 
 -- the continuation `b` after the vdecl `x ty e`, with `e` one of the six forms; none when `e` is not one
-def lwVDecl (dBase next : Nat) (tab : DeclTab) (env : List LwLay) (n : N) (e : N) (b : N) : Option ClR :=
+private def lwVDeclWith (reader : Option Nat) (dBase next : Nat) (tab : DeclTab) (env : List LwLay) (n : N) (e : N) (b : N) : Option ClR :=
   let x := vdeclVar n
   let ty := vdeclTy n
   if e.op == opPap then
@@ -337,11 +484,23 @@ def lwVDecl (dBase next : Nat) (tab : DeclTab) (env : List LwLay) (n : N) (e : N
     some { node := mkVDecl x ty (mkFapSame (dBase + (apArgs e).length - 1) ((apVar e : Int) :: apArgs e)) b, next := next }
   else if e.op == opBox then
     if lwBoxInObj (boxTy e) then
+      -- The store is eight bytes for every wide box. Keep its scalar kind so
+      -- the signed i64 range check does not reject USize or Float bits.
       some { node := mkVDecl x ty (mkCtor { cidx := 0, size := 0, ssize := 8, tid := lwCloTid + 1 } [])
-                       (mkSSet x 0 0 (boxVar e) tyI64 b), next := next }
+                       (mkSSet x 0 0 (boxVar e) (boxTy e) b), next := next }
     else some { node := mkVDecl x ty (mkPrim primBox 0 0 [(boxVar e : Int)]) b, next := next }
   else if e.op == opUnbox then
-    if lwBoxInObj (unboxTy e) then some { node := mkVDecl x ty (mkSProj 0 0 (unboxVar e)) b, next := next }
+    if lwBoxInObj (unboxTy e) then
+      let v := unboxVar e
+      let read := match lwLookupLay v env with
+        | some lay =>
+          let off := if unboxTy e == tyUSizeC then 0 else 8 * lay.usizes
+          mkSProj lay.objs off v
+        | none =>
+          match reader with
+          | some f => if unboxTy e == tyUSizeC then mkSProj 0 0 v else mkFapSame f [(v : Int)]
+          | none => mkSProj 0 0 v
+      some { node := mkVDecl x ty read b, next := next }
     else some { node := mkVDecl x ty (mkPrim primUnbox 0 0 [(unboxVar e : Int)]) b, next := next }
   -- usize slot i of an object of s fields is at index s + i (LOWERING-NOTE.md; Sem.rsd's `uproj` reads slot i of the
   -- usize lane), the scalar at byte 8 s + 8 i: `sproj s (8 i)`, and Sem.rsd demands the field count s in `sproj`.
@@ -362,63 +521,114 @@ def lwVDecl (dBase next : Nat) (tab : DeclTab) (env : List LwLay) (n : N) (e : N
     some { node := mkVDecl x ty (mkCtor { i with ssize := i.ssize + 8 * ctorUsize e } e.ys) b, next := next }
   else none
 
+def lwVDecl (dBase next : Nat) (tab : DeclTab) (env : List LwLay) (n e b : N) : Option ClR :=
+  lwVDeclWith none dBase next tab env n e b
+
 private inductive LwFrame where
   | instruction (node : N)
   | binding (node : N) (env : List LwLay)
 
 -- A PAP gets its fresh slot after the continuation has been lowered.
-private def lwFinish (dBase : Nat) (tab : DeclTab) (k : ClR) : List LwFrame → ClR
+private def lwFinish (reader : Option Nat) (dBase : Nat) (tab : DeclTab) (k : ClR) : List LwFrame → ClR
   | [] => k
   | .instruction n :: rest =>
-    lwFinish dBase tab { k with node := setBody n k.node } rest
+    lwFinish reader dBase tab { k with node := setBody n k.node } rest
   | .binding n env :: rest =>
-    let r := match lwVDecl dBase k.next tab env n (vdeclExpr n) k.node with
+    let r := match lwVDeclWith reader dBase k.next tab env n (vdeclExpr n) k.node with
       | some r => r
       | none => { k with node := setBody n k.node }
-    lwFinish dBase tab r rest
+    lwFinish reader dBase tab r rest
+
+-- Follow a straight-line producer to the binding returned by its single result.
+-- Scalar stores preserve the constructor's object-field count and usize area.
+private def lwReturnedCtor (dst : Nat) : N → Option (Nat × Option LwLay)
+  | ⟨op, a, ty, _, _, ys, _, kids⟩ =>
+    if op == opRet then
+      match ys with
+      | [v] => some (v.toNat, none)
+      | _ => none
+    else if op == opSSet then
+      match kids with
+      | [b] => lwReturnedCtor dst b
+      | _ => none
+    else if op == opVDecl && ys.isEmpty then
+      match kids with
+      | [e, b] =>
+        if e.op != opCtor && e.op != opLit then none
+        else do
+          let (v, layout) ← lwReturnedCtor dst b
+          if v != a.toNat || layout.isSome then some (v, layout)
+          else
+            let info := infoOf e
+            if e.op == opCtor && ty == tyObj && ctorUsize e == 0 &&
+                8 ≤ info.ssize && info.size == e.ys.length then
+              some (v, some { v := dst, objs := info.size, usizes := 0 })
+            else none
+      | _ => none
+    else none
+
+-- The result layout applies to the immediate read after the call.
+private def lwDirectReturnCtor (tab : DeclTab) (unbox : N) (rev : List LwFrame) : Option LwLay := do
+  let .binding producer _ :: _ := rev | none
+  let x := vdeclVar producer
+  let call := vdeclExpr producer
+  if call.op != opFap || vdeclTy producer != tyObj || !(vdeclExtra producer).isEmpty ||
+      !(fapArgs call).isEmpty || unboxVar unbox != x then none
+  else
+    let d ← dtFind tab (fapFn call)
+    if d.ext || !d.xs.isEmpty || d.rets != [tyObj] then none
+    else
+      let (_, layout) ← lwReturnedCtor x d.body
+      layout
 
 mutual
-private def lwGoRev (dBase : Nat) (tab : DeclTab) (env : List LwLay) : N → Nat → List LwFrame → ClR
+private def lwGoRev (reader : Option Nat) (dBase : Nat) (tab : DeclTab) (env : List LwLay) : N → Nat → List LwFrame → ClR
   | ⟨op, fa, fb, fc, fd, ys, s, kids⟩, next, rev =>
     let n : N := { op := op, a := fa, b := fb, c := fc, d := fd, ys := ys, s := s, kids := kids }
     if op == opVDecl then
       let e := kidAt 0 kids
       let env := if e.op == opCtor || e.op == opReuse then
           { v := vdeclVar n, objs := (infoOf e).size, usizes := if e.op == opCtor then ctorUsize e else 0 } :: env
+        else if reader.isSome && e.op == opBox && lwBoxInObj (boxTy e) then
+          { v := vdeclVar n, objs := 0, usizes := 0 } :: env
         else env
+      let ty := unboxTy e
+      let bindingEnv := if e.op == opUnbox && (ty == tyI64 || ty == tyFloatC) then
+          match lwDirectReturnCtor tab e rev with
+          | some layout => layout :: env
+          | none => env
+        else env
+      let frame : LwFrame := .binding (setBody n mkUnreachable) bindingEnv
       match kids with
-      | _ :: b :: _ =>
-        lwGoRev dBase tab env b next (.binding (setBody n mkUnreachable) env :: rev)
-      | _ =>
-        lwFinish dBase tab { node := mkUnreachable, next := next }
-          (.binding (setBody n mkUnreachable) env :: rev)
+      | _ :: b :: _ => lwGoRev reader dBase tab env b next (frame :: rev)
+      | _ => lwFinish reader dBase tab { node := mkUnreachable, next := next } (frame :: rev)
     else if op == opJDecl then
       match kids with
       | [] =>
-        lwFinish dBase tab
+        lwFinish reader dBase tab
           { node := { n with kids := [mkUnreachable, mkUnreachable] }, next := next } rev
       | [vb] =>
-        let v := lwGoRev dBase tab env vb next []
-        lwFinish dBase tab { node := { n with kids := [v.node, mkUnreachable] }, next := v.next } rev
+        let v := lwGoRev reader dBase tab env vb next []
+        lwFinish reader dBase tab { node := { n with kids := [v.node, mkUnreachable] }, next := v.next } rev
       | vb :: b :: _ =>
-        let v := lwGoRev dBase tab env vb next []
+        let v := lwGoRev reader dBase tab env vb next []
         let join := { n with kids := [v.node, mkUnreachable] }
-        lwGoRev dBase tab env b v.next (.instruction join :: rev)
+        lwGoRev reader dBase tab env b v.next (.instruction join :: rev)
     else if op == opCase then
-      let r := lwAltsRev dBase tab env (caseVar n) next [] kids
-      lwFinish dBase tab { node := { n with kids := r.nodes }, next := r.next } rev
+      let r := lwAltsRev reader dBase tab env (caseVar n) next [] kids
+      lwFinish reader dBase tab { node := { n with kids := r.nodes }, next := r.next } rev
     else if op == opUSet then
       match kids with
       | b :: _ =>
         let i := match lwLookupLay (usetVar n) env with
-          | some lay => mkSSet (usetVar n) lay.objs (8 * usetIdx n) (usetArg n) tyI64 mkUnreachable
+          | some lay => mkSSet (usetVar n) lay.objs (8 * usetIdx n) (usetArg n) tyUSizeC mkUnreachable
           | none => setBody n mkUnreachable
-        lwGoRev dBase tab env b next (.instruction i :: rev)
+        lwGoRev reader dBase tab env b next (.instruction i :: rev)
       | [] =>
         let out := match lwLookupLay (usetVar n) env with
-          | some lay => mkSSet (usetVar n) lay.objs (8 * usetIdx n) (usetArg n) tyI64 mkUnreachable
+          | some lay => mkSSet (usetVar n) lay.objs (8 * usetIdx n) (usetArg n) tyUSizeC mkUnreachable
           | none => { n with kids := [mkUnreachable] }
-        lwFinish dBase tab { node := out, next := next } rev
+        lwFinish reader dBase tab { node := out, next := next } rev
     else if op == opSSet then
       let n' := match lwLookupLay (ssetVar n) env with
         | some lay =>
@@ -427,15 +637,15 @@ private def lwGoRev (dBase : Nat) (tab : DeclTab) (env : List LwLay) : N → Nat
           else n
         | none => n
       match kids with
-      | b :: _ => lwGoRev dBase tab env b next (.instruction (setBody n' mkUnreachable) :: rev)
-      | [] => lwFinish dBase tab { node := { n' with kids := [mkUnreachable] }, next := next } rev
+      | b :: _ => lwGoRev reader dBase tab env b next (.instruction (setBody n' mkUnreachable) :: rev)
+      | [] => lwFinish reader dBase tab { node := { n' with kids := [mkUnreachable] }, next := next } rev
     else if op == opJmp || op == opRet || op == opUnreachable then
-      lwFinish dBase tab { node := n, next := next } rev
+      lwFinish reader dBase tab { node := n, next := next } rev
     else
       match kids with
-      | b :: _ => lwGoRev dBase tab env b next (.instruction (setBody n mkUnreachable) :: rev)
-      | [] => lwFinish dBase tab { node := { n with kids := [mkUnreachable] }, next := next } rev
-private def lwAltsRev (dBase : Nat) (tab : DeclTab) (env : List LwLay) (x next : Nat) (rev : List N) :
+      | b :: _ => lwGoRev reader dBase tab env b next (.instruction (setBody n mkUnreachable) :: rev)
+      | [] => lwFinish reader dBase tab { node := { n with kids := [mkUnreachable] }, next := next } rev
+private def lwAltsRev (reader : Option Nat) (dBase : Nat) (tab : DeclTab) (env : List LwLay) (x next : Nat) (rev : List N) :
     List N → ClsR
   | [] => { nodes := rev.reverse, next := next }
   | ⟨op, fa, fb, fc, fd, ys, s, kids⟩ :: alts =>
@@ -447,16 +657,16 @@ private def lwAltsRev (dBase : Nat) (tab : DeclTab) (env : List LwLay) (x next :
         { withInfo alt { i with ssize := i.ssize + 8 * u } with ys := [] }
       else alt
     let b := match kids with
-      | k :: _ => lwGoRev dBase tab env' k next []
+      | k :: _ => lwGoRev reader dBase tab env' k next []
       | [] => { node := mkUnreachable, next := next }
-    lwAltsRev dBase tab env x b.next (altSetBody alt' b.node :: rev) alts
+    lwAltsRev reader dBase tab env x b.next (altSetBody alt' b.node :: rev) alts
 end
 
 def lwGo (dBase : Nat) (tab : DeclTab) (env : List LwLay) (n : N) (next : Nat) : ClR :=
-  lwGoRev dBase tab env n next []
+  lwGoRev none dBase tab env n next []
 
 def lwAlts (dBase : Nat) (tab : DeclTab) (env : List LwLay) (x : Nat) (alts : List N) (next : Nat) : ClsR :=
-  lwAltsRev dBase tab env x next [] alts
+  lwAltsRev none dBase tab env x next [] alts
 
 def lwDecl (dBase : Nat) (tab : DeclTab) (d : Decl) : Decl :=
   if d.ext then d else { d with body := (lwGo dBase tab [] d.body (declMaxIndex d + 1)).node }
@@ -500,7 +710,7 @@ def lwAritiesGo (tab : DeclTab) : List Nat → VSet → VSet
 def lwArities (tab : DeclTab) (fs : List Nat) : List Nat :=
   vsToList (lwAritiesGo tab fs vsEmpty)
 
--- Assign a dense slot in declaration order to each target of a PAP. An indirect call
+-- Assign a dense code index in declaration order to each target of a PAP. A closure call
 -- transfers all its object arguments, so these entry parameters start as owned.
 def lwMarkTargets (targets : VSet) : List Decl → Nat → List Decl → List Decl
   | [], _, acc => acc.reverse
@@ -510,17 +720,68 @@ def lwMarkTargets (targets : VSet) : List Decl → Nat → List Decl → List De
       let xs := d.xs.map (fun p => { p with borrow := false })
       lwMarkTargets targets ds (slot + 1) ({ d with xs := xs, cloSlot := some slot } :: acc)
 
+-- Read an r2 word from a W9 closure. Its physical low word is a code index,
+-- while allocClo stores the source function identifier there. The upper lanes
+-- and the compact slot used by apply_n stay in the object.
+private def lwSlotRead (slot : Nat) (d : Decl) : N :=
+  if d.f == slot then mkRet [3]
+  else if d.f < 4294967296 then
+    mkVDecl 5 tyI64 (mkLit ((d.f : Int) - (slot : Int)))
+      (mkVDecl 6 tyI64 (mkPrim primWAdd 0 0 [3, 5]) (mkRet [6]))
+  else
+    -- In the reference evaluator a declaration identifier is a Nat. Literals
+    -- can represent its full header, even when word arithmetic would truncate.
+    let fixed := (List.range (min 256 d.xs.length)).map fun k =>
+      mkAltCtor (lwScalar k) (mkVDecl 5 tyI64 (mkLit (lwPack d.f d.xs.length k)) (mkRet [5]))
+    mkCase 2 tyI64 (fixed ++ [mkAltDefault mkUnreachable])
+
+def lwReadWordWorker (f : Nat) (marked : List Decl) : Decl :=
+  let slots := marked.filterMap fun d =>
+    d.cloSlot.map fun slot => mkAltCtor (lwScalar slot) (lwSlotRead slot d)
+  let read := mkVDecl 2 tyI64 (mkPrim primOther 0 0 [1])
+    (mkVDecl 3 tyI64 (mkPrim primLd8At 0 0 [1, 2])
+      (mkVDecl 4 tyI64 (mkPrim primMask 4294967295 0 [3])
+        (mkCase 4 tyI64 (slots ++ [mkAltDefault mkUnreachable]))))
+  let ordinary := mkVDecl 8 tyI64 (mkSProj 0 0 1) (mkRet [8])
+  { f := f, xs := [{x := 1, ty := tyObj, borrow := true}], rets := [tyI64], ext := false,
+    body := mkVDecl 7 tyI64 (mkPrim primTagOf 0 0 [1])
+      (mkCase 7 tyI64 [mkAltCtor (lwScalar cloTag) read, mkAltDefault ordinary]) }
+
+def lwDeclUsing (reader : Option Nat) (dBase : Nat) (tab : DeclTab) (d : Decl) : Decl :=
+  if d.ext then d else
+    { d with body := (lwGoRev reader dBase tab [] d.body (declMaxIndex d + 1) []).node }
+
+-- Keep the existing entry and reader ids, then append the shared prefix workers.
+-- Worker signature restoration indexes this list by id, so it must stay contiguous.
+def lwApplyDecls (dBase width : Nat) (arities : List Nat) (emptyAp : Bool)
+    (erasedTag : Option Nat := none) (reader : Option Decl := none) : List Decl :=
+  let compactWidth := arities.foldl (fun best a =>
+    let k := min a width
+    if a - k <= 255 then max k best else best) 0
+  let widths := ((List.range (compactWidth - 1)).map (· + 1)).filter fun n =>
+    !(lwConsumingArities n arities).isEmpty
+  let readers := match reader with
+    | none => []
+    | some d => [d]
+  let prefixBase := dBase + width + readers.length
+  let prefixes := (List.range widths.length).zip widths |>.map fun (i, n) => (n, prefixBase + i)
+  let workers := (List.range width).map (fun i => lwApplyWorker dBase arities (i + 1) erasedTag prefixes)
+  let workers := if emptyAp then lwApplyWorker dBase arities 0 :: workers else workers
+  workers ++ readers ++ prefixes.map (fun (n, f) => lwApplyPrefix f n arities)
+
 -- The workers carry their own reference-counting plan. Keep their ordered, freshly
 -- numbered declarations so the pipeline can expose their owned signatures to the
 -- passes that count the source program, then link these same bodies back.
-def lwLowerParts (decls : List Decl) : List Decl × List Decl :=
+def lwLowerParts (decls : List Decl) (erasedTag : Option Nat := none) : List Decl × List Decl :=
   let sc := lwScanDecls decls [] 0
   let dBase := lwMaxFn decls 0 + (if sc.emptyAp then 2 else 1)
   let marked := lwMarkTargets (vsOfList sc.cfs) decls 0 []
   let tab := dtOfList marked
   let arities := lwArities tab sc.cfs
-  let workers := (List.range sc.cw).map (fun i => lwApplyWorker dBase arities (i + 1))
-  (marked.map (lwDecl dBase tab), if sc.emptyAp then lwApplyWorker dBase arities 0 :: workers else workers)
+  let reader := if sc.wideUnbox && !arities.isEmpty then some (dBase + sc.cw) else none
+  let workers := lwApplyDecls dBase sc.cw arities sc.emptyAp erasedTag
+    (reader.map (fun fn => lwReadWordWorker fn marked))
+  (marked.map (lwDeclUsing reader dBase tab), workers)
 
 def lwLinkWorkers (parts : List Decl × List Decl) : List Decl :=
   if parts.2.isEmpty then parts.1 else parts.1 ++ parts.2
@@ -593,8 +854,8 @@ def lwWideDecl (d : Decl) : Decl :=
   if d.ext then d else { d with body := lwWideGo d.body }
 
 -- Narrow fields use the same workers; only the scalar boxing of source code changes.
-def lwLowerPartsN (narrow : Bool) (decls : List Decl) : List Decl × List Decl :=
-  if lwAnyR2 decls then lwLowerParts (if narrow then decls.map lwWideDecl else decls)
+def lwLowerPartsN (narrow : Bool) (decls : List Decl) (erasedTag : Option Nat := none) : List Decl × List Decl :=
+  if lwAnyR2 decls then lwLowerParts (if narrow then decls.map lwWideDecl else decls) erasedTag
   else (decls, [])
 
 def lowerR2N (narrow : Bool) (decls : List Decl) : List Decl :=

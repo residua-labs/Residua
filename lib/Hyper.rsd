@@ -1,0 +1,1103 @@
+-- lib/Hyper.rsd
+-- NF_ALGEBRA §4 and §6, one definition each of the semiring, the graph,
+-- fixpoint, derive, and check. closure_claim = 0.
+--
+-- HYPERGRAPH_USE D2: fixpoint fetches edges by q through `Fetch`
+-- (`byHead`, `byPrem`). `Mem` is the whole graph held in memory, one
+-- instance of that fetch, plus the empty-premise edges stored when the
+-- index is built (they have no premise q). `Start.roots` seeds those
+-- edges and then the roots. `Start.delta` does not re-seed; it only wakes
+-- edges premised on the nodes that changed.
+--
+-- HYPERGRAPH_USE §1b: a node key is (kind, q). The kind is stored on the
+-- value (`Cell.nq`). The same q bytes under two kinds are two nodes.
+-- `OrderedMap` stays a map over strings; `nqKey` is kind, U+0000, q.
+--
+-- Stability is stated by the caller (`stable : Bool`). It is not a test that
+-- `plus` is idempotent. When `stable` is false and `sccIter`, started
+-- from those nodes and following `byPrem`, finds a cycle (a component of
+-- more than one node, or a self-loop), fixpoint refuses `[hyper_cycle_unstable]`.
+-- Fuel 0 refuses `[hyper_fuel_exhausted]` before that test. Fuel counts
+-- edge applications. A cycle that `byPrem` cannot reach from the start is
+-- not a refusal.
+--
+-- `batchFix` evaluates each query lane from that lane's own base. It does
+-- not OR the lanes into one base and then test an edge. `unionOnSnapshot`
+-- admits candidate batches that share one premise cut. `shardAdmit` keeps
+-- an edge only when one shard already holds every premise.
+--
+-- derive / check follow CertifyingDatalog's ordered proof graph
+-- (knowsys/CertifyingDatalog, OrderedProofGraph): a step is valid when every
+-- premise is a base fact or the head of an earlier step, and the checker
+-- walks the order once. This file does not copy that development.
+--
+-- HYPER-7: within a round, a node's witness is the edge with the smallest
+-- `id` (then the head key). `derive` writes those witnesses in round order,
+-- so its bytes do not follow the edge-list order. A repeated premise is kept
+-- once, at its first occurrence, before `times` and before the premise index.
+-- Fuel exhaustion is the outcome `budget exhausted`, never
+-- `not derivable in this cut`. A head of kind `admitted` whose premise is
+-- kind `candidate` is refused.
+import OrderedMap
+
+namespace List
+
+/-- Character-list splitter used by the key codec. This is the Lean 4.14
+    executable counterpart of core/Mathlib `List.splitOnPPrepend`. -/
+def splitOnPPrepend (p : α → Bool) : (l : List α) → (acc : List α) → List (List α)
+  | [], acc => [acc.reverse]
+  | a :: t, acc => if p a then acc.reverse :: splitOnPPrepend p t [] else splitOnPPrepend p t (a :: acc)
+
+/-- Character-list splitter corresponding to core/Mathlib `List.splitOnP`. -/
+def splitOnP (p : α → Bool) (l : List α) : List (List α) :=
+  splitOnPPrepend p l []
+
+/-- Split a list at every occurrence of a separator element. The separators
+    are not in the result. Mirrors core/Mathlib `List.splitOn`. -/
+def splitOn [BEq α] (a : α) (as : List α) : List (List α) :=
+  as.splitOnP (· == a)
+
+end List
+
+namespace Lib.Hyper
+
+open Lib.OrderedMap
+
+/-- Node key. Kind is part of the key and part of the stored value. -/
+structure NQ where
+  kind : String
+  q : String
+  deriving BEq
+
+def keySep : Char := Char.ofNat 0
+
+/-- Injective on kinds that do not contain U+0000. `OrderedMap.lookupQ` is
+    still the O(n) scan; this only names the key. The codec is defined over
+    character lists so its split/intercalate roundtrip is compositional. -/
+def nqKey (n : NQ) : String :=
+  String.mk (n.kind.toList ++ [keySep] ++ n.q.toList)
+
+def joinNul : List String → String
+  | [] => ""
+  | x :: xs => xs.foldl (fun (a b : String) => a ++ "\u0000" ++ b) x
+
+def splitKey (s : String) : NQ :=
+  match s.toList.splitOn keySep with
+  | [] => { kind := "", q := "" }
+  | k :: rest => { kind := String.mk k, q := String.mk (List.intercalate [keySep] rest) }
+
+/-- The map value. `nq` is the kind and the q, not only the weight. -/
+structure Cell (α : Type) where
+  nq : NQ
+  w : α
+
+structure Edge (α : Type) where
+  head : NQ
+  prem : List NQ
+  w : α
+  id : Nat := 0
+
+/-- `{zero, one, plus, times}` as one record, passed as a function argument
+    and specialized per call. `stable` is separate: it is the instance's
+    stated stability, not a field derived from `plus`. -/
+structure Semiring (α : Type) where
+  zero : α
+  one : α
+  plus : α → α → α
+  times : α → α → α
+
+/-- Edges by (kind, q). Both lookups are the sorted-list `lookupQ`, which is O(n). -/
+structure Fetch (α : Type) where
+  byHead : NQ → List (Edge α)
+  byPrem : NQ → List (Edge α)
+
+/-- Where a run starts. `roots` is a demand-driven query. `delta` is the
+    semi-naive continuation: the nodes whose value just changed. -/
+inductive Start where
+  | roots : List NQ → Start
+  | delta : List NQ → Start
+
+structure Graph (α : Type) where
+  edges : List (Edge α)
+  byHead : List (KV (List (Edge α)))
+  byPrem : List (KV (List (Edge α)))
+  seed : List (Edge α)
+
+/-- In-memory graph as one `Fetch`. `seed` is fixed at `build`.
+    `edges` is the list `build` was given, ids included. -/
+structure Mem (α : Type) where
+  fetch : Fetch α
+  seed : List (Edge α)
+  edges : List (Edge α)
+
+structure Pack (α : Type) where
+  value : List (KV (Cell α))
+  order : List (Edge α)
+  applied : Int
+  fuelLeft : Int
+
+inductive Ans (α : Type) where
+  | ok : Pack α → Ans α
+  | refuse : String → Pack α → Ans α
+
+def fuelName : String := "[hyper_fuel_exhausted]"
+def cycleName : String := "[hyper_cycle_unstable]"
+def premName : String := "[hyper_premise_not_derived]"
+def mismatchName : String := "[hyper_check_mismatch]"
+def candName : String := "[hyper_candidate_premise]"
+def candidateKind : String := "candidate"
+def admittedKind : String := "admitted"
+
+/-- NF_ALGEBRA §1f. One list. A name absent from it is a finding. -/
+def primPublish : String := "publish"
+def primClaim : String := "claim"
+def primRelease : String := "release"
+def primCut : String := "cut"
+def primClosure : String := "closure"
+def primFrontier : String := "frontier"
+def primCone : String := "cone"
+def primDelta : String := "delta"
+def primCheck : String := "check"
+def primMap : String := "map"
+def primRank : String := "rank"
+def primPropose : String := "propose"
+
+def primitives : List String :=
+  [primPublish, primClaim, primRelease, primCut, primClosure, primFrontier,
+   primCone, primDelta, primCheck, primMap, primRank, primPropose]
+
+def startQs : Start → List NQ
+  | Start.roots qs => qs
+  | Start.delta qs => qs
+
+def isRoots : Start → Bool
+  | Start.roots _ => true
+  | Start.delta _ => false
+
+def weightAt {α : Type} (zero : α) (m : List (KV (Cell α))) (k : String) : α :=
+  match lookupQ k m with
+  | some c => c.w
+  | none => zero
+
+def putV {α : Type} (k : String) (v : α) (m : List (KV α)) : List (KV α) :=
+  let rec go (acc : List (KV α)) (rest : List (KV α)) : List (KV α) :=
+    match rest with
+    | [] => revAppend acc [{ k := k, v := v }]
+    | x :: xs =>
+      if x.k == k then revAppend acc ({ k := k, v := v } :: xs)
+      else if k < x.k then revAppend acc ({ k := k, v := v } :: x :: xs)
+      else go (x :: acc) xs
+    termination_by rest.length
+  go [] m
+
+/-- Membership in a sorted unique list. Stops at the first greater key. -/
+def memS (k : String) (xs : List String) : Bool :=
+  match xs with
+  | [] => false
+  | y :: ys => if y == k then true else if y < k then memS k ys else false
+
+/-- Membership in an unsorted list. Successor lists from `byPrem` are unsorted. -/
+def memAny (k : String) (xs : List String) : Bool :=
+  match xs with
+  | [] => false
+  | y :: ys => y == k || memAny k ys
+
+def insertS (k : String) (xs : List String) : List String :=
+  let rec go (acc : List String) (rest : List String) : List String :=
+    match rest with
+    | [] => revAppend acc [k]
+    | y :: ys =>
+      if y == k then revAppend acc rest
+      else if k < y then revAppend acc (k :: y :: ys)
+      else go (y :: acc) ys
+    termination_by rest.length
+  go [] xs
+
+def removeS (k : String) (xs : List String) : List String :=
+  let rec go (acc : List String) (rest : List String) : List String :=
+    match rest with
+    | [] => reverse acc
+    | y :: ys => if y == k then revAppend acc ys else go (y :: acc) ys
+    termination_by rest.length
+  go [] xs
+
+def collapseS (xs : List String) : List String :=
+  dedupeSorted (stableSortQ (fun (s : String) => s) xs)
+
+def keyList {α : Type} (m : List (KV α)) : List String :=
+  let rec go (acc : List String) (rest : List (KV α)) : List String :=
+    match rest with
+    | [] => reverse acc
+    | x :: xs => go (x.k :: acc) xs
+    termination_by rest.length
+  go [] m
+
+def collapse {α : Type} (m : List (KV α)) : List (KV α) :=
+  let rec go (acc : List (KV α)) (rest : List (KV α)) : List (KV α) :=
+    match rest with
+    | [] => reverse acc
+    | x :: xs =>
+      match acc with
+      | y :: _ => if x.k == y.k then go acc xs else go (x :: acc) xs
+      | [] => go [x] xs
+    termination_by rest.length
+  go [] m
+
+def foldTimes {α : Type} (times : α → α → α) (acc : α) (ps : List String)
+    (val : String → α) : α :=
+  match ps with
+  | [] => acc
+  | p :: rest => foldTimes times (times acc (val p)) rest val
+
+def allEarlier (got : List String) (ps : List String) : Bool :=
+  match ps with
+  | [] => true
+  | p :: rest => memS p got && allEarlier got rest
+
+/-- First occurrence of each premise key. A later copy is not a second factor. -/
+def uniquePrem (ps : List NQ) : List NQ :=
+  let rec go (seen : List String) (acc : List NQ) (rest : List NQ) : List NQ :=
+    match rest with
+    | [] => reverse acc
+    | p :: more =>
+      let k := nqKey p
+      if memAny k seen then go seen acc more else go (k :: seen) (p :: acc) more
+    termination_by rest.length
+  go [] [] ps
+
+/-- An admitted head may not take a candidate as a premise. -/
+def candidatePrem {α : Type} (e : Edge α) : Bool :=
+  e.head.kind == admittedKind && (uniquePrem e.prem).any (fun p => p.kind == candidateKind)
+
+def pairHead {α : Type} (e : Edge α) : KV (List (Edge α)) :=
+  { k := nqKey e.head, v := [e] }
+
+def premPairs {α : Type} (e : Edge α) : List (KV (List (Edge α))) :=
+  let rec go (ps : List NQ) : List (KV (List (Edge α))) :=
+    match ps with
+    | [] => []
+    | p :: rest => { k := nqKey p, v := [e] } :: go rest
+  go (uniquePrem e.prem)
+
+def flattenPairs {α : Type} (xss : List (List (KV α))) : List (KV α) :=
+  reverse (List.foldl (fun (acc : List (KV α)) (xs : List (KV α)) => revAppend xs acc) [] xss)
+
+/-- Group a list already sorted by key. Values of one key stay in input order. -/
+def group {α : Type} (xs : List (KV (List α))) : List (KV (List α)) :=
+  let rec go (started : Bool) (curK : String) (curV : List α) (acc : List (KV (List α)))
+      (ys : List (KV (List α))) : List (KV (List α)) :=
+    match ys with
+    | [] =>
+      if started then revAppend acc [{ k := curK, v := reverse curV }] else reverse acc
+    | y :: yt =>
+      if started && y.k == curK then go true curK (revAppend y.v curV) acc yt
+      else
+        let acc := if started then { k := curK, v := reverse curV } :: acc else acc
+        go true y.k (reverse y.v) acc yt
+    termination_by ys.length
+  go false "" [] [] xs
+
+def edgeKey {α : Type} (p : KV (List (Edge α))) : String :=
+  p.k
+
+def emptyPrem {α : Type} (es : List (Edge α)) : List (Edge α) :=
+  let rec go (acc : List (Edge α)) (rest : List (Edge α)) : List (Edge α) :=
+    match rest with
+    | [] => reverse acc
+    | e :: et => if e.prem == [] then go (e :: acc) et else go acc et
+    termination_by rest.length
+  go [] es
+
+/-- Indexes by head and by premise, built once. O(n log n) sorts, then a
+    linear group. Later runs call `lookupQ` and do not scan `edges`. -/
+def build {α : Type} (es : List (Edge α)) : Graph α :=
+  let heads := group (stableSortQ edgeKey (List.map pairHead es))
+  let prems := group (stableSortQ edgeKey (flattenPairs (List.map premPairs es)))
+  { edges := es, byHead := heads, byPrem := prems, seed := emptyPrem es }
+
+def edgesAt {α : Type} (g : Graph α) (k : NQ) : List (Edge α) :=
+  match lookupQ (nqKey k) g.byHead with
+  | some es => es
+  | none => []
+
+def edgesBy {α : Type} (rows : List (KV (List (Edge α)))) (q : NQ) : List (Edge α) :=
+  match lookupQ (nqKey q) rows with
+  | some es => es
+  | none => []
+
+def memOf {α : Type} (g : Graph α) : Mem α :=
+  { fetch := { byHead := edgesBy g.byHead, byPrem := edgesBy g.byPrem }
+    seed := g.seed
+    edges := g.edges }
+
+structure St (α : Type) where
+  value : List (KV (Cell α))
+  order : List (Edge α)
+  got : List String
+  applied : Int
+  fuel : Int
+  work : List String
+  queued : List String
+
+inductive Cont (α : Type) where
+  | go : St α → Cont α
+  | stop : St α → Cont α
+
+/-- One application per edge. The head's value is `plus` of what it held and
+    this edge's `w ⊗ premises`. An edge whose premises are not yet derived
+    consumes fuel and changes nothing, so a value stays zero until a recorded
+    step or a base fact supports it. -/
+def applyEdges {α : Type} (s : Semiring α) (same : α → α → Bool) (es : List (Edge α))
+    (st : St α) : Cont α :=
+  let rec go (todo : List (Edge α)) (st : St α) : Cont α :=
+    match todo with
+    | [] => Cont.go st
+    | e :: rest =>
+      if st.fuel ≤ 0 then Cont.stop st
+      else
+        let hk := nqKey e.head
+        let pks := List.map nqKey (uniquePrem e.prem)
+        let contrib := foldTimes s.times e.w pks (fun p => weightAt s.zero st.value p)
+        let old := weightAt s.zero st.value hk
+        let new := s.plus old contrib
+        let just := !candidatePrem e && allEarlier st.got pks
+        let changed := just && !same old new
+        let push := changed && !memS hk st.queued
+        go rest { st with
+          fuel := st.fuel - 1
+          applied := st.applied + 1
+          order := if just then e :: st.order else st.order
+          got := if just then insertS hk st.got else st.got
+          value := if changed then putV hk { nq := e.head, w := new } st.value else st.value
+          work := if push then hk :: st.work else st.work
+          queued := if push then insertS hk st.queued else st.queued }
+    termination_by todo.length
+  go es st
+
+def succHeads {α : Type} (m : Mem α) (q : String) : List String :=
+  let rec go (acc : List String) (es : List (Edge α)) : List String :=
+    match es with
+    | [] => acc
+    | e :: rest => go (nqKey e.head :: acc) rest
+    termination_by es.length
+  go [] (m.fetch.byPrem (splitKey q))
+
+/-- Tarjan with an explicit stack. `Lean.SCC.sccAux` is `partial` and recurses
+    on the import spine, which overflowed the 698-module cone. The partition
+    matches `Lean.SCC.scc` on the fixtures in lib/rsd/SccCheckRun.lean.
+    Lives here (not in the graph layer) because `meetsCycle` is Hyper's own
+    unstable guard: no Lean-frontend import, no upward dependency. -/
+structure SccInfo where
+  index : Nat
+  low : Nat
+
+structure SccFrame where
+  v : String
+  rest : List String
+  phase : Nat
+  child : String
+
+structure SccSt where
+  idx : List (String × SccInfo)
+  on : List String
+  stack : List String
+  next : Nat
+  frames : List SccFrame
+  pending : List String
+  sccs : List (List String)
+
+def sccGet (xs : List (String × SccInfo)) (v : String) : Option SccInfo :=
+  match xs with
+  | [] => none
+  | (n, i) :: rest => if n == v then some i else sccGet rest v
+
+def sccSet (xs : List (String × SccInfo)) (v : String) (i : SccInfo) : List (String × SccInfo) :=
+  match xs with
+  | [] => [(v, i)]
+  | (n, j) :: rest => if n == v then (v, i) :: rest else (n, j) :: sccSet rest v i
+
+def sccOn (xs : List String) (v : String) : Bool :=
+  xs.any (· == v)
+
+def sccDrop (xs : List String) (v : String) : List String :=
+  xs.filter (· != v)
+
+def sccLower (st : SccSt) (v : String) (cand : Nat) : SccSt :=
+  match sccGet st.idx v with
+  | none => st
+  | some info =>
+    let low := if cand < info.low then cand else info.low
+    let info := SccInfo.mk info.index low
+    { st with idx := sccSet st.idx v info }
+
+def sccPop (st : SccSt) (v : String) : SccSt :=
+  let rec go (fuel : Nat) (stack on : List String) (acc : List String) : SccSt :=
+    match fuel with
+    | 0 => { st with stack := stack, on := on, sccs := acc :: st.sccs }
+    | fuel + 1 =>
+      match stack with
+      | [] => { st with stack := [], on := on, sccs := acc :: st.sccs }
+      | b :: bs =>
+        let on := sccDrop on b
+        let acc := b :: acc
+        if b == v then { st with stack := bs, on := on, sccs := acc :: st.sccs }
+        else go fuel bs on acc
+  termination_by fuel
+  go (st.stack.length + 1) st.stack st.on []
+
+def sccSeen (xs : List (String × SccInfo)) (v : String) : Bool :=
+  match sccGet xs v with
+  | none => false
+  | some _ => true
+
+def sccChildLow (st : SccSt) (child : String) : Nat :=
+  match sccGet st.idx child with
+  | some info => info.low
+  | none => 0
+
+def sccIndex (st : SccSt) (v : String) : Nat :=
+  match sccGet st.idx v with
+  | some info => info.index
+  | none => 0
+
+def sccLow (st : SccSt) (v : String) : Nat :=
+  match sccGet st.idx v with
+  | some info => info.low
+  | none => 0
+
+def sccIterFuel (budget : Nat) (nodes : List String) (succ : String → List String) : List (List String) :=
+  let rec loop (fuel : Nat) (st : SccSt) : SccSt :=
+    match fuel with
+    | 0 => st
+    | fuel + 1 =>
+      match st.frames with
+      | [] =>
+        match st.pending with
+        | [] => st
+        | v :: vs =>
+          if sccSeen st.idx v then
+            loop fuel { st with pending := vs }
+          else
+            loop fuel { st with pending := vs, frames := [SccFrame.mk v (succ v) 0 ""] }
+      | f :: fs =>
+        if f.phase == 0 then
+          let i := st.next
+          let entered := { st with next := i + 1, stack := f.v :: st.stack, on := f.v :: st.on }
+          let entered := { entered with idx := (f.v, SccInfo.mk i i) :: st.idx }
+          loop fuel { entered with frames := SccFrame.mk f.v f.rest 1 "" :: fs }
+        else if f.phase == 2 then
+          let st := sccLower st f.v (sccChildLow st f.child)
+          loop fuel { st with frames := SccFrame.mk f.v f.rest 1 f.child :: fs }
+        else
+          match f.rest with
+          | [] =>
+            let st := if sccLow st f.v == sccIndex st f.v then sccPop st f.v else st
+            match fs with
+            | [] => loop fuel { st with frames := [] }
+            | p :: ps =>
+              loop fuel { st with frames := SccFrame.mk p.v p.rest 2 f.v :: ps }
+          | w :: ws =>
+            let f := SccFrame.mk f.v ws f.phase f.child
+            if !sccSeen st.idx w then
+              loop fuel { st with frames := SccFrame.mk w (succ w) 0 "" :: f :: fs }
+            else if sccOn st.on w then
+              let lowered := sccLower st f.v (sccIndex st w)
+              loop fuel { lowered with frames := f :: fs }
+            else
+              loop fuel { st with frames := f :: fs }
+  termination_by fuel
+  let st0 : SccSt := {
+    idx := []
+    on := []
+    stack := []
+    next := 0
+    frames := []
+    pending := nodes
+    sccs := [] }
+  (loop budget st0).sccs.reverse
+
+def sccIter (nodes : List String) (succ : String → List String) : List (List String) :=
+  let n := nodes.length
+  sccIterFuel (n * n + n * 8 + 16) nodes succ
+
+def nontrivial (succ : String → List String) (comp : List String) : Bool :=
+  match comp with
+  | [] => false
+  | [a] => memAny a (succ a)
+  | _ => true
+
+/-- `sccIter` from the start set, following `byPrem`. Components it
+    cannot reach from that set are not inspected. -/
+def meetsCycle {α : Type} (m : Mem α) (roots : List String) : Bool :=
+  let succ := succHeads m
+  -- A built premise index can discover an edge head beyond every start root.
+  -- Each edge contributes at most one new node and each premise occurrence at
+  -- most one successor scan. Budget the traversal by the graph, not the roots.
+  let nodeBound := roots.length + m.edges.length
+  let arcBound := m.edges.foldl (fun n e => n + e.prem.length) 0
+  let comps := sccIterFuel (4 * nodeBound + arcBound + 16) roots succ
+  let rec any (cs : List (List String)) : Bool :=
+    match cs with
+    | [] => false
+    | c :: rest => nontrivial succ c || any rest
+  any comps
+
+def packOf {α : Type} (st : St α) : Pack α :=
+  { value := st.value, order := reverse st.order, applied := st.applied, fuelLeft := st.fuel }
+
+def guardOf (fuel : Int) (startLen : Nat) : Nat :=
+  fuel.toNat + startLen + 2
+
+/-- Semi-naive worklist. Each popped node is a premise q; `byPrem` returns
+    the edges it wakes. Fuel counts those applications. -/
+def run {α : Type} (same : α → α → Bool) (s : Semiring α) (stable : Bool)
+    (m : Mem α) (base : List (KV (Cell α))) (start : Start) (fuel : Int) : Ans α :=
+  let base := collapse (stableSortQ (fun (p : KV (Cell α)) => p.k) base)
+  let facts := keyList base
+  let qs := collapseS (List.map nqKey (startQs start))
+  let st0 : St α :=
+    { value := base, order := [], got := facts, applied := 0, fuel := fuel
+      work := qs, queued := qs }
+  if fuel ≤ 0 then Ans.refuse fuelName (packOf st0)
+  else if !stable && meetsCycle m qs then
+    Ans.refuse cycleName (packOf st0)
+  else
+    let seeded := if isRoots start then applyEdges s same m.seed st0 else Cont.go st0
+    match seeded with
+    | Cont.stop st => Ans.refuse fuelName (packOf st)
+    | Cont.go st =>
+      let rec loop (guard : Nat) (st : St α) : Ans α :=
+        match guard, st.work with
+        | 0, _ => Ans.refuse fuelName (packOf st)
+        | _, [] => Ans.ok (packOf st)
+        | guard + 1, n :: rest =>
+          let st := { st with work := rest, queued := removeS n st.queued }
+          match applyEdges s same (m.fetch.byPrem (splitKey n)) st with
+          | Cont.stop st => Ans.refuse fuelName (packOf st)
+          | Cont.go st => loop guard st
+        termination_by guard
+      loop (guardOf fuel qs.length) st
+
+def fixpoint {α : Type} (same : α → α → Bool) (s : Semiring α) (stable : Bool)
+    (m : Mem α) (base : List (KV (Cell α))) (start : Start) (fuel : Int) : Ans α :=
+  run same s stable m base start fuel
+
+inductive Outcome where
+  | derived
+  | notInCut
+  | budgetExhausted
+  | invalidCertificate
+  | staleCut
+  | unsupported
+  deriving BEq, Repr
+
+def outcomeName : Outcome → String
+  | Outcome.derived => "derived"
+  | Outcome.notInCut => "not derivable in this cut"
+  | Outcome.budgetExhausted => "budget exhausted"
+  | Outcome.invalidCertificate => "invalid certificate"
+  | Outcome.staleCut => "stale cut"
+  | Outcome.unsupported => "unsupported"
+
+/-- A refusal is never "not derivable in this cut". Exhausted fuel is
+    `budget exhausted` even when the asked node is absent from the partial state. -/
+def outcomeOf {α : Type} (zero : α) (same : α → α → Bool) (ask : NQ) (a : Ans α) : Outcome :=
+  match a with
+  | Ans.refuse n _ =>
+    if n == fuelName then Outcome.budgetExhausted else Outcome.unsupported
+  | Ans.ok p =>
+    if same (weightAt zero p.value (nqKey ask)) zero then Outcome.notInCut else Outcome.derived
+
+/-- A certificate names the cut it was built on. A different cut is stale.
+    The same cut with a failed check is an invalid certificate. -/
+def judge (cut now : List String) (verdict : String) : Outcome :=
+  if collapseS cut != collapseS now then Outcome.staleCut
+  else if verdict == "" then Outcome.derived
+  else if verdict == fuelName then Outcome.budgetExhausted
+  else Outcome.invalidCertificate
+
+def prefer {α : Type} (a b : Edge α) : Edge α :=
+  if a.id < b.id then a
+  else if b.id < a.id then b
+  else if nqKey a.head < nqKey b.head then a
+  else if nqKey b.head < nqKey a.head then b
+  else
+    let ak := joinNul (List.map nqKey (uniquePrem a.prem))
+    let bk := joinNul (List.map nqKey (uniquePrem b.prem))
+    if ak < bk then a else if bk < ak then b else a
+
+/-- One edge per head. The kept edge is the `prefer` minimum. -/
+def takeMin {α : Type} (acc : List (Edge α)) (e : Edge α) : List (Edge α) :=
+  let hk := nqKey e.head
+  let rec go (xs : List (Edge α)) : List (Edge α) :=
+    match xs with
+    | [] => [e]
+    | x :: rest => if nqKey x.head == hk then prefer e x :: rest else x :: go rest
+    termination_by xs.length
+  go acc
+
+def lessEdge {α : Type} (a b : Edge α) : Bool :=
+  if a.id != b.id then a.id < b.id else nqKey a.head < nqKey b.head
+
+def sortEdges {α : Type} (xs : List (Edge α)) : List (Edge α) :=
+  let rec insert (e : Edge α) (ys : List (Edge α)) : List (Edge α) :=
+    match ys with
+    | [] => [e]
+    | y :: rest => if lessEdge e y then e :: y :: rest else y :: insert e rest
+    termination_by ys.length
+  xs.foldl (fun acc e => insert e acc) []
+
+def enabledEdges {α : Type} (known : List String) (es : List (Edge α)) : List (Edge α) :=
+  let rec go (acc : List (Edge α)) (rest : List (Edge α)) : List (Edge α) :=
+    match rest with
+    | [] => reverse acc
+    | e :: et =>
+      let ok := allEarlier known (List.map nqKey (uniquePrem e.prem))
+        && !memS (nqKey e.head) known && !candidatePrem e
+      go (if ok then e :: acc else acc) et
+    termination_by rest.length
+  go [] es
+
+def applyChosen {α : Type} (s : Semiring α) (same : α → α → Bool) (es : List (Edge α))
+    (value : List (KV (Cell α))) (got : List String) : List (KV (Cell α)) × List String :=
+  let rec go (es : List (Edge α)) (value : List (KV (Cell α))) (got : List String) :=
+    match es with
+    | [] => (value, got)
+    | e :: rest =>
+      let pks := List.map nqKey (uniquePrem e.prem)
+      let hk := nqKey e.head
+      let contrib := foldTimes s.times e.w pks (fun p => weightAt s.zero value p)
+      let old := weightAt s.zero value hk
+      let new := s.plus old contrib
+      let value := if same old new then value else putV hk { nq := e.head, w := new } value
+      go rest value (insertS hk got)
+    termination_by es.length
+  go es value got
+
+structure DSt (α : Type) where
+  value : List (KV (Cell α))
+  got : List String
+  order : List (Edge α)
+  lines : List String
+  applied : Int
+  fuel : Int
+  round : Nat
+
+def packD {α : Type} (st : DSt α) : Pack α :=
+  { value := st.value, order := st.order, applied := st.applied, fuelLeft := st.fuel }
+
+def witLine {α : Type} (round : Nat) (e : Edge α) : String :=
+  toString round ++ " " ++ toString e.id ++ " " ++ e.head.kind ++ " " ++ e.head.q
+
+/-- Rounds, not a worklist. A round's witness for a head is its minimum id.
+    The round is applied only when the fuel covers every enabled edge, so a
+    short budget stops between rounds and does not depend on list order. -/
+def deriveRun {α : Type} (same : α → α → Bool) (s : Semiring α) (stable : Bool)
+    (m : Mem α) (base : List (KV (Cell α))) (start : Start) (fuel : Int) : Ans α × List String :=
+  let base := collapse (stableSortQ (fun (p : KV (Cell α)) => p.k) base)
+  let facts := keyList base
+  let qs := collapseS (List.map nqKey (startQs start))
+  let pool := if isRoots start then m.edges else m.edges.filter fun e => !(uniquePrem e.prem).isEmpty
+  let st0 : DSt α :=
+    { value := base, got := facts, order := [], lines := [], applied := 0
+      fuel := fuel, round := 0 }
+  if fuel ≤ 0 then (Ans.refuse fuelName (packD st0), [])
+  else if !stable && meetsCycle m qs then (Ans.refuse cycleName (packD st0), [])
+  else
+    let rec loop (guard : Nat) (st : DSt α) : Ans α × List String :=
+      match guard with
+      | 0 => (Ans.refuse fuelName (packD st), st.lines)
+      | guard + 1 =>
+        let enabled := enabledEdges st.got pool
+        match enabled with
+        | [] => (Ans.ok (packD st), st.lines)
+        | _ =>
+          let cost := Int.ofNat enabled.length
+          if st.fuel < cost then (Ans.refuse fuelName (packD st), st.lines)
+          else
+            let chosen := sortEdges (enabled.foldl (fun acc e => takeMin acc e) [])
+            let stepped := applyChosen s same chosen st.value st.got
+            let lines := chosen.foldl (fun acc e => acc ++ [witLine st.round e]) st.lines
+            loop guard { st with
+              value := stepped.1
+              got := stepped.2
+              order := st.order ++ chosen
+              lines := lines
+              applied := st.applied + cost
+              fuel := st.fuel - cost
+              round := st.round + 1 }
+      termination_by guard
+    loop (pool.length + 2) st0
+
+def derive {α : Type} (same : α → α → Bool) (s : Semiring α) (stable : Bool)
+    (m : Mem α) (base : List (KV (Cell α))) (start : Start) (fuel : Int) : Ans α :=
+  (deriveRun same s stable m base start fuel).1
+
+def deriveText {α : Type} (same : α → α → Bool) (s : Semiring α) (stable : Bool)
+    (m : Mem α) (base : List (KV (Cell α))) (start : Start) (fuel : Int) : String :=
+  String.intercalate "\n" (deriveRun same s stable m base start fuel).2
+
+def deriveBytes {α : Type} (same : α → α → Bool) (s : Semiring α) (stable : Bool)
+    (m : Mem α) (base : List (KV (Cell α))) (start : Start) (fuel : Int) : ByteArray :=
+  (deriveText same s stable m base start fuel).toUTF8
+
+def sameBytes (a b : ByteArray) : Bool :=
+  a.data == b.data
+
+def eqMap {α : Type} (same : α → α → Bool) (zero : α) (a b : List (KV (Cell α))) : Bool :=
+  let keys := setUnionQ (keyList a) (keyList b)
+  let rec go (ks : List String) : Bool :=
+    match ks with
+    | [] => true
+    | k :: rest => same (weightAt zero a k) (weightAt zero b k) && go rest
+  go keys
+
+/-- One forward pass. Each edge is re-applied in order. A premise that is
+    neither a base fact nor an earlier head refuses `[hyper_premise_not_derived]`. -/
+def check {α : Type} (same : α → α → Bool) (s : Semiring α) (base : List (KV (Cell α)))
+    (order : List (Edge α)) (claimed : List (KV (Cell α))) : String :=
+  let base := collapse (stableSortQ (fun (p : KV (Cell α)) => p.k) base)
+  let rec go (value : List (KV (Cell α))) (got : List String) (es : List (Edge α)) : String :=
+    match es with
+    | [] => if eqMap same s.zero value claimed then "" else mismatchName
+    | e :: rest =>
+      let ps := uniquePrem e.prem
+      let pks := List.map nqKey ps
+      let hk := nqKey e.head
+      if candidatePrem e then candName
+      else if !allEarlier got pks then premName
+      else
+        let contrib := foldTimes s.times e.w pks (fun p => weightAt s.zero value p)
+        let old := weightAt s.zero value hk
+        let new := s.plus old contrib
+        go (if same old new then value else putV hk { nq := e.head, w := new } value) (insertS hk got) rest
+  go base (keyList base) order
+
+/-- One lane per query. The edge check runs inside the lane, on that lane's
+    base. Lane bits are not OR-ed together first. -/
+def batchFix {α : Type} (same : α → α → Bool) (s : Semiring α) (stable : Bool)
+    (m : Mem α) (lanes : List (List (KV (Cell α)) × Start)) (fuel : Int) : List (Ans α) :=
+  let rec go (todo : List (List (KV (Cell α)) × Start)) : List (Ans α) :=
+    match todo with
+    | [] => []
+    | (base, start) :: rest =>
+      fixpoint same s stable m base start fuel :: go rest
+    termination_by todo.length
+  go lanes
+
+/-- Every premise key is in this cut. The cut is sorted here. An empty
+    premise list is enabled. -/
+def enabledOn {α : Type} (cut : List String) (e : Edge α) : Bool :=
+  allEarlier (collapseS cut) (List.map nqKey (uniquePrem e.prem))
+
+def admitOn {α : Type} (cut : List String) (cands : List (Edge α)) : List (Edge α) :=
+  let rec go (acc : List (Edge α)) (rest : List (Edge α)) : List (Edge α) :=
+    match rest with
+    | [] => reverse acc
+    | e :: es => if enabledOn cut e then go (e :: acc) es else go acc es
+    termination_by rest.length
+  go [] cands
+
+/-- Candidate batches on one shared snapshot. This is not a union of
+    different premise shards. -/
+def unionOnSnapshot {α : Type} (cut : List String) (a b : List (Edge α)) : List (Edge α) :=
+  admitOn cut (a ++ b)
+
+/-- True only when one shard snapshot already contains every premise.
+    Premises split across the two shards do not enable the edge. -/
+def shardAdmit {α : Type} (shardA shardB : List String) (e : Edge α) : Bool :=
+  enabledOn shardA e || enabledOn shardB e
+
+def admitShards {α : Type} (shardA shardB : List String) (es : List (Edge α)) : List (Edge α) :=
+  let rec go (acc : List (Edge α)) (rest : List (Edge α)) : List (Edge α) :=
+    match rest with
+    | [] => reverse acc
+    | e :: es => if shardAdmit shardA shardB e then go (e :: acc) es else go acc es
+    termination_by rest.length
+  go [] es
+
+end Lib.Hyper
+
+-- Root `main` lives in `hyper/RunHyper.rsd`. One `main` per import closure.
+initialize checkCountRef : IO.Ref Nat ← IO.mkRef 0
+
+def noteCheck : IO Unit := checkCountRef.modify (fun n => n + 1)
+
+def readChecks : IO Nat := checkCountRef.get
+
+def hyperSelfCheck : IO Unit := do
+  let s : Lib.Hyper.Semiring Bool :=
+    { zero := false, one := true, plus := fun a b => a || b, times := fun a b => a && b }
+  let same := fun (a b : Bool) => a == b
+  let N (q : String) : Lib.Hyper.NQ := { kind := "t", q := q }
+  let e (h p : String) : Lib.Hyper.Edge Bool := { head := N h, prem := [N p], w := true }
+  let fact (q : String) : Lib.OrderedMap.KV (Lib.Hyper.Cell Bool) :=
+    { k := Lib.Hyper.nqKey (N q), v := { nq := N q, w := true } }
+  let chain := Lib.Hyper.memOf (Lib.Hyper.build [e "b" "a", e "c" "b"])
+  let base : List (Lib.OrderedMap.KV (Lib.Hyper.Cell Bool)) := [fact "a"]
+  let rec showB (m : List (Lib.OrderedMap.KV (Lib.Hyper.Cell Bool))) : String :=
+    match m with
+    | [] => ""
+    | x :: xs => x.v.nq.kind ++ ":" ++ x.v.nq.q ++ (if x.v.w then "1" else "0") ++ showB xs
+  let expect (name got want : String) : IO Unit := do
+    noteCheck
+    if got == want then IO.println s!"ok {name}"
+    else
+      IO.eprintln s!"fail {name} got [{got}] want [{want}]"
+      IO.Process.exit 1
+  let roots (qs : List String) : Lib.Hyper.Start := Lib.Hyper.Start.roots (List.map N qs)
+  let delta (qs : List String) : Lib.Hyper.Start := Lib.Hyper.Start.delta (List.map N qs)
+  match Lib.Hyper.fixpoint same s true chain base (roots ["a"]) 8 with
+  | Lib.Hyper.Ans.refuse c _ => expect "chain" c "ok"
+  | Lib.Hyper.Ans.ok p => expect "chain" (showB p.value) "t:a1t:b1t:c1"
+  match Lib.Hyper.fixpoint same s true chain base (roots ["a"]) 0 with
+  | Lib.Hyper.Ans.refuse c p =>
+    expect "fuel0" c "[hyper_fuel_exhausted]"
+    expect "fuel0-applied" (toString p.applied) "0"
+  | Lib.Hyper.Ans.ok _ => expect "fuel0" "ok" "[hyper_fuel_exhausted]"
+  match Lib.Hyper.fixpoint same s true chain base (roots ["a"]) 1 with
+  | Lib.Hyper.Ans.refuse c p =>
+    expect "fuel1" c "[hyper_fuel_exhausted]"
+    expect "fuel1-partial" (showB p.value) "t:a1t:b1"
+  | Lib.Hyper.Ans.ok p => expect "fuel1" (showB p.value) "refuse"
+  let cyc := Lib.Hyper.memOf (Lib.Hyper.build [e "b" "a", e "a" "b"])
+  match Lib.Hyper.fixpoint same s false cyc base (roots ["a"]) 0 with
+  | Lib.Hyper.Ans.refuse c p =>
+    expect "fuel-before-cycle" c "[hyper_fuel_exhausted]"
+    expect "fuel-before-applied" (toString p.applied) "0"
+  | Lib.Hyper.Ans.ok _ => expect "fuel-before-cycle" "ok" "[hyper_fuel_exhausted]"
+  match Lib.Hyper.fixpoint same s false cyc base (roots ["a"]) 8 with
+  | Lib.Hyper.Ans.refuse c p =>
+    expect "unstable" c "[hyper_cycle_unstable]"
+    expect "unstable-applied" (toString p.applied) "0"
+  | Lib.Hyper.Ans.ok _ => expect "unstable" "ok" "[hyper_cycle_unstable]"
+  match Lib.Hyper.fixpoint same s true cyc base (roots ["a"]) 8 with
+  | Lib.Hyper.Ans.refuse c _ => expect "stable-cycle" c "ok"
+  | Lib.Hyper.Ans.ok p => expect "stable-cycle" (showB p.value) "t:a1t:b1"
+  match Lib.Hyper.fixpoint same s false chain base (roots ["a"]) 8 with
+  | Lib.Hyper.Ans.refuse c _ => expect "dag-unstable-flag" c "ok"
+  | Lib.Hyper.Ans.ok p => expect "dag-unstable-flag" (showB p.value) "t:a1t:b1t:c1"
+  let loop1 := Lib.Hyper.memOf (Lib.Hyper.build [{ head := N "a", prem := [N "a"], w := true }])
+  match Lib.Hyper.fixpoint same s false loop1 base (roots ["a"]) 4 with
+  | Lib.Hyper.Ans.refuse c _ => expect "self-loop" c "[hyper_cycle_unstable]"
+  | Lib.Hyper.Ans.ok _ => expect "self-loop" "ok" "[hyper_cycle_unstable]"
+  let far := Lib.Hyper.memOf (Lib.Hyper.build [e "b" "a", e "d" "c", e "c" "d"])
+  match Lib.Hyper.fixpoint same s false far base (roots ["a"]) 8 with
+  | Lib.Hyper.Ans.refuse c _ => expect "far-cycle" c "ok"
+  | Lib.Hyper.Ans.ok p => expect "far-cycle" (showB p.value) "t:a1t:b1"
+  let mid : List (Lib.OrderedMap.KV (Lib.Hyper.Cell Bool)) := [fact "a", fact "b"]
+  match Lib.Hyper.fixpoint same s true chain mid (delta ["b"]) 8 with
+  | Lib.Hyper.Ans.refuse c _ => expect "delta" c "ok"
+  | Lib.Hyper.Ans.ok p =>
+    expect "delta" (showB p.value) "t:a1t:b1t:c1"
+    expect "delta-applied" (toString p.applied) "1"
+  let seeded := Lib.Hyper.memOf (Lib.Hyper.build [{ head := N "z", prem := [], w := true }])
+  match Lib.Hyper.fixpoint same s true seeded [] (roots []) 4 with
+  | Lib.Hyper.Ans.refuse c _ => expect "seed" c "ok"
+  | Lib.Hyper.Ans.ok p => expect "seed" (showB p.value) "t:z1"
+  match Lib.Hyper.fixpoint same s true seeded [] (delta []) 4 with
+  | Lib.Hyper.Ans.refuse c _ => expect "seed-delta" c "ok"
+  | Lib.Hyper.Ans.ok p =>
+    expect "seed-delta" (showB p.value) ""
+    expect "seed-delta-applied" (toString p.applied) "0"
+  match Lib.Hyper.derive same s true chain base (roots ["a"]) 8 with
+  | Lib.Hyper.Ans.refuse c _ => expect "derive" c "ok"
+  | Lib.Hyper.Ans.ok p =>
+    expect "derive-len" (toString p.order.length) "2"
+    let verdict := Lib.Hyper.check same s base p.order p.value
+    expect "check" verdict ""
+    let swapped := match p.order with
+      | x :: y :: _ => [y, x]
+      | other => other
+    expect "swap" (Lib.Hyper.check same s base swapped p.value) "[hyper_premise_not_derived]"
+  let idx := Lib.Hyper.edgesAt (Lib.Hyper.build [e "b" "a", e "c" "b"]) (N "b")
+  expect "byHead" (toString idx.length) "1"
+  -- Same q bytes, two kinds. Only kind A is rooted: B's node stays absent.
+  let NK (kind q : String) : Lib.Hyper.NQ := { kind, q }
+  let cell (kind q : String) : Lib.OrderedMap.KV (Lib.Hyper.Cell Bool) :=
+    { k := Lib.Hyper.nqKey (NK kind q), v := { nq := NK kind q, w := true } }
+  let two := Lib.Hyper.memOf (Lib.Hyper.build [
+    { head := NK "A" "x", prem := [NK "A" "r"], w := true },
+    { head := NK "B" "x", prem := [NK "B" "r"], w := true }])
+  let bit (m : List (Lib.OrderedMap.KV (Lib.Hyper.Cell Bool))) (kind q : String) : String :=
+    match Lib.OrderedMap.lookupQ (Lib.Hyper.nqKey (NK kind q)) m with
+    | some c => if c.nq.kind == kind && c.nq.q == q then (if c.w then "1" else "0") else "bad"
+    | none => "z"
+  match Lib.Hyper.fixpoint same s true two [cell "A" "r"] (Lib.Hyper.Start.roots [NK "A" "r"]) 4 with
+  | Lib.Hyper.Ans.refuse c _ => expect "two-kinds" c "ok"
+  | Lib.Hyper.Ans.ok p =>
+    expect "two-kinds-A" (bit p.value "A" "x") "1"
+    expect "two-kinds-B" (bit p.value "B" "x") "z"
+  match Lib.Hyper.fixpoint same s true two [cell "A" "r", cell "B" "r"]
+      (Lib.Hyper.Start.roots [NK "A" "r", NK "B" "r"]) 4 with
+  | Lib.Hyper.Ans.refuse c _ => expect "two-kinds-both" c "ok"
+  | Lib.Hyper.Ans.ok p =>
+    expect "two-kinds-both" (showB p.value) "A:r1A:x1B:r1B:x1"
+    expect "two-kinds-split" (bit p.value "A" "x") "1"
+    expect "two-kinds-split-b" (bit p.value "B" "x") "1"
+  expect "nq-round"
+    (Lib.Hyper.nqKey (Lib.Hyper.splitKey (Lib.Hyper.nqKey (NK "mod" "a/b"))))
+    (Lib.Hyper.nqKey (NK "mod" "a/b"))
+  -- `plus 1 1 = 2`, so plus is not idempotent, and the loop still reaches 2
+  -- when the caller says stable. The flag is not an idempotence test.
+  let cap2 : Nat → Nat := fun n => if n > 2 then 2 else n
+  let sat : Lib.Hyper.Semiring Nat :=
+    { zero := 0, one := 1
+      plus := fun a b => cap2 (a + b)
+      times := fun a b => cap2 (a * b) }
+  let sameN := fun (a b : Nat) => a == b
+  let loop := Lib.Hyper.memOf (Lib.Hyper.build [{ head := N "a", prem := [N "a"], w := 1 }])
+  let baseN : List (Lib.OrderedMap.KV (Lib.Hyper.Cell Nat)) :=
+    [{ k := Lib.Hyper.nqKey (N "a"), v := { nq := N "a", w := 1 } }]
+  match Lib.Hyper.fixpoint sameN sat true loop baseN (roots ["a"]) 8 with
+  | Lib.Hyper.Ans.refuse c _ => expect "sat-stable" c "ok"
+  | Lib.Hyper.Ans.ok p =>
+    match p.value with
+    | [row] => expect "sat-stable" (toString row.v.w) "2"
+    | other => expect "sat-stable" (toString other.length) "1"
+  match Lib.Hyper.fixpoint sameN sat false loop baseN (roots ["a"]) 8 with
+  | Lib.Hyper.Ans.refuse c pk =>
+    expect "sat-flag" c "[hyper_cycle_unstable]"
+    expect "sat-flag-applied" (toString pk.applied) "0"
+  | Lib.Hyper.Ans.ok _ => expect "sat-flag" "ok" "[hyper_cycle_unstable]"
+  let andE : Lib.Hyper.Edge Bool := { head := N "c", prem := [N "a", N "b"], w := true }
+  let stepE : Lib.Hyper.Edge Bool := { head := N "d", prem := [N "a"], w := true }
+  let andG := Lib.Hyper.memOf (Lib.Hyper.build [andE])
+  let lanes := Lib.Hyper.batchFix same s true andG
+    [([fact "a"], roots ["a"]), ([fact "b"], roots ["b"])] 4
+  match lanes with
+  | [Lib.Hyper.Ans.ok p0, Lib.Hyper.Ans.ok p1] =>
+    expect "batch-0" (bit p0.value "t" "c") "z"
+    expect "batch-1" (bit p1.value "t" "c") "z"
+  | _ => expect "batch" "no" "lanes"
+  match Lib.Hyper.fixpoint same s true andG [fact "a", fact "b"] (roots ["a", "b"]) 4 with
+  | Lib.Hyper.Ans.refuse c _ => expect "fused" c "ok"
+  | Lib.Hyper.Ans.ok p => expect "fused" (bit p.value "t" "c") "1"
+  let cutA := [Lib.Hyper.nqKey (N "a")]
+  let cutB := [Lib.Hyper.nqKey (N "b")]
+  let cutBoth := [Lib.Hyper.nqKey (N "b"), Lib.Hyper.nqKey (N "a")]
+  expect "shard-split" (toString (Lib.Hyper.shardAdmit cutA cutB andE)) "false"
+  expect "snap-both" (toString (Lib.Hyper.enabledOn cutBoth andE)) "true"
+  expect "snap-union" (toString (Lib.Hyper.unionOnSnapshot cutBoth [andE] [stepE]).length) "2"
+  let kept := Lib.Hyper.admitShards cutA cutB [andE, stepE]
+  expect "shard-keep" (toString kept.length) "1"
+  let bothBase := [fact "a", fact "b"]
+  let shardG := Lib.Hyper.memOf (Lib.Hyper.build kept)
+  match Lib.Hyper.fixpoint same s true shardG bothBase (roots ["a", "b"]) 8 with
+  | Lib.Hyper.Ans.refuse c _ => expect "shard-graph" c "ok"
+  | Lib.Hyper.Ans.ok p => expect "shard-graph" (showB p.value) "t:a1t:b1t:d1"
+  let snapG := Lib.Hyper.memOf (Lib.Hyper.build (Lib.Hyper.admitOn cutBoth [andE, stepE]))
+  match Lib.Hyper.fixpoint same s true snapG bothBase (roots ["a", "b"]) 8 with
+  | Lib.Hyper.Ans.refuse c _ => expect "snap-graph" c "ok"
+  | Lib.Hyper.Ans.ok p => expect "snap-graph" (showB p.value) "t:a1t:b1t:c1t:d1"
+  -- Smallest id in the round, independent of list order.
+  let wid (i : Nat) (h p : String) : Lib.Hyper.Edge Bool :=
+    { head := N h, prem := [N p], w := true, id := i }
+  let wEdges := [wid 5 "c" "a", wid 2 "c" "a", wid 4 "b" "a"]
+  let wG := Lib.Hyper.memOf (Lib.Hyper.build wEdges)
+  let wRev := Lib.Hyper.memOf (Lib.Hyper.build wEdges.reverse)
+  expect "witness-bytes"
+    (toString (Lib.Hyper.sameBytes
+      (Lib.Hyper.deriveBytes same s true wG base (roots ["a"]) 8)
+      (Lib.Hyper.deriveBytes same s true wRev base (roots ["a"]) 8)))
+    "true"
+  expect "witness-text"
+    (Lib.Hyper.deriveText same s true wG base (roots ["a"]) 8)
+    "0 2 t c\n0 4 t b"
+  match Lib.Hyper.derive same s true wG base (roots ["a"]) 8 with
+  | Lib.Hyper.Ans.refuse c _ => expect "witness-run" c "ok"
+  | Lib.Hyper.Ans.ok p =>
+    let rec ids (es : List (Lib.Hyper.Edge Bool)) : String :=
+      match es with
+      | [] => ""
+      | e :: rest => toString e.id ++ ids rest
+    expect "witness-ids" (ids p.order) "24"
+    expect "witness-applied" (toString p.applied) "3"
+  let askC := N "c"
+  let fuel0 := Lib.Hyper.derive same s true chain base (roots ["a"]) 0
+  expect "fuel0-outcome"
+    (Lib.Hyper.outcomeName (Lib.Hyper.outcomeOf false same askC fuel0))
+    "budget exhausted"
+  let fuel1 := Lib.Hyper.derive same s true chain base (roots ["a"]) 1
+  expect "fuel1-outcome"
+    (Lib.Hyper.outcomeName (Lib.Hyper.outcomeOf false same askC fuel1))
+    "budget exhausted"
+  expect "fuel1-not-absent"
+    (Lib.Hyper.outcomeName (Lib.Hyper.outcomeOf false same (N "b") fuel1))
+    "budget exhausted"
+  let miss := Lib.Hyper.memOf (Lib.Hyper.build [e "b" "a"])
+  let missAns := Lib.Hyper.derive same s true miss base (roots ["a"]) 8
+  expect "absent"
+    (Lib.Hyper.outcomeName (Lib.Hyper.outcomeOf false same askC missAns))
+    "not derivable in this cut"
+  match Lib.Hyper.derive same s true chain base (roots ["a"]) 8 with
+  | Lib.Hyper.Ans.refuse c _ => expect "derived-c" c "ok"
+  | okAns =>
+    expect "derived-c"
+      (Lib.Hyper.outcomeName (Lib.Hyper.outcomeOf false same askC okAns))
+      "derived"
+  let cycAns := Lib.Hyper.derive same s false cyc base (roots ["a"]) 8
+  expect "unsupported"
+    (Lib.Hyper.outcomeName (Lib.Hyper.outcomeOf false same (N "b") cycAns))
+    "unsupported"
+  let cutP := [Lib.Hyper.nqKey (N "a")]
+  let cutQ := [Lib.Hyper.nqKey (N "z")]
+  let cutAB := [Lib.Hyper.nqKey (N "b"), Lib.Hyper.nqKey (N "a")]
+  let cutBA := [Lib.Hyper.nqKey (N "a"), Lib.Hyper.nqKey (N "b")]
+  expect "judge-derived" (Lib.Hyper.outcomeName (Lib.Hyper.judge cutP cutP "")) "derived"
+  expect "judge-invalid"
+    (Lib.Hyper.outcomeName (Lib.Hyper.judge cutP cutP Lib.Hyper.premName))
+    "invalid certificate"
+  expect "judge-stale" (Lib.Hyper.outcomeName (Lib.Hyper.judge cutP cutQ "")) "stale cut"
+  expect "judge-fuel"
+    (Lib.Hyper.outcomeName (Lib.Hyper.judge cutP cutP Lib.Hyper.fuelName))
+    "budget exhausted"
+  expect "judge-perm" (Lib.Hyper.outcomeName (Lib.Hyper.judge cutAB cutBA "")) "derived"
+  -- One premise key, one factor. `1 * 3`, not `1 * 3 * 3`, and one application.
+  let natS : Lib.Hyper.Semiring Nat :=
+    { zero := 0, one := 1, plus := fun a b => a + b, times := fun a b => a * b }
+  let dupE : Lib.Hyper.Edge Nat := { head := N "h", prem := [N "a", N "a"], w := 1, id := 7 }
+  let dupG := Lib.Hyper.memOf (Lib.Hyper.build [dupE])
+  let baseA : List (Lib.OrderedMap.KV (Lib.Hyper.Cell Nat)) :=
+    [{ k := Lib.Hyper.nqKey (N "a"), v := { nq := N "a", w := 3 } }]
+  let dupW (p : Lib.Hyper.Pack Nat) : String :=
+    match Lib.OrderedMap.lookupQ (Lib.Hyper.nqKey (N "h")) p.value with
+    | some c => toString c.w
+    | none => "z"
+  match Lib.Hyper.derive sameN natS true dupG baseA (roots ["a"]) 4 with
+  | Lib.Hyper.Ans.refuse c _ => expect "dup" c "ok"
+  | Lib.Hyper.Ans.ok p =>
+    expect "dup-applied" (toString p.applied) "1"
+    expect "dup-w" (dupW p) "3"
+  match Lib.Hyper.fixpoint sameN natS true dupG baseA (roots ["a"]) 4 with
+  | Lib.Hyper.Ans.refuse c _ => expect "dup-fix" c "ok"
+  | Lib.Hyper.Ans.ok p =>
+    expect "dup-fix-applied" (toString p.applied) "1"
+    expect "dup-fix-w" (dupW p) "3"
+  -- Admitted head, candidate premise: the check refuses, and the head stays out.
+  let mutE : Lib.Hyper.Edge Bool :=
+    { head := NK "admitted" "h", prem := [NK "candidate" "p"], w := true, id := 1 }
+  let mutG := Lib.Hyper.memOf (Lib.Hyper.build [mutE])
+  let mutBase := [cell "candidate" "p"]
+  let mutCut := [Lib.Hyper.nqKey (NK "candidate" "p")]
+  match Lib.Hyper.fixpoint same s true mutG mutBase (Lib.Hyper.Start.roots [NK "candidate" "p"]) 4 with
+  | Lib.Hyper.Ans.refuse c _ => expect "mutant-run" c "ok"
+  | Lib.Hyper.Ans.ok p => expect "mutant-head" (bit p.value "admitted" "h") "z"
+  let mutVerdict := Lib.Hyper.check same s mutBase [mutE] mutBase
+  expect "mutant-check" mutVerdict Lib.Hyper.candName
+  expect "mutant-judge"
+    (Lib.Hyper.outcomeName (Lib.Hyper.judge mutCut mutCut mutVerdict))
+    "invalid certificate"
+  let openE : Lib.Hyper.Edge Bool :=
+    { head := N "h", prem := [NK "candidate" "p"], w := true, id := 3 }
+  let openG := Lib.Hyper.memOf (Lib.Hyper.build [openE])
+  match Lib.Hyper.derive same s true openG mutBase (Lib.Hyper.Start.roots [NK "candidate" "p"]) 4 with
+  | Lib.Hyper.Ans.refuse c _ => expect "open-kind" c "ok"
+  | okAns =>
+    expect "open-kind"
+      (Lib.Hyper.outcomeName (Lib.Hyper.outcomeOf false same (N "h") okAns))
+      "derived"
+  expect "prim-n" (toString Lib.Hyper.primitives.length) "12"
+  expect "prim-check" (if Lib.Hyper.primitives.any (· == Lib.Hyper.primCheck) then "yes" else "no") "yes"
+  expect "prim-rank" (if Lib.Hyper.primitives.any (· == Lib.Hyper.primRank) then "yes" else "no") "yes"
+  IO.println "hyper checks; closure_claim = 0"

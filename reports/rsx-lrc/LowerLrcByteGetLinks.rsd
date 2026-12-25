@@ -1,0 +1,210 @@
+-- Boxed source edges to the checked ARRAY-0 read.
+import Semantics.Rsx.LowerLrc
+import Rsx.LowerLrcBuiltinBoxes
+import Rsx.LowerLrcArrayLinks
+
+namespace Rsx.LowerLrc
+
+inductive ByteGetIndex where
+  | fin -- Lean 4.14, Fin n has retained bound and value slots in W1.
+  | nat -- Lean 4.36, the trailing proof argument is erased.
+  | natDefault -- get! uses the runtime's default byte (zero).
+  | usize (ctor : Nat) -- USize.mk retains its BitVec, with a Fin value inside.
+
+private def arrayGetDecl (f indexFn width : Nat) (kind : ByteGetIndex)
+    (finish : Nat → Lrc.N) (fallback : Option (Nat → Lrc.N) := none) (words : Bool := false) : Lrc.Decl :=
+  -- `Layout.words`: the index worker reads a USize as it reads a Nat (its box, or past every array)
+  let index := match kind with
+    | .fin => 3
+    | .nat | .natDefault => 2
+    | .usize _ => if words then 2 else 5
+  let slot := index + 1
+  let word := Int.ofNat slot
+  let result := slot + 3
+  let type := if width == 0 then Lrc.tyTObj else Lrc.tyI64
+  let loaded := Lrc.mkVDecl result type (Lrc.mkPrim Lrc.primArrGetW (Int.ofNat width) 0 [1, word])
+    (finish result)
+  let checked := match fallback with
+    | some useDefault => Lrc.mkVDecl result Lrc.tyI64 (Lrc.mkLit 0) (useDefault result)
+    | none => Lrc.mkVDecl (result + 9) Lrc.tyTObj (Lrc.mkPrim Lrc.primFail stChecked 0 [Lrc.argIrr])
+        (Lrc.mkRet [Int.ofNat (result + 9)])
+  let body := Lrc.mkVDecl slot Lrc.tyI64 (Lrc.mkFap indexFn [Int.ofNat index])
+    (Lrc.arrayBounds 1 word (slot + 1) (Lrc.mkIfW (slot + 2) loaded checked))
+  { f, xs := [{ x := 1, ty := Lrc.tyTObj, borrow := true },
+             { x := 2, ty := Lrc.tyTObj, borrow := true }],
+    rets := [Lrc.tyTObj], ext := false
+    body := match kind with
+      | .fin => Lrc.mkVDecl 3 Lrc.tyTObj (Lrc.mkProj 1 2) body
+      | .nat | .natDefault => body
+      | .usize _ =>
+          if words then body
+          else Lrc.mkVDecl 3 Lrc.tyTObj (Lrc.mkProj 0 2)
+            (Lrc.mkVDecl 4 Lrc.tyTObj (Lrc.mkProj 1 3)
+              (Lrc.mkVDecl 5 Lrc.tyTObj (Lrc.mkProj 1 4) body)) }
+
+private def getIndexLayout (layout : Layout) (kind : ByteGetIndex) (fin bits : Nat) :
+    Except String Unit := do
+  match kind with
+  | .fin =>
+      let _ ← builtinCtor layout fin [true, true, false]
+      pure ()
+  | .usize ctor =>
+      let _ ← builtinCtor layout ctor [true]
+      let _ ← builtinCtor layout bits [true, true]
+      let _ ← builtinCtor layout fin [true, true, false]
+      pure ()
+  | _ => pure ()
+
+private def boxedRead (cs : BuiltinWordCtors) (width value : Nat) : Lrc.N :=
+  builtinBoxWord cs width value (value + 1) fun boxed _ => Lrc.mkRet [Int.ofNat boxed]
+
+def byteGetLinks (ref uint8 bits fin : Nat) (kind : ByteGetIndex)
+    (first : Nat) (layout : Layout) : Except String (List Lrc.Decl × List (Nat × Nat)) := do
+  let cs ← builtinWordCtors layout uint8 bits fin
+  getIndexLayout layout kind fin bits
+  let finish := boxedRead cs 8
+  let fallback := match kind with
+    | .natDefault => some finish
+    | _ => none
+  return ([builtinIndexDecl first, arrayGetDecl (first + 1) first 1 kind finish fallback layout.wordFns.isSome],
+          [(ref, first + 1)])
+
+def arrayReadFinish (width word bits fin wordNat : Nat) (uint64FromNat : Option Nat)
+    (layout : Layout) : Except String (Nat → Lrc.N) :=
+  match width with
+    | 0 => pure fun value => Lrc.mkRet [Int.ofNat value]
+    | 8 => do
+        let some convert := uint64FromNat | throw "rsx_lrc:builtin_uint64_worker"
+        pure fun value => builtinBoxUInt64 wordNat convert value (value + 1)
+          fun boxed _ => Lrc.mkRet [Int.ofNat boxed]
+    | _ => do
+        unless [1, 2, 4].contains width do throw "rsx_lrc:array_get_width"
+        let ctors ← builtinWordCtors layout word bits fin
+        pure (boxedRead ctors (width * 8))
+
+def arrayGetLinks (ref : Nat) (index : ByteGetIndex) (width word bits fin wordNat : Nat)
+    (uint64FromNat : Option Nat) (first : Nat) (layout : Layout) :
+    Except String (List Lrc.Decl × List (Nat × Nat)) := do
+  if let .natDefault := index then throw "rsx_lrc:array_get_inhabited_required"
+  getIndexLayout layout index fin bits
+  let finish ← arrayReadFinish width word bits fin wordNat uint64FromNat layout
+  return ([builtinIndexDecl first, arrayGetDecl (first + 1) first width index finish none layout.wordFns.isSome],
+          [(ref, first + 1)])
+
+-- These width-one operations use the same ARRAY-0 carrier as the checked read.
+private def byteArrayEntry (f : Nat) (borrows : List Bool) (body : Lrc.N) : Lrc.Decl :=
+  { f, xs := borrows.enum.map fun (i, borrow) => { x := i + 1, ty := Lrc.tyTObj, borrow }
+    rets := [Lrc.tyTObj], ext := false, body }
+
+private def byteArrayEmptyBody (index : Nat) : Lrc.N :=
+  Lrc.mkVDecl 2 Lrc.tyI64 (Lrc.mkFap index [1])
+    (Lrc.mkVDecl 3 Lrc.tyTObj (Lrc.mkPrim Lrc.primArrEmpty 1 0 [2]) (Lrc.mkRet [3]))
+
+-- The first append operand is owned and the primitive borrows the second.
+-- The RC pass releases the source edge's second owned reference.
+private def byteArrayAppendBody : Lrc.N :=
+  Lrc.mkVDecl 3 Lrc.tyTObj (Lrc.mkPrim Lrc.primArrAppend 1 0 [1, 2]) (Lrc.mkRet [3])
+
+-- Same three segments as stock Lean's copySlice. Saturation of the input
+-- Nats precedes clipping. The saturated word is all ones, so clear its
+-- highest bit before adding two indices. This preserves every immediate
+-- Nat and still leaves every heap Nat above any stage array length.
+-- exact controls capacity only. Slice snapshots also cover aliased operands.
+private def byteArrayCopySliceBody (index : Nat) : Lrc.N :=
+  let word := fun d e => Lrc.mkVDecl d Lrc.tyI64 e Lrc.mkUnreachable
+  let size := fun d a => word d (Lrc.mkPrim Lrc.primArrUSize 0 0 [a])
+  let add := fun d a b => word d (Lrc.mkPrim Lrc.primWAdd 0 0 [a, b])
+  let arr := fun d p args => Lrc.mkVDecl d Lrc.tyTObj (Lrc.mkPrim p 1 0 args) Lrc.mkUnreachable
+  -- Slice the source once, then use its actual length to locate the suffix.
+  let cap := fun d a => word d (Lrc.mkPrim Lrc.primMask (Int.ofNat (2 ^ 63 - 1)) 0 [a])
+  Lrc.reshape [
+    word 7 (Lrc.mkFap index [2]), cap 8 7,
+    word 9 (Lrc.mkFap index [4]), cap 10 9,
+    word 11 (Lrc.mkFap index [5]), cap 12 11, add 13 8 12,
+    size 14 3, word 15 (Lrc.mkLit 0),
+    arr 16 Lrc.primArrSliceW [3, 15, 10],
+    arr 17 Lrc.primArrSliceW [1, 8, 13],
+    size 18 17, add 19 10 18,
+    arr 20 Lrc.primArrSliceW [3, 19, 14],
+    arr 21 Lrc.primArrAppend [16, 17],
+    arr 22 Lrc.primArrAppend [21, 20]] (Lrc.mkRet [22])
+
+def byteArrayExtraLinks (name : String) (ref first : Nat) (_ : Layout) :
+    Except String (List Lrc.Decl × List (Nat × Nat)) := do
+  let (helpers, borrows, body) ← match name with
+    | "emptyWithCapacity" | "mkEmpty" => pure ([builtinIndexDecl first], [true], byteArrayEmptyBody first)
+    | "append" | "fastAppend" => pure ([], [false, false], byteArrayAppendBody)
+    | "extract" => pure ([builtinIndexDecl first], [false, true, true], arrayExtractBody 1 first)
+    | "copySlice" => pure ([builtinIndexDecl first], [true, false, false, false, false, false],
+        byteArrayCopySliceBody first)
+    | _ => throw "rsx_lrc:unknown_byte_array_native"
+  let worker := byteArrayEntry (first + helpers.length) borrows body
+  return (helpers ++ [worker], [(ref, worker.f)])
+
+-- UTF-8 validator on the raw ByteArray carrier. These are the lead and
+-- continuation ranges of lib/rt/String.rsd's stringDecode, expressed using
+-- byte reads and comparisons so the existing LRC emitter can run them.
+private def validateUtf8Body (loopFn : Nat) (no yes : Lrc.CtorInfo) : Lrc.N :=
+  let word := fun slot expr => Lrc.mkVDecl slot Lrc.tyI64 expr Lrc.mkUnreachable
+  let idOf := Int.ofNat
+  let lit := fun slot value => word slot (Lrc.mkLit (idOf value))
+  let result := fun slot ctor => Lrc.mkVDecl slot Lrc.tyTObj (Lrc.mkCtor ctor []) (Lrc.mkRet [idOf slot])
+  let rejectJoin := 373
+  let bad := Lrc.mkJmp rejectJoin []
+  let nextByte := fun pos =>
+    let slot := 400 + pos
+    Lrc.mkVDecl slot Lrc.tyTObj (Lrc.mkFap loopFn [1, 2, idOf pos]) (Lrc.mkRet [idOf slot])
+  let testLt := fun slot arg limit pass fail =>
+    Lrc.reshape [lit slot limit, word (slot + 1) (Lrc.mkPrim Lrc.primWLt 0 0 [idOf arg, idOf slot])]
+      (Lrc.mkIfW (slot + 1) pass fail)
+  let continuation := fun slot offset lo hi rest =>
+    Lrc.reshape [lit slot offset,
+      word (slot + 1) (Lrc.mkPrim Lrc.primWAdd 0 0 [3, idOf slot]),
+      word (slot + 2) (Lrc.mkPrim Lrc.primArrGetW 1 0 [1, idOf (slot + 1)])]
+      (testLt (slot + 3) (slot + 2) lo bad
+        (testLt (slot + 5) (slot + 2) hi rest bad))
+  let sequence := fun slot count lo hi =>
+    let endpoint := slot + 1
+    let later := (List.range (count - 2)).foldr
+      (fun i rest => continuation (slot + 12 + 7 * i) (i + 2) 128 192 rest) (nextByte endpoint)
+    Lrc.reshape [lit slot count,
+      word endpoint (Lrc.mkPrim Lrc.primWAdd 0 0 [3, idOf slot]),
+      word (slot + 2) (Lrc.mkPrim Lrc.primWLe 0 0 [idOf endpoint, 2])]
+      (Lrc.mkIfW (slot + 2) (continuation (slot + 3) 1 lo hi later) bad)
+  let cases : List (Nat × Nat × Nat × Nat) :=
+    [(194, 0, 0, 0), (224, 2, 128, 192), (225, 3, 160, 192), (237, 3, 128, 192),
+      (238, 3, 128, 160), (240, 3, 128, 192), (241, 4, 144, 192),
+      (244, 4, 128, 192), (245, 4, 128, 144)]
+  let nonAscii := cases.enum.foldr (fun (i, (limit, count, lo, hi)) rest =>
+      let slot := 12 + i * 40
+      testLt slot 5 limit (if count == 0 then bad else sequence (slot + 2) count lo hi) rest) bad
+  let ascii := Lrc.reshape [lit 8 1, word 9 (Lrc.mkPrim Lrc.primWAdd 0 0 [3, 8])] (nextByte 9)
+  let loop := Lrc.mkVDecl 4 Lrc.tyI64 (Lrc.mkPrim Lrc.primWLt 0 0 [3, 2])
+    (Lrc.mkIfW 4
+      (Lrc.mkVDecl 5 Lrc.tyI64 (Lrc.mkPrim Lrc.primArrGetW 1 0 [1, 3])
+        (testLt 6 5 128 ascii nonAscii))
+      (result 10 yes))
+  Lrc.mkJDecl rejectJoin [] (result 11 no) loop
+
+def byteValidateLinks (refs : List Nat) (falseRef trueRef first : Nat) (layout : Layout) :
+    Except String (List Lrc.Decl × List (Nat × Nat)) := do
+  if refs.isEmpty then return ([], [])
+  let no ← builtinCtor layout falseRef []
+  let yes ← builtinCtor layout trueRef []
+  unless no.cidx == 0 && yes.cidx == 1 && no.tid == yes.tid do
+    throw "rsx_lrc:byte_validate_bool"
+  let loop : Lrc.Decl := {
+    f := first
+    xs := [{ x := 1, ty := Lrc.tyTObj, borrow := true },
+      { x := 2, ty := Lrc.tyI64, borrow := false },
+      { x := 3, ty := Lrc.tyI64, borrow := false }]
+    rets := [Lrc.tyTObj]
+    ext := false
+    body := validateUtf8Body first no yes }
+  let entry := byteArrayEntry (first + 1) [true]
+    (Lrc.mkVDecl 2 Lrc.tyI64 (Lrc.mkPrim Lrc.primArrUSize 0 0 [1])
+      (Lrc.mkVDecl 3 Lrc.tyI64 (Lrc.mkLit 0)
+        (Lrc.mkVDecl 4 Lrc.tyTObj (Lrc.mkFap first [1, 2, 3]) (Lrc.mkRet [4]))))
+  return ([loop, entry], refs.map fun ref => (ref, entry.f))
+
+end Rsx.LowerLrc

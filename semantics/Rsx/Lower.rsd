@@ -122,6 +122,59 @@ def isCtor (E : ResolvedEnv) (r : Nat) : Bool :=
   | some m => decide (m.mclass = .constructorM)
   | none => false
 
+/-! `transparentBody` puts the levels of a constant into the body of its definition.  Most
+    constants have none; their body is then handed out as it is stored, shared, and not rebuilt as a
+    tree at every unfolding. -/
+
+private theorem instLevel_nil (l : Level) : instLevel [] l = l := by
+  induction l with
+  | zero => rfl
+  | succ l ih => exact congrArg Level.succ ih
+  | max a b iha ihb =>
+      show Level.max (instLevel [] a) (instLevel [] b) = _
+      rw [iha, ihb]
+  | imax a b iha ihb =>
+      show Level.imax (instLevel [] a) (instLevel [] b) = _
+      rw [iha, ihb]
+  | param i => rfl
+
+private theorem instantiateLevels_nil (e : Expr Nat) : instantiateLevels [] e = e := by
+  have h : instLevel [] = id := funext instLevel_nil
+  induction e with
+  | bvar | lit => rfl
+  | sort l => simp only [instantiateLevels, instLevel_nil]
+  | const r ms => simp only [instantiateLevels, h, List.map_id]
+  | app f a ihf iha => simp only [instantiateLevels, ihf, iha]
+  | lam A b ihA ihb | pi A b ihA ihb => simp only [instantiateLevels, ihA, ihb]
+  | letE A v b ihA ihv ihb => simp only [instantiateLevels, ihA, ihv, ihb]
+
+private def transparentBodyShared (E : ResolvedEnv) (r : Nat) (ls : List Level) :
+    Option (Expr Nat) :=
+  match E.members r with
+  | some m =>
+      if transparent m.mclass then
+        match m.body, ls with
+        | some b, [] => some b
+        | some b, _ :: _ => some (instantiateLevels ls b)
+        | none, _ => none
+      else none
+  | none => none
+
+@[csimp] private theorem transparentBody_eq_shared : @transparentBody = @transparentBodyShared := by
+  funext E r ls
+  unfold transparentBody transparentBodyShared
+  cases E.members r with
+  | none => rfl
+  | some m =>
+      dsimp only
+      split
+      · cases m.body with
+        | none => rfl
+        | some b => cases ls with
+          | nil => simp only [instantiateLevels_nil]
+          | cons => rfl
+      · rfl
+
 /-- erasure, parametric in the relevance test `irr` (the reference instance is
     `irrelevant E n`; the controls plant a wrong one) and in the global table `gi`
     (`gi r = some i`: constant `r` is the `i`-th partial definition, erased to `glob i`
@@ -600,6 +653,30 @@ private def findLastSortDomIdx (doms : List (Rsx.Expr Nat)) : Option Nat :=
         | _ => acc
     | none => acc) none
 
+def extractCaseCtor (sharedDoms : List (Rsx.Expr Nat)) (pos : Nat) : Option CasesCtorRule :=
+  match sharedDoms.get? pos with
+  | none => none
+  | some minorDom =>
+      let (mDoms, mConcl) := peelAllPis minorDom
+      let D := mDoms.length
+      match (Rsx.appsSpine mConcl).2.getLast? with
+      | none => none
+      | some ctorApp =>
+          let (cHead, cArgs) := Rsx.appsSpine ctorApp
+          match cHead with
+          | .const ctorRef _ =>
+              let paramCount := (cArgs.takeWhile fun a =>
+                match a with | .bvar i => decide (i ≥ D) | _ => true).length
+              let nfields := cArgs.length - paramCount
+              if D < nfields then none
+              else some ⟨ctorRef, pos, paramCount, nfields, D - nfields⟩
+          | _ => none
+
+def extractPropSingleton (isPropFam : Bool) (ctors : List CasesCtorRule) : Option (Nat × Nat) :=
+  match ctors with
+  | [c] => if isPropFam && c.nihs == 0 then some (c.minorIdx, c.nfields) else none
+  | _ => none
+
 def extractCasesRules (E : Rsx.ResolvedEnv) (recRefs : List Nat) : List (Nat × CasesRule) :=
   recRefs.filterMap fun r =>
     match E.members r with
@@ -621,25 +698,7 @@ def extractCasesRules (E : Rsx.ResolvedEnv) (recRefs : List Nat) : List (Nat × 
                     | some lastMotive =>
                         let prefixLen := lastMotive + 1
                         let minorPositions := (List.range (preIdxCount - prefixLen)).map (· + prefixLen)
-                        let ctors : List CasesCtorRule :=
-                          minorPositions.filterMap fun pos =>
-                            match sharedDoms.get? pos with
-                            | none => none
-                            | some minorDom =>
-                                let (mDoms, mConcl) := peelAllPis minorDom
-                                let D := mDoms.length
-                                match (Rsx.appsSpine mConcl).2.getLast? with
-                                | none => none
-                                | some ctorApp =>
-                                    let (cHead, cArgs) := Rsx.appsSpine ctorApp
-                                    match cHead with
-                                    | .const ctorRef _ =>
-                                        let paramCount := (cArgs.takeWhile fun a =>
-                                          match a with | .bvar i => decide (i ≥ D) | _ => true).length
-                                        let nfields := cArgs.length - paramCount
-                                        if D < nfields then none
-                                        else some ⟨ctorRef, pos, paramCount, nfields, D - nfields⟩
-                                    | _ => none
+                        let ctors := minorPositions.filterMap (extractCaseCtor sharedDoms)
                         if ctors.length != minorPositions.length then none
                         else
                           let isPropFam : Bool := match E.members famRef with
@@ -648,10 +707,7 @@ def extractCasesRules (E : Rsx.ResolvedEnv) (recRefs : List Nat) : List (Nat × 
                                 | .sort l => levelAlwaysZero l
                                 | _ => false
                             | none => false
-                          let propSing : Option (Nat × Nat) :=
-                            match ctors with
-                            | [c] => if isPropFam && c.nihs == 0 then some (c.minorIdx, c.nfields) else none
-                            | _ => none
+                          let propSing := extractPropSingleton isPropFam ctors
                           some (casesOnTag r, {
                             recRef := casesOnTag r
                             famRef := famRef
@@ -663,6 +719,55 @@ def extractCasesRules (E : Rsx.ResolvedEnv) (recRefs : List Nat) : List (Nat × 
           else none
         else none
     | none => none
+
+/-- Extraction keeps all references when each reference yields a rule. -/
+theorem extractCasesRules_length (E : ResolvedEnv) (refs : List Nat)
+    (each : ∀ r ∈ refs, (extractCasesRules E [r]).length = 1) :
+    (extractCasesRules E refs).length = refs.length := by
+  induction refs with
+  | nil => rfl
+  | cons r rest ih =>
+    have head := each r (by simp)
+    have tail := ih (fun r member => each r (by simp [member]))
+    rw [show r :: rest = [r] ++ rest from rfl]
+    simp only [extractCasesRules, List.filterMap_append, List.length_append, List.length_cons, List.length_nil] at *
+    omega
+
+/-- Selecting a rule depends on the recursor class and type. The family
+    lookup can change rule metadata while preserving whether a rule is found. -/
+theorem extractCasesRules_singleton_length_congr (E F : ResolvedEnv) (r : Nat)
+    (same : (E.members r).map (fun m => (m.mclass, m.mtype)) =
+      (F.members r).map (fun m => (m.mclass, m.mtype))) :
+    (extractCasesRules E [r]).length = (extractCasesRules F [r]).length := by
+  cases he : E.members r with
+  | none =>
+    have hf : F.members r = none := by simpa [he] using same.symm
+    simp [extractCasesRules, he, hf]
+  | some e =>
+    cases hf : F.members r with
+    | none => simp [he, hf] at same
+    | some f =>
+      simp only [he, hf, Option.map, Option.some.injEq, Prod.mk.injEq] at same
+      simp only [extractCasesRules, List.length_filterMap_eq_countP, List.countP_cons,
+        List.countP_nil, he, hf, ← same.1, ← same.2]
+      by_cases isRec : e.mclass = .recursorM
+      · simp only [isRec, if_true]
+        generalize peel : peelAllPis e.mtype = peeled
+        rcases peeled with ⟨doms, body⟩
+        generalize spine : appsSpine body = app
+        rcases app with ⟨head, args⟩
+        by_cases gate : (decide (doms.length ≥ 2) && !args.isEmpty &&
+            decide (doms.length ≥ args.length + 1)) = true
+        · simp only [gate, if_true]
+          cases head <;> cases getMajor : doms.get? (doms.length - 1) <;> try rfl
+          rename_i major
+          generalize family : (appsSpine major).1 = familyHead
+          cases familyHead <;> simp (config := {failIfUnchanged := false}) only [family] <;> try rfl
+          cases last : findLastSortDomIdx (doms.take (doms.length - 1 - (args.length - 1))) <;> try rfl
+          simp only [last]
+          split <;> rfl
+        · simp only [gate, Bool.false_eq_true, if_false]
+      · simp [isRec]
 
 /-- Carry the binder depth until the substituted variable is actually read.
 Eagerly lifting the replacement at each binder walks large arguments even
@@ -702,6 +807,11 @@ private theorem instantiateForErasure_eq (replacement e : Rsx.Expr Nat) (depth :
   | letE ty v b iht ihv ihb =>
       simp only [instantiateForErasure, Rsx.instantiate, iht, ihv, ihb, Rsx.idxCopy_succ]
 
+theorem instantiateForErasure_zero (replacement e : Rsx.Expr Nat) :
+    instantiateForErasure replacement e 0 = Rsx.instantiate0 replacement e := by
+  rw [instantiateForErasure_eq, Rsx.idxCopy_zero]
+  rfl
+
 def whnfCtx (E : Rsx.ResolvedEnv) (Γ : Rsx.LCtx) : Nat → Rsx.Expr Nat → Rsx.Expr Nat
   | 0, e => e
   | f + 1, e =>
@@ -730,6 +840,309 @@ def isArityCtx (E : Rsx.ResolvedEnv) (whnfBudget : Nat) :
       | .sort _ => true
       | .pi A B => isArityCtx E whnfBudget d (.assumption A :: Γ) B
       | _ => false
+
+section InferTShape
+
+variable {E : ResolvedEnv} {n : Nat}
+
+/- The syntactic checker on a sort is the successor sort. Not AdeqApp. -/
+theorem inferT_sort {E : ResolvedEnv} {n : Nat} (Γ : LCtx) (l : Level) :
+    inferT E n Γ (.sort l) = some (.sort (.succ l)) := rfl
+
+/- The syntactic checker on a bound variable is the context lookup.
+   The `match` in `checkT` is split, then each branch is the lookup
+   equation. Not AdeqApp, AdeqLetE, or AdeqConstDelta. -/
+theorem inferT_bvar {E : ResolvedEnv} {n : Nat} (Γ : LCtx) (i : Nat) :
+    inferT E n Γ (.bvar i) = lookupType Γ i := by
+  unfold inferT checkT
+  split <;> simp_all
+
+
+theorem checkT_of_inferT {Γ : LCtx} {e T : Expr Nat}
+    (h : inferT E n Γ e = some T) : ∃ d, checkT E n Γ e = some ⟨T, d⟩ := by
+  unfold inferT at h
+  cases hc : checkT E n Γ e with
+  | none => simp [hc] at h
+  | some s =>
+      cases s with
+      | mk T' d =>
+          have hT : T' = T := by
+            have hmap : some T' = some T := by
+              simpa [hc, Option.map] using h
+            exact Option.some.inj hmap
+          refine ⟨hT ▸ d, ?_⟩
+          cases hT
+          rfl
+
+def constType (E : ResolvedEnv) (n r : Nat) (ls : List Level) : Option (Expr Nat) :=
+  match E.members r with
+  | none => none
+  | some m =>
+      if ls.length = m.arity then
+        if levelsBounded n ls = true then some (instantiateLevels ls m.mtype) else none
+      else none
+
+theorem members_cases (r : Nat) :
+    E.members r = none ∨ ∃ m, E.members r = some m := by
+  have H : ∀ x, x = E.members r → E.members r = none ∨ ∃ m, E.members r = some m := by
+    intro x hx
+    cases x with
+    | none => exact Or.inl hx.symm
+    | some m => exact Or.inr ⟨m, hx.symm⟩
+  exact H (E.members r) rfl
+
+theorem inferT_const_eval (Γ : LCtx) (r : Nat) (ls : List Level) :
+    inferT E n Γ (.const r ls) = constType E n r ls := by
+  unfold inferT checkT checkConstT constType
+  split
+  · rename_i m hm
+    conv =>
+      rhs
+      rw [hm]
+      dsimp
+    by_cases hlen : ls.length = m.arity
+    · rw [dif_pos hlen, if_pos hlen]
+      by_cases hwf : levelsBounded n ls = true
+      · rw [dif_pos hwf, if_pos hwf]
+        simp only [Option.map]
+      · rw [dif_neg hwf, if_neg hwf]
+        simp only [Option.map]
+    · rw [dif_neg hlen, if_neg hlen]
+      simp only [Option.map]
+  · rename_i hm
+    conv =>
+      rhs
+      rw [hm]
+      dsimp
+    simp [Option.map]
+
+theorem inferT_const_indep (Γ1 Γ2 : LCtx) (r : Nat) (ls : List Level) :
+    inferT E n Γ1 (.const r ls) = inferT E n Γ2 (.const r ls) := by
+  rw [inferT_const_eval Γ1, inferT_const_eval Γ2]
+
+theorem inferT_const_some {Γ : LCtx} {r : Nat} {ls : List Level} {T : Expr Nat} :
+    inferT E n Γ (.const r ls) = some T ↔
+      ∃ m, E.members r = some m ∧ ls.length = m.arity ∧
+        levelsBounded n ls = true ∧ T = instantiateLevels ls m.mtype := by
+  constructor
+  · intro h
+    rw [inferT_const_eval] at h
+    rcases members_cases r with hm | ⟨m, hm⟩
+    · unfold constType at h
+      rw [hm] at h
+      simp at h
+    · unfold constType at h
+      rw [hm] at h
+      dsimp at h
+      by_cases hlen : ls.length = m.arity
+      · rw [if_pos hlen] at h
+        by_cases hwf : levelsBounded n ls = true
+        · rw [if_pos hwf] at h
+          exact ⟨m, hm, hlen, hwf, (Option.some.inj h).symm⟩
+        · rw [if_neg hwf] at h
+          simp at h
+      · rw [if_neg hlen] at h
+        simp at h
+  · intro ⟨m, hm, hlen, hwf, hT⟩
+    subst hT
+    rw [inferT_const_eval]
+    unfold constType
+    rw [hm]
+    dsimp
+    rw [if_pos hlen, if_pos hwf]
+
+
+theorem inferT_pi_some {Γ : LCtx} {A B T : Expr Nat} :
+    inferT E n Γ (.pi A B) = some T ↔
+      ∃ u v, inferT E n Γ A = some (.sort u) ∧
+        inferT E n (.assumption A :: Γ) B = some (.sort v) ∧
+        T = .sort (.imax u v) := by
+  constructor
+  · intro h
+    cases hA : checkT E n Γ A with
+    | none =>
+        unfold inferT checkT at h
+        simp [hA] at h
+    | some sA =>
+        cases sA with
+        | mk TA dA =>
+            cases TA with
+            | sort u =>
+                cases hB : checkT E n (.assumption A :: Γ) B with
+                | none =>
+                    unfold inferT checkT at h
+                    simp [hA, hB] at h
+                | some sB =>
+                    cases sB with
+                    | mk TB dB =>
+                        cases TB with
+                        | sort v =>
+                            unfold inferT checkT at h
+                            simp only [hA, hB, Option.map] at h
+                            refine ⟨u, v, ?_, ?_, (Option.some.inj h).symm⟩
+                            · rw [inferT, hA]; rfl
+                            · rw [inferT, hB]; rfl
+                        | _ =>
+                            unfold inferT checkT at h
+                            simp [hA, hB] at h
+            | _ =>
+                unfold inferT checkT at h
+                simp [hA] at h
+  · intro ⟨u, v, hA, hB, hT⟩
+    subst hT
+    obtain ⟨_, hAc⟩ := checkT_of_inferT hA
+    obtain ⟨_, hBc⟩ := checkT_of_inferT hB
+    unfold inferT checkT
+    rw [hAc, hBc]
+    rfl
+
+theorem inferT_lam_some {Γ : LCtx} {A b T : Expr Nat} :
+    inferT E n Γ (.lam A b) = some T ↔
+      ∃ u B, inferT E n Γ A = some (.sort u) ∧
+        inferT E n (.assumption A :: Γ) b = some B ∧
+        T = .pi A B := by
+  constructor
+  · intro h
+    cases hA : checkT E n Γ A with
+    | none =>
+        unfold inferT checkT at h
+        simp [hA] at h
+    | some sA =>
+        cases sA with
+        | mk TA dA =>
+            cases TA with
+            | sort u =>
+                cases hb : checkT E n (.assumption A :: Γ) b with
+                | none =>
+                    unfold inferT checkT at h
+                    simp [hA, hb] at h
+                | some sB =>
+                    cases sB with
+                    | mk B dB =>
+                        unfold inferT checkT at h
+                        simp only [hA, hb, Option.map] at h
+                        refine ⟨u, B, ?_, ?_, (Option.some.inj h).symm⟩
+                        · rw [inferT, hA]; rfl
+                        · rw [inferT, hb]; rfl
+            | _ =>
+                unfold inferT checkT at h
+                simp [hA] at h
+  · intro ⟨u, B, hA, hb, hT⟩
+    subst hT
+    obtain ⟨_, hAc⟩ := checkT_of_inferT hA
+    obtain ⟨_, hbc⟩ := checkT_of_inferT hb
+    unfold inferT checkT
+    rw [hAc, hbc]
+    rfl
+
+theorem inferT_app_some {Γ : LCtx} {f a T : Expr Nat} :
+    inferT E n Γ (.app f a) = some T ↔
+      ∃ A B, inferT E n Γ f = some (.pi A B) ∧
+        inferT E n Γ a = some A ∧
+        T = instantiate0 a B := by
+  constructor
+  · intro h
+    cases hf : checkT E n Γ f with
+    | none =>
+        unfold inferT checkT at h
+        simp [hf] at h
+    | some sf =>
+        cases sf with
+        | mk Tf df =>
+            cases Tf with
+            | pi A B =>
+                cases ha : checkT E n Γ a with
+                | none =>
+                    unfold inferT checkT at h
+                    simp [hf, ha] at h
+                | some sa =>
+                    cases sa with
+                    | mk A' da =>
+                        unfold inferT checkT at h
+                        simp only [hf, ha] at h
+                        by_cases heq : A' = A
+                        · rw [dif_pos heq] at h
+                          simp only [Option.map] at h
+                          refine ⟨A, B, ?_, ?_, (Option.some.inj h).symm⟩
+                          · rw [inferT, hf]; rfl
+                          · rw [inferT, ha]
+                            simp only [Option.map]
+                            exact congrArg some heq
+                        · rw [dif_neg heq] at h
+                          simp at h
+            | _ =>
+                unfold inferT checkT at h
+                simp [hf] at h
+  · intro ⟨A, B, hf, ha, hT⟩
+    subst hT
+    obtain ⟨_, hfc⟩ := checkT_of_inferT hf
+    obtain ⟨_, hac⟩ := checkT_of_inferT ha
+    unfold inferT checkT
+    simp [hfc, hac]
+
+theorem inferT_letE_some {Γ : LCtx} {A v b T : Expr Nat} :
+    inferT E n Γ (.letE A v b) = some T ↔
+      ∃ u B, inferT E n Γ A = some (.sort u) ∧
+        inferT E n Γ v = some A ∧
+        inferT E n (.letBinding A v :: Γ) b = some B ∧
+        T = instantiate0 v B := by
+  constructor
+  · intro h
+    cases hA : checkT E n Γ A with
+    | none =>
+        unfold inferT checkT at h
+        simp [hA] at h
+    | some sA =>
+        cases sA with
+        | mk TA dA =>
+            cases TA with
+            | sort u =>
+                cases hv : checkT E n Γ v with
+                | none =>
+                    unfold inferT checkT at h
+                    simp [hA, hv] at h
+                | some sv =>
+                    cases sv with
+                    | mk A' dv =>
+                        cases hb : checkT E n (.letBinding A v :: Γ) b with
+                        | none =>
+                            unfold inferT checkT at h
+                            simp [hA, hv, hb] at h
+                        | some sb =>
+                            cases sb with
+                            | mk B db =>
+                                unfold inferT checkT at h
+                                simp only [hA, hv, hb] at h
+                                by_cases heq : A' = A
+                                · rw [dif_pos heq] at h
+                                  simp only [Option.map] at h
+                                  refine ⟨u, B, ?_, ?_, ?_, (Option.some.inj h).symm⟩
+                                  · rw [inferT, hA]; rfl
+                                  · rw [inferT, hv]
+                                    simp only [Option.map]
+                                    exact congrArg some heq
+                                  · rw [inferT, hb]; rfl
+                                · rw [dif_neg heq] at h
+                                  simp at h
+            | _ =>
+                unfold inferT checkT at h
+                simp [hA] at h
+  · intro ⟨u, B, hA, hv, hb, hT⟩
+    subst hT
+    obtain ⟨_, hAc⟩ := checkT_of_inferT hA
+    obtain ⟨_, hvc⟩ := checkT_of_inferT hv
+    obtain ⟨_, hbc⟩ := checkT_of_inferT hb
+    unfold inferT checkT
+    simp [hAc, hvc, hbc]
+
+
+end InferTShape
+
+theorem levelsBounded_eq_all (n : Nat) (ls : List Level) :
+    levelsBounded n ls = ls.all (levelBounded n) := by
+  induction ls with
+  | nil => rfl
+  | cons l ls ih => simp [levelsBounded, ih]
 
 def inferTR2 (E : Rsx.ResolvedEnv) (natRef : Option Nat) (whnfBudget : Nat) :
     Nat → Nat → Rsx.LCtx → Rsx.Expr Nat → Option (Rsx.Expr Nat)
@@ -771,19 +1184,1526 @@ def inferTR2 (E : Rsx.ResolvedEnv) (natRef : Option Nat) (whnfBudget : Nat) :
       inferTR2 E natRef whnfBudget fuel n (.letBinding A v :: Γ) b
         |>.map (fun T => instantiateForErasure v T 0)
 
+/-- The inference's fuel is its depth along one path: the function of an application, the body of a lambda and
+    of a let, both sides of a `Π`. At 128 a chain of more than 128 lets (or lambdas) was left to the fallback,
+    `irrelevant`, which is the certified checker on the whole term: the erasure asks at every let of the chain,
+    so a chain of n lets cost n full checks of it, each variable a walk of the context (2026-12-16: con-leche's
+    certificate definitions are chains of 8000 lets; its compile did not end in an hour, 85% of it in
+    `List.get?` under `lookupType` under `checkT`). 65536 is the erasure's own default fuel: no term the
+    erasure can walk is deeper. Both theorems of `Rsx/AdequacyR2.lean` hold for every fuel. -/
 def irrelevantR2 (E : Rsx.ResolvedEnv) (r2 : R2Env) (n : Nat)
     (Γ : Rsx.LCtx) (e : Rsx.Expr Nat) : Bool :=
   let natRef := r2.lit.map (·.natRef)
-  match inferTR2 E natRef 48 128 n Γ e with
+  match inferTR2 E natRef 48 65536 n Γ e with
   | some T =>
-      isArityCtx E 48 64 Γ T ||
-        match inferTR2 E natRef 48 128 n Γ T with
+      isArity T || isArityCtx E 48 64 Γ T ||
+        match inferTR2 E natRef 48 65536 n Γ T with
         | some U =>
-            match whnfCtx E Γ 48 U with
-            | .sort l => levelAlwaysZero l
-            | _ => false
-        | none => false
-  | none => false
+            isPropSort U ||
+              match whnfCtx E Γ 48 U with
+              | .sort l => levelAlwaysZero l
+              | _ => false
+        | none => irrelevant E n Γ e
+  | none => irrelevant E n Γ e
+
+/-- `whnfCtx` is inert on a syntactic `Π`-type: it is a value form, so no reduction
+    fires and the term is returned unchanged. This makes the `whnfCtx` step of
+    `inferTR2`'s application rule a no-op on the types a `checkT`-typed term carries,
+    which is the hook the r2-to-r1 inference-soundness proof (b) uses. -/
+theorem whnfCtx_pi (E : Rsx.ResolvedEnv) (Γ : Rsx.LCtx) (wb : Nat) (A B : Rsx.Expr Nat) :
+    whnfCtx E Γ wb (.pi A B) = .pi A B := by
+  cases wb <;> rfl
+
+/-- `whnfCtx` is inert on a `Sort`: same value-form argument as `whnfCtx_pi`, used for
+    the `Π` rule's two sub-sorts. -/
+theorem whnfCtx_sort (E : Rsx.ResolvedEnv) (Γ : Rsx.LCtx) (wb : Nat) (l : Rsx.Level) :
+    whnfCtx E Γ wb (.sort l) = .sort l := by
+  cases wb <;> rfl
+
+#print axioms whnfCtx_pi
+#print axioms whnfCtx_sort
+
+/-! ### The relevance test without substitution
+
+`irrelevantR2` infers the type of the term, and every step of that inference copies a type: `instantiateForErasure`
+at an application and a let, the same again for each head step of `whnfCtx`. In the W11 compile of a front end of
+7,734 members this took 83 to 87 % of the time (2026-12-23). `irrelevantM` gives the same answer and never copies,
+lifts or instantiates a term: it keeps the term as it is and collects the substitution beside it (M. Abadi,
+L. Cardelli, P.-L. Curien, J.-J. Levy, "Explicit substitutions", Journal of Functional Programming 1(4), 1991). The
+two are equal for every environment, context and term (`irrelevantR2_eq_irrelevantM`), and the compiled callers run
+`irrelevantM`. -/
+
+/-- A substitution that is collected beside a term in place of being applied to it. -/
+inductive ESub : Type
+  /-- variable `i` stands for variable `i + n` -/
+  | shift (n : Nat)
+  /-- variable 0 stands for the closure `(e, ls, s)`, variable `i + 1` for what `rest` says of `i` -/
+  | cons (e : Expr Nat) (ls : List Level) (s : ESub) (rest : ESub)
+  /-- first `s`, then `t` -/
+  | comp (s t : ESub)
+
+/-- A term, the levels of its parameters and what its variables stand for. -/
+structure EClo where
+  e : Expr Nat
+  ls : List Level
+  s : ESub
+
+def ESub.size : ESub → Nat
+  | .shift _ => 1
+  | .cons _ _ s r => s.size + r.size + 1
+  | .comp s t => s.size + t.size + 1
+
+/-- First `shift a`, then `t`: a shift walks into a list of closures. -/
+def ESub.drop : Nat → ESub → ESub
+  | 0, t => t
+  | n + 1, .cons _ _ _ r => ESub.drop n r
+  | a, .shift b => .shift (a + b)
+  | a, t => .comp (.shift a) t
+
+/-- `comp`, with the chain kept short. -/
+def ESub.andThen (s t : ESub) : ESub :=
+  match s, t with
+  | s, .shift 0 => s
+  | .shift a, t => ESub.drop a t
+  | .comp s (.shift a), t => .comp s (ESub.drop a t)
+  | s, t => .comp s t
+
+/-- What variable `i` stands for: a closure, or a variable of the context. -/
+def ESub.get : ESub → Nat → EClo ⊕ Nat
+  | .shift n, i => .inr (i + n)
+  | .cons e ls s _, 0 => .inl ⟨e, ls, s⟩
+  | .cons _ _ _ r, i + 1 => ESub.get r i
+  | .comp s t, i =>
+      match ESub.get s i with
+      | .inl c => .inl ⟨c.e, c.ls, c.s.andThen t⟩
+      | .inr j => ESub.get t j
+
+private theorem ESub.size_drop : ∀ (a : Nat) (t : ESub), (ESub.drop a t).size ≤ t.size + 2
+  | 0, t => by simp only [ESub.drop]; omega
+  | n + 1, .cons _ _ s r => by
+      have ih := ESub.size_drop n r
+      simp only [ESub.drop, ESub.size]; omega
+  | _ + 1, .shift _ => by simp only [ESub.drop, ESub.size]; omega
+  | _ + 1, .comp _ _ => by simp only [ESub.drop, ESub.size]; omega
+
+private theorem ESub.size_andThen (s t : ESub) : (s.andThen t).size ≤ s.size + t.size + 1 := by
+  unfold ESub.andThen
+  split
+  · omega
+  · have := ESub.size_drop (by assumption) t; simp only [ESub.size]; omega
+  · simp only [ESub.size]
+    exact Nat.le_trans (Nat.add_le_add_right (Nat.add_le_add_left (ESub.size_drop _ _) _) _) (by omega)
+  · simp only [ESub.size]; omega
+
+private theorem ESub.size_get : ∀ {s : ESub} {i : Nat} {c : EClo}, s.get i = .inl c → c.s.size < s.size
+  | .shift _, _, _, h => by simp [ESub.get] at h
+  | .cons _ _ s _, 0, _, h => by
+      cases h
+      show s.size < s.size + _ + 1
+      omega
+  | .cons _ _ s r, i + 1, c, h => by
+      have ih := ESub.size_get (s := r) (i := i) h
+      simp only [ESub.size]; omega
+  | .comp s t, i, c, h => by
+      simp only [ESub.get] at h
+      split at h
+      · next d hd =>
+        cases h
+        have ih := ESub.size_get hd
+        have le := ESub.size_andThen d.s t
+        show (d.s.andThen t).size < (ESub.comp s t).size
+        simp only [ESub.size]; omega
+      · have ih := ESub.size_get h
+        simp only [ESub.size]; omega
+
+/-- The substitution below one binder. -/
+def ESub.up : ESub → ESub
+  | .shift 0 => .shift 0
+  | s => .cons (.bvar 0) [] (.shift 0) (s.andThen (.shift 1))
+
+/-- Read the variables that `s` holds, down to a term that is not one, or to a variable of the context. -/
+def EClo.resolve (c : EClo) : EClo :=
+  match c.e with
+  | .bvar i =>
+      match _h : c.s.get i with
+      | .inl c' => EClo.resolve c'
+      | .inr j => ⟨.bvar j, [], .shift 0⟩
+  | _ => c
+termination_by c.s.size
+decreasing_by exact ESub.size_get _h
+
+/-- A type that the inference returns. `pi` is the type of a lambda; its second part lives under the binder. -/
+inductive ETy : Type
+  | clo (c : EClo)
+  | pi (A : EClo) (B : ETy)
+
+def ETy.sub : ETy → ESub → ETy
+  | .clo c, t => .clo ⟨c.e, c.ls, c.s.andThen t⟩
+  | .pi A B, t => .pi ⟨A.e, A.ls, A.s.andThen t⟩ (ETy.sub B t.up)
+
+/-- A context: an `LCtx` with entries in front whose types and values are closures. -/
+inductive ECtx : Type
+  | base (Γ : LCtx)
+  | assume (A : EClo) (rest : ECtx)
+  | define (A v : EClo) (rest : ECtx)
+
+/-- The type of variable `i` as the context has it, before `lookupType` lifts it. -/
+def ECtx.typeAt : ECtx → Nat → Option EClo
+  | .base Γ, i =>
+      match Γ.get? i with
+      | some (.assumption a) => some ⟨a, [], .shift 0⟩
+      | some (.letBinding a _) => some ⟨a, [], .shift 0⟩
+      | none => none
+  | .assume A _, 0 => some A
+  | .assume _ c, i + 1 => ECtx.typeAt c i
+  | .define A _ _, 0 => some A
+  | .define _ _ c, i + 1 => ECtx.typeAt c i
+
+/-- The value of variable `i` as the context has it, before `lookupValue` lifts it. -/
+def ECtx.valueOf : ECtx → Nat → Option EClo
+  | .base Γ, i =>
+      match Γ.get? i with
+      | some (.letBinding _ v) => some ⟨v, [], .shift 0⟩
+      | _ => none
+  | .assume _ _, 0 => none
+  | .assume _ c, i + 1 => ECtx.valueOf c i
+  | .define _ v _, 0 => some v
+  | .define _ _ c, i + 1 => ECtx.valueOf c i
+
+/-- An entry of the context seen from `i + 1` entries further in. -/
+def EClo.behind (c : EClo) (i : Nat) : EClo := ⟨c.e, c.ls, c.s.andThen (.shift (i + 1))⟩
+
+/-- What `whnfCtx` ends at, as far as its callers look. -/
+inductive EHead : Type
+  | sort (l : Level)
+  /-- a `Π` of the text: domain `A` behind `s`, body `B` below `s.up` -/
+  | piC (A B : Expr Nat) (ls : List Level) (s : ESub)
+  /-- the type of a lambda -/
+  | piV (A : EClo) (B : ETy)
+  | other
+
+/-- The body that `transparentBody` unfolds, before the levels are put into it. -/
+def unfoldRaw (E : ResolvedEnv) (r : Nat) : Option (Expr Nat) :=
+  match E.members r with
+  | some m => if transparent m.mclass then m.body else none
+  | none => none
+
+/-- The head that `whnfCtx` reaches from the term `e` behind `s`, on the arguments `stk`. A step costs one of the
+    budget here exactly where it costs one there: pushing an argument and reading a variable that `s` holds are free. -/
+def whnfRun (E : ResolvedEnv) (Γ : ECtx) (b : Nat) (e : Expr Nat) (ls : List Level) (s : ESub)
+    (stk : List EClo) : EHead :=
+  match e with
+  | .app f a => whnfRun E Γ b f ls s (⟨a, ls, s⟩ :: stk)
+  | .bvar i =>
+      match _h : s.get i with
+      | .inl c => whnfRun E Γ b c.e c.ls c.s stk
+      | .inr j =>
+          match b, Γ.valueOf j with
+          | b + 1, some v => whnfRun E Γ b v.e v.ls (v.behind j).s stk
+          | _, _ => .other
+  | .lam _ body =>
+      match stk, b with
+      | a :: stk, b + 1 => whnfRun E Γ b body ls (.cons a.e a.ls a.s s) stk
+      | _, _ => .other
+  | .letE _ v body =>
+      match b with
+      | b + 1 => whnfRun E Γ b body ls (.cons v ls s s) stk
+      | 0 => .other
+  | .const r ms =>
+      match b, unfoldRaw E r with
+      | b + 1, some body => whnfRun E Γ b body (ms.map (instLevel ls)) (.shift 0) stk
+      | _, _ => .other
+  | .pi A body =>
+      match stk with
+      | [] => .piC A body ls s
+      | _ => .other
+  | .sort l =>
+      match stk with
+      | [] => .sort (instLevel ls l)
+      | _ => .other
+  | .lit _ => .other
+termination_by (b, s.size, sizeOf e)
+decreasing_by
+  all_goals first
+    | exact Prod.Lex.left _ _ (Nat.lt_succ_self _)
+    | exact Prod.Lex.right _ (Prod.Lex.left _ _ (ESub.size_get _h))
+    | exact Prod.Lex.right _ (Prod.Lex.right _ (by simp only [Expr.app.sizeOf_spec]; omega))
+
+def whnfTy (E : ResolvedEnv) (b : Nat) (Γ : ECtx) : ETy → EHead
+  | .clo c => whnfRun E Γ b c.e c.ls c.s []
+  | .pi A B => .piV A B
+
+/-- The `Π` rule, from the types of the two sides. -/
+def piRule (E : ResolvedEnv) (wb : Nat) (Γ Γ' : ECtx) (TA TB : Option ETy) : Option ETy :=
+  match TA, TB with
+  | some TA, some TB =>
+      match whnfTy E wb Γ TA, whnfTy E wb Γ' TB with
+      | .sort u, .sort v => some (.clo ⟨.sort (.imax u v), [], .shift 0⟩)
+      | _, _ => none
+  | _, _ => none
+
+/-- `inferTR2` on a closure. -/
+def inferClo (E : ResolvedEnv) (natRef : Option Nat) (wb n : Nat) (fuel : Nat) (Γ : ECtx) (c : EClo) : Option ETy :=
+  match fuel with
+  | 0 => none
+  | fuel + 1 =>
+      let c := c.resolve
+      match c.e with
+      | .bvar i => (Γ.typeAt i).map fun a => .clo (a.behind i)
+      | .sort l =>
+          if levelBounded n (instLevel c.ls l) then
+            some (.clo ⟨.sort (.succ (instLevel c.ls l)), [], .shift 0⟩)
+          else none
+      | .lit _ =>
+          match natRef with
+          | some nr => some (.clo ⟨.const nr [], [], .shift 0⟩)
+          | none => none
+      | .const r ms =>
+          match E.members r with
+          | some m =>
+              let ls := ms.map (instLevel c.ls)
+              if ls.length == m.arity && ls.all (levelBounded n) then some (.clo ⟨m.mtype, ls, .shift 0⟩)
+              else none
+          | none => none
+      | .app g a =>
+          match inferClo E natRef wb n fuel Γ ⟨g, c.ls, c.s⟩ with
+          | some Tg =>
+              match whnfTy E wb Γ Tg with
+              | .piC _ B ls s => some (.clo ⟨B, ls, .cons a c.ls c.s s⟩)
+              | .piV _ B => some (B.sub (.cons a c.ls c.s (.shift 0)))
+              | _ => none
+          | none => none
+      | .lam A b =>
+          match inferClo E natRef wb n fuel (.assume ⟨A, c.ls, c.s⟩ Γ) ⟨b, c.ls, c.s.up⟩ with
+          | some B => some (.pi ⟨A, c.ls, c.s⟩ B)
+          | none => none
+      | .pi A B =>
+          piRule E wb Γ (.assume ⟨A, c.ls, c.s⟩ Γ)
+            (inferClo E natRef wb n fuel Γ ⟨A, c.ls, c.s⟩)
+            (inferClo E natRef wb n fuel (.assume ⟨A, c.ls, c.s⟩ Γ) ⟨B, c.ls, c.s.up⟩)
+      | .letE A v b =>
+          (inferClo E natRef wb n fuel (.define ⟨A, c.ls, c.s⟩ ⟨v, c.ls, c.s⟩ Γ) ⟨b, c.ls, c.s.up⟩).map
+            fun T => T.sub (.cons v c.ls c.s (.shift 0))
+
+/-- `inferTR2` on a type that the inference returned. -/
+def inferTy (E : ResolvedEnv) (natRef : Option Nat) (wb n : Nat) : Nat → ECtx → ETy → Option ETy
+  | fuel, Γ, .clo c => inferClo E natRef wb n fuel Γ c
+  | 0, _, .pi _ _ => none
+  | fuel + 1, Γ, .pi A B =>
+      piRule E wb Γ (.assume A Γ) (inferClo E natRef wb n fuel Γ A)
+        (inferTy E natRef wb n fuel (.assume A Γ) B)
+
+/-- `isArityCtx` on a type that the inference returned. -/
+def arityCtxTy (E : ResolvedEnv) (wb : Nat) : Nat → ECtx → ETy → Bool
+  | 0, _, _ => false
+  | d + 1, Γ, T =>
+      match whnfTy E wb Γ T with
+      | .sort _ => true
+      | .piC A B ls s => arityCtxTy E wb d (.assume ⟨A, ls, s⟩ Γ) (.clo ⟨B, ls, s.up⟩)
+      | .piV A B => arityCtxTy E wb d (.assume A Γ) B
+      | .other => false
+/-! The term that a closure stands for. It is named only in the proofs and in the measure of `isArityClo`. -/
+
+private def scons (a : Expr Nat) (σ : Nat → Expr Nat) : Nat → Expr Nat
+  | 0 => a
+  | i + 1 => σ i
+
+private def upS (σ : Nat → Expr Nat) : Nat → Expr Nat := scons (.bvar 0) fun i => lift 0 1 (σ i)
+
+private def psubst (σ : Nat → Expr Nat) : Expr Nat → Expr Nat
+  | .bvar i => σ i
+  | .sort l => .sort l
+  | .const r ls => .const r ls
+  | .app f a => .app (psubst σ f) (psubst σ a)
+  | .lam A b => .lam (psubst σ A) (psubst (upS σ) b)
+  | .pi A b => .pi (psubst σ A) (psubst (upS σ) b)
+  | .letE A v b => .letE (psubst σ A) (psubst σ v) (psubst (upS σ) b)
+  | .lit k => .lit k
+
+private def ESub.read : ESub → Nat → Expr Nat
+  | .shift n, i => .bvar (i + n)
+  | .cons e ls s _, 0 => psubst (ESub.read s) (instantiateLevels ls e)
+  | .cons _ _ _ r, i + 1 => ESub.read r i
+  | .comp s t, i => psubst (ESub.read t) (ESub.read s i)
+
+private def EClo.read (c : EClo) : Expr Nat := psubst c.s.read (instantiateLevels c.ls c.e)
+
+private def ETy.read : ETy → Expr Nat
+  | .clo c => c.read
+  | .pi A B => .pi A.read B.read
+
+/-- A renaming of variables, as a substitution. -/
+private def ren (f : Nat → Nat) : Nat → Expr Nat := fun i => .bvar (f i)
+
+private def upR (f : Nat → Nat) : Nat → Nat
+  | 0 => 0
+  | i + 1 => f i + 1
+
+private theorem upS_ren (f : Nat → Nat) : upS (ren f) = ren (upR f) := by
+  funext i
+  cases i with
+  | zero => rfl
+  | succ i => simp only [upS, scons, ren, lift, Nat.zero_le, ite_true, upR]
+
+private theorem psubst_ren (f : Nat → Nat) (e : Expr Nat) :
+    ∀ τ : Nat → Expr Nat, psubst τ (psubst (ren f) e) = psubst (fun i => τ (f i)) e := by
+  induction e generalizing f with
+  | bvar i => intro τ; rfl
+  | sort | const | lit => intro τ; rfl
+  | app g a ihg iha => intro τ; simp only [psubst, ihg, iha]
+  | lam A b ihA ihb | pi A b ihA ihb =>
+      intro τ
+      simp only [psubst, upS_ren, ihA, ihb]
+      rw [show (fun i => upS τ (upR f i)) = upS (fun i => τ (f i)) from funext fun i => by cases i <;> rfl]
+  | letE A v b ihA ihv ihb =>
+      intro τ
+      simp only [psubst, upS_ren, ihA, ihv, ihb]
+      rw [show (fun i => upS τ (upR f i)) = upS (fun i => τ (f i)) from funext fun i => by cases i <;> rfl]
+
+private theorem lift_eq_psubst (n : Nat) (e : Expr Nat) :
+    ∀ k, lift k n e = psubst (ren fun i => if k ≤ i then i + n else i) e := by
+  induction e with
+  | bvar i => intro k; simp only [lift, psubst, ren]; split <;> rfl
+  | sort | const | lit => intro k; rfl
+  | app f a ihf iha => intro k; simp only [lift, psubst, ← ihf, ← iha]
+  | lam A b ihA ihb | pi A b ihA ihb =>
+      intro k
+      simp only [lift, psubst, upS_ren, ← ihA, ihb]
+      rw [show (upR fun i => if k ≤ i then i + n else i) = fun i => if k + 1 ≤ i then i + n else i from
+        funext fun i => by
+          cases i with
+          | zero => rfl
+          | succ i =>
+              simp only [upR, Nat.add_le_add_iff_right]
+              split <;> omega]
+  | letE A v b ihA ihv ihb =>
+      intro k
+      simp only [lift, psubst, upS_ren, ← ihA, ← ihv, ihb]
+      rw [show (upR fun i => if k ≤ i then i + n else i) = fun i => if k + 1 ≤ i then i + n else i from
+        funext fun i => by
+          cases i with
+          | zero => rfl
+          | succ i =>
+              simp only [upR, Nat.add_le_add_iff_right]
+              split <;> omega]
+
+private theorem lift0_eq (n : Nat) (e : Expr Nat) : lift 0 n e = psubst (ren (· + n)) e := by
+  rw [lift_eq_psubst]
+  simp only [Nat.zero_le, ite_true]
+
+private theorem ren_psubst (f : Nat → Nat) (e : Expr Nat) :
+    ∀ σ : Nat → Expr Nat, psubst (ren f) (psubst σ e) = psubst (fun i => psubst (ren f) (σ i)) e := by
+  have under : ∀ (f : Nat → Nat) (σ : Nat → Expr Nat),
+      (fun i => psubst (ren (upR f)) (upS σ i)) = upS fun i => psubst (ren f) (σ i) := by
+    intro f σ
+    funext i
+    cases i with
+    | zero => rfl
+    | succ i =>
+        show psubst (ren (upR f)) (lift 0 1 (σ i)) = lift 0 1 (psubst (ren f) (σ i))
+        rw [lift0_eq, lift0_eq, psubst_ren, psubst_ren]
+        rfl
+  induction e generalizing f with
+  | bvar i => intro σ; rfl
+  | sort | const | lit => intro σ; rfl
+  | app g a ihg iha => intro σ; simp only [psubst, ihg, iha]
+  | lam A b ihA ihb | pi A b ihA ihb => intro σ; simp only [psubst, upS_ren, ihA, ihb, under]
+  | letE A v b ihA ihv ihb => intro σ; simp only [psubst, upS_ren, ihA, ihv, ihb, under]
+
+private theorem psubst_psubst (e : Expr Nat) :
+    ∀ σ τ : Nat → Expr Nat, psubst τ (psubst σ e) = psubst (fun i => psubst τ (σ i)) e := by
+  have under : ∀ σ τ : Nat → Expr Nat,
+      (fun i => psubst (upS τ) (upS σ i)) = upS fun i => psubst τ (σ i) := by
+    intro σ τ
+    funext i
+    cases i with
+    | zero => rfl
+    | succ i =>
+        show psubst (upS τ) (lift 0 1 (σ i)) = lift 0 1 (psubst τ (σ i))
+        rw [lift0_eq, lift0_eq, psubst_ren, ren_psubst]
+        congr 1
+        funext j
+        exact lift0_eq 1 (τ j)
+  induction e with
+  | bvar i => intro σ τ; rfl
+  | sort | const | lit => intro σ τ; rfl
+  | app g a ihg iha => intro σ τ; simp only [psubst, ihg, iha]
+  | lam A b ihA ihb | pi A b ihA ihb => intro σ τ; simp only [psubst, ihA, ihb, under]
+  | letE A v b ihA ihv ihb => intro σ τ; simp only [psubst, ihA, ihv, ihb, under]
+
+private theorem psubst_id (e : Expr Nat) : psubst (ren fun i => i) e = e := by
+  have h := lift_eq_psubst 0 e 0
+  simp only [Nat.add_zero, ite_self] at h
+  rw [← h, lift_zero_idx]
+
+private theorem read_shift0 : ESub.read (.shift 0) = ren fun i => i := rfl
+
+/-- A term behind `shift n` is its lift. -/
+private theorem read_shift (n : Nat) (e : Expr Nat) : psubst (ESub.read (.shift n)) e = lift 0 n e :=
+  (lift0_eq n e).symm
+
+private theorem read_drop : ∀ (a : Nat) (t : ESub) (i : Nat), (ESub.drop a t).read i = t.read (i + a)
+  | 0, _, _ => by simp only [ESub.drop, Nat.add_zero]
+  | n + 1, .cons _ _ _ r, i => by
+      simp only [ESub.drop]
+      rw [read_drop n r i]
+      rfl
+  | a + 1, .shift b, i => by
+      simp only [ESub.drop, ESub.read]
+      congr 1
+      omega
+  | _ + 1, .comp _ _, _ => by simp only [ESub.drop]; rfl
+
+private theorem read_andThen (s t : ESub) (i : Nat) :
+    (s.andThen t).read i = psubst t.read (s.read i) := by
+  unfold ESub.andThen
+  split
+  · rw [read_shift0, psubst_id]
+  · rw [read_drop]; rfl
+  · simp only [ESub.read]
+    rw [psubst_psubst]
+    congr 1
+    funext j
+    rw [read_drop]; rfl
+  · rfl
+
+private theorem read_get : ∀ (s : ESub) (i : Nat),
+    s.read i = match s.get i with
+      | .inl c => c.read
+      | .inr j => .bvar j
+  | .shift _, _ => rfl
+  | .cons _ _ _ _, 0 => by simp only [ESub.get, ESub.read, EClo.read]
+  | .cons _ _ _ r, i + 1 => by
+      simp only [ESub.get, ESub.read]
+      exact read_get r i
+  | .comp s t, i => by
+      simp only [ESub.get, ESub.read]
+      rw [read_get s i]
+      cases s.get i with
+      | inl c =>
+          show psubst t.read (psubst c.s.read _) = psubst (ESub.read (c.s.andThen t)) _
+          rw [psubst_psubst]
+          congr 1
+          funext j
+          exact (read_andThen c.s t j).symm
+      | inr j => exact read_get t j
+
+private theorem read_inl {s : ESub} {i : Nat} {c : EClo} (h : s.get i = .inl c) : s.read i = c.read := by
+  rw [read_get, h]
+
+private theorem read_inr {s : ESub} {i j : Nat} (h : s.get i = .inr j) : s.read i = .bvar j := by
+  rw [read_get, h]
+
+private theorem read_resolve (c : EClo) : c.resolve.read = c.read := by
+  unfold EClo.resolve
+  obtain ⟨e, ls, s⟩ := c
+  cases e with
+  | bvar i =>
+      have here : EClo.read ⟨.bvar i, ls, s⟩ = s.read i := rfl
+      rw [here]
+      dsimp only
+      split
+      · next c' h =>
+        rw [read_inl h]
+        exact read_resolve c'
+      · next j h => rw [read_inr h]; rfl
+  | sort | pi | app | const | lam | letE | lit => rfl
+termination_by c.s.size
+decreasing_by exact ESub.size_get (by assumption)
+
+/-- A variable that is left after `resolve` is a variable of the context. -/
+private theorem resolve_shift (c : EClo) (i : Nat) : c.resolve.e = .bvar i → c.resolve.s = .shift 0 := by
+  unfold EClo.resolve
+  obtain ⟨e, ls, s⟩ := c
+  cases e with
+  | bvar j =>
+      dsimp only
+      split
+      · next c' hc => exact resolve_shift c' i
+      · exact fun _ => rfl
+  | sort | pi | app | const | lam | letE | lit => intro h; cases h
+termination_by c.s.size
+decreasing_by exact ESub.size_get (by assumption)
+
+private theorem read_var (c : EClo) (i : Nat) (h : c.resolve.e = .bvar i) : c.resolve.read = .bvar i := by
+  unfold EClo.read
+  rw [h, resolve_shift c i h]
+  rfl
+
+private theorem read_up (s : ESub) : s.up.read = upS s.read := by
+  unfold ESub.up
+  split
+  · funext i
+    cases i with
+    | zero => rfl
+    | succ i => simp only [ESub.read, upS, scons, lift, Nat.zero_le, ite_true, Nat.add_zero]
+  · funext i
+    cases i with
+    | zero => rfl
+    | succ i =>
+        show (s.andThen (.shift 1)).read i = lift 0 1 (s.read i)
+        rw [read_andThen, read_shift]
+
+private theorem read_cons (e : Expr Nat) (ls : List Level) (s r : ESub) :
+    (ESub.cons e ls s r).read = scons (EClo.read ⟨e, ls, s⟩) r.read := by
+  funext i
+  cases i <;> simp only [ESub.read, scons, EClo.read]
+
+private theorem read_andThen_clo (e : Expr Nat) (ls : List Level) (s t : ESub) :
+    EClo.read ⟨e, ls, s.andThen t⟩ = psubst t.read (EClo.read ⟨e, ls, s⟩) := by
+  simp only [EClo.read]
+  rw [psubst_psubst]
+  congr 1
+  funext j
+  exact read_andThen s t j
+
+private theorem read_sub : ∀ (B : ETy) (t : ESub), (B.sub t).read = psubst t.read B.read
+  | .clo c, t => read_andThen_clo c.e c.ls c.s t
+  | .pi A B, t => by
+      simp only [ETy.sub, ETy.read, psubst]
+      rw [read_andThen_clo, read_sub B, read_up]
+
+/-- The substitution that `instantiate k a` is. -/
+private def instS (k : Nat) (a : Expr Nat) : Nat → Expr Nat := fun i => instantiate k a (.bvar i)
+
+private theorem upS_instS (k : Nat) (a : Expr Nat) : upS (instS k a) = instS (k + 1) (lift 0 1 a) := by
+  funext i
+  cases i with
+  | zero =>
+      have h : ¬ 0 = k + 1 := by omega
+      have h' : ¬ k + 1 < 0 := by omega
+      simp only [upS, scons, instS, instantiate, h, h', ite_false]
+  | succ i =>
+      show lift 0 1 (instantiate k a (.bvar i)) = instantiate (k + 1) (lift 0 1 a) (.bvar (i + 1))
+      simp only [instantiate, Nat.add_right_cancel_iff, Nat.add_lt_add_iff_right, Nat.add_sub_cancel]
+      split
+      · rfl
+      · split
+        · simp only [lift, Nat.zero_le, ite_true]
+          congr 1
+          omega
+        · simp only [lift, Nat.zero_le, ite_true]
+
+private theorem instantiate_eq_psubst (b : Expr Nat) :
+    ∀ (k : Nat) (a : Expr Nat), instantiate k a b = psubst (instS k a) b := by
+  induction b with
+  | bvar i => intro k a; rfl
+  | sort | const | lit => intro k a; rfl
+  | app g x ihg ihx => intro k a; simp only [instantiate, psubst, ← ihg, ← ihx]
+  | lam A b ihA ihb | pi A b ihA ihb => intro k a; simp only [instantiate, psubst, upS_instS, ← ihA, ← ihb]
+  | letE A v b ihA ihv ihb => intro k a; simp only [instantiate, psubst, upS_instS, ← ihA, ← ihv, ← ihb]
+
+/-- Instantiating the variable of a binder, behind a substitution, puts the term in front of the substitution. -/
+private theorem instantiate0_psubst (a : Expr Nat) (σ : Nat → Expr Nat) (b : Expr Nat) :
+    instantiate0 a (psubst (upS σ) b) = psubst (scons a σ) b := by
+  rw [instantiate0, instantiate_eq_psubst, psubst_psubst]
+  congr 1
+  funext i
+  cases i with
+  | zero => rfl
+  | succ i =>
+      show psubst (instS 0 a) (lift 0 1 (σ i)) = σ i
+      rw [lift0_eq, psubst_ren]
+      refine Eq.trans (congrArg (fun τ => psubst τ (σ i)) (funext fun j => ?_)) (psubst_id (σ i))
+      simp only [instS, instantiate, ren, Nat.succ_ne_zero, Nat.zero_lt_succ, ite_true, ite_false, Nat.add_sub_cancel]
+
+/-- `isArity` of a closure. The term that is read gets smaller. -/
+def isArityClo (c : EClo) : Bool :=
+  match _hr : c.resolve.e with
+  | .sort _ => true
+  | .pi _ B => isArityClo ⟨B, c.resolve.ls, c.resolve.s.up⟩
+  | _ => false
+termination_by sizeOf c.read
+decreasing_by
+  rw [← read_resolve c]
+  simp only [EClo.read, _hr, instantiateLevels, psubst, read_up, Expr.pi.sizeOf_spec]
+  omega
+
+/-- `isPropSort` of a closure. -/
+def isPropClo (c : EClo) : Bool :=
+  match c.resolve.e with
+  | .sort l => isPropSort (.sort (instLevel c.resolve.ls l))
+  | _ => false
+
+def isArityTy : ETy → Bool
+  | .clo c => isArityClo c
+  | .pi _ B => isArityTy B
+
+def isPropTy : ETy → Bool
+  | .clo c => isPropClo c
+  | .pi _ _ => false
+
+/-- `irrelevantR2` without substitution. -/
+def irrelevantM (E : ResolvedEnv) (r2 : R2Env) (n : Nat) (Γ : LCtx) (e : Expr Nat) : Bool :=
+  let natRef := r2.lit.map (·.natRef)
+  match inferClo E natRef 48 n 65536 (.base Γ) ⟨e, [], .shift 0⟩ with
+  | some T =>
+      isArityTy T || arityCtxTy E 48 64 (.base Γ) T ||
+        match inferTy E natRef 48 n 65536 (.base Γ) T with
+        | some U =>
+            isPropTy U ||
+              match whnfTy E 48 (.base Γ) U with
+              | .sort l => levelAlwaysZero l
+              | _ => false
+        | none => irrelevant E n Γ e
+  | none => irrelevant E n Γ e
+
+/-! The proofs that the machine answers as the substitution does. -/
+
+/-- A term behind `shift 0`, with no levels, is itself. -/
+private theorem read_closed (e : Expr Nat) : EClo.read ⟨e, [], .shift 0⟩ = e := by
+  simp only [EClo.read, instantiateLevels_nil, read_shift0, psubst_id]
+
+private theorem read_levels (e : Expr Nat) (ls : List Level) :
+    EClo.read ⟨e, ls, .shift 0⟩ = instantiateLevels ls e := by
+  simp only [EClo.read, read_shift0, psubst_id]
+
+private theorem read_pi (A B : Expr Nat) (ls : List Level) (s : ESub) :
+    EClo.read ⟨.pi A B, ls, s⟩ = .pi (EClo.read ⟨A, ls, s⟩) (EClo.read ⟨B, ls, s.up⟩) := by
+  simp only [EClo.read, instantiateLevels, psubst, read_up]
+
+/-- A body with one more substitution in front: the substitution of its variable comes last. -/
+private theorem read_body (a : EClo) (b : Expr Nat) (ls : List Level) (s : ESub) :
+    instantiate0 a.read (psubst (upS s.read) (instantiateLevels ls b)) =
+      EClo.read ⟨b, ls, .cons a.e a.ls a.s s⟩ := by
+  rw [instantiate0_psubst]
+  show _ = psubst (ESub.read (.cons a.e a.ls a.s s)) (instantiateLevels ls b)
+  rw [read_cons]
+
+/-- The type of a lambda's body, at an argument. -/
+private theorem read_inst (B : ETy) (a : EClo) :
+    (B.sub (.cons a.e a.ls a.s (.shift 0))).read = instantiate0 a.read B.read := by
+  have up : upS (ESub.read (.shift 0)) = ren fun i => i := by
+    rw [read_shift0, upS_ren]
+    congr 1
+    funext i
+    cases i <;> rfl
+  have h : psubst (upS (ESub.read (.shift 0))) B.read = B.read := by rw [up, psubst_id]
+  rw [read_sub, read_cons]
+  conv => rhs; rw [← h]
+  rw [instantiate0_psubst]
+
+private def ECtx.read : ECtx → LCtx
+  | .base Γ => Γ
+  | .assume A c => .assumption A.read :: c.read
+  | .define A v c => .letBinding A.read v.read :: c.read
+
+private def declType : LocalDecl → Expr Nat
+  | .assumption a => a
+  | .letBinding a _ => a
+
+private def declValue : LocalDecl → Option (Expr Nat)
+  | .assumption _ => none
+  | .letBinding _ v => some v
+
+private theorem typeAt_read : ∀ (Γ : ECtx) (i : Nat), (Γ.typeAt i).map EClo.read = (Γ.read.get? i).map declType
+  | .base Γ, i => by
+      simp only [ECtx.typeAt, ECtx.read]
+      cases Γ.get? i with
+      | none => rfl
+      | some d => cases d <;> exact congrArg some (read_closed _)
+  | .assume _ _, 0 => by simp only [ECtx.typeAt]; rfl
+  | .assume _ c, i + 1 => by simp only [ECtx.typeAt]; exact typeAt_read c i
+  | .define _ _ _, 0 => by simp only [ECtx.typeAt]; rfl
+  | .define _ _ c, i + 1 => by simp only [ECtx.typeAt]; exact typeAt_read c i
+
+private theorem valueOf_read : ∀ (Γ : ECtx) (i : Nat), (Γ.valueOf i).map EClo.read = (Γ.read.get? i).bind declValue
+  | .base Γ, i => by
+      simp only [ECtx.valueOf, ECtx.read]
+      cases Γ.get? i with
+      | none => rfl
+      | some d =>
+          cases d with
+          | assumption => rfl
+          | letBinding => exact congrArg some (read_closed _)
+  | .assume _ _, 0 => by simp only [ECtx.valueOf]; rfl
+  | .assume _ c, i + 1 => by simp only [ECtx.valueOf]; exact valueOf_read c i
+  | .define _ _ _, 0 => by simp only [ECtx.valueOf]; rfl
+  | .define _ _ c, i + 1 => by simp only [ECtx.valueOf]; exact valueOf_read c i
+
+private theorem read_behind (c : EClo) (i : Nat) : (c.behind i).read = lift 0 (i + 1) c.read := by
+  simp only [EClo.behind]
+  rw [read_andThen_clo, read_shift]
+
+private theorem lookupType_read (Γ : ECtx) (i : Nat) :
+    lookupType Γ.read i = (Γ.typeAt i).map fun a => (a.behind i).read := by
+  have h : lookupType Γ.read i = ((Γ.read.get? i).map declType).map (lift 0 (i + 1)) := by
+    unfold lookupType
+    cases Γ.read.get? i with
+    | none => rfl
+    | some d => cases d <;> rfl
+  rw [h, ← typeAt_read]
+  cases Γ.typeAt i with
+  | none => rfl
+  | some a => exact congrArg some (read_behind a i).symm
+
+private theorem lookupValue_read (Γ : ECtx) (i : Nat) :
+    lookupValue Γ.read i = (Γ.valueOf i).map fun v => (v.behind i).read := by
+  have h : lookupValue Γ.read i = ((Γ.read.get? i).bind declValue).map (lift 0 (i + 1)) := by
+    unfold lookupValue
+    cases Γ.read.get? i with
+    | none => rfl
+    | some d => cases d <;> rfl
+  rw [h, ← valueOf_read]
+  cases Γ.valueOf i with
+  | none => rfl
+  | some v => exact congrArg some (read_behind v i).symm
+
+/-- A term that is no `Sort` and no `Π`. -/
+private def NoType (W : Expr Nat) : Prop := (∀ l, W ≠ .sort l) ∧ (∀ A B, W ≠ .pi A B)
+
+/-- What an answer of the machine says of the term that `whnfCtx` ends at. -/
+private def HeadOK : EHead → Expr Nat → Prop
+  | .sort l, W => W = .sort l
+  | .piC A B ls s, W => W = .pi (EClo.read ⟨A, ls, s⟩) (EClo.read ⟨B, ls, s.up⟩)
+  | .piV A B, W => W = .pi A.read B.read
+  | .other, W => NoType W
+
+private theorem noType_app : ∀ (as : List (Expr Nat)) (h a : Expr Nat), NoType (foldApps (.app h a) as)
+  | [], _, _ => ⟨fun _ h => (by cases h), fun _ _ h => (by cases h)⟩
+  | b :: as, h, a => noType_app as (.app h a) b
+
+private theorem noType_spine {h : Expr Nat} (no : NoType h) : ∀ as, NoType (foldApps h as)
+  | [] => no
+  | a :: as => noType_app as h a
+
+private theorem appsSpine_fold : ∀ (as : List (Expr Nat)) (h : Expr Nat),
+    appsSpine (foldApps h as) = ((appsSpine h).1, (appsSpine h).2 ++ as)
+  | [], h => by rw [List.append_nil]; rfl
+  | a :: as, h => by
+      rw [foldApps, appsSpine_fold as (.app h a)]
+      simp only [appsSpine, List.append_assoc, List.singleton_append]
+
+private theorem whnfCtx_value (E : ResolvedEnv) (Γ : LCtx) (b : Nat) (h : Expr Nat) (as : List (Expr Nat))
+    (value : (∃ l, h = .sort l) ∨ (∃ A B, h = .pi A B) ∨ ∃ k, h = .lit k) :
+    whnfCtx E Γ b (foldApps h as) = foldApps h as := by
+  cases b <;> rw [whnfCtx]
+  rw [appsSpine_fold]
+  rcases value with ⟨l, rfl⟩ | ⟨A, B, rfl⟩ | ⟨k, rfl⟩ <;> rfl
+
+private theorem transparentBody_raw (E : ResolvedEnv) (r : Nat) (ls : List Level) :
+    transparentBody E r ls = (unfoldRaw E r).map (instantiateLevels ls) := by
+  unfold transparentBody unfoldRaw
+  cases E.members r with
+  | none => rfl
+  | some m => obtain ⟨c, _, _, b⟩ := m; cases c <;> cases b <;> rfl
+
+private theorem whnfRun_ok (E : ResolvedEnv) (Γ : ECtx) (b : Nat) (e : Expr Nat) (ls : List Level) (s : ESub)
+    (stk : List EClo) :
+    HeadOK (whnfRun E Γ b e ls s stk) (whnfCtx E Γ.read b (foldApps (EClo.read ⟨e, ls, s⟩) (stk.map EClo.read))) := by
+  unfold whnfRun
+  cases e with
+  | app f a =>
+      exact whnfRun_ok E Γ b f ls s (⟨a, ls, s⟩ :: stk)
+  | bvar i =>
+      have here : EClo.read ⟨.bvar i, ls, s⟩ = s.read i := rfl
+      rw [here]
+      dsimp only
+      split
+      · next c h =>
+        rw [read_inl h]
+        exact whnfRun_ok E Γ b c.e c.ls c.s stk
+      · next j h =>
+        rw [read_inr h]
+        have stuck : NoType (foldApps (.bvar j) (stk.map EClo.read)) :=
+          noType_spine ⟨fun _ h => (by cases h), fun _ _ h => (by cases h)⟩ _
+        cases b with
+        | zero => exact stuck
+        | succ b =>
+            rw [whnfCtx, appsSpine_fold]
+            dsimp only [appsSpine]
+            rw [lookupValue_read]
+            cases Γ.valueOf j with
+            | none => exact stuck
+            | some v => exact whnfRun_ok E Γ b v.e v.ls (v.behind j).s stk
+  | lam A body =>
+      have here : EClo.read ⟨.lam A body, ls, s⟩ =
+          .lam (EClo.read ⟨A, ls, s⟩) (psubst (upS s.read) (instantiateLevels ls body)) := rfl
+      rw [here]
+      have stuck : ∀ as, NoType (foldApps (.lam (EClo.read ⟨A, ls, s⟩)
+          (psubst (upS s.read) (instantiateLevels ls body))) as) :=
+        noType_spine ⟨fun _ h => (by cases h), fun _ _ h => (by cases h)⟩
+      cases stk with
+      | nil =>
+          cases b with
+          | zero => exact stuck []
+          | succ b =>
+              dsimp only [List.map, foldApps]
+              rw [whnfCtx]
+              exact stuck []
+      | cons a stk =>
+          cases b with
+          | zero => exact stuck _
+          | succ b =>
+              dsimp only [List.map]
+              rw [whnfCtx, appsSpine_fold]
+              dsimp only [appsSpine, List.nil_append]
+              rw [instantiateForErasure_zero, read_body]
+              exact whnfRun_ok E Γ b body ls (.cons a.e a.ls a.s s) stk
+  | letE A v body =>
+      have here : EClo.read ⟨.letE A v body, ls, s⟩ =
+          .letE (EClo.read ⟨A, ls, s⟩) (EClo.read ⟨v, ls, s⟩) (psubst (upS s.read) (instantiateLevels ls body)) := rfl
+      rw [here]
+      cases b with
+      | zero =>
+          exact noType_spine ⟨fun _ h => (by cases h), fun _ _ h => (by cases h)⟩ _
+      | succ b =>
+          rw [whnfCtx, appsSpine_fold]
+          dsimp only [appsSpine, List.nil_append]
+          rw [instantiateForErasure_zero, read_body ⟨v, ls, s⟩]
+          exact whnfRun_ok E Γ b body ls (.cons v ls s s) stk
+  | const r ms =>
+      have here : EClo.read ⟨.const r ms, ls, s⟩ = .const r (ms.map (instLevel ls)) := rfl
+      rw [here]
+      have stuck : NoType (foldApps (.const r (ms.map (instLevel ls))) (stk.map EClo.read)) :=
+        noType_spine ⟨fun _ h => (by cases h), fun _ _ h => (by cases h)⟩ _
+      cases b with
+      | zero => exact stuck
+      | succ b =>
+          rw [whnfCtx, appsSpine_fold]
+          dsimp only [appsSpine, List.nil_append]
+          rw [transparentBody_raw]
+          cases unfoldRaw E r with
+          | none => exact stuck
+          | some body =>
+              dsimp only [Option.map]
+              rw [← read_levels]
+              exact whnfRun_ok E Γ b body (ms.map (instLevel ls)) (.shift 0) stk
+  | pi A body =>
+      rw [read_pi, whnfCtx_value E _ b _ _ (.inr (.inl ⟨_, _, rfl⟩))]
+      cases stk with
+      | nil => exact rfl
+      | cons a stk => exact noType_app _ _ _
+  | sort l =>
+      have here : EClo.read ⟨.sort l, ls, s⟩ = .sort (instLevel ls l) := rfl
+      rw [here, whnfCtx_value E _ b _ _ (.inl ⟨_, rfl⟩)]
+      cases stk with
+      | nil => exact rfl
+      | cons a stk => exact noType_app _ _ _
+  | lit k =>
+      have here : EClo.read ⟨.lit k, ls, s⟩ = .lit k := rfl
+      rw [here, whnfCtx_value E _ b _ _ (.inr (.inr ⟨_, rfl⟩))]
+      exact noType_spine ⟨fun _ h => (by cases h), fun _ _ h => (by cases h)⟩ _
+termination_by (b, s.size, sizeOf e)
+decreasing_by
+  all_goals first
+    | exact Prod.Lex.left _ _ (by omega)
+    | exact Prod.Lex.right _ (Prod.Lex.left _ _ (ESub.size_get (by assumption)))
+    | exact Prod.Lex.right _ (Prod.Lex.right _ (by simp only [Expr.app.sizeOf_spec]; omega))
+
+private theorem whnfTy_ok (E : ResolvedEnv) (Γ : ECtx) (b : Nat) (T : ETy) :
+    HeadOK (whnfTy E b Γ T) (whnfCtx E Γ.read b T.read) := by
+  cases T with
+  | clo c => exact whnfRun_ok E Γ b c.e c.ls c.s []
+  | pi A B => exact whnfCtx_pi E _ b _ _
+
+/-- The answer, as the callers of `whnfCtx` match on it. -/
+private theorem whnfTy_sort (E : ResolvedEnv) (Γ : ECtx) (b : Nat) (T : ETy) :
+    match whnfTy E b Γ T with
+    | .sort u => whnfCtx E Γ.read b T.read = .sort u
+    | _ => ∀ u, whnfCtx E Γ.read b T.read ≠ .sort u := by
+  have h := whnfTy_ok E Γ b T
+  cases hw : whnfTy E b Γ T <;> rw [hw] at h
+  · exact h
+  · intro u; rw [h]; intro h; cases h
+  · intro u; rw [h]; intro h; cases h
+  · exact h.1
+
+private theorem piRule_ok (E : ResolvedEnv) (wb : Nat) (Γ Γ' : ECtx) (TA TB : Option ETy) :
+    (piRule E wb Γ Γ' TA TB).map ETy.read =
+      match TA.map ETy.read, TB.map ETy.read with
+      | some TA, some TB =>
+          match whnfCtx E Γ.read wb TA, whnfCtx E Γ'.read wb TB with
+          | .sort u, .sort v => some (.sort (.imax u v))
+          | _, _ => none
+      | _, _ => none := by
+  cases TA with
+  | none => rfl
+  | some TA =>
+      cases TB with
+      | none => rfl
+      | some TB =>
+          have hA := whnfTy_sort E Γ wb TA
+          have hB := whnfTy_sort E Γ' wb TB
+          unfold piRule
+          dsimp only [Option.map]
+          cases ha : whnfTy E wb Γ TA <;> rw [ha] at hA <;> cases hb : whnfTy E wb Γ' TB <;> rw [hb] at hB <;>
+            dsimp only at hA hB ⊢ <;> split <;>
+            first
+              | rfl
+              | (next hu hv => first
+                  | exact absurd hu (hA _)
+                  | exact absurd hv (hB _)
+                  | (rw [hA] at hu; rw [hB] at hv; cases hu; cases hv
+                     exact congrArg some (read_closed _)))
+              | exact absurd rfl (by assumption)
+              | (rename_i no; exact (no _ _ hA hB).elim)
+
+private theorem inferClo_ok (E : ResolvedEnv) (natRef : Option Nat) (wb n fuel : Nat) : ∀ (Γ : ECtx) (c : EClo),
+    (inferClo E natRef wb n fuel Γ c).map ETy.read = inferTR2 E natRef wb fuel n Γ.read c.read := by
+  induction fuel with
+  | zero => intro Γ c; unfold inferClo; rw [inferTR2]; rfl
+  | succ fuel ih =>
+      intro Γ c
+      unfold inferClo
+      rw [← read_resolve c]
+      have var := read_var c
+      dsimp only
+      generalize c.resolve = c' at var ⊢
+      obtain ⟨e, ls, s⟩ := c'
+      cases e with
+      | bvar i =>
+          rw [var i rfl, inferTR2, lookupType_read]
+          dsimp only
+          cases Γ.typeAt i <;> rfl
+      | sort l =>
+          have here : EClo.read ⟨.sort l, ls, s⟩ = .sort (instLevel ls l) := rfl
+          rw [here, inferTR2]
+          dsimp only
+          split
+          · exact congrArg some (read_closed _)
+          · rfl
+      | lit k =>
+          have here : EClo.read ⟨.lit k, ls, s⟩ = .lit k := rfl
+          rw [here]
+          unfold inferTR2
+          cases natRef with
+          | none => rfl
+          | some nr => exact congrArg some (read_closed _)
+      | const r ms =>
+          have here : EClo.read ⟨.const r ms, ls, s⟩ = .const r (ms.map (instLevel ls)) := rfl
+          rw [here, inferTR2]
+          dsimp only
+          cases E.members r with
+          | none => rfl
+          | some m =>
+              dsimp only
+              split
+              · exact congrArg some (read_levels _ _)
+              · rfl
+      | app g a =>
+          have here : EClo.read ⟨.app g a, ls, s⟩ = .app (EClo.read ⟨g, ls, s⟩) (EClo.read ⟨a, ls, s⟩) := rfl
+          rw [here, inferTR2, ← ih Γ ⟨g, ls, s⟩]
+          dsimp only
+          cases inferClo E natRef wb n fuel Γ ⟨g, ls, s⟩ with
+          | none => rfl
+          | some Tg =>
+              dsimp only [Option.map]
+              have h := whnfTy_ok E Γ wb Tg
+              cases hw : whnfTy E wb Γ Tg with
+              | sort u => rw [hw] at h; rw [show whnfCtx E Γ.read wb Tg.read = _ from h]
+              | piC A B ls' s' =>
+                  rw [hw] at h
+                  rw [show whnfCtx E Γ.read wb Tg.read = _ from h]
+                  dsimp only
+                  rw [instantiateForErasure_zero]
+                  refine congrArg some ?_
+                  show EClo.read ⟨B, ls', .cons a ls s s'⟩ = instantiate0 _ (EClo.read ⟨B, ls', s'.up⟩)
+                  rw [← read_body ⟨a, ls, s⟩]
+                  simp only [EClo.read, read_up]
+              | piV A B =>
+                  rw [hw] at h
+                  rw [show whnfCtx E Γ.read wb Tg.read = _ from h]
+                  dsimp only
+                  rw [instantiateForErasure_zero]
+                  exact congrArg some (read_inst B ⟨a, ls, s⟩)
+              | other =>
+                  rw [hw] at h
+                  dsimp only
+                  split
+                  · next hp => exact absurd hp (h.2 _ _)
+                  · rfl
+      | lam A b =>
+          have here : EClo.read ⟨.lam A b, ls, s⟩ = .lam (EClo.read ⟨A, ls, s⟩) (EClo.read ⟨b, ls, s.up⟩) := by
+            simp only [EClo.read, instantiateLevels, psubst, read_up]
+          rw [here, inferTR2]
+          dsimp only
+          have h := ih (.assume ⟨A, ls, s⟩ Γ) ⟨b, ls, s.up⟩
+          rw [show (ECtx.assume ⟨A, ls, s⟩ Γ).read = .assumption (EClo.read ⟨A, ls, s⟩) :: Γ.read from rfl] at h
+          rw [← h]
+          cases inferClo E natRef wb n fuel (.assume ⟨A, ls, s⟩ Γ) ⟨b, ls, s.up⟩ <;> rfl
+      | pi A B =>
+          rw [read_pi, inferTR2]
+          dsimp only
+          rw [piRule_ok, ih Γ ⟨A, ls, s⟩, ih (.assume ⟨A, ls, s⟩ Γ) ⟨B, ls, s.up⟩]
+          rfl
+      | letE A v b =>
+          have here : EClo.read ⟨.letE A v b, ls, s⟩ =
+              .letE (EClo.read ⟨A, ls, s⟩) (EClo.read ⟨v, ls, s⟩) (EClo.read ⟨b, ls, s.up⟩) := by
+            simp only [EClo.read, instantiateLevels, psubst, read_up]
+          rw [here, inferTR2]
+          dsimp only
+          have h := ih (.define ⟨A, ls, s⟩ ⟨v, ls, s⟩ Γ) ⟨b, ls, s.up⟩
+          rw [show (ECtx.define ⟨A, ls, s⟩ ⟨v, ls, s⟩ Γ).read =
+            .letBinding (EClo.read ⟨A, ls, s⟩) (EClo.read ⟨v, ls, s⟩) :: Γ.read from rfl] at h
+          rw [← h]
+          cases inferClo E natRef wb n fuel (.define ⟨A, ls, s⟩ ⟨v, ls, s⟩ Γ) ⟨b, ls, s.up⟩ with
+          | none => rfl
+          | some T =>
+              dsimp only [Option.map]
+              rw [instantiateForErasure_zero]
+              exact congrArg some (read_inst T ⟨v, ls, s⟩)
+
+private theorem inferTy_ok (E : ResolvedEnv) (natRef : Option Nat) (wb n : Nat) (T : ETy) :
+    ∀ (fuel : Nat) (Γ : ECtx),
+      (inferTy E natRef wb n fuel Γ T).map ETy.read = inferTR2 E natRef wb fuel n Γ.read T.read := by
+  induction T with
+  | clo c =>
+      intro fuel Γ
+      rw [show inferTy E natRef wb n fuel Γ (.clo c) = inferClo E natRef wb n fuel Γ c by
+        cases fuel <;> rw [inferTy]]
+      exact inferClo_ok E natRef wb n fuel Γ c
+  | pi A B ih =>
+      intro fuel Γ
+      cases fuel with
+      | zero => rw [inferTy, ETy.read, inferTR2]; rfl
+      | succ fuel =>
+          rw [inferTy, ETy.read, inferTR2]
+          try dsimp only
+          rw [piRule_ok, inferClo_ok E natRef wb n fuel Γ A, ih fuel (.assume A Γ)]
+          rfl
+
+private theorem isArityClo_ok (c : EClo) : isArityClo c = isArity c.read := by
+  unfold isArityClo
+  rw [← read_resolve c]
+  have var := read_var c
+  have smaller : ∀ A B, c.resolve.e = .pi A B →
+      sizeOf (EClo.read ⟨B, c.resolve.ls, c.resolve.s.up⟩) < sizeOf c.read := by
+    intro A B h
+    rw [← read_resolve c]
+    simp only [EClo.read, h, instantiateLevels, psubst, read_up, Expr.pi.sizeOf_spec]
+    omega
+  split
+  · next l h => simp only [EClo.read, h, instantiateLevels, psubst, isArity]
+  · next A B h =>
+    have less := smaller A B h
+    rw [isArityClo_ok ⟨B, c.resolve.ls, c.resolve.s.up⟩]
+    simp only [EClo.read, h, instantiateLevels, psubst, read_up, isArity]
+  · next notSort notPi =>
+    cases h : c.resolve.e with
+    | bvar i => rw [var i h]; rfl
+    | sort l => exact absurd h (notSort l)
+    | pi A B => exact absurd h (notPi A B)
+    | app | const | lam | letE | lit => simp only [EClo.read, h, instantiateLevels, psubst, isArity]
+termination_by sizeOf c.read
+
+private theorem isPropClo_ok (c : EClo) : isPropClo c = isPropSort c.read := by
+  unfold isPropClo
+  rw [← read_resolve c]
+  have var := read_var c
+  split
+  · next l h => simp only [EClo.read, h, instantiateLevels, psubst]
+  · next notSort =>
+    cases h : c.resolve.e with
+    | bvar i => rw [var i h]; rfl
+    | sort l => exact absurd h (notSort l)
+    | pi | app | const | lam | letE | lit => simp only [EClo.read, h, instantiateLevels, psubst, isPropSort]
+
+private theorem isArityTy_ok : ∀ T : ETy, isArityTy T = isArity T.read
+  | .clo c => by rw [isArityTy]; exact isArityClo_ok c
+  | .pi _ B => by rw [isArityTy]; exact isArityTy_ok B
+
+private theorem isPropTy_ok : ∀ T : ETy, isPropTy T = isPropSort T.read
+  | .clo c => by rw [isPropTy]; exact isPropClo_ok c
+  | .pi _ _ => rfl
+
+private theorem arityCtxTy_ok (E : ResolvedEnv) (wb d : Nat) :
+    ∀ (Γ : ECtx) (T : ETy), arityCtxTy E wb d Γ T = isArityCtx E wb d Γ.read T.read := by
+  induction d with
+  | zero => intro Γ T; rfl
+  | succ d ih =>
+      intro Γ T
+      have h := whnfTy_ok E Γ wb T
+      rw [arityCtxTy, isArityCtx]
+      cases hw : whnfTy E wb Γ T <;> rw [hw] at h
+      · rw [show whnfCtx E Γ.read wb T.read = _ from h]
+      · rw [show whnfCtx E Γ.read wb T.read = _ from h]
+        exact ih _ _
+      · rw [show whnfCtx E Γ.read wb T.read = _ from h]
+        exact ih _ _
+      · dsimp only
+        split
+        · next hs => exact absurd hs (h.1 _)
+        · next hp => exact absurd hp (h.2 _ _)
+        · rfl
+
+/-- The compiler puts the machine in place of `irrelevantR2`. -/
+@[csimp] theorem irrelevantR2_eq_irrelevantM : @irrelevantR2 = @irrelevantM := by
+  funext E r2 n Γ e
+  unfold irrelevantR2 irrelevantM
+  dsimp only
+  generalize r2.lit.map (·.natRef) = natRef
+  have h := inferClo_ok E natRef 48 n 65536 (.base Γ) ⟨e, [], .shift 0⟩
+  rw [read_closed, show (ECtx.base Γ).read = Γ from rfl] at h
+  rw [← h]
+  cases inferClo E natRef 48 n 65536 (.base Γ) ⟨e, [], .shift 0⟩ with
+  | none => rfl
+  | some T =>
+      dsimp only [Option.map]
+      have hU := inferTy_ok E natRef 48 n T 65536 (.base Γ)
+      rw [show (ECtx.base Γ).read = Γ from rfl] at hU
+      rw [isArityTy_ok, arityCtxTy_ok, show (ECtx.base Γ).read = Γ from rfl, ← hU]
+      cases inferTy E natRef 48 n 65536 (.base Γ) T with
+      | none => rfl
+      | some U =>
+          dsimp only [Option.map]
+          have hs := whnfTy_sort E (.base Γ) 48 U
+          rw [show (ECtx.base Γ).read = Γ from rfl] at hs
+          rw [isPropTy_ok]
+          refine congrArg _ (congrArg _ ?_)
+          cases hw : whnfTy E 48 (.base Γ) U <;> rw [hw] at hs <;> dsimp only at hs ⊢
+          · rw [hs]
+          all_goals
+            split
+            · next hq => exact absurd hq (hs _)
+            · rfl
+
+#print axioms irrelevantR2_eq_irrelevantM
+
+-- The Nat BEq instance uses decidable equality in 4.14 and Nat.beq in 4.36.
+private theorem eq_of_nat_beq {x y : Nat} (h : (x == y) = true) : x = y := by
+  first
+  | exact of_decide_eq_true h
+  | exact Nat.eq_of_beq_eq_true h
+
+/-- Soundness side condition for an R2 literal type reference: whenever the
+    certified checker types a literal, that type is exactly the literal type
+    constant used by R2 inference. -/
+def R2LitSound (E : Rsx.ResolvedEnv) (n nr : Nat) : Prop :=
+  ∀ Γ t T, inferT E n Γ (.lit t) = some T → T = .const nr []
+
+/-- Soundness of the R2 type inference approximation under the honest premise that
+    the term is accepted by the certified syntactic checker.  The induction is on
+    R2 fuel; the typing premise is transported to every recursive call through the
+    shape lemmas of `checkT`. -/
+theorem inferTR2_sound_of_checkT (E : Rsx.ResolvedEnv) (n wb : Nat)
+    (natRef : Option Nat)
+    (hnat : ∀ nr, natRef = some nr → R2LitSound E n nr) :
+    ∀ fuel Γ e T,
+      (∃ s, checkT E n Γ e = some s) →
+      inferTR2 E natRef wb fuel n Γ e = some T →
+      inferT E n Γ e = some T := by
+  intro fuel
+  induction fuel with
+  | zero =>
+      intro Γ e T htyped hr2
+      simp [inferTR2] at hr2
+  | succ fuel ih =>
+      intro Γ e T htyped hr2
+      cases e with
+      | bvar i =>
+          rw [inferT_bvar]
+          simpa [inferTR2] using hr2
+      | sort l =>
+          simp only [inferTR2] at hr2
+          cases hb : levelBounded n l
+          · simp [hb] at hr2
+          · simp only [hb] at hr2
+            have hT : Expr.sort (R := Nat) l.succ = T := Option.some.inj hr2
+            subst T
+            rfl
+      | const r ls =>
+          simp only [inferTR2] at hr2
+          cases hm : E.members r with
+          | none => simp [hm] at hr2
+          | some m =>
+              simp only [hm] at hr2
+              by_cases hcond : (ls.length == m.arity && ls.all (levelBounded n)) = true
+              · simp only [hcond, if_true] at hr2
+                have hand := Bool.and_eq_true_iff.mp hcond
+                have hlen : ls.length = m.arity := eq_of_nat_beq hand.1
+                have hwf : levelsBounded n ls = true := by
+                  rw [levelsBounded_eq_all]
+                  exact hand.2
+                rw [inferT_const_some]
+                refine ⟨m, hm, hlen, hwf, ?_⟩
+                exact (Option.some.inj hr2).symm
+              · rw [if_neg hcond] at hr2
+                cases hr2
+      | app f a =>
+          rcases htyped with ⟨s, hs⟩
+          have hinf : inferT E n Γ (.app f a) = some s.fst := by
+            rw [inferT, hs]
+            rfl
+          rcases (inferT_app_some.mp hinf) with ⟨A, B, hfA, haA, _⟩
+          simp only [inferTR2] at hr2
+          cases hfg : inferTR2 E natRef wb fuel n Γ f with
+          | none => simp [hfg] at hr2
+          | some Tg =>
+              simp only [hfg] at hr2
+              have hfchecked : ∃ z, checkT E n Γ f = some z := by
+                rcases checkT_of_inferT hfA with ⟨d, hfc⟩
+                exact ⟨⟨.pi A B, d⟩, hfc⟩
+              have hfR2 : inferT E n Γ f = some Tg := ih Γ f Tg hfchecked hfg
+              have hTg : Tg = .pi A B := Option.some.inj (hfR2.symm.trans hfA)
+              subst Tg
+              rw [whnfCtx_pi] at hr2
+              have hT0 : instantiateForErasure a B 0 = T := by
+                simpa using hr2
+              rw [instantiateForErasure_zero] at hT0
+              exact inferT_app_some.mpr ⟨A, B, hfA, haA, hT0.symm⟩
+      | lam A b =>
+          rcases htyped with ⟨s, hs⟩
+          have hinf : inferT E n Γ (.lam A b) = some s.fst := by
+            rw [inferT, hs]
+            rfl
+          rcases (inferT_lam_some.mp hinf) with ⟨u, B, hA, hbb, _⟩
+          simp only [inferTR2] at hr2
+          cases hrb : inferTR2 E natRef wb fuel n (.assumption A :: Γ) b with
+          | none => simp [hrb] at hr2
+          | some B2 =>
+              simp only [hrb] at hr2
+              have hbchecked : ∃ z, checkT E n (.assumption A :: Γ) b = some z := by
+                rcases checkT_of_inferT hbb with ⟨d, hbc⟩
+                exact ⟨⟨B, d⟩, hbc⟩
+              have hbR2 : inferT E n (.assumption A :: Γ) b = some B2 :=
+                ih (.assumption A :: Γ) b B2 hbchecked hrb
+              have hB : B2 = B := Option.some.inj (hbR2.symm.trans hbb)
+              subst B2
+              have hT : .pi A B = T := by
+                simpa using hr2
+              exact inferT_lam_some.mpr ⟨u, B, hA, hbb, hT.symm⟩
+      | pi A B =>
+          rcases htyped with ⟨s, hs⟩
+          have hinf : inferT E n Γ (.pi A B) = some s.fst := by
+            rw [inferT, hs]
+            rfl
+          rcases (inferT_pi_some.mp hinf) with ⟨u, v, hA, hB, _⟩
+          simp only [inferTR2] at hr2
+          cases hra : inferTR2 E natRef wb fuel n Γ A with
+          | none => simp [hra] at hr2
+          | some TA =>
+              cases hrb : inferTR2 E natRef wb fuel n (.assumption A :: Γ) B with
+              | none => simp [hra, hrb] at hr2
+              | some TB =>
+                  simp only [hra, hrb] at hr2
+                  have hAchecked : ∃ z, checkT E n Γ A = some z := by
+                    rcases checkT_of_inferT hA with ⟨d, hac⟩
+                    exact ⟨⟨.sort u, d⟩, hac⟩
+                  have hBchecked : ∃ z, checkT E n (.assumption A :: Γ) B = some z := by
+                    rcases checkT_of_inferT hB with ⟨d, hbc⟩
+                    exact ⟨⟨.sort v, d⟩, hbc⟩
+                  have hAR2 : inferT E n Γ A = some TA := ih Γ A TA hAchecked hra
+                  have hBR2 : inferT E n (.assumption A :: Γ) B = some TB :=
+                    ih (.assumption A :: Γ) B TB hBchecked hrb
+                  have hTA : TA = .sort u := Option.some.inj (hAR2.symm.trans hA)
+                  have hTB : TB = .sort v := Option.some.inj (hBR2.symm.trans hB)
+                  subst TA
+                  subst TB
+                  simp [whnfCtx_sort] at hr2
+                  have hT : .sort (.imax u v) = T := by
+                    simpa using hr2
+                  exact inferT_pi_some.mpr ⟨u, v, hA, hB, hT.symm⟩
+      | letE A v b =>
+          rcases htyped with ⟨s, hs⟩
+          have hinf : inferT E n Γ (.letE A v b) = some s.fst := by
+            rw [inferT, hs]
+            rfl
+          rcases (inferT_letE_some.mp hinf) with ⟨u, B, hA, hv, hbb, _⟩
+          simp only [inferTR2] at hr2
+          cases hrb : inferTR2 E natRef wb fuel n (.letBinding A v :: Γ) b with
+          | none => simp [hrb] at hr2
+          | some B2 =>
+              simp only [hrb] at hr2
+              have hbchecked : ∃ z, checkT E n (.letBinding A v :: Γ) b = some z := by
+                rcases checkT_of_inferT hbb with ⟨d, hbc⟩
+                exact ⟨⟨B, d⟩, hbc⟩
+              have hbR2 : inferT E n (.letBinding A v :: Γ) b = some B2 :=
+                ih (.letBinding A v :: Γ) b B2 hbchecked hrb
+              have hB : B2 = B := Option.some.inj (hbR2.symm.trans hbb)
+              subst B2
+              simp only [Option.map] at hr2
+              have hT0 : instantiateForErasure v B 0 = T := by
+                simpa using hr2
+              rw [instantiateForErasure_zero] at hT0
+              exact inferT_letE_some.mpr ⟨u, B, hA, hv, hbb, hT0.symm⟩
+      | lit t =>
+          rcases htyped with ⟨s, hs⟩
+          have hinf : inferT E n Γ (.lit t) = some s.fst := by
+            rw [inferT, hs]
+            rfl
+          simp only [inferTR2] at hr2
+          cases hnr0 : natRef with
+          | none => simp [hnr0] at hr2
+          | some nr =>
+              simp only [hnr0] at hr2
+              have hT : T = .const nr [] := (Option.some.inj hr2).symm
+              subst T
+              have hsound := hnat nr hnr0 Γ t s.fst hinf
+              rw [hsound] at hinf
+              exact hinf
+
+#print axioms inferTR2_sound_of_checkT
+
+/-- A transparent alias of a sort. This environment is the counterexample object
+    for the false implication `isArityCtx → isArity`: whnf sees the alias body,
+    while the syntactic r1 arity test does not. -/
+def aliasSortEnv : Rsx.ResolvedEnv where
+  members := fun r =>
+    if r = 0 then
+      some ⟨.definitionM, 0, .sort (.succ .zero), some (.sort .zero)⟩
+    else none
+
+theorem aliasSort_whnf :
+    whnfCtx aliasSortEnv [] 48 (.const 0 []) = .sort .zero := rfl
+
+theorem aliasSort_isArityCtx :
+    isArityCtx aliasSortEnv 48 1 [] (.const 0 []) = true := rfl
+
+theorem aliasSort_isArity_false :
+    isArity (.const 0 []) = false := rfl
+
+theorem aliasSort_isPropSort_false :
+    isPropSort (.const 0 []) = false := rfl
+
+/-- The sound reverse direction of the arity comparison. The R2 arity fuel must
+    cover the syntactic Π-spine; transparent aliases can make the whnf test
+    strictly stronger, so the forward direction is refuted by `aliasSortEnv`. -/
+theorem isArityCtx_of_isArity (E : Rsx.ResolvedEnv) (wb : Nat) :
+    ∀ d Γ T, isArity T = true → piCount T < d →
+      isArityCtx E wb d Γ T = true := by
+  intro d Γ T hAr hlt
+  induction T generalizing d Γ with
+  | sort l =>
+      cases d with
+      | zero => exact False.elim (Nat.not_lt_zero _ hlt)
+      | succ d =>
+          unfold isArityCtx
+          rw [whnfCtx_sort]
+  | pi A B ihA ihB =>
+      cases d with
+      | zero => exact False.elim (Nat.not_lt_zero _ hlt)
+      | succ d =>
+          have hltB : piCount B < d := Nat.lt_of_succ_lt_succ hlt
+          unfold isArityCtx
+          rw [whnfCtx_pi]
+          exact ihB d (.assumption A :: Γ) hAr hltB
+  | bvar i => exact Bool.noConfusion hAr
+  | const r ls => exact Bool.noConfusion hAr
+  | app f a => exact Bool.noConfusion hAr
+  | lam A b => exact Bool.noConfusion hAr
+  | letE A v b => exact Bool.noConfusion hAr
+  | lit t => exact Bool.noConfusion hAr
+
+/-- The sound reverse direction of the proposition-sort comparison: a syntactic
+    `Sort 0` is already a whnf value form. -/
+theorem whnf_sort_test_of_isPropSort (E : Rsx.ResolvedEnv) (Γ : Rsx.LCtx)
+    (wb : Nat) {U : Rsx.Expr Nat} (h : isPropSort U = true) :
+    (match whnfCtx E Γ wb U with
+     | .sort l => levelAlwaysZero l
+     | _ => false) = true := by
+  cases U with
+  | sort l =>
+      cases l with
+      | zero =>
+          rw [whnfCtx_sort]
+          rfl
+      | succ _ => exact Bool.noConfusion h
+      | max _ _ => exact Bool.noConfusion h
+      | imax _ _ => exact Bool.noConfusion h
+      | param _ => exact Bool.noConfusion h
+  | bvar _ => exact Bool.noConfusion h
+  | const _ _ => exact Bool.noConfusion h
+  | app _ _ => exact Bool.noConfusion h
+  | lam _ _ => exact Bool.noConfusion h
+  | pi _ _ => exact Bool.noConfusion h
+  | letE _ _ _ => exact Bool.noConfusion h
+  | lit _ => exact Bool.noConfusion h
+
+#print axioms isArityCtx_of_isArity
+#print axioms whnf_sort_test_of_isPropSort
+
+theorem isPropSort_eq_sort_zero {U : Rsx.Expr Nat} (h : isPropSort U = true) :
+    U = .sort .zero := by
+  cases U with
+  | sort l =>
+      cases l with
+      | zero => rfl
+      | succ _ => exact Bool.noConfusion h
+      | max _ _ => exact Bool.noConfusion h
+      | imax _ _ => exact Bool.noConfusion h
+      | param _ => exact Bool.noConfusion h
+  | bvar _ => exact Bool.noConfusion h
+  | const _ _ => exact Bool.noConfusion h
+  | app _ _ => exact Bool.noConfusion h
+  | lam _ _ => exact Bool.noConfusion h
+  | pi _ _ => exact Bool.noConfusion h
+  | letE _ _ _ => exact Bool.noConfusion h
+  | lit _ => exact Bool.noConfusion h
+
+/-- Unbudgeted semantic arity: the head-normal form is a sort, or a Π whose
+    codomain is semantically an arity in the extended context. -/
+inductive ArityW (E : Rsx.ResolvedEnv) : Rsx.LCtx → Rsx.Expr Nat → Prop
+  | of_sort {Γ : Rsx.LCtx} {T : Rsx.Expr Nat} {wb : Nat} {l : Rsx.Level} :
+      whnfCtx E Γ wb T = .sort l → ArityW E Γ T
+  | of_pi {Γ : Rsx.LCtx} {T A B : Rsx.Expr Nat} {wb : Nat} :
+      whnfCtx E Γ wb T = .pi A B →
+      ArityW E (.assumption A :: Γ) B → ArityW E Γ T
+
+theorem arityW_of_isArityCtx (E : Rsx.ResolvedEnv) (wb : Nat) :
+    ∀ d Γ T, isArityCtx E wb d Γ T = true → ArityW E Γ T := by
+  intro d
+  induction d with
+  | zero =>
+      intro Γ T h
+      simp [isArityCtx] at h
+  | succ d ih =>
+      intro Γ T h
+      unfold isArityCtx at h
+      cases hw : whnfCtx E Γ wb T with
+      | sort l =>
+          exact ArityW.of_sort hw
+      | pi A B =>
+          rw [hw] at h
+          exact ArityW.of_pi hw (ih _ _ h)
+      | bvar i => simp [hw] at h
+      | const r ls => simp [hw] at h
+      | app f a => simp [hw] at h
+      | lam A b => simp [hw] at h
+      | letE A v b => simp [hw] at h
+      | lit t => simp [hw] at h
+
+/-- Letouzey's informative test with head-normal forms in place of the
+    syntactic shape test: either the type is a semantic arity, or the type of
+    the type head-normalizes to `Sort 0`. -/
+def SemIrr (E : Rsx.ResolvedEnv) (n : Nat) (Γ : Rsx.LCtx) (e : Rsx.Expr Nat) : Prop :=
+  ∃ T, inferT E n Γ e = some T ∧
+    (ArityW E Γ T ∨
+      ∃ U, inferT E n Γ T = some U ∧
+        ∃ wb l, whnfCtx E Γ wb U = .sort l ∧ levelAlwaysZero l = true)
+
+/-- The r1 syntactic irrelevance test is a conservative under-approximation of
+    semantic irrelevance. -/
+theorem semIrr_of_irrelevant (E : Rsx.ResolvedEnv) (n : Nat) (Γ : Rsx.LCtx)
+    (e : Rsx.Expr Nat) (h : irrelevant E n Γ e = true) : SemIrr E n Γ e := by
+  unfold irrelevant at h
+  cases hi : inferT E n Γ e with
+  | none => simp [hi] at h
+  | some T =>
+      simp only [hi] at h
+      refine ⟨T, hi, ?_⟩
+      cases har : isArity T with
+      | true =>
+          left
+          have hb : piCount T < piCount T + 1 := Nat.lt_succ_self _
+          exact arityW_of_isArityCtx E 48 _ _ _
+            (isArityCtx_of_isArity E 48 _ _ _ har hb)
+      | false =>
+          simp only [har, Bool.false_or] at h
+          cases hu : inferT E n Γ T with
+          | none => simp [hu] at h
+          | some U =>
+              rw [hu] at h
+              have hp : isPropSort U = true := h
+              have hz : U = .sort .zero := isPropSort_eq_sort_zero hp
+              right
+              refine ⟨U, rfl, 48, .zero, ?_, rfl⟩
+              rw [hz]
+              exact whnfCtx_sort E Γ 48 .zero
+
+#print axioms arityW_of_isArityCtx
+#print axioms semIrr_of_irrelevant
+
 
 def liftL (cutoff amount : Nat) : LExpr → LExpr
   | .bvar i => if cutoff ≤ i then .bvar (i + amount) else .bvar i
@@ -1174,6 +3094,21 @@ theorem runR2_empty (code : List Code) :
                       cases code.get? l with
                       | none => rfl
                       | some c => exact ih (va :: caps) c.body
+
+/-- The r2 erasure under the empty `R2Env` agrees with the r1 erasure on the
+    irrelevance-free atoms (`sort`, `pi`, `lit`). This is the first, base case of the
+    r2-to-r1 erasure bridge (b) the route theorem builds on. -/
+theorem eraseR2_empty_atoms (E : ResolvedEnv) (n : Nat) :
+    ∀ (F : Nat) (Γ : LCtx) (e : Expr Nat),
+      (∃ s, e = .sort s) ∨ (∃ A B, e = .pi A B) ∨ (∃ k, e = .lit k) →
+      eraseR2 emptyR2 E n noGlobals F Γ e = erase E n F Γ e := by
+  intro F Γ e h
+  rcases h with ⟨s, rfl⟩ | ⟨A, B, rfl⟩ | ⟨k, rfl⟩
+  · cases F <;> rfl
+  · cases F <;> rfl
+  · cases F <;> rfl
+
+#print axioms eraseR2_empty_atoms
 
 /-- R2 reference pipeline (`eraseR2 -> defunc -> runR2 -> emitOpt`), parameterized by
     the target expression constructor `emitOpt` so `Lower.rsd` compiles under both
@@ -2801,12 +4736,10 @@ theorem eval_emit_ctor_lit {S : SigTable} (progs : Programs S S) (nlit r : Nat)
     subst hτi
     simp only [Residua.Bootstrap.Semantics.eval]
     rw [eval_cast_eq progs _ [] hτ'.symm]
-    simp only [Residua.Bootstrap.Semantics.eval, relevantArgs, listOf, emitWith]
-    rw [if_pos hk]
-    simp [Residua.Bootstrap.Semantics.eval, hk]
+    have hargs : relevantArgs [.lit nlit] = [.lit nlit] := rfl
+    simp only [hargs, List.map_cons, List.map_nil, listOf, emitWith, if_pos hk]
     have hk' : inI64Range (↑nlit) = true := hk
-    rw [if_pos hk']
-    rfl
+    simp [Residua.Bootstrap.Semantics.eval, if_pos hk, if_pos hk']
   · rename_i hne
     exact absurd hget (hne .i64)
 
@@ -3579,10 +5512,12 @@ theorem isArity_false_of_dataTy (E : ResolvedEnv) {T : Expr Nat}
   cases T with
   | sort _ =>
       simp only [appsSpine] at hs
-      exact Expr.noConfusion (congrArg Prod.fst hs)
+      have ht := congrArg (fun p : Expr Nat × List (Expr Nat) => p.1) hs
+      cases ht
   | pi _ _ =>
       simp only [appsSpine] at hs
-      exact Expr.noConfusion (congrArg Prod.fst hs)
+      have ht := congrArg (fun p : Expr Nat × List (Expr Nat) => p.1) hs
+      cases ht
   | bvar _ => rfl
   | const _ _ => rfl
   | app _ _ => rfl
@@ -3597,7 +5532,7 @@ theorem irrelevant_data (E : ResolvedEnv) (n : Nat) (e T : Expr Nat)
       | some U => isPropSort U
       | none => false := by
   have ha : isArity T = false := isArity_false_of_dataTy E hD
-  simp only [irrelevant, hi, ha, Bool.false_or]
+  simp only [irrelevant, hi, ha, Bool.false_or] <;> rfl
 
 /- A non-literal the checker marks irrelevant erases to `□` at the next
    fuel. Sort and pi erase to `□` anyway. A literal ignores the test, so
@@ -6322,8 +8257,8 @@ theorem whnf_succ (k : Nat) (e : Expr Nat) :
   | (.letE _ v b, args) =>
       simp only [whnfFuel, spineStep, h, Option.elim]
   | (.const r ls, args) =>
-      simp only [whnfFuel, spineStep, h, Option.elim]
-      split <;> rfl
+      cases htb : transparentBody badEnv r ls <;>
+        simp only [whnfFuel, spineStep, h, htb, Option.elim] <;> rfl
   | (.bvar _, _) =>
       simp only [whnfFuel, spineStep, h, Option.elim]
   | (.sort _, _) =>
@@ -8238,18 +10173,6 @@ theorem closedAt_instantiateLevels (ls : List Level) :
       simp only [instantiateLevels, closedAt, closedAt_instantiateLevels ls a c,
         closedAt_instantiateLevels ls v c, closedAt_instantiateLevels ls b (c + 1)]
 
-/- The syntactic checker on a sort is the successor sort. Not AdeqApp. -/
-theorem inferT_sort {E : ResolvedEnv} {n : Nat} (Γ : LCtx) (l : Level) :
-    inferT E n Γ (.sort l) = some (.sort (.succ l)) := rfl
-
-/- The syntactic checker on a bound variable is the context lookup.
-   The `match` in `checkT` is split, then each branch is the lookup
-   equation. Not AdeqApp, AdeqLetE, or AdeqConstDelta. -/
-theorem inferT_bvar {E : ResolvedEnv} {n : Nat} (Γ : LCtx) (i : Nat) :
-    inferT E n Γ (.bvar i) = lookupType Γ i := by
-  unfold inferT checkT
-  split <;> simp_all
-
 /- Instantiate one declaration at a de Bruijn index. The prefix walker
    below uses this at the index of the removed assumption. Not AdeqApp. -/
 def substDecl (k : Nat) (v : Expr Nat) : LocalDecl → LocalDecl
@@ -8619,8 +10542,8 @@ theorem closedAt_of_instantiateLift :
       by_cases heq : i = j
       · have h0 := h (.sort .zero)
         rw [heq] at h0
-        simp only [lift, instantiate, if_pos rfl] at h0
-        exact Expr.noConfusion h0
+        simp only [lift, instantiate, if_pos rfl, if_true] at h0
+        cases h0
       · by_cases hlt : j < i
         · have h0 := h (.sort .zero)
           simp only [instantiate, if_neg heq, if_pos hlt] at h0
@@ -8956,99 +10879,6 @@ theorem lookupType_liftPrefix (amt : Nat) :
    read from the environment. Not AdeqApp, AdeqLetE, or AdeqConstDelta. -/
 variable {E : ResolvedEnv} {n : Nat}
 
-theorem checkT_of_inferT {Γ : LCtx} {e T : Expr Nat}
-    (h : inferT E n Γ e = some T) : ∃ d, checkT E n Γ e = some ⟨T, d⟩ := by
-  unfold inferT at h
-  cases hc : checkT E n Γ e with
-  | none => simp [hc] at h
-  | some s =>
-      cases s with
-      | mk T' d =>
-          have hT : T' = T := by
-            have hmap : some T' = some T := by
-              simpa [hc, Option.map] using h
-            exact Option.some.inj hmap
-          refine ⟨hT ▸ d, ?_⟩
-          cases hT
-          rfl
-
-def constType (E : ResolvedEnv) (n r : Nat) (ls : List Level) : Option (Expr Nat) :=
-  match E.members r with
-  | none => none
-  | some m =>
-      if ls.length = m.arity then
-        if levelsBounded n ls = true then some (instantiateLevels ls m.mtype) else none
-      else none
-
-theorem members_cases (r : Nat) :
-    E.members r = none ∨ ∃ m, E.members r = some m := by
-  have H : ∀ x, x = E.members r → E.members r = none ∨ ∃ m, E.members r = some m := by
-    intro x hx
-    cases x with
-    | none => exact Or.inl hx.symm
-    | some m => exact Or.inr ⟨m, hx.symm⟩
-  exact H (E.members r) rfl
-
-theorem inferT_const_eval (Γ : LCtx) (r : Nat) (ls : List Level) :
-    inferT E n Γ (.const r ls) = constType E n r ls := by
-  unfold inferT checkT checkConstT constType
-  split
-  · rename_i m hm
-    conv =>
-      rhs
-      rw [hm]
-      dsimp
-    by_cases hlen : ls.length = m.arity
-    · rw [dif_pos hlen, if_pos hlen]
-      by_cases hwf : levelsBounded n ls = true
-      · rw [dif_pos hwf, if_pos hwf]
-        simp only [Option.map]
-      · rw [dif_neg hwf, if_neg hwf]
-        simp only [Option.map]
-    · rw [dif_neg hlen, if_neg hlen]
-      simp only [Option.map]
-  · rename_i hm
-    conv =>
-      rhs
-      rw [hm]
-      dsimp
-    simp [Option.map]
-
-theorem inferT_const_indep (Γ1 Γ2 : LCtx) (r : Nat) (ls : List Level) :
-    inferT E n Γ1 (.const r ls) = inferT E n Γ2 (.const r ls) := by
-  rw [inferT_const_eval Γ1, inferT_const_eval Γ2]
-
-theorem inferT_const_some {Γ : LCtx} {r : Nat} {ls : List Level} {T : Expr Nat} :
-    inferT E n Γ (.const r ls) = some T ↔
-      ∃ m, E.members r = some m ∧ ls.length = m.arity ∧
-        levelsBounded n ls = true ∧ T = instantiateLevels ls m.mtype := by
-  constructor
-  · intro h
-    rw [inferT_const_eval] at h
-    rcases members_cases r with hm | ⟨m, hm⟩
-    · unfold constType at h
-      rw [hm] at h
-      simp at h
-    · unfold constType at h
-      rw [hm] at h
-      dsimp at h
-      by_cases hlen : ls.length = m.arity
-      · rw [if_pos hlen] at h
-        by_cases hwf : levelsBounded n ls = true
-        · rw [if_pos hwf] at h
-          exact ⟨m, hm, hlen, hwf, (Option.some.inj h).symm⟩
-        · rw [if_neg hwf] at h
-          simp at h
-      · rw [if_neg hlen] at h
-        simp at h
-  · intro ⟨m, hm, hlen, hwf, hT⟩
-    subst hT
-    rw [inferT_const_eval]
-    unfold constType
-    rw [hm]
-    dsimp
-    rw [if_pos hlen, if_pos hwf]
-
 theorem closedAt_member (hS : EnvSubst E) {r : Nat} {m : CheckedMember}
     (hm : E.members r = some m) (c : Nat) : closedAt c m.mtype = true := by
   apply closedAt_of_instantiateLift m.mtype c 0
@@ -9063,189 +10893,6 @@ theorem lift_id_closed0 (e : Expr Nat) (c amt : Nat) (h : closedAt 0 e = true) :
 theorem instantiate_id_closed0 (e : Expr Nat) (k : Nat) (w : Expr Nat)
     (h : closedAt 0 e = true) : instantiate k w e = e :=
   instantiate_eq_of_closedAt e k k w (closedAt_mono e 0 k (Nat.zero_le k) h) (Nat.le_refl k)
-
-theorem inferT_pi_some {Γ : LCtx} {A B T : Expr Nat} :
-    inferT E n Γ (.pi A B) = some T ↔
-      ∃ u v, inferT E n Γ A = some (.sort u) ∧
-        inferT E n (.assumption A :: Γ) B = some (.sort v) ∧
-        T = .sort (.imax u v) := by
-  constructor
-  · intro h
-    cases hA : checkT E n Γ A with
-    | none =>
-        unfold inferT checkT at h
-        simp [hA] at h
-    | some sA =>
-        cases sA with
-        | mk TA dA =>
-            cases TA with
-            | sort u =>
-                cases hB : checkT E n (.assumption A :: Γ) B with
-                | none =>
-                    unfold inferT checkT at h
-                    simp [hA, hB] at h
-                | some sB =>
-                    cases sB with
-                    | mk TB dB =>
-                        cases TB with
-                        | sort v =>
-                            unfold inferT checkT at h
-                            simp only [hA, hB, Option.map] at h
-                            refine ⟨u, v, ?_, ?_, (Option.some.inj h).symm⟩
-                            · rw [inferT, hA]; rfl
-                            · rw [inferT, hB]; rfl
-                        | _ =>
-                            unfold inferT checkT at h
-                            simp [hA, hB] at h
-            | _ =>
-                unfold inferT checkT at h
-                simp [hA] at h
-  · intro ⟨u, v, hA, hB, hT⟩
-    subst hT
-    obtain ⟨_, hAc⟩ := checkT_of_inferT hA
-    obtain ⟨_, hBc⟩ := checkT_of_inferT hB
-    unfold inferT checkT
-    rw [hAc, hBc]
-    rfl
-
-theorem inferT_lam_some {Γ : LCtx} {A b T : Expr Nat} :
-    inferT E n Γ (.lam A b) = some T ↔
-      ∃ u B, inferT E n Γ A = some (.sort u) ∧
-        inferT E n (.assumption A :: Γ) b = some B ∧
-        T = .pi A B := by
-  constructor
-  · intro h
-    cases hA : checkT E n Γ A with
-    | none =>
-        unfold inferT checkT at h
-        simp [hA] at h
-    | some sA =>
-        cases sA with
-        | mk TA dA =>
-            cases TA with
-            | sort u =>
-                cases hb : checkT E n (.assumption A :: Γ) b with
-                | none =>
-                    unfold inferT checkT at h
-                    simp [hA, hb] at h
-                | some sB =>
-                    cases sB with
-                    | mk B dB =>
-                        unfold inferT checkT at h
-                        simp only [hA, hb, Option.map] at h
-                        refine ⟨u, B, ?_, ?_, (Option.some.inj h).symm⟩
-                        · rw [inferT, hA]; rfl
-                        · rw [inferT, hb]; rfl
-            | _ =>
-                unfold inferT checkT at h
-                simp [hA] at h
-  · intro ⟨u, B, hA, hb, hT⟩
-    subst hT
-    obtain ⟨_, hAc⟩ := checkT_of_inferT hA
-    obtain ⟨_, hbc⟩ := checkT_of_inferT hb
-    unfold inferT checkT
-    rw [hAc, hbc]
-    rfl
-
-theorem inferT_app_some {Γ : LCtx} {f a T : Expr Nat} :
-    inferT E n Γ (.app f a) = some T ↔
-      ∃ A B, inferT E n Γ f = some (.pi A B) ∧
-        inferT E n Γ a = some A ∧
-        T = instantiate0 a B := by
-  constructor
-  · intro h
-    cases hf : checkT E n Γ f with
-    | none =>
-        unfold inferT checkT at h
-        simp [hf] at h
-    | some sf =>
-        cases sf with
-        | mk Tf df =>
-            cases Tf with
-            | pi A B =>
-                cases ha : checkT E n Γ a with
-                | none =>
-                    unfold inferT checkT at h
-                    simp [hf, ha] at h
-                | some sa =>
-                    cases sa with
-                    | mk A' da =>
-                        unfold inferT checkT at h
-                        simp only [hf, ha] at h
-                        by_cases heq : A' = A
-                        · rw [dif_pos heq] at h
-                          simp only [Option.map] at h
-                          refine ⟨A, B, ?_, ?_, (Option.some.inj h).symm⟩
-                          · rw [inferT, hf]; rfl
-                          · rw [inferT, ha]
-                            simp only [Option.map]
-                            exact congrArg some heq
-                        · rw [dif_neg heq] at h
-                          simp at h
-            | _ =>
-                unfold inferT checkT at h
-                simp [hf] at h
-  · intro ⟨A, B, hf, ha, hT⟩
-    subst hT
-    obtain ⟨_, hfc⟩ := checkT_of_inferT hf
-    obtain ⟨_, hac⟩ := checkT_of_inferT ha
-    unfold inferT checkT
-    simp [hfc, hac]
-
-theorem inferT_letE_some {Γ : LCtx} {A v b T : Expr Nat} :
-    inferT E n Γ (.letE A v b) = some T ↔
-      ∃ u B, inferT E n Γ A = some (.sort u) ∧
-        inferT E n Γ v = some A ∧
-        inferT E n (.letBinding A v :: Γ) b = some B ∧
-        T = instantiate0 v B := by
-  constructor
-  · intro h
-    cases hA : checkT E n Γ A with
-    | none =>
-        unfold inferT checkT at h
-        simp [hA] at h
-    | some sA =>
-        cases sA with
-        | mk TA dA =>
-            cases TA with
-            | sort u =>
-                cases hv : checkT E n Γ v with
-                | none =>
-                    unfold inferT checkT at h
-                    simp [hA, hv] at h
-                | some sv =>
-                    cases sv with
-                    | mk A' dv =>
-                        cases hb : checkT E n (.letBinding A v :: Γ) b with
-                        | none =>
-                            unfold inferT checkT at h
-                            simp [hA, hv, hb] at h
-                        | some sb =>
-                            cases sb with
-                            | mk B db =>
-                                unfold inferT checkT at h
-                                simp only [hA, hv, hb] at h
-                                by_cases heq : A' = A
-                                · rw [dif_pos heq] at h
-                                  simp only [Option.map] at h
-                                  refine ⟨u, B, ?_, ?_, ?_, (Option.some.inj h).symm⟩
-                                  · rw [inferT, hA]; rfl
-                                  · rw [inferT, hv]
-                                    simp only [Option.map]
-                                    exact congrArg some heq
-                                  · rw [inferT, hb]; rfl
-                                · rw [dif_neg heq] at h
-                                  simp at h
-            | _ =>
-                unfold inferT checkT at h
-                simp [hA] at h
-  · intro ⟨u, B, hA, hv, hb, hT⟩
-    subst hT
-    obtain ⟨_, hAc⟩ := checkT_of_inferT hA
-    obtain ⟨_, hvc⟩ := checkT_of_inferT hv
-    obtain ⟨_, hbc⟩ := checkT_of_inferT hb
-    unfold inferT checkT
-    simp [hAc, hvc, hbc]
 
 def litSuccType (t : Nat) : Option (Expr Nat) → Option (Expr Nat) → Option (Expr Nat)
   | some (.pi A B), some A' => if A' = A then some (instantiate0 (natExpand t) B) else none
@@ -9286,12 +10933,16 @@ theorem inferT_lit_expand (t : Nat) (Γ : LCtx) :
   simp only [inferT, checkT, Option.map_map]
   rfl
 
+private theorem inferT_lit_zero (Γ : LCtx) :
+    inferT E n Γ (.lit 0) = inferT E n Γ (.const 1 []) := by
+  simp only [inferT, checkT, checkLitT] <;>
+    cases checkConstT E n Γ 1 [] <;> rfl
+
 theorem inferT_lit_indep (t : Nat) (Γ1 Γ2 : LCtx) :
     inferT E n Γ1 (.lit t) = inferT E n Γ2 (.lit t) := by
   induction t generalizing Γ1 Γ2 with
   | zero =>
-      rw [inferT_lit_expand 0 Γ1, inferT_lit_expand 0 Γ2]
-      simpa [checkLitT] using inferT_const_indep Γ1 Γ2 1 []
+      simpa only [inferT_lit_zero] using inferT_const_indep Γ1 Γ2 1 []
   | succ t ih =>
       rw [inferT_lit_expand (t + 1) Γ1, inferT_lit_expand (t + 1) Γ2,
         checkLitT_map_step t Γ1, checkLitT_map_step t Γ2]
@@ -9313,7 +10964,7 @@ theorem closedAt_inferT_lit (hS : EnvSubst E) (t : Nat) (Γ : LCtx) (T : Expr Na
   induction t generalizing T with
   | zero =>
       have h0 : inferT E n Γ (.const 1 []) = some T := by
-        simpa [inferT, checkT, checkLitT] using h
+        simpa only [inferT_lit_zero] using h
       obtain ⟨m, hm, _, _, hT⟩ := inferT_const_some.mp h0
       subst hT
       rw [closedAt_instantiateLevels]
@@ -10354,7 +12005,7 @@ theorem convWith_shift_start (cr : List Nat → Nat → Nat) (ρ : Nat → Nat)
       refine ⟨?_, ?_⟩
       · rw [hlen, Nat.add_comm]
       · rw [hb2, hb1]
-        simp only [List.append_assoc, List.map_append, List.map_cons, List.map_nil, shiftCode]
+        simp only [List.append_assoc, List.map_append, List.map_cons, List.map_nil, shiftCode, fs]
   | letE v b ihv ihb =>
       obtain ⟨hv1, hv2⟩ := ihv ρ pre base
       obtain ⟨hb1, hb2⟩ := ihb (liftRen ρ) pre (convWith cr ρ base v).2
@@ -10504,8 +12155,8 @@ theorem run_shift (k : Nat) :
                           have hbody := noGlobD_of_get? hcode hc
                           have ihb := ih pre code (va :: caps) c.body hk hbody hcode
                           rw [hidx, hc, shiftDVals_eq_map]
-                          unfold shiftCode
-                          simpa only [bindArg, List.map_cons] using ihb
+                          unfold shiftCode at ihb ⊢
+                          simpa only [bindArg, List.map_cons, Option.map_some'] using ihb
       | letE v b =>
           simp only [noGlobD, Bool.and_eq_true] at he
           have hv := ih pre code env v hk he.1 hcode
@@ -10515,7 +12166,7 @@ theorem run_shift (k : Nat) :
           | none => rfl
           | some vv =>
               have hb := ih pre code (vv :: env) b hk he.2 hcode
-              simpa only [List.map_cons] using hb
+              simpa only [List.map_cons, Option.map_some'] using hb
 
 /- `run` of the identity λ applied to an argument that itself has no global,
    when that argument's run is a closure-free value. The prefix entry is
@@ -10709,7 +12360,7 @@ theorem eval_listOf_mem {S : SigTable} {τ : BootTy} (progs : Programs S S)
   induction xs with
   | nil =>
       intro x w hx _
-      exact (List.not_mem_nil x hx).elim
+      simp at hx
   | cons y ys ih =>
       intro x w hx h
       cases lf with
@@ -11391,10 +13042,10 @@ theorem eval_emit_ctor_one {S : SigTable} (progs : Programs S S)
               cases τ <;> rfl
             rw [href] at he
             exact absurd he (eval_refuse_ne progs (m + 1) [] w)
-        | lit n => simpa using relevantArgs_lit n []
-        | ctor r ys => simpa using relevantArgs_ctor r ys []
-        | rigid r ys => simpa using relevantArgs_rigid r ys []
-        | clo l caps => simpa using relevantArgs_clo l caps []
+        | lit n => rfl
+        | ctor r ys => rfl
+        | rigid r ys => rfl
+        | clo l caps => rfl
       simp only [emit, emitWith]
       rw [dif_pos hlt]
       split
@@ -11545,8 +13196,7 @@ theorem good_app_ctor_of_eval {S : SigTable} (progs : Programs S S)
                                               (.sum ts) (.inj c (.list [wfield])) hnone hctor
                                               hirr hirrC la ha2 dv hr2 heC⟩
                             · exact Bool.noConfusion hf'
-                        | i64 | bool | str | bytes | list _ | pair _ _ | record _ |
-                          option _ | residue _ =>
+                        | i64 | bool | str | bytes | list _ | pair _ _ | record _ | option _ | residue _ =>
                             simp only [valFits] at hf
                             exact Bool.noConfusion hf
               · simp only [hcm, ite_false] at hs'
@@ -11687,8 +13337,7 @@ theorem good_beta_ctor_of_eval {S : SigTable} (progs : Programs S S)
                                               hirr hirrL hirrBody hirrC hirrB la ha2 dv hr2
                                               hc heC⟩
                             · exact Bool.noConfusion hf'
-                        | i64 | bool | str | bytes | list _ | pair _ _ | record _ |
-                          option _ | residue _ =>
+                        | i64 | bool | str | bytes | list _ | pair _ _ | record _ | option _ | residue _ =>
                             simp only [valFits] at hf
                             exact Bool.noConfusion hf
               · simp only [hcm, ite_false] at hs'
@@ -12153,7 +13802,7 @@ theorem irrelevant_body_false_of_beta {E : ResolvedEnv} {n : Nat} (hE : EnvClose
           rw [lift_zero_amount arg 0] at hinst
           have hTU : inferT E n [] T = some (.sort .zero) := by
             rw [hT]
-            simpa [instantiate0] using hinst
+            exact hinst
           exact hPropT (.sort .zero) hTU
 
 theorem irrelevant_ctx_eq {E : ResolvedEnv} {n : Nat} (e : Expr Nat) {Γ1 Γ2 : LCtx}
@@ -12899,8 +14548,7 @@ theorem good_let_ctor_of_eval_wf {S : SigTable} (progs : Programs S S)
                                               (.sum ts) (.inj c (.list [wfield])) hnone hctor
                                               hirr hirrBody hirrC hirrB la ha2 dv hr heC⟩
                             · exact Bool.noConfusion hf'
-                        | i64 | bool | str | bytes | list _ | pair _ _ | record _ |
-                          option _ | residue _ =>
+                        | i64 | bool | str | bytes | list _ | pair _ _ | record _ | option _ | residue _ =>
                             simp only [valFits] at hf
                             exact Bool.noConfusion hf
               · simp only [hcm, ite_false] at hs'
@@ -13279,13 +14927,11 @@ theorem eval_emit_ctor2_lit {S : SigTable} (progs : Programs S S) (n1 n2 r : Nat
     subst hτi
     simp only [Residua.Bootstrap.Semantics.eval]
     rw [eval_cast_eq progs _ [] hτ'.symm]
-    simp only [Residua.Bootstrap.Semantics.eval, relevantArgs, listOf, emitWith]
-    rw [if_pos hk1, if_pos hk2]
-    simp [Residua.Bootstrap.Semantics.eval, hk1, hk2]
+    have hargs : relevantArgs [.lit n1, .lit n2] = [.lit n1, .lit n2] := rfl
+    simp only [hargs, List.map_cons, List.map_nil, listOf, emitWith, if_pos hk1, if_pos hk2]
     have hk1' : inI64Range (↑n1) = true := hk1
     have hk2' : inI64Range (↑n2) = true := hk2
-    rw [if_pos hk1', if_pos hk2']
-    rfl
+    simp [Residua.Bootstrap.Semantics.eval, if_pos hk1, if_pos hk2, if_pos hk1', if_pos hk2']
   · rename_i hne
     exact absurd hget (hne .i64)
 
@@ -13521,7 +15167,7 @@ theorem irrelevant_false_of_instantiate0 {E : ResolvedEnv} {n : Nat} (hE : EnvCl
             simp only [List.nil_append, List.length_nil, substPrefix] at hinstT
             rw [lift_zero_amount a 0] at hinstT
             have hTU : inferT E n [] (instantiate0 a Te) = some (.sort .zero) := by
-              simpa [instantiate0] using hinstT
+              exact hinstT
             exact hProp (.sort .zero) hTU
   refine ⟨h1, ?_⟩
   rw [irrelevant_ctx_eq e (lookupType_let_eq_assumption A a [])]
@@ -13636,6 +15282,7 @@ theorem inferT_closed0_ctx_indep {E : ResolvedEnv} {n : Nat} (e : Expr Nat)
     (Γ1 Γ2 : LCtx) (hcl : closedAt 0 e = true) :
     inferT E n Γ1 e = inferT E n Γ2 e :=
   inferT_ctx_eq_of_closedAt e 0 hcl (fun _ hi => absurd hi (Nat.not_lt_zero _))
+
 
 theorem closedAt_instantiate_le :
     ∀ (e : Expr Nat) (c k : Nat) (v : Expr Nat),
@@ -14584,10 +16231,10 @@ theorem relevantArgs_keep_of_emit {S : SigTable} (progs : Programs S S)
         cases τ <;> rfl
       rw [href] at he
       exact absurd he (eval_refuse_ne progs lf [] w)
-  | lit n => simpa using relevantArgs_lit n []
-  | ctor r ys => simpa using relevantArgs_ctor r ys []
-  | rigid r ys => simpa using relevantArgs_rigid r ys []
-  | clo l caps => simpa using relevantArgs_clo l caps []
+  | lit n => rfl
+  | ctor r ys => rfl
+  | rigid r ys => rfl
+  | clo l caps => rfl
 
 theorem eval_listOf_snoc {S : SigTable} {τ : BootTy} (progs : Programs S S)
     (e : BootExpr S [] τ) (w : Val)
@@ -14634,8 +16281,7 @@ theorem eval_listOf_snoc {S : SigTable} {τ : BootTy} (progs : Programs S S)
                   subst hws
                   rw [eval_listOf_snoc progs e w he es wst htail]
                   rfl
-              | int _ | bool _ | str _ | bytes _ | pair _ _ | inj _ _ |
-                recV _ | someV _ | noneV | ok _ | res _ =>
+              | int _ | bool _ | str _ | bytes _ | pair _ _ | inj _ _ | recV _ | someV _ | noneV | ok _ | res _ =>
                   exact Option.noConfusion hes
 
 theorem eval_emit_ctor_two {S : SigTable} (progs : Programs S S)
@@ -15071,8 +16717,7 @@ theorem good_app_ctor2_of_eval_any {S : SigTable} (progs : Programs S S)
                                                           hnone hctor hirr hirr1 hirrC la1 la2 ha1' ha2'
                                                           dv1 dv2 hr1' hr2' hca2 heC⟩
                                     · exact Bool.noConfusion hf'
-                                | i64 | bool | str | bytes | list _ | pair _ _ | record _ |
-                                  option _ | residue _ =>
+                                | i64 | bool | str | bytes | list _ | pair _ _ | record _ | option _ | residue _ =>
                                     simp only [valFits] at hf
                                     exact Bool.noConfusion hf
               · simp only [hcm, ite_false] at hs'
@@ -16911,7 +18556,7 @@ theorem foldApps_ne_lit :
       (∀ k, f ≠ .lit k) → ∀ k, foldApps f args ≠ .lit k
   | [], f, hf, k => hf k
   | a :: as, f, _, k =>
-      foldApps_ne_lit as (.app f a) (fun _ h => Expr.noConfusion h) k
+      foldApps_ne_lit as (.app f a) (fun _ h => nomatch h) k
 
 theorem isCtor_of_scmValOf_foldApps {E : ResolvedEnv} {fv c : Nat}
     {lsc : List Level} {args : List (Expr Nat)} {w : Val}
@@ -16923,7 +18568,7 @@ theorem isCtor_of_scmValOf_foldApps {E : ResolvedEnv} {fv c : Nat}
       exact Option.noConfusion hs
   | succ m =>
       have hne : ∀ k, foldApps (.const c lsc) args ≠ .lit k :=
-        foldApps_ne_lit args (.const c lsc) (fun _ h => Expr.noConfusion h)
+        foldApps_ne_lit args (.const c lsc) (fun _ h => nomatch h)
       have hsp : appsSpine (foldApps (.const c lsc) args) = (.const c lsc, args) := by
         rw [appsSpine_foldApps]
         simp only [appsSpine, List.nil_append]
@@ -16967,7 +18612,7 @@ theorem relevantSpine_foldApps_const {E : ResolvedEnv} {n fv c : Nat}
       exact Bool.noConfusion hrel
   | succ m =>
       have hne : ∀ k, foldApps (.const c lsc) args ≠ .lit k :=
-        foldApps_ne_lit args (.const c lsc) (fun _ h => Expr.noConfusion h)
+        foldApps_ne_lit args (.const c lsc) (fun _ h => nomatch h)
       have hsp : appsSpine (foldApps (.const c lsc) args) = (.const c lsc, args) := by
         rw [appsSpine_foldApps]
         simp only [appsSpine, List.nil_append]
@@ -17607,7 +19252,7 @@ theorem norm_foldApps_rigid_const_eq (E : ResolvedEnv) (k c : Nat) (lsc : List L
         rw [hw]
       rw [happ']
       dsimp only
-      rw [← happ', hsp]
+      rw [← happ', hsp] <;> rfl
 
 theorem norm_foldApps_rigid_const_inv (E : ResolvedEnv) (lf c : Nat) (lsc : List Level)
     (args : List (Expr Nat)) (v : Expr Nat)
@@ -17648,7 +19293,7 @@ theorem scmValOf_foldApps_const_inv {E : ResolvedEnv} {fv c : Nat}
       exact Option.noConfusion hs
   | succ m =>
       have hne : ∀ k, foldApps (.const c lsc) vargs ≠ .lit k :=
-        foldApps_ne_lit vargs (.const c lsc) (fun _ h => Expr.noConfusion h)
+        foldApps_ne_lit vargs (.const c lsc) (fun _ h => nomatch h)
       have hsp : appsSpine (foldApps (.const c lsc) vargs) = (.const c lsc, vargs) := by
         rw [appsSpine_foldApps]
         simp only [appsSpine, List.nil_append]
@@ -18028,13 +19673,13 @@ theorem list_mapM_id_of_mapM_some {α β : Type} {f : α → Option β} {g : α 
 theorem lit_or_ne_lit :
     ∀ (v : Expr Nat), (∃ k, v = .lit k) ∨ (∀ k, v ≠ .lit k)
   | .lit k => Or.inl ⟨k, rfl⟩
-  | .bvar _ => Or.inr (fun _ h => Expr.noConfusion h)
-  | .sort _ => Or.inr (fun _ h => Expr.noConfusion h)
-  | .const _ _ => Or.inr (fun _ h => Expr.noConfusion h)
-  | .app _ _ => Or.inr (fun _ h => Expr.noConfusion h)
-  | .lam _ _ => Or.inr (fun _ h => Expr.noConfusion h)
-  | .pi _ _ => Or.inr (fun _ h => Expr.noConfusion h)
-  | .letE _ _ _ => Or.inr (fun _ h => Expr.noConfusion h)
+  | .bvar _ => Or.inr (fun _ h => nomatch h)
+  | .sort _ => Or.inr (fun _ h => nomatch h)
+  | .const _ _ => Or.inr (fun _ h => nomatch h)
+  | .app _ _ => Or.inr (fun _ h => nomatch h)
+  | .lam _ _ => Or.inr (fun _ h => nomatch h)
+  | .pi _ _ => Or.inr (fun _ h => nomatch h)
+  | .letE _ _ _ => Or.inr (fun _ h => nomatch h)
 
 theorem norm_self_of_scmValOf (E : ResolvedEnv) :
     ∀ (fv : Nat) (v : Expr Nat) (w : Val),
@@ -18173,8 +19818,7 @@ theorem eval_lowerF_of_scmValOf {S : SigTable} (progs : Programs S S)
             refine ⟨1, ?_⟩
             rw [lowerF_lit, if_pos hk]
             exact eval_litI progs _ hk
-        | bool | str | bytes | list _ | sum _ | pair _ _ | record _ |
-          option _ | residue _ =>
+        | bool | str | bytes | list _ | sum _ | pair _ _ | record _ | option _ | residue _ =>
             simp only [valFits] at hf
             exact Bool.noConfusion hf
       · obtain ⟨c, lsc, args, hv⟩ := scmValOf_non_lit_spine hne hs
@@ -18773,7 +20417,7 @@ theorem evalL_run_passive (code : List Code) :
                   (dv :: envD).get? (liftRen ρ i) := by
                 intro i
                 cases i with
-                | zero => simp [hdv, liftRen, List.get?_cons_zero]
+                | zero => simp only [liftRen, List.get?_cons_zero, Option.some_bind, hdv]
                 | succ j =>
                     simp only [List.get?_cons_succ, liftRen]
                     exact hlook j
@@ -18880,7 +20524,7 @@ theorem mem_of_contains :
       simp only [List.contains, List.elem] at h
       cases hbeq : (x == y) with
       | true =>
-          have hxy : x = y := eq_of_beq hbeq
+          have hxy : x = y := eq_of_nat_beq hbeq
           subst hxy
           exact List.mem_cons_self x ys
       | false =>
@@ -20352,8 +21996,7 @@ theorem good_app_ctor_of_good_arg {S : SigTable} (progs : Programs S S)
                                               (.sum ts) (.inj c (.list [wfield])) hnone hctor
                                               hirr hirrC la ha2 dv hr2 heC⟩
                             · exact Bool.noConfusion hf'
-                        | i64 | bool | str | bytes | list _ | pair _ _ | record _ |
-                          option _ | residue _ =>
+                        | i64 | bool | str | bytes | list _ | pair _ _ | record _ | option _ | residue _ =>
                             simp only [valFits] at hf
                             exact Bool.noConfusion hf
               · simp only [hcm, ite_false] at hs'
@@ -20708,6 +22351,63 @@ theorem lowerF_adequacyClosed {S : SigTable} (progs : Programs S S) :
   adequacy_of_constructs progs
     (adeqBvar progs) (adeqSort progs) (adeqConst progs) (adeqApp progs)
     (adeqLam progs) (adeqPi progs) (adeqLetE progs) (adeqLit progs)
+
+/-- `smartAppR2` under the empty `R2Env` collapses `.app .box a` to `.box`. The two
+    defunctionalized terms run to the same value when the argument runs. This is the
+    `.box` head of the r2-to-r1 erasure bridge (b). -/
+theorem smartAppR2_empty_box_run (a : LExpr) (F : Nat) (va : DVal)
+    (ha : run (defunc a).2 F [] (defunc a).1 = some va) :
+    run (defunc (smartAppR2 emptyR2 .box a)).2 (F + 1) []
+      (defunc (smartAppR2 emptyR2 .box a)).1 =
+      run (defunc (.app .box a)).2 (F + 1) [] (defunc (.app .box a)).1 := by
+  show run (defunc .box).2 (F + 1) [] (defunc .box).1 =
+    run (defunc (.app .box a)).2 (F + 1) [] (defunc (.app .box a)).1
+  cases F with
+  | zero => exact Option.noConfusion ha
+  | succ F' =>
+      have hl : run (defunc .box).2 (F' + 1 + 1) [] (defunc .box).1 = some .box := rfl
+      have hr : run (defunc (.app .box a)).2 (F' + 1 + 1) [] (defunc (.app .box a)).1 =
+          some .box :=
+        run_apply_box (defunc a).2 (F' + 1) [] .box (defunc a).1 va rfl ha
+      rw [hl, hr]
+
+#print axioms smartAppR2_empty_box_run
+
+/-- `smartAppR2` under the empty `R2Env` turns `.app (.lam b) a` into `.letE a b`;
+    for a closed body the two defunctionalized terms run to the same value. This is
+    the `.lam` head of the r2-to-r1 erasure bridge (b). -/
+theorem smartAppR2_empty_lam_run (b a : LExpr) (F : Nat) (dv_a dv_b : DVal)
+    (hcl : closedAtL 1 b = true)
+    (hgb : noGlobL b = true) (hga : noGlobL a = true)
+    (hca : noCloD dv_a = true) (hcb : noCloD dv_b = true)
+    (hra : run (defunc a).2 (F + 1) [] (defunc a).1 = some dv_a)
+    (hrb : run (defunc b).2 (F + 1) [dv_a] (defunc b).1 = some dv_b) :
+    run (defunc (smartAppR2 emptyR2 (.lam b) a)).2 (F + 2) []
+        (defunc (smartAppR2 emptyR2 (.lam b) a)).1 =
+      run (defunc (.app (.lam b) a)).2 (F + 2) [] (defunc (.app (.lam b) a)).1 := by
+  show run (defunc (.letE a b)).2 (F + 2) [] (defunc (.letE a b)).1 =
+    run (defunc (.app (.lam b) a)).2 (F + 2) [] (defunc (.app (.lam b) a)).1
+  rw [run_let_closed1 a b F dv_a dv_b hcl hgb hca hcb hra hrb,
+      run_beta_closed1 b a F dv_a dv_b hcl hga hca hra hrb]
+
+#print axioms smartAppR2_empty_lam_run
+
+/-- `smartAppR2` under the empty `R2Env` agrees with plain `.app` on every head that is
+    neither `.box` nor `.lam`; the `.ctor r` / `.lit k` arm's literal test is inert
+    because `emptyR2.lit = none`. This is the syntactic rest of the r2-to-r1 erasure
+    bridge (b), closing the remaining heads after `.box` and `.lam`. -/
+theorem smartAppR2_empty_app (g a : LExpr) (hg : g ≠ .box) (hlam : ¬ ∃ b, g = .lam b) :
+    smartAppR2 emptyR2 g a = .app g a := by
+  cases g with
+  | box => exact absurd rfl hg
+  | lam b => exact (hlam ⟨b, rfl⟩).elim
+  | ctor r =>
+      cases a with
+      | lit k => rfl
+      | _ => rfl
+  | _ => rfl
+
+#print axioms smartAppR2_empty_app
 
 theorem good_ctl_g01 {S : SigTable} (progs : Programs S S) :
     Good progs ctlEnv 0 g01 :=

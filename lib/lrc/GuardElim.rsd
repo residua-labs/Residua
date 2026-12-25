@@ -21,6 +21,7 @@
 -- form, and a guard between a field's read, its count and the reset stops the scan that lets the
 -- unique path take the field without counting it (ExpandResetReuse.lean:54 eraseProjIncForAux).
 import Lib.Lrc.Ir
+import Lib.Lrc.Set
 import Lib.Lrc.Prim
 
 namespace Lrc
@@ -166,5 +167,891 @@ def fuelKnownGo (nImg : Nat) : List Decl → List Decl → List Decl
 
 def fuelKnown (nImg : Nat) (decls : List Decl) : List Decl :=
   fuelKnownGo nImg decls []
+
+/-! ## Post-RC Fuel Guard Coalescing (`coalesceFuelGuards`)
+
+`guardElim` runs before inlining, `explicitRC`, and `expandResetReuse`; `fuelKnown` runs after them
+without re-floating guards and resets `known` across `opJDecl`. Inlined calls leave consecutive depth
+guards separated only by non-refusing RC/object instructions (`inc`, `dec`, `del`, `set`, `setTag`,
+`reset`, `reuse`, `isShared`) and single-entry or diamond join points.
+
+`coalesceFuelGuards` runs immediately after `fuelKnown` (preserving `guardElim` and `fuelKnown`
+verbatim for `ValidateWave2.validateGuard`):
+1. `cfgFloat` floats ordinary depth guards (`opMData`, `a == 1`, `c == 0`) upwards across non-refusing
+   instructions (`opSSet` is intentionally not crossed because `Sem.rsd` checks `typedI64InRange`
+   under `rules.checkI64`), merging adjacent guards to `max(d1, d2)`.
+2. On `opJDecl j`, if `jdeclBody` starts with a depth guard `g` and placing `g` before each `jmp j`
+   in `bodyOf` leaves at most one unmerged copy, `g` is hoisted to the jumps so it merges with
+   caller guards.
+3. `cfgGo` tracks `known` forward and records for each join point `j` the minimum `known` across all
+   reachable `jmp j` sites in `bodyOf`, starting `jdeclBody` from `minKnown(j)` instead of resetting
+   to the pre-`opJDecl` `known`. Every execution path refuses at the exact same fuel budget. -/
+
+def cfgIsGuard (n : N) : Bool := n.op == opMData && n.a == 1 && n.c == 0
+
+def cfgSafePrim (p : Nat) : Bool :=
+  primTotal p && p != primIOHost && p != primNatShiftLeft && p != primNatPow
+
+def cfgTotalExpr (e : N) : Bool :=
+  e.op == opProj || e.op == opSProj || e.op == opUProj || (e.op == opLit && !isLitObj e)
+    || e.op == opLitStr || e.op == opCtor || e.op == opReset || e.op == opReuse
+    || e.op == opIsShared || e.op == opPap || (e.op == opPrim && cfgSafePrim (primOp e))
+
+def cfgCanCross (n : N) : Bool :=
+  (n.op == opVDecl && cfgTotalExpr (vdeclExpr n))
+    || n.op == opInc || n.op == opDec || n.op == opDel
+    || n.op == opSet || n.op == opSetTag || n.op == opUSet
+
+def cfgSwapGuard (n g : N) : N :=
+  if n.op == opVDecl then
+    { g with kids := [{ n with kids := [vdeclExpr n, bodyOf g] }] }
+  else
+    { g with kids := [setBody n (bodyOf g)] }
+
+mutual
+partial def cfgUnmergedJumps (j : Nat) (n : N) : Nat :=
+  if cfgIsGuard n then 0
+  else if cfgCanCross n then cfgUnmergedJumps j (bodyOf n)
+  else if n.op == opJmp then (if jmpId n == j then 1 else 0)
+  else if n.op == opJDecl then cfgUnmergedJumps j (jdeclBody n) + cfgUnmergedJumps j (bodyOf n)
+  else if n.op == opCase then cfgUnmergedJumpsAlts j (caseAlts n)
+  else if isTerminal n then 0
+  else cfgCountRawJumps j (bodyOf n)
+
+partial def cfgUnmergedJumpsAlts (j : Nat) : List N → Nat
+  | [] => 0
+  | alt :: alts => cfgUnmergedJumps j (altBody alt) + cfgUnmergedJumpsAlts j alts
+
+partial def cfgCountRawJumps (j : Nat) (n : N) : Nat :=
+  if cfgIsGuard n then cfgUnmergedJumps j (bodyOf n)
+  else if cfgCanCross n then cfgCountRawJumps j (bodyOf n)
+  else if n.op == opJmp then (if jmpId n == j then 1 else 0)
+  else if n.op == opJDecl then cfgCountRawJumps j (jdeclBody n) + cfgCountRawJumps j (bodyOf n)
+  else if n.op == opCase then cfgCountRawJumpsAlts j (caseAlts n)
+  else if isTerminal n then 0
+  else cfgCountRawJumps j (bodyOf n)
+
+partial def cfgCountRawJumpsAlts (j : Nat) : List N → Nat
+  | [] => 0
+  | alt :: alts => cfgCountRawJumps j (altBody alt) + cfgCountRawJumpsAlts j alts
+end
+
+mutual
+partial def cfgPrependAtJmp (j : Nat) (d : Int) (n : N) : N :=
+  if n.op == opJmp then
+    if jmpId n == j then mkGuard d.toNat n else n
+  else if n.op == opVDecl then { n with kids := [vdeclExpr n, cfgPrependAtJmp j d (bodyOf n)] }
+  else if n.op == opJDecl then { n with kids := [cfgPrependAtJmp j d (jdeclBody n), cfgPrependAtJmp j d (bodyOf n)] }
+  else if n.op == opCase then { n with kids := cfgPrependAtJmpAlts j d (caseAlts n) }
+  else if isTerminal n then n
+  else setBody n (cfgPrependAtJmp j d (bodyOf n))
+
+partial def cfgPrependAtJmpAlts (j : Nat) (d : Int) : List N → List N
+  | [] => []
+  | alt :: alts => altSetBody alt (cfgPrependAtJmp j d (altBody alt)) :: cfgPrependAtJmpAlts j d alts
+end
+
+mutual
+partial def cfgFloat (n : N) : N :=
+  if cfgIsGuard n then
+    let b := cfgFloat (bodyOf n)
+    if cfgIsGuard b then { b with b := if n.b > b.b then n.b else b.b }
+    else { n with kids := [b] }
+  else if cfgCanCross n then
+    let b := cfgFloat (bodyOf n)
+    if cfgIsGuard b then cfgSwapGuard n b
+    else if n.op == opVDecl then { n with kids := [vdeclExpr n, b] }
+    else setBody n b
+  else if n.op == opJDecl then
+    let jb := cfgFloat (jdeclBody n)
+    let ob := cfgFloat (bodyOf n)
+    if cfgIsGuard jb && cfgUnmergedJumps (jdeclId n) ob <= 1 && cfgCountRawJumps (jdeclId n) ob > 0 then
+      let ob2 := cfgFloat (cfgPrependAtJmp (jdeclId n) jb.b ob)
+      { n with kids := [bodyOf jb, ob2] }
+    else
+      { n with kids := [jb, ob] }
+  else if n.op == opCase then { n with kids := cfgFloatAlts (caseAlts n) }
+  else if isTerminal n then n
+  else setBody n (cfgFloat (bodyOf n))
+
+partial def cfgFloatAlts : List N → List N
+  | [] => []
+  | alt :: alts => altSetBody alt (cfgFloat (altBody alt)) :: cfgFloatAlts alts
+end
+
+structure CfgR where
+  jm : ITree
+  node : N
+  deriving Inhabited
+
+structure CfgAltsR where
+  jm : ITree
+  alts : List N
+  deriving Inhabited
+
+partial def cfgAfterNonRefusing (n : N) : N :=
+  if cfgCanCross n then cfgAfterNonRefusing (bodyOf n) else n
+
+def cfgAnyLeadingGuard : List N → Bool
+  | [] => false
+  | alt :: alts => cfgIsGuard (cfgAfterNonRefusing (altBody alt)) || cfgAnyLeadingGuard alts
+
+def cfgSinkAlts (g : N) : List N → List N
+  | [] => []
+  | alt :: alts => altSetBody alt (cfgFloat { g with kids := [altBody alt] }) :: cfgSinkAlts g alts
+
+partial def cfgSinkToCase (g : N) (n : N) : N :=
+  if cfgCanCross n then
+    if n.op == opVDecl then { n with kids := [vdeclExpr n, cfgSinkToCase g (bodyOf n)] }
+    else setBody n (cfgSinkToCase g (bodyOf n))
+  else
+    { n with kids := cfgSinkAlts g (caseAlts n) }
+
+mutual
+partial def cfgGo (nImg self known : Nat) (jm : ITree) (n : N) : CfgR :=
+  if cfgIsGuard n then
+    let d := n.b.toNat
+    if d <= known then cfgGo nImg self known jm (bodyOf n)
+    else
+      let t := cfgAfterNonRefusing (bodyOf n)
+      if t.op == opCase && cfgAnyLeadingGuard (caseAlts t) then
+        cfgGo nImg self known jm (cfgSinkToCase n (bodyOf n))
+      else
+        let r := cfgGo nImg self d jm (bodyOf n)
+        { r with node := { n with kids := [r.node] } }
+  else if n.op == opVDecl then
+    let e := vdeclExpr n
+    let e2 := if e.op == opFap && !fapSame e && fapFn e == self && fapDepth e == 0 && known >= 1 && e.c == 0 then { e with c := 1 } else e
+    let after :=
+      if e.op == opFap && !fapSame e && fkTakesFuel nImg (fapFn e) && fapDepth e + 1 > known then fapDepth e + 1
+      else known
+    let r := cfgGo nImg self after jm (bodyOf n)
+    { r with node := { n with kids := [e2, r.node] } }
+  else if n.op == opJDecl then
+    let j : Int := (jdeclId n : Int)
+    let rb := cfgGo nImg self known (itPut jm j (-1)) (bodyOf n)
+    let jk := itFind rb.jm j
+    let jKnown := if jk >= 0 then jk.toNat else known
+    let rj := cfgGo nImg self jKnown rb.jm (jdeclBody n)
+    { jm := rj.jm, node := { n with kids := [rj.node, rb.node] } }
+  else if n.op == opJmp then
+    let j : Int := (jmpId n : Int)
+    let old := itFind jm j
+    let kv : Int := (known : Int)
+    let jm1 := if old < 0 || kv < old then itPut jm j kv else jm
+    { jm := jm1, node := n }
+  else if n.op == opCase then
+    let r := cfgGoAlts nImg self known jm (caseAlts n)
+    { jm := r.jm, node := { n with kids := r.alts } }
+  else if isTerminal n then { jm := jm, node := n }
+  else
+    let r := cfgGo nImg self known jm (bodyOf n)
+    { jm := r.jm, node := setBody n r.node }
+
+partial def cfgGoAlts (nImg self known : Nat) (jm : ITree) : List N → CfgAltsR
+  | [] => { jm := jm, alts := [] }
+  | alt :: alts =>
+    let r1 := cfgGo nImg self known jm (altBody alt)
+    let r2 := cfgGoAlts nImg self known r1.jm alts
+    { jm := r2.jm, alts := altSetBody alt r1.node :: r2.alts }
+end
+
+def declCoalesceFuelGuards (nImg : Nat) (d : Decl) : Decl :=
+  if d.ext || declIsClosed d || d.fuelFree || isOwnFn nImg d.f then d
+  else { d with body := (cfgGo nImg d.f 0 it0 (cfgFloat d.body)).node }
+
+def coalesceFuelGuardsGo (nImg : Nat) : List Decl → List Decl → List Decl
+  | [], acc => revGeDecls acc []
+  | d :: ds, acc => coalesceFuelGuardsGo nImg ds (declCoalesceFuelGuards nImg d :: acc)
+
+def coalesceFuelGuards (nImg : Nat) (decls : List Decl) : List Decl :=
+  coalesceFuelGuardsGo nImg decls []
+
+/-! ## The mark of a self tail call, checked against the functions that test their fuel
+
+`fkGoF` and `cfgGo` leave the test of a self tail call out (field c of the `fap` is 1) where the fuel is known
+to be above 1, and one thing that makes it known is a call that returned: "the callee ran at the fuel less k + 1
+and would have refused at 0". That holds for a callee that tests its fuel. Both passes take every function of
+the image for one (`fkTakesFuel`), and two later steps take the test from some of them: a function that walks one
+object by its structure (lib/lrc/Trmc.rsd `sfObserverOk`, marked by lib/lrc/Pipeline.rsd `plStructuralFuel`),
+and, on a route that asks for it, every function on no cycle of calls (lib/lrc/Pipeline.rsd `fuelOnCycles`). A
+loop that in each of its rounds called only such functions was then written with no test of the fuel at all: the
+function's entry tests once, and the jump back only counts down. A program whose loop does not end by itself ran
+without end where it has to stop for fuel (instruments/lrc-host/RowFuelCycles.rsd, the entries that never
+return).
+
+`fuelKnownChecked` runs when the marks are final and decides every such call again from the declarations as
+they are. The fuel is known to be above k after a guard of depth k (the functions this walks write their
+guards: a function marked `fuelFree` writes none and is not walked, lib/lrc/Emit.rsd `emBody`) and after a
+returned call, k - 1 calls deep, of a function that tests: not marked, not one of the stage's own, with a body,
+and not a constant evaluated once, whose function returns the kept value before any test (lib/lrc/Emit.rsd
+`onceEntry`). A join point's body starts from the least that is known at the jumps to it, as in `cfgGo`. A call
+whose mark does not follow from these loses the mark, and the emitter writes its test. Nothing else changes: a
+guard that went on the word of such a callee stays gone (a budget may then refuse later than the wire says, as
+on every route that marks; lib/lrc/Emit.rsd "Fuel as a signed number" keeps the fuel of a body written at its
+call from going below 0), and a program in which no call has the mark is returned as it is.
+
+The mark is a claim of the passes before; this is its check, on every compile, and a claim that fails costs the
+test it would have saved. -/
+
+structure FkcR where
+  jm : ITree
+  node : N
+  deriving Inhabited
+
+structure FkcAltsR where
+  jm : ITree
+  alts : List N
+  deriving Inhabited
+
+mutual
+-- does the body hold a call of function `self` that carries the mark
+partial def fkcAny (self : Nat) (n : N) : Bool :=
+  if n.op == opVDecl then
+    let e := vdeclExpr n
+    (e.op == opFap && e.c == 1 && !fapSame e && fapFn e == self) || fkcAny self (bodyOf n)
+  else if n.op == opJDecl then fkcAny self (jdeclBody n) || fkcAny self (bodyOf n)
+  else if n.op == opCase then fkcAnyAlts self (caseAlts n)
+  else if isTerminal n then false
+  else fkcAny self (bodyOf n)
+partial def fkcAnyAlts (self : Nat) : List N → Bool
+  | [] => false
+  | alt :: alts => fkcAny self (altBody alt) || fkcAnyAlts self alts
+end
+
+mutual
+-- `tests`: the functions that test their fuel where they are entered; `known`: the fuel is above it here;
+-- `jm`: for each join point in scope the least that is known at a jump to it, -1 while none was met
+partial def fkcGo (tests : VSet) (self known : Nat) (jm : ITree) (n : N) : FkcR :=
+  if n.op == opMData then
+    let k := if n.a == 1 && n.b.toNat > known then n.b.toNat else known
+    let r := fkcGo tests self k jm (bodyOf n)
+    { r with node := { n with kids := [r.node] } }
+  else if n.op == opVDecl then
+    let e := vdeclExpr n
+    let e2 := if e.op == opFap && e.c == 1 && !fapSame e && fapFn e == self && known < 1 then { e with c := 0 } else e
+    let after :=
+      if e.op == opFap && !fapSame e && vsContains tests (fapFn e) && fapDepth e + 1 > known then fapDepth e + 1
+      else known
+    let r := fkcGo tests self after jm (bodyOf n)
+    { r with node := { n with kids := [e2, r.node] } }
+  else if n.op == opJDecl then
+    let j : Int := (jdeclId n : Int)
+    let rb := fkcGo tests self known (itPut jm j (-1)) (bodyOf n)
+    let jk := itFind rb.jm j
+    let jKnown := if jk >= 0 then jk.toNat else known
+    let rj := fkcGo tests self jKnown rb.jm (jdeclBody n)
+    { jm := rj.jm, node := { n with kids := [rj.node, rb.node] } }
+  else if n.op == opJmp then
+    let j : Int := (jmpId n : Int)
+    let old := itFind jm j
+    let kv : Int := (known : Int)
+    { jm := if old < 0 || kv < old then itPut jm j kv else jm, node := n }
+  else if n.op == opCase then
+    let r := fkcAlts tests self known jm (caseAlts n)
+    { jm := r.jm, node := { n with kids := r.alts } }
+  else if isTerminal n then { jm := jm, node := n }
+  else
+    let r := fkcGo tests self known jm (bodyOf n)
+    { jm := r.jm, node := setBody n r.node }
+partial def fkcAlts (tests : VSet) (self known : Nat) (jm : ITree) : List N → FkcAltsR
+  | [] => { jm := jm, alts := [] }
+  | alt :: alts =>
+    let r1 := fkcGo tests self known jm (altBody alt)
+    let r2 := fkcAlts tests self known r1.jm alts
+    { jm := r2.jm, alts := altSetBody alt r1.node :: r2.alts }
+end
+
+-- is this a function whose marked self calls are checked: it has a body of its own and tests its fuel
+def fkcWalked (nImg : Nat) (d : Decl) : Bool :=
+  !d.ext && !d.fuelFree && !declIsClosed d && !isOwnFn nImg d.f
+
+-- the functions that test their fuel where they are entered; with nImg = 0 nothing is assumed (as `fkTakesFuel`)
+def fkcTests (nImg : Nat) : List Decl → VSet → VSet
+  | [], s => s
+  | d :: ds, s => fkcTests nImg ds (if nImg > 0 && fkcWalked nImg d then vsInsert s d.f else s)
+
+def fkcAnyDecl (nImg : Nat) : List Decl → Bool
+  | [] => false
+  | d :: ds => (fkcWalked nImg d && fkcAny d.f d.body) || fkcAnyDecl nImg ds
+
+def fuelKnownCheckedGo (nImg : Nat) (tests : VSet) : List Decl → List Decl → List Decl
+  | [], acc => revGeDecls acc []
+  | d :: ds, acc =>
+    let d1 := if fkcWalked nImg d && fkcAny d.f d.body then { d with body := (fkcGo tests d.f 0 it0 d.body).node } else d
+    fuelKnownCheckedGo nImg tests ds (d1 :: acc)
+
+def fuelKnownChecked (nImg : Nat) (decls : List Decl) : List Decl :=
+  if fkcAnyDecl nImg decls then fuelKnownCheckedGo nImg (fkcTests nImg decls vsEmpty) decls [] else decls
+
+/-! ## No guard where the fuel is read as a signed number
+
+An expansion leaves a guard where the function it replaced tested its fuel (`mkGuard`: "the fuel is above the
+depth of this place"). Two things rested on a guard.
+
+Where a run stops for fuel. A route that marks does not keep that: a function marked `fuelFree` writes none of
+its guards, and under the chain's relation a run that would have stopped for fuel may return what the rest
+computes (the relation of lib/lrc/Emit.rsd "Constants evaluated once"); a run that returned a value returns it.
+
+The sign of what a call gives. After a guard of depth k a call k calls deep gives 0 or more. A module that reads
+the fuel as a signed number where a function is entered (lib/lrc/Emit.rsd "Fuel as a signed number") does not
+need that: a callee that is given a number below 0 refuses, and a body written at such a call gets the floor.
+
+So in such a module the guards can go (`guardsGone`). What has to hold without them is that every run ends, and
+it holds by what is left:
+- a function that takes fuel tests where it is entered, and a call gives at least one less, so no chain of calls
+  enters such functions without end; the marked functions are on no cycle of calls (lib/lrc/Pipeline.rsd
+  `fuelOnCycles`) or walk one object by its structure (`plStructuralFuel`);
+- the jump back of a self tail call tests before it counts down, unless it carries the mark "fuel known above
+  1". A guard was one of the two things that made it known (`fkGoF`, `cfgGo`, and `fuelKnownChecked` above), so
+  every mark is decided again after the guards are gone: `fuelKnownChecked` then finds no guard, and a mark
+  stays only behind a returned call of a function that tests. A loop whose only test was the guard of an
+  expansion in its body has the test of its jump back in its place: one test a round, as before.
+
+The precondition is checked for each function, and the guards of a function that fails it stay (`ggWhy`; the
+result names the function and the reason):
+1. every mark of a self tail call in the function is one that `fuelKnownChecked` decides again, or the function's
+   jump back reads no mark (a marked function, one of the stage's own: lib/lrc/Emit.rsd `emBody`). The passes
+   that set the mark and the check walk the same functions, so this fails only if they come apart;
+2. every call that can give a number below 0 once the guard is gone, a call that stands deeper than its place,
+   enters a function whose entry this emitter writes: a declaration with a body, which reads the sign or reads
+   no fuel at all. A direct call of that kind into a declaration without a body keeps its function's guards, and
+   so does a call through the table when a declaration without a body has a slot there.
+The third part is not a function's: the module reads the fuel as a signed number. The module's plan runs this
+step under its own switch for that (rsc/LrcAssembly.rsd `lrcModulePlan`, `signedFuel`), so a module that tests
+at exactly 0 cannot have it.
+
+The entry test of a callee written at the caller's fuel into a function that has none (`mkEntryGuard`, field c
+is 1) is not taken here, and no other mark is.
+
+The checks of this step: the semantics gate's boundary of the same name (gates/irsem/Hop.rsd), the formal run
+before and after at every budget, equal but where the run before stops for fuel; and the rows of
+instruments/lrc-host/RowFuelCycles.rsd for what the written module does at small fuels (a loop behind a guard
+that never returns; a call that stands deeper than its place in a function that takes fuel) and for the
+precondition (a function whose guards stay, with its reason). -/
+
+mutual
+-- is there a guard of an expansion in the body
+partial def ggAny (n : N) : Bool :=
+  if n.op == opMData then (n.a == 1 && n.c != 1) || ggAny (bodyOf n)
+  else if n.op == opJDecl then ggAny (jdeclBody n) || ggAny (bodyOf n)
+  else if n.op == opCase then ggAnyAlts (caseAlts n)
+  else if isTerminal n then false
+  else ggAny (bodyOf n)
+partial def ggAnyAlts : List N → Bool
+  | [] => false
+  | alt :: alts => ggAny (altBody alt) || ggAnyAlts alts
+end
+
+mutual
+-- does a call that stands deeper than its place enter a function without a body: one of `bodiless` by a direct
+-- call, or any function through the table when one of those has a slot there (`table`)
+partial def ggDeep (bodiless : VSet) (table : Bool) (n : N) : Bool :=
+  if n.op == opVDecl then
+    let e := vdeclExpr n
+    (e.op == opFap && !fapSame e && fapDepth e > 0 && vsContains bodiless (fapFn e))
+      || (e.op == opCInd && cindDepth e > 0 && table)
+      || ggDeep bodiless table (bodyOf n)
+  else if n.op == opJDecl then ggDeep bodiless table (jdeclBody n) || ggDeep bodiless table (bodyOf n)
+  else if n.op == opCase then ggDeepAlts bodiless table (caseAlts n)
+  else if isTerminal n then false
+  else ggDeep bodiless table (bodyOf n)
+partial def ggDeepAlts (bodiless : VSet) (table : Bool) : List N → Bool
+  | [] => false
+  | alt :: alts => ggDeep bodiless table (altBody alt) || ggDeepAlts bodiless table alts
+end
+
+-- why the guards of a function stay; 0: they go (the two parts of the precondition above, by their numbers)
+def ggWhy (nImg : Nat) (bodiless : VSet) (table : Bool) (d : Decl) : Nat :=
+  if fkcAny d.f d.body && !fkcWalked nImg d && !d.fuelFree && !isOwnFn nImg d.f then 1
+  else if ggDeep bodiless table d.body then 2
+  else 0
+
+mutual
+-- the body without the guards of expansions
+partial def ggGo (n : N) : N :=
+  if n.op == opMData then
+    if n.a == 1 && n.c != 1 then ggGo (bodyOf n) else { n with kids := [ggGo (bodyOf n)] }
+  else if n.op == opVDecl then { n with kids := [vdeclExpr n, ggGo (bodyOf n)] }
+  else if n.op == opJDecl then { n with kids := [ggGo (jdeclBody n), ggGo (bodyOf n)] }
+  else if n.op == opCase then { n with kids := ggAlts (caseAlts n) }
+  else if isTerminal n then n
+  else setBody n (ggGo (bodyOf n))
+partial def ggAlts : List N → List N
+  | [] => []
+  | alt :: alts => altSetBody alt (ggGo (altBody alt)) :: ggAlts alts
+end
+
+structure GuardsGone where
+  decls : List Decl
+  -- the functions whose guards stayed, each with its reason (`ggWhy`)
+  kept : List (Nat × Nat) := []
+  deriving Inhabited
+
+def ggDecls (nImg : Nat) (bodiless : VSet) (table : Bool) : List Decl → List Decl → List (Nat × Nat) → GuardsGone
+  | [], acc, kept => { decls := revGeDecls acc [], kept := kept.reverse }
+  | d :: ds, acc, kept =>
+    if d.ext || !ggAny d.body then ggDecls nImg bodiless table ds (d :: acc) kept
+    else
+      let why := ggWhy nImg bodiless table d
+      if why == 0 then ggDecls nImg bodiless table ds ({ d with body := ggGo d.body } :: acc) kept
+      else ggDecls nImg bodiless table ds (d :: acc) ((d.f, why) :: kept)
+
+def ggBodiless : List Decl → VSet → VSet
+  | [], s => s
+  | d :: ds, s => ggBodiless ds (if d.ext then vsInsert s d.f else s)
+
+-- The declarations as a module that reads the fuel as a signed number writes them: no guard of an expansion in
+-- a function that meets the precondition, and every mark of a self tail call decided again without them.
+def guardsGone (nImg : Nat) (decls : List Decl) : GuardsGone :=
+  let r := ggDecls nImg (ggBodiless decls vsEmpty) (decls.any (fun d => d.ext && d.cloSlot.isSome)) decls [] []
+  { r with decls := fuelKnownChecked nImg r.decls }
+
+/-! ## W18 Guards by Proof (P1): proved array-length & unsigned-bounds guard elimination
+
+Structurally total (`0` `partial`) dominator pass proved sound once against `semantics/Lrc/Sem.rsd`
+in `NfRec.GuardProofSound` (axioms `⊆ {propext, Quot.sound}`):
+1. **Array-length equivalence & forwarding**: `primArrSetW`, `primArrSetWUniq`, and `primArrSwapUniq`
+   preserve `aUSize` identically in `Lrc.Sem`. A dominated `primArrUSize a'` on the same length-equivalence
+   class forwards to `primWOr [sz1, sz1]` (exact `i64` identity on `wordInt` results, zero extra locals),
+   and `primArrEmpty` / known-length `primArrMk` fold `primArrUSize` directly to `mkLit c`.
+2. **Dominating unsigned bounds & wrap-free affine offset propagation**: tracks dominating `wordNat u + off ≤ wordNat v`
+   inequalities seeded from `primWLt` / `primWLe` case branches (including 2-valued default arms) and
+   propagates `x' := primWAdd x (mkLit d)` whenever `d ≤ gap` for a dominating `wordNat x + gap ≤ wordNat v`
+   (guaranteeing `wordNat x + d < 2^64`, zero unsigned wraparound).
+3. **Dead guard folding**: folds any `primWLt` / `primWLe` decided by the proved facts to `mkLit 0`/`mkLit 1`,
+   and eliminates `opCase` nodes whose `tyI64` scrutinee is proved constant (removing dead `primFail` arms). -/
+
+def gpI64Min : Int := -9223372036854775808
+def gpI64Max : Int := 9223372036854775807
+def gpHalf64 : Int := 4611686018427387903
+def gpWModulus : Int := 18446744073709551616
+
+def gpInI64 (c : Int) : Bool :=
+  gpI64Min <= c && c <= gpI64Max
+
+def gpWordNat (n : Int) : Nat :=
+  (n % gpWModulus).toNat
+
+structure GpCmp where
+  cVar : Nat
+  op : Nat
+  u : Nat
+  v : Nat
+  deriving Inhabited
+
+structure GpBound where
+  lhs : Nat
+  off : Nat
+  rhs : Nat
+  deriving Inhabited
+
+structure GpEnv where
+  knownInts : List Nat := []
+  knownWords : List Nat := []
+  consts : List (Nat × Int) := []
+  valAlias : List (Nat × Nat) := []
+  arrRoot : List (Nat × Nat) := []
+  arrConstLen : List (Nat × Int) := []
+  arrSzVar : List (Nat × Nat) := []
+  cmpDefs : List GpCmp := []
+  bounds : List GpBound := []
+  deriving Inhabited
+
+def gpEnvEmpty : GpEnv := {}
+
+def gpMemNat (x : Nat) : List Nat → Bool
+  | [] => false
+  | y :: ys => if x == y then true else gpMemNat x ys
+
+def gpLookupInt (x : Nat) : List (Nat × Int) → Option Int
+  | [] => none
+  | (k, v) :: rest => if k == x then some v else gpLookupInt x rest
+
+def gpLookupNat (x : Nat) : List (Nat × Nat) → Option Nat
+  | [] => none
+  | (k, v) :: rest => if k == x then some v else gpLookupNat x rest
+
+def gpLookupCmp (x : Nat) : List GpCmp → Option GpCmp
+  | [] => none
+  | c :: rest => if c.cVar == x then some c else gpLookupCmp x rest
+
+def gpRemoveNat (x : Nat) : List Nat → List Nat
+  | [] => []
+  | y :: ys => if y == x then gpRemoveNat x ys else y :: gpRemoveNat x ys
+
+def gpRemovePairInt (x : Nat) : List (Nat × Int) → List (Nat × Int)
+  | [] => []
+  | (k, v) :: rest => if k == x then gpRemovePairInt x rest else (k, v) :: gpRemovePairInt x rest
+
+def gpRemoveAlias (x : Nat) : List (Nat × Nat) → List (Nat × Nat)
+  | [] => []
+  | (k, v) :: rest =>
+    if k == x || v == x then gpRemoveAlias x rest else (k, v) :: gpRemoveAlias x rest
+
+def gpRemoveCmp (x : Nat) : List GpCmp → List GpCmp
+  | [] => []
+  | c :: rest =>
+    if c.cVar == x || c.u == x || c.v == x then gpRemoveCmp x rest else c :: gpRemoveCmp x rest
+
+def gpRemoveBound (x : Nat) : List GpBound → List GpBound
+  | [] => []
+  | b :: rest =>
+    if b.lhs == x || b.rhs == x then gpRemoveBound x rest else b :: gpRemoveBound x rest
+
+def gpClearArrFacts (env : GpEnv) : GpEnv :=
+  { env with arrRoot := [], arrConstLen := [], arrSzVar := [] }
+
+def gpEraseVar (x : Nat) (env : GpEnv) : GpEnv :=
+  { knownInts := gpRemoveNat x env.knownInts,
+    knownWords := gpRemoveNat x env.knownWords,
+    consts := gpRemovePairInt x env.consts,
+    valAlias := gpRemoveAlias x env.valAlias,
+    arrRoot := gpRemoveAlias x env.arrRoot,
+    arrConstLen := gpRemovePairInt x env.arrConstLen,
+    arrSzVar := gpRemoveAlias x env.arrSzVar,
+    cmpDefs := gpRemoveCmp x env.cmpDefs,
+    bounds := gpRemoveBound x env.bounds }
+
+def gpEraseBinds : List Int → GpEnv → GpEnv
+  | x :: _ :: rest, env => gpEraseBinds rest (gpEraseVar x.toNat env)
+  | _, env => env
+
+def gpEraseParams : List Param → GpEnv → GpEnv
+  | [], env => env
+  | p :: ps, env => gpEraseParams ps (gpEraseVar p.x env)
+
+def gpCanonVal (env : GpEnv) (x : Nat) : Nat :=
+  match gpLookupNat x env.valAlias with
+  | some y => y
+  | none => x
+
+def gpArrRootOf (env : GpEnv) (a : Nat) : Nat :=
+  match gpLookupNat a env.arrRoot with
+  | some r => r
+  | none => a
+
+def gpHasDirectBound (u v : Nat) (minOff : Nat) : List GpBound → Bool
+  | [] => false
+  | b :: rest =>
+    if b.lhs == u && b.rhs == v && b.off >= minOff then true
+    else gpHasDirectBound u v minOff rest
+
+def gpHasTransBound (all : List GpBound) (u v : Nat) (minOff : Nat) : List GpBound → Bool
+  | [] => false
+  | b :: rest =>
+    if b.lhs == u then
+      let need := if b.off >= minOff then 0 else minOff - b.off
+      if b.rhs == v && b.off >= minOff then true
+      else if gpHasDirectBound b.rhs v need all then true
+      else gpHasTransBound all u v minOff rest
+    else gpHasTransBound all u v minOff rest
+
+def gpProvesLe (env : GpEnv) (u v : Nat) (minOff : Nat) : Bool :=
+  if minOff == 0 && u == v then true
+  else gpHasTransBound env.bounds u v minOff env.bounds
+
+def gpDecideCmp (env : GpEnv) (p : Nat) (uRaw vRaw : Nat) : Option Int :=
+  if !gpMemNat uRaw env.knownInts || !gpMemNat vRaw env.knownInts then none
+  else
+    let u := gpCanonVal env uRaw
+    let v := gpCanonVal env vRaw
+    match gpLookupInt u env.consts, gpLookupInt v env.consts with
+    | some cu, some cv =>
+      if p == primWLt then some (if gpWordNat cu < gpWordNat cv then 1 else 0)
+      else if p == primWLe then some (if gpWordNat cu <= gpWordNat cv then 1 else 0)
+      else none
+    | _, _ =>
+      if p == primWLt then
+        if gpProvesLe env u v 1 then some 1
+        else if gpProvesLe env v u 0 then some 0
+        else none
+      else if p == primWLe then
+        if gpProvesLe env u v 0 then some 1
+        else if gpProvesLe env v u 1 then some 0
+        else none
+      else none
+
+def gpPushBoundCap (b : GpBound) (acc : List GpBound) : List GpBound :=
+  if acc.length < 32 then b :: acc else acc
+
+def gpPropagateAddHop2 (xNew xCanon : Nat) (d off1 mid : Nat) : List GpBound → List GpBound → List GpBound
+  | [], acc => acc
+  | b2 :: rest, acc =>
+    let acc1 :=
+      if b2.lhs == mid && d <= off1 + b2.off then
+        gpPushBoundCap { lhs := xCanon, off := d, rhs := xNew }
+          (gpPushBoundCap { lhs := xNew, off := off1 + b2.off - d, rhs := b2.rhs } acc)
+      else acc
+    gpPropagateAddHop2 xNew xCanon d off1 mid rest acc1
+
+def gpPropagateAddBounds (all : List GpBound) (xNew xCanon : Nat) (d : Nat) : List GpBound → List GpBound → List GpBound
+  | [], acc => acc
+  | b :: rest, acc =>
+    let acc1 :=
+      if b.lhs == xCanon then
+        let acc0 :=
+          if d <= b.off then
+            gpPushBoundCap { lhs := xCanon, off := d, rhs := xNew }
+              (gpPushBoundCap { lhs := xNew, off := b.off - d, rhs := b.rhs } acc)
+          else acc
+        gpPropagateAddHop2 xNew xCanon d b.off b.rhs all acc0
+      else acc
+    gpPropagateAddBounds all xNew xCanon d rest acc1
+
+def gpSelectAlt (t : Int) (alts : List N) : Option N :=
+  match alts.find? (fun alt => alt.op == opAltCtor && alt.a == t) with
+  | some a => some a
+  | none => alts.find? altIsDefault
+
+def gpHasCtorTag (t : Int) : List N → Bool
+  | [] => false
+  | alt :: rest =>
+    if alt.op == opAltCtor && alt.a == t then true else gpHasCtorTag t rest
+
+def gpAddBound (b : GpBound) (env : GpEnv) : GpEnv :=
+  { env with bounds := gpPushBoundCap b env.bounds }
+
+def gpEnvForCmpAlt (env : GpEnv) (alts : List N) (c : GpCmp) (alt : N) : GpEnv :=
+  let branchVal : Option Int :=
+    if alt.op == opAltCtor && (alt.a == 0 || alt.a == 1) then some alt.a
+    else if altIsDefault alt then
+      let has0 := gpHasCtorTag 0 alts
+      let has1 := gpHasCtorTag 1 alts
+      if has0 && !has1 then some 1
+      else if has1 && !has0 then some 0
+      else none
+    else none
+  match branchVal with
+  | some 1 =>
+    if c.op == primWLt then gpAddBound { lhs := c.u, off := 1, rhs := c.v } env
+    else if c.op == primWLe then gpAddBound { lhs := c.u, off := 0, rhs := c.v } env
+    else env
+  | some 0 =>
+    if c.op == primWLt then gpAddBound { lhs := c.v, off := 0, rhs := c.u } env
+    else if c.op == primWLe then gpAddBound { lhs := c.v, off := 1, rhs := c.u } env
+    else env
+  | _ => env
+
+def gpAddKnownIfNe (x y : Nat) (ks : List Nat) : List Nat :=
+  if y != x && !gpMemNat y ks then y :: ks else ks
+
+def gpPreservesArrPrim (p arity : Nat) : Bool :=
+  (arity == 2 && (p == primArrGetW ||
+    p == primWAdd || p == primWSub || p == primWMul || p == primWDiv || p == primWMod ||
+    p == primWLt || p == primWLe || p == primWAnd || p == primWOr || p == primWXor ||
+    p == primWShl || p == primWShr ||
+    p == primLt || p == primGt || p == primEq || p == primAnd || p == primOr)) ||
+  (arity == 1 && (p == primArrSize || p == primArrUSize ||
+    p == primWNot || p == primNot || p == primMask || p == primShrW || p == primIsArr))
+
+def gpPreservesArrExpr (e : N) : Bool :=
+  e.op == opLit || e.op == opCtor || e.op == opProj || e.op == opIsShared ||
+  (e.op == opPrim && gpPreservesArrPrim (primOp e) e.ys.length)
+
+def gpStepVDecl (env : GpEnv) (x : Nat) (ty : Int) (e : N) : N × GpEnv :=
+  let env0 := gpEraseVar x env
+  if e.op == opLit then
+    if ty == tyI64 && gpInI64 e.a then
+      (e, { env0 with knownInts := x :: env0.knownInts, knownWords := x :: env0.knownWords, consts := (x, e.a) :: env0.consts })
+    else (e, env0)
+  else if e.op == opPrim then
+    let p := primOp e
+    let envBase := if gpPreservesArrPrim p e.ys.length then env0 else gpClearArrFacts env0
+    if p == primArrEmpty && e.ys.length == 1 then
+      (e, { env0 with arrConstLen := (x, 0) :: env0.arrConstLen })
+    else if p == primArrMk && e.ys.length == 2 then
+      let nArg := intAt 0 e.ys
+      let env1 :=
+        if nArg >= 0 then
+          match gpLookupInt (gpCanonVal env nArg.toNat) env.consts with
+          | some c =>
+            if 0 <= c && c <= gpI64Max then
+              { env0 with arrConstLen := (x, c) :: env0.arrConstLen }
+            else env0
+          | none => env0
+        else env0
+      (e, env1)
+    else if p == primArrSetW && e.ys.length == 3 then
+      let aArg := intAt 0 e.ys
+      if aArg >= 0 then
+        let r := gpArrRootOf env aArg.toNat
+        if r != x then
+          (e, { env0 with arrRoot := (x, r) :: env0.arrRoot })
+        else (e, env0)
+      else (e, env0)
+    else if p == primArrUSize && ty == tyI64 && e.ys.length == 1 then
+      let aArg := intAt 0 e.ys
+      if aArg >= 0 then
+        let r := gpArrRootOf env aArg.toNat
+        match gpLookupInt r env.arrConstLen with
+        | some c =>
+          let eNew := mkLit c
+          let env1 := { env0 with knownInts := x :: env0.knownInts, knownWords := x :: env0.knownWords, consts := (x, c) :: env0.consts }
+          (eNew, env1)
+        | none =>
+          match gpLookupNat r env.arrSzVar with
+          | some sz1 =>
+            let szCanon := gpCanonVal env sz1
+            let eNew := mkPrim primWOr 0 0 [(szCanon : Int), (szCanon : Int)]
+            let env1 :=
+              if szCanon != x then
+                { env0 with knownInts := x :: env0.knownInts, knownWords := x :: env0.knownWords, valAlias := (x, szCanon) :: env0.valAlias }
+              else
+                { env0 with knownInts := x :: env0.knownInts, knownWords := x :: env0.knownWords }
+            (eNew, env1)
+          | none =>
+            let env1 :=
+              if r != x then
+                { env0 with knownInts := x :: env0.knownInts, knownWords := x :: env0.knownWords, arrSzVar := (r, x) :: env0.arrSzVar }
+              else
+                { env0 with knownInts := x :: env0.knownInts, knownWords := x :: env0.knownWords }
+            (e, env1)
+      else (e, { env0 with knownInts := x :: env0.knownInts, knownWords := x :: env0.knownWords })
+    else if (p == primWLt || p == primWLe) && ty == tyI64 && e.ys.length == 2 then
+      let uArg := intAt 0 e.ys
+      let vArg := intAt 1 e.ys
+      if uArg >= 0 && vArg >= 0 then
+        let u := uArg.toNat
+        let v := vArg.toNat
+        match gpDecideCmp env p u v with
+        | some b =>
+          let eNew := mkLit b
+          let env1 := { env0 with knownInts := x :: env0.knownInts, knownWords := x :: env0.knownWords, consts := (x, b) :: env0.consts }
+          (eNew, env1)
+        | none =>
+          let uC := gpCanonVal env u
+          let vC := gpCanonVal env v
+          let k1 := gpAddKnownIfNe x u env0.knownInts
+          let k2 := gpAddKnownIfNe x v k1
+          let k3 := gpAddKnownIfNe x uC k2
+          let k4 := gpAddKnownIfNe x vC k3
+          let cmps1 :=
+            if uC != x && vC != x then { cVar := x, op := p, u := uC, v := vC } :: env0.cmpDefs
+            else env0.cmpDefs
+          let env1 := { env0 with knownInts := x :: k4, knownWords := x :: env0.knownWords, cmpDefs := cmps1 }
+          (e, env1)
+      else (e, { env0 with knownInts := x :: env0.knownInts, knownWords := x :: env0.knownWords })
+    else if p == primWAdd && ty == tyI64 && e.ys.length == 2 then
+      let aArg := intAt 0 e.ys
+      let bArg := intAt 1 e.ys
+      let env1 :=
+        if aArg >= 0 && bArg >= 0 then
+          let aC := gpCanonVal env aArg.toNat
+          let bC := gpCanonVal env bArg.toNat
+          let bounds1 :=
+            match gpLookupInt bC env.consts with
+            | some d =>
+              if aC != x && 0 <= d && d <= gpHalf64 then
+                gpPropagateAddBounds env0.bounds x aC d.toNat env0.bounds env0.bounds
+              else env0.bounds
+            | none =>
+              match gpLookupInt aC env.consts with
+              | some d =>
+                if bC != x && 0 <= d && d <= gpHalf64 then
+                  gpPropagateAddBounds env0.bounds x bC d.toNat env0.bounds env0.bounds
+                else env0.bounds
+              | none => env0.bounds
+          { env0 with knownInts := x :: env0.knownInts, knownWords := x :: env0.knownWords, bounds := bounds1 }
+        else { env0 with knownInts := x :: env0.knownInts, knownWords := x :: env0.knownWords }
+      (e, env1)
+    else if p == primWSub && ty == tyI64 && e.ys.length == 2 then
+      let aArg := intAt 0 e.ys
+      let bArg := intAt 1 e.ys
+      let env1 :=
+        if aArg >= 0 && bArg >= 0 then
+          let aC := gpCanonVal env aArg.toNat
+          let bC := gpCanonVal env bArg.toNat
+          let bounds1 :=
+            if aC != x then
+              match gpLookupInt bC env.consts with
+              | some d =>
+                if 0 <= d && d <= gpHalf64 && gpProvesLe env bC aC 0 then
+                  gpPushBoundCap { lhs := x, off := d.toNat, rhs := aC } env0.bounds
+                else env0.bounds
+              | none => env0.bounds
+            else env0.bounds
+          { env0 with knownInts := x :: env0.knownInts, knownWords := x :: env0.knownWords, bounds := bounds1 }
+        else { env0 with knownInts := x :: env0.knownInts, knownWords := x :: env0.knownWords }
+      (e, env1)
+    else if p == primWOr && ty == tyI64 && e.ys.length == 2 then
+      let aArg := intAt 0 e.ys
+      let bArg := intAt 1 e.ys
+      if aArg >= 0 && aArg == bArg && gpMemNat aArg.toNat env.knownWords then
+        let aC := gpCanonVal env aArg.toNat
+        if aC != x then
+          (e, { env0 with knownInts := x :: env0.knownInts, knownWords := x :: env0.knownWords, valAlias := (x, aC) :: env0.valAlias })
+        else (e, { env0 with knownInts := x :: env0.knownInts, knownWords := x :: env0.knownWords })
+      else (e, { env0 with knownInts := x :: env0.knownInts, knownWords := x :: env0.knownWords })
+    else (e, envBase)
+  else if gpPreservesArrExpr e then
+    (e, env0)
+  else (e, gpClearArrFacts env0)
+
+def gpRewriteAltsGo (go : GpEnv → N → N) (env : GpEnv) (allAlts : List N) (cmpOpt : Option GpCmp) : List N → List N
+  | [] => []
+  | alt :: rest =>
+    let envAlt :=
+      match cmpOpt with
+      | some cmp => gpEnvForCmpAlt env allAlts cmp alt
+      | none => env
+    let alt1 :=
+      match alt with
+      | N.mk op a b c d ys str (body :: krest) => N.mk op a b c d ys str (go envAlt body :: krest)
+      | other => other
+    alt1 :: gpRewriteAltsGo go env allAlts cmpOpt rest
+
+def gpRewriteBody : Nat → GpEnv → N → N
+  | 0, _, n => n
+  | fuel + 1, env, N.mk op a b c d ys str kids =>
+    if op == opVDecl then
+      match kids with
+      | e :: k :: rest =>
+        if ys.isEmpty && a >= 0 then
+          let (e1, env1) := gpStepVDecl env a.toNat b e
+          N.mk op a b c d ys str (e1 :: gpRewriteBody fuel env1 k :: rest)
+        else
+          let env1 := gpEraseBinds (a :: b :: ys) (if gpPreservesArrExpr e then env else gpClearArrFacts env)
+          N.mk op a b c d ys str (e :: gpRewriteBody fuel env1 k :: rest)
+      | _ => N.mk op a b c d ys str kids
+    else if op == opJDecl then
+      match kids with
+      | jb :: k :: rest =>
+        N.mk op a b c d ys str (gpRewriteBody fuel gpEnvEmpty jb :: gpRewriteBody fuel env k :: rest)
+      | [jb] =>
+        N.mk op a b c d ys str [gpRewriteBody fuel gpEnvEmpty jb]
+      | [] => N.mk op a b c d ys str []
+    else if op == opCase then
+      if b == tyI64 && a >= 0 then
+        let scrC := gpCanonVal env a.toNat
+        match gpLookupInt scrC env.consts with
+        | some cv =>
+          match gpSelectAlt cv kids with
+          | some chosen => gpRewriteBody fuel env (altBody chosen)
+          | none => N.mk op a b c d ys str (gpRewriteAltsGo (gpRewriteBody fuel) env kids none kids)
+        | none =>
+          let cmpOpt := gpLookupCmp scrC env.cmpDefs
+          N.mk op a b c d ys str (gpRewriteAltsGo (gpRewriteBody fuel) env kids cmpOpt kids)
+      else
+        N.mk op a b c d ys str (gpRewriteAltsGo (gpRewriteBody fuel) env kids none kids)
+    else if op == opInc || op == opDec || op == opMData then
+      match kids with
+      | k :: rest => N.mk op a b c d ys str (gpRewriteBody fuel env k :: rest)
+      | [] => N.mk op a b c d ys str []
+    else if op == opSet || op == opSetTag || op == opUSet || op == opSSet || op == opDel then
+      match kids with
+      | k :: rest => N.mk op a b c d ys str (gpRewriteBody fuel (gpClearArrFacts env) k :: rest)
+      | [] => N.mk op a b c d ys str []
+    else
+      N.mk op a b c d ys str kids
+
+def gpMaxDepth : Nat := 65536
+
+def guardProofDecl (d : Decl) : Decl :=
+  if d.ext then d else { d with body := gpRewriteBody gpMaxDepth gpEnvEmpty d.body }
+
+def guardProof : List Decl → List Decl
+  | [] => []
+  | d :: ds => guardProofDecl d :: guardProof ds
 
 end Lrc

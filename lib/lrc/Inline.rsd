@@ -130,6 +130,7 @@ partial def ilGoRev (cands : VSet) (ds : DeclTab) (nImg : Nat)
       match dtFind ds (fapFn e) with
       | some g =>
         let c := normGo g.body (ilBind g.xs e.ys imEmpty) next
+        let c := { c with node := withoutErasedCounts e.ys c.node }
         let depth := if isOwnFn nImg (fapFn e) || fapSame e then 0 else fapDepth e + 1
         let body := if depth == 0 then c.node else mkGuard depth (ilDeepen nImg depth c.node)
         if ilIsTail (vdeclBinds n) k then { next := c.next, node := ilFinish rev body }
@@ -238,46 +239,182 @@ def ilScalarParams : List Param → Bool
   | [] => true
   | p :: ps => tyIsScalar p.ty && ilScalarParams ps
 
+mutual
+-- Has the body a call that may run often: a call of a function that is not marked cold (lib/lrc/Ir.rsd `fapCold`)
+-- and is no constant's address (`fapClosed`), a call through the table, or an application of a closure.
+partial def ilWarm (n : N) : Bool :=
+  if n.op == opVDecl then
+    let e := vdeclExpr n
+    (e.op == opFap && !fapCold e && !fapClosed e) || e.op == opCInd || e.op == opAp || ilWarm (bodyOf n)
+  else if n.op == opJDecl then ilWarm (jdeclBody n) || ilWarm (bodyOf n)
+  else if n.op == opCase then ilWarmAlts (caseAlts n)
+  else if isTerminal n then false
+  else ilWarm (bodyOf n)
+partial def ilWarmAlts : List N → Bool
+  | [] => false
+  | alt :: alts => ilWarm (altBody alt) || ilWarmAlts alts
+end
+
 -- the functions in `order`, each after its callees: its body with the candidates' calls replaced,
 -- then itself a candidate when it is in no cycle and is small (at most `limit` instructions) or
 -- is called once in the program (`calls` counts the program's calls as they were at the start);
--- with `scalar`, only when all its parameters are scalars
+-- with `scalar`, only when all its parameters are scalars.
+--
+-- A short form goes to every call. Under a bound on the caller (`callerLimit`) a candidate goes into a caller only
+-- while all its sites fit into what the caller has left, and into a caller at the bound not at all. So the functions
+-- a program calls most stayed calls exactly in its largest functions: the sum of two numbers, their difference and
+-- their order are functions of 16 to 23 instructions whose one call is marked cold (two small numbers are added
+-- in line, anything else goes to the library's function), and a walk over a term with thirteen comparisons kept
+-- thirteen calls. lean.h has these short forms `static inline` for that reason, and the paragraph above `ilCallList`
+-- says so for this stage. `leafMax` restores it under a bound: a candidate of at most `leafMax` instructions that
+-- makes no warm call (`ilWarm`) is in `leaves`, goes to every one of its calls whatever the caller's size, and
+-- takes nothing from the caller's budget. Such a body can pull no further body after it, so a caller grows by at
+-- most `leafMax` instructions for each call it had. 0: no such rule (`leaves` stays empty, and each line below is
+-- then the line it was).
+--
+-- `plain`: the candidates that are no short forms, the ones a caller's budget is asked about. The order names a
+-- function once (`cgOrder`: the components of the call graph, and a function is in one), so each is decided once
+-- and `plain` holds what `cands` without `leaves` holds. It is a set of its own, grown by one name at a function,
+-- because taking the short forms out of the candidates at every function was one deletion for each short form and
+-- function: with the 22,000 functions of the Lean4Lean checker's image that was nine tenths of the compile
+-- (2026-12-23: 960 s against under 118 s for the same pair in one job; 131 of 139 samples of a profile in those
+-- deletions). Under `leafMax == 0` it stays empty and is not read.
 def ilRun (recs : VSet) (nImg : Nat) (limit : Nat) (calls : IMap) (scalar : Bool)
-    (callerLimit : Option Nat) : List Int → DeclTab → VSet → DeclTab
-  | [], ds, _ => ds
-  | f :: order, ds, cands =>
+    (callerLimit : Option Nat) (leafMax : Nat) : List Int → DeclTab → VSet → VSet → VSet → DeclTab
+  | [], ds, _, _, _ => ds
+  | f :: order, ds, cands, leaves, plain =>
     match dtFind ds f.toNat with
     | some d =>
-      if d.ext || declIsClosed d then ilRun recs nImg limit calls scalar callerLimit order ds cands
+      if d.ext || declIsClosed d then ilRun recs nImg limit calls scalar callerLimit leafMax order ds cands leaves plain
       else
         let targets := match callerLimit with
           | none => cands
           | some cap =>
             let size := if vsIsEmpty cands then cap else ilSizeUpTo cap 0 [d.body]
-            if size >= cap then vsEmpty
+            if vsIsEmpty leaves then
+              if size >= cap then vsEmpty
+              else
+                ilBudgetTargets cap size (ilCallList d.body [] true) (cgCallees d.body []) cap ds cands
+            else if size >= cap then leaves
             else
-              ilBudgetTargets cap size (ilCallList d.body [] true) (cgCallees d.body []) cap ds cands
+              vsUnion leaves (ilBudgetTargets cap size (ilCallList d.body [] true) (cgCallees d.body []) cap ds
+                plain)
         let body := if vsIsEmpty targets then d.body
           else (ilGo targets ds nImg d.body (declMaxIndex d + 1)).node
         let d2 := { d with body := body }
         let cand := !vsContains recs f.toNat &&
           (imFind calls f.toNat == 1 || ilSizeUpTo limit 0 [body] <= limit) &&
           (!scalar || ilScalarParams d.xs)
-        ilRun recs nImg limit calls scalar callerLimit order (dtSet ds d2)
-          (if cand then vsInsert cands f.toNat else cands)
-    | none => ilRun recs nImg limit calls scalar callerLimit order ds cands
+        let leaf := cand && leafMax > 0 && ilSizeUpTo leafMax 0 [body] <= leafMax && !ilWarm body
+        ilRun recs nImg limit calls scalar callerLimit leafMax order (dtSet ds d2)
+          (if cand then vsInsert cands f.toNat else cands) (if leaf then vsInsert leaves f.toNat else leaves)
+          (if cand && !leaf && leafMax > 0 then vsInsert plain f.toNat else plain)
+    | none => ilRun recs nImg limit calls scalar callerLimit leafMax order ds cands leaves plain
+
+-- If `n` is at most 8 fuel-guard or refcount instructions followed by one non-self direct tail call,
+-- return that callee's index; otherwise -1. Specialization of a recursive pattern-match helper leaves
+-- such a forwarding stub in a two-function cycle with the loop it came from (`packWasmWords` <-> `match_1`).
+def ilTrampTarget (self : Nat) : Nat → N → Int
+  | 0, _ => -1
+  | fuel + 1, n =>
+    if (n.op == opMData && n.a == 1) || n.op == opInc || n.op == opDec then
+      ilTrampTarget self fuel (bodyOf n)
+    else if n.op == opVDecl then
+      let e := vdeclExpr n
+      if e.op == opFap && !fapClosed e && !fapCold e && fapFn e != self && ilIsTail (vdeclBinds n) (bodyOf n) then
+        (fapFn e : Int)
+      else -1
+    else -1
+
+structure IlTrampScan where
+  raw : IMap
+  pairs : List Int
+  deriving Inhabited
+
+def ilScanTramps (nImg : Nat) (compOf : ITree) : List Decl → IMap → List Int → IlTrampScan
+  | [], raw, pairs => { raw := raw, pairs := pairs }
+  | d :: ds, raw, pairs =>
+    let q := itFind compOf (d.f : Int)
+    if q < 0 || d.ext || declIsClosed d || isOwnFn nImg d.f then
+      ilScanTramps nImg compOf ds raw pairs
+    else
+      let t := ilTrampTarget d.f 9 d.body
+      if t >= 0 && itFind compOf t == q then
+        ilScanTramps nImg compOf ds (imInsert raw d.f t.toNat) ((d.f : Int) :: t :: pairs)
+      else
+        ilScanTramps nImg compOf ds raw pairs
+
+structure IlTrampPick where
+  tramps : VSet
+  list : List Nat
+  comps : VSet
+  deriving Inhabited
+
+def ilPickTramps (raw : IMap) (compOf : ITree) : List Int → VSet → List Nat → VSet → IlTrampPick
+  | f :: t :: rest, tramps, list, comps =>
+    if !imContains raw t.toNat then
+      let q := itFind compOf f
+      ilPickTramps raw compOf rest (vsInsert tramps f.toNat) (f.toNat :: list)
+        (if q >= 0 then vsInsert comps q.toNat else comps)
+    else
+      ilPickTramps raw compOf rest tramps list comps
+  | _, tramps, list, comps => { tramps := tramps, list := list, comps := comps }
+
+def ilCompTramps (q : Int) (compOf : ITree) : List Nat → VSet → VSet
+  | [], acc => acc
+  | f :: fs, acc =>
+    ilCompTramps q compOf fs (if itFind compOf (f : Int) == q then vsInsert acc f else acc)
+
+def ilApplyTramps (nImg : Nat) (compOf : ITree) (pick : IlTrampPick) (tab : DeclTab) :
+    List Decl → List Decl → List Decl
+  | [], acc => acc.reverse
+  | d :: ds, acc =>
+    let q := itFind compOf (d.f : Int)
+    if d.ext || declIsClosed d || q < 0 || !vsContains pick.comps q.toNat || vsContains pick.tramps d.f then
+      ilApplyTramps nImg compOf pick tab ds (d :: acc)
+    else
+      let targets := ilCompTramps q compOf pick.list vsEmpty
+      if vsIsEmpty targets then
+        ilApplyTramps nImg compOf pick tab ds (d :: acc)
+      else
+        let d2 := { d with body := (ilGo targets tab nImg d.body (declMaxIndex d + 1)).node }
+        ilApplyTramps nImg compOf pick tab ds (d2 :: acc)
+
+structure IlBroken where
+  scc : CallScc
+  decls : List Decl
+  deriving Inhabited
+
+def ilBreakTrampolines : Nat → Nat → CallScc → List Decl → IlBroken
+  | 0, _, scc, decls => { scc := scc, decls := decls }
+  | k + 1, nImg, scc, decls =>
+    let scan := ilScanTramps nImg scc.compOf decls imEmpty []
+    if scan.pairs.isEmpty then { scc := scc, decls := decls }
+    else
+      let pick := ilPickTramps scan.raw scc.compOf scan.pairs vsEmpty [] vsEmpty
+      if vsIsEmpty pick.tramps then { scc := scc, decls := decls }
+      else
+        let tab := dtOfList decls
+        let decls2 := ilApplyTramps nImg scc.compOf pick tab decls []
+        ilBreakTrampolines k nImg (callScc decls2) decls2
 
 -- `decls` are the image's functions in order (declaration i is function i), the stage's own
 -- list functions after the first nImg; any other list is returned as it is
 def ilWith (nImg : Nat) (limit : Nat) (calls : IMap) (scalar : Bool) (decls : List Decl)
-    (callerLimit : Option Nat) : List Decl :=
+    (callerLimit : Option Nat) (leafMax : Nat) : List Decl :=
   if !declsDense 0 decls then decls
   else
-    let st := callScc decls
-    dtToList (ilRun st.recs nImg limit calls scalar callerLimit (cgOrder st.groups) (dtOfList decls) vsEmpty)
+    let st0 := callScc decls
+    let br := if limit > 0 && !scalar then ilBreakTrampolines 4 nImg st0 decls else { scc := st0, decls := decls }
+    dtToList (ilRun br.scc.recs nImg limit calls scalar callerLimit leafMax (cgOrder br.scc.groups) (dtOfList br.decls)
+      vsEmpty vsEmpty vsEmpty)
 
 def inlineDeclsWith (nImg : Nat) (decls : List Decl) (callerLimit : Option Nat) : List Decl :=
-  ilWith nImg ilLimit imEmpty false decls callerLimit
+  ilWith nImg ilLimit imEmpty false decls callerLimit 0
+
+-- the same, and a candidate of at most `leafMax` instructions without a warm call goes to every call (`ilRun`)
+def inlineDeclsLeaf (nImg : Nat) (decls : List Decl) (callerLimit : Option Nat) (leafMax : Nat) : List Decl :=
+  ilWith nImg ilLimit imEmpty false decls callerLimit leafMax
 
 def inlineDecls (nImg : Nat) (decls : List Decl) : List Decl :=
   inlineDeclsWith nImg decls none
@@ -287,7 +424,7 @@ def inlineDecls (nImg : Nat) (decls : List Decl) : List Decl :=
 -- happen, and the facts about its arguments are then those of each call and not their join
 -- (lib/lrc/Range.rsd: the frontend's helper for a fixed-width operation is such a function).
 def inlineScalarWith (nImg : Nat) (decls : List Decl) (callerLimit : Option Nat) : List Decl :=
-  ilWith nImg ilLimit imEmpty true decls callerLimit
+  ilWith nImg ilLimit imEmpty true decls callerLimit 0
 
 def inlineScalar (nImg : Nat) (decls : List Decl) : List Decl :=
   inlineScalarWith nImg decls none
@@ -301,7 +438,7 @@ def inlineScalar (nImg : Nat) (decls : List Decl) : List Decl :=
 -- rbtree's `ins` calls `balance1` and `balance2` once each, with the fields of the node it has just
 -- taken apart: as functions, each frees nothing of the caller's and allocates the cell again.
 def inlineOnceWith (nImg : Nat) (decls : List Decl) (callerLimit : Option Nat) : List Decl :=
-  ilWith nImg 0 (ilCounts (ilCallsOf decls []) imEmpty) false decls callerLimit
+  ilWith nImg 0 (ilCounts (ilCallsOf decls []) imEmpty) false decls callerLimit 0
 
 def inlineOnce (nImg : Nat) (decls : List Decl) : List Decl :=
   inlineOnceWith nImg decls none
@@ -318,12 +455,67 @@ def ilCountsFrom (lo : Nat) : List Int → IMap → IMap
 -- a round too large to go to its caller by size would otherwise stay a function, with a call, its own tests of
 -- what its caller already knows, and its results handed back).
 def inlineOnceFromWith (nImg lo : Nat) (decls : List Decl) (callerLimit : Option Nat) : List Decl :=
-  ilWith nImg 0 (ilCountsFrom lo (ilCallsOf decls []) imEmpty) false decls callerLimit
+  ilWith nImg 0 (ilCountsFrom lo (ilCallsOf decls []) imEmpty) false decls callerLimit 0
 
 -- the functions from `lo` on that two calls or more name, each marked as a function to go where it is called
 def ilManyFrom (lo : Nat) (counts : IMap) : Nat → IMap → IMap
   | 0, m => m
   | n + 1, m => ilManyFrom lo counts n (if n >= lo && imFind counts n >= 2 then imInsert m n 1 else m)
+
+/-! ### A form that nothing calls keeps no body
+
+A form that went to its calls is a function that nothing calls. In a chain of n rounds each round took in the rounds
+behind it before it went to the round in front, so the bodies left behind have n(n + 1)/2 rounds between them: 78 in
+100 lines of the fasta port's module were such functions, and every later pass read them. A module whose plan leaves
+out the declarations that nothing can run (lib/lrc/Emit.rsd "Declarations without a function") does not write them;
+the plans of the wire images and of the source compiler number their functions by the declarations and write each.
+
+So the body of such a form is `unreachable`. The declarations stay numbered 0, 1, ... in their order, and a function
+of the given program (below `lo`) keeps its body whether something calls it or not: the module may export it. A form
+is kept when a kept declaration names it in a call or a closure; a closure's target is kept in any case (the module's
+table names it). -/
+
+mutual
+-- the functions a body names in its calls and closures, onto `acc`
+partial def ufNames (n : N) (acc : List Int) : List Int :=
+  if n.op == opVDecl then
+    let e := vdeclExpr n
+    ufNames (bodyOf n) (if e.op == opFap || e.op == opPap then e.a :: acc else acc)
+  else if n.op == opJDecl then ufNames (bodyOf n) (ufNames (jdeclBody n) acc)
+  else if n.op == opCase then ufNamesAlts (caseAlts n) acc
+  else if isTerminal n then acc
+  else ufNames (bodyOf n) acc
+partial def ufNamesAlts : List N → List Int → List Int
+  | [], acc => acc
+  | alt :: alts, acc => ufNamesAlts alts (ufNames (altBody alt) acc)
+end
+
+-- the functions named by the declarations that stay in any case: those below `lo`, the stage's own, those with a slot
+def ufStarts (nImg lo : Nat) : List Decl → List Int → List Int
+  | [], acc => acc
+  | d :: ds, acc => ufStarts nImg lo ds (if !d.ext && (d.f < lo || d.cloSlot.isSome || isOwnFn nImg d.f) then ufNames d.body acc else acc)
+
+-- the forms on the work list and those that a form on it names
+partial def ufReach (tab : DeclTab) (lo : Nat) : List Int → VSet → VSet
+  | [], seen => seen
+  | f :: fs, seen =>
+    if f < (lo : Int) || vsContainsI seen f then ufReach tab lo fs seen
+    else
+      let more := match dtFind tab f.toNat with
+        | some d => if d.ext then fs else ufNames d.body fs
+        | none => fs
+      ufReach tab lo more (vsInsertI seen f)
+
+def ufPut (nImg lo : Nat) (seen : VSet) : List Decl → List Decl
+  | [] => []
+  | d :: ds =>
+    (if d.f < lo || d.ext || d.cloSlot.isSome || isOwnFn nImg d.f || vsContains seen d.f then d
+     else { d with body := mkUnreachable }) :: ufPut nImg lo seen ds
+
+-- the declarations from `lo` on that nothing names, without their bodies
+def uncalledForms (nImg lo : Nat) (decls : List Decl) : List Decl :=
+  if decls.length <= lo || !declsDense 0 decls then decls
+  else ufPut nImg lo (ufReach (dtOfList decls) lo (ufStarts nImg lo decls []) vsEmpty) decls
 
 -- Among the functions from `lo` on, one that several calls name goes to each of them too, while the function that
 -- takes them stays within `cap` instructions (`ilRun`'s budget for a caller: the callees whose sites fit into what
@@ -338,7 +530,7 @@ def inlineFormsWith (nImg lo cap : Nat) (decls : List Decl) (callerLimit : Optio
   let lim : Nat := match callerLimit with
     | none => cap
     | some c => if c < cap then c else cap
-  ilWith nImg 0 (ilManyFrom lo (ilCountsFrom lo (ilCallsOf decls []) imEmpty) decls.length imEmpty) false decls (some lim)
+  uncalledForms nImg lo (ilWith nImg 0 (ilManyFrom lo (ilCountsFrom lo (ilCallsOf decls []) imEmpty) decls.length imEmpty) false decls (some lim) 0)
 
 /-! ## Splitting: in a function that calls itself, code that makes no such call is a function of its own
 
@@ -641,5 +833,344 @@ def splitWith (lim cap : Nat) (decls : List Decl) : List Decl :=
     r.decls ++ r.st.added.reverse
 
 def split (decls : List Decl) : List Decl := splitWith spLimit spCap decls
+
+/-! ## Outlining cold slow-path joins of non-recursive fast-path wrappers -/
+
+def scjPurePrimOp (p : Nat) : Bool :=
+  (p >= 12 && p <= 17) || (p >= 65 && p <= 94 && p != 68 && p != 69)
+    || p == 100 || (p >= 103 && p <= 109) || p == 116 || p == 127 || p == 128
+
+structure ScjFastCheck where
+  ok : Bool
+  jmps : Nat
+  deriving Inhabited
+
+mutual
+partial def scjCheckFast (j : Nat) (tainted : Bool) (n : N) : ScjFastCheck :=
+  if n.op == opJmp then
+    if jmpId n == j then { ok := !tainted && (jmpArgs n).isEmpty, jmps := 1 }
+    else { ok := true, jmps := 0 }
+  else if n.op == opRet || n.op == opUnreachable then
+    { ok := true, jmps := 0 }
+  else if n.op == opVDecl then
+    let e := vdeclExpr n
+    let pureStep := n.ys.isEmpty && (e.op == opLit || (e.op == opPrim && scjPurePrimOp (primOp e)))
+    scjCheckFast j (tainted || !pureStep) (bodyOf n)
+  else if n.op == opMData && n.a == 1 then
+    scjCheckFast j tainted (bodyOf n)
+  else if n.op == opJDecl then
+    if jdeclId n == j then { ok := false, jmps := 0 }
+    else
+      let r1 := scjCheckFast j true (jdeclBody n)
+      let r2 := scjCheckFast j tainted (bodyOf n)
+      { ok := r1.ok && r2.ok, jmps := r1.jmps + r2.jmps }
+  else if n.op == opCase then
+    scjCheckFastAlts j tainted (caseAlts n)
+  else
+    scjCheckFast j true (bodyOf n)
+partial def scjCheckFastAlts (j : Nat) (tainted : Bool) : List N → ScjFastCheck
+  | [] => { ok := true, jmps := 0 }
+  | alt :: alts =>
+    let r1 := scjCheckFast j tainted (altBody alt)
+    let r2 := scjCheckFastAlts j tainted alts
+    { ok := r1.ok && r2.ok, jmps := r1.jmps + r2.jmps }
+end
+
+def scjVarsInParams (pset : VSet) : List Nat → Bool
+  | [] => true
+  | v :: vs => vsContains pset v && scjVarsInParams pset vs
+
+structure ScjRw where
+  next : Nat
+  node : N
+  deriving Inhabited
+
+structure ScjRwAlts where
+  next : Nat
+  alts : List N
+  deriving Inhabited
+
+mutual
+partial def scjRewriteFast (j gIdx : Nat) (rets : List Int) (callArgs : List Int) (n : N) (fresh : Nat) : ScjRw :=
+  if n.op == opJmp then
+    if jmpId n == j then
+      let binds := spBinds fresh rets
+      let coldCall : N := { n0 opFap with a := (gIdx : Int), b := -1, d := 1, ys := callArgs }
+      { next := fresh + rets.length,
+        node := mkVDecls fresh (intAt 1 binds) (binds.drop 2) coldCall (mkRet (spArgs (bindVars binds))) }
+    else { next := fresh, node := n }
+  else if n.op == opVDecl then
+    let r := scjRewriteFast j gIdx rets callArgs (bodyOf n) fresh
+    { next := r.next, node := { n with kids := [vdeclExpr n, r.node] } }
+  else if n.op == opJDecl then
+    let r1 := scjRewriteFast j gIdx rets callArgs (jdeclBody n) fresh
+    let r2 := scjRewriteFast j gIdx rets callArgs (bodyOf n) r1.next
+    { next := r2.next, node := { n with kids := [r1.node, r2.node] } }
+  else if n.op == opCase then
+    let r := scjRewriteFastAlts j gIdx rets callArgs (caseAlts n) fresh
+    { next := r.next, node := { n with kids := r.alts } }
+  else if isTerminal n then
+    { next := fresh, node := n }
+  else
+    let r := scjRewriteFast j gIdx rets callArgs (bodyOf n) fresh
+    { next := r.next, node := setBody n r.node }
+partial def scjRewriteFastAlts (j gIdx : Nat) (rets : List Int) (callArgs : List Int) : List N → Nat → ScjRwAlts
+  | [], fresh => { next := fresh, alts := [] }
+  | alt :: alts, fresh =>
+    let r1 := scjRewriteFast j gIdx rets callArgs (altBody alt) fresh
+    let r2 := scjRewriteFastAlts j gIdx rets callArgs alts r1.next
+    { next := r2.next, alts := altSetBody alt r1.node :: r2.alts }
+end
+
+def scjDeclsGo (nImg : Nat) (recs : VSet) : List Decl → Nat → List Decl → List Decl → SpDs
+  | [], next, acc, added => { decls := acc.reverse, st := { next := next, fresh := 0, added := added } }
+  | d :: ds, next, acc, added =>
+    let eligible := !d.ext && !declIsClosed d && d.cloSlot.isNone && !isOwnFn nImg d.f
+      && !d.rets.isEmpty && spAllLive d.rets && !vsContainsI recs (d.f : Int)
+      && d.body.op == opJDecl && (jdeclParams d.body).isEmpty
+    if !eligible then
+      scjDeclsGo nImg recs ds next (d :: acc) added
+    else
+      let j := jdeclId d.body
+      let cold := jdeclBody d.body
+      let fast := bodyOf d.body
+      if ilSizeUpTo (ilLimit + 1) 0 [cold] <= ilLimit || spJumpsOut cold vsEmpty then
+        scjDeclsGo nImg recs ds next (d :: acc) added
+      else
+        let chk := scjCheckFast j false fast
+        let pvars := paramVars d.xs
+        if !chk.ok || chk.jmps == 0 || !scjVarsInParams (vsOfList pvars) (vsToList (freeIndices cold)) then
+          scjDeclsGo nImg recs ds next (d :: acc) added
+        else
+          let rw := scjRewriteFast j next d.rets (spArgs pvars) fast (declMaxIndex d + 1)
+          if ilSizeUpTo (ilLimit + 1) 0 [rw.node] > ilLimit then
+            scjDeclsGo nImg recs ds next (d :: acc) added
+          else
+            let gDecl : Decl := declNormalizeIds { f := next, xs := d.xs, rets := d.rets, body := cold, ext := false, cloSlot := none }
+            let dFast : Decl := declNormalizeIds { d with body := rw.node }
+            scjDeclsGo nImg recs ds (next + 1) (dFast :: acc) (gDecl :: added)
+
+def splitColdJoins (nImg : Nat) (decls : List Decl) : List Decl :=
+  if !declsDense 0 decls then decls
+  else
+    let scc := callScc decls
+    let scj := scjDeclsGo nImg scc.recs decls decls.length [] []
+    scj.decls ++ scj.st.added.reverse
+
+/-! ## A function that one other function calls, each time as its last step
+
+Such a function f has one continuation: the return of its caller g. It is a part of g that g reaches from several
+places, which is what a join point is: f's body becomes a join point at the head of g, and every call of f a jump
+to it. (Contification: Fluet and Weeks, Contification using dominators, ICFP 2001, the calls in tail position of
+their analysis A_Call; Kennedy, Compiling with continuations, continued, ICFP 2007, section 5.2. Lean's LCNF does it
+for a local function: src/Lean/Compiler/LCNF/JoinPoints.lean `JoinPointFinder`.) The code does not grow: the body is
+written once, where `ilGo` writes a body at every call, and f has no other call. `inlineOnce` is the case of one call
+outside a cycle. Here the calls may be several, and f may call g: a match that the specializer made a function of and
+the walk it belongs to call each other, and neither went into the other, because both are in a cycle (`ilRun`'s
+`recs`). With f's body in g the calls between the two are g's calls of itself, and those of them that are last steps
+are the rounds of a loop (lib/lrc/Emit.rsd).
+
+What stays the same. A jump to the join point with a call's arguments runs f's body on them, as `ilGo` leaves the
+body at a call that is the last step (`ilIsTail`): under the guard that f's entry was, with every call and guard of
+the body one call deeper (`mkGuard`, `ilDeepen`), so the outcome is the same at every fuel; and what the body returns
+is what g returns, as the call's results were. f stays in the program: it may be an entry.
+
+A parameter of f that every call gives the same parameter of g is that parameter in the body, and the join point has
+none for it, where g's body binds that variable nowhere again: the variable is then the same value at the head of g,
+where the join point stands, and at each call. (With one call this is what `ilBind` does for every parameter. A
+parameter that every edge gives one value is that value: LLVM lib/Analysis/InstructionSimplify.cpp
+`simplifyPHINode`.) Any other variable is bound behind the head of g and stays an argument of the jumps.
+
+Which functions. Every call of f in the program stands in one function g that is not f, is the last step there,
+carries no mark (cold, a part, a constant's address: field d) and stands at a depth (field b is negative at the
+caller's own fuel: lib/lrc/Ir.rsd), at the same depth as the others, and names the irrelevant argument at the same
+places. f has no closure slot (no closure and no table names it) and takes fuel as an image function does. The
+functions are taken callees first (lib/lrc/CallGraph.rsd `cgOrder`), each with the bodies as they then are: a function
+that took another one goes into its own caller whole. Under a bound on the caller the two bodies together stay within
+it. It runs before the counting: a join point's parameters are then all owned, as a function's are. -/
+
+-- What the calls seen so far say of each function. `owner`: 0 when it is no candidate, else the one function its
+-- calls stand in, plus 1. `depth`: the depth of those calls. `form`: the places of the irrelevant argument (a bit
+-- for each) times 4096, plus the number of arguments.
+structure CtSeen where
+  owner : IMap
+  depth : IMap
+  form : IMap
+  deriving Inhabited
+
+def ctMask : List Int → Nat → Nat → Nat
+  | [], _, acc => acc
+  | y :: ys, bit, acc => ctMask ys (bit * 2) (if y < 0 then acc + bit else acc)
+
+def ctForm (ys : List Int) : Nat := ctMask ys 1 0 * 4096 + ys.length
+
+mutual
+partial def ctScan (g : Nat) (n : N) (s : CtSeen) : CtSeen :=
+  if n.op == opVDecl then
+    let e := vdeclExpr n
+    let k := bodyOf n
+    if e.op != opFap then ctScan g k s
+    else
+      let f := fapFn e
+      let was := imFind s.owner f
+      let good := f != g && e.ys.length < 4096 && e.d == 0 && e.b >= 0 && ilIsTail (vdeclBinds n) k
+      let s2 : CtSeen :=
+        if !good then { s with owner := imInsert s.owner f 0 }
+        else if was < 0 then
+          { owner := imInsert s.owner f (g + 1), depth := imInsert s.depth f (fapDepth e),
+            form := imInsert s.form f (ctForm e.ys) }
+        else if was == ((g + 1 : Nat) : Int) && imFind s.depth f == ((fapDepth e : Nat) : Int) &&
+            imFind s.form f == ((ctForm e.ys : Nat) : Int) then s
+        else { s with owner := imInsert s.owner f 0 }
+      ctScan g k s2
+  else if n.op == opJDecl then ctScan g (bodyOf n) (ctScan g (jdeclBody n) s)
+  else if n.op == opCase then ctScanAlts g (caseAlts n) s
+  else if isTerminal n then s
+  else ctScan g (bodyOf n) s
+partial def ctScanAlts (g : Nat) : List N → CtSeen → CtSeen
+  | [], s => s
+  | alt :: alts, s => ctScanAlts g alts (ctScan g (altBody alt) s)
+end
+
+-- every call of the program, a constant's body included (`ilCallsOf` reads the same bodies)
+def ctScanDecls : List Decl → CtSeen → CtSeen
+  | [], s => s
+  | d :: ds, s => ctScanDecls ds (if d.ext then s else ctScan d.f d.body s)
+
+-- what two calls give alike: at each place the argument, or -2 where they differ
+def ctAlike : List Int → List Int → List Int
+  | a :: as, b :: bs => (if a == b then a else -2) :: ctAlike as bs
+  | _, _ => []
+
+mutual
+-- what the calls of f in the body give alike, or none where the body has no call of f
+partial def ctCommon (f : Nat) (n : N) (acc : Option (List Int)) : Option (List Int) :=
+  if n.op == opVDecl then
+    let e := vdeclExpr n
+    if e.op == opFap && fapFn e == f then
+      some (match acc with
+        | none => e.ys
+        | some ys => ctAlike ys e.ys)
+    else ctCommon f (bodyOf n) acc
+  else if n.op == opJDecl then ctCommon f (bodyOf n) (ctCommon f (jdeclBody n) acc)
+  else if n.op == opCase then ctCommonAlts f (caseAlts n) acc
+  else if isTerminal n then acc
+  else ctCommon f (bodyOf n) acc
+partial def ctCommonAlts (f : Nat) : List N → Option (List Int) → Option (List Int)
+  | [], acc => acc
+  | alt :: alts, acc => ctCommonAlts f alts (ctCommon f (altBody alt) acc)
+end
+
+mutual
+-- the body binds variable a: a result of a call or of another expression, a parameter of a join point
+partial def ctBinds (a : Nat) (n : N) : Bool :=
+  if n.op == opVDecl then vdeclVar n == a || (bindVars n.ys).contains a || ctBinds a (bodyOf n)
+  else if n.op == opJDecl then
+    (paramVars (jdeclParams n)).contains a || ctBinds a (jdeclBody n) || ctBinds a (bodyOf n)
+  else if n.op == opCase then ctBindsAlts a (caseAlts n)
+  else if isTerminal n then false
+  else ctBinds a (bodyOf n)
+partial def ctBindsAlts (a : Nat) : List N → Bool
+  | [] => false
+  | alt :: alts => ctBinds a (altBody alt) || ctBindsAlts a alts
+end
+
+-- g's parameters that g's body binds nowhere again: each is one value in the whole body
+def ctOnce (gd : Decl) : List Nat :=
+  (paramVars gd.xs).filter fun x => !ctBinds x gd.body
+
+structure CtParams where
+  next : Nat
+  m : IMap
+  xs : List Param
+  keep : List Bool
+  ok : Bool
+  deriving Inhabited
+
+-- f's parameters in g, by what the calls give alike (`once`: `ctOnce` of g). The irrelevant argument: the parameter
+-- is that argument in the body (`ilBind`). One variable of `once` at every call: the parameter is that variable.
+-- Else the join point gets a parameter of its own, and every jump keeps its argument at that place (`keep`). `ok`:
+-- no parameter that gets a variable has the irrelevant type (a join point has no such parameter: `ilLiveParams`).
+def ctParams (once : List Nat) : List Param → List Int → Nat → IMap → CtParams
+  | p :: ps, a :: as, next, m =>
+    if a == argIrr then
+      let r := ctParams once ps as next (imInsert m p.x irrIdx)
+      { r with keep := false :: r.keep }
+    else if a >= 0 && once.contains a.toNat then
+      let r := ctParams once ps as next (imInsert m p.x a.toNat)
+      { r with keep := false :: r.keep, ok := r.ok && !tyIsIrr p.ty }
+    else
+      let r := ctParams once ps as (next + 1) (imInsert m p.x next)
+      let x : Param := { x := next, borrow := false, ty := p.ty }
+      { r with xs := x :: r.xs, keep := true :: r.keep, ok := r.ok && !tyIsIrr p.ty }
+  | _, _, next, m => { next := next, m := m, xs := [], keep := [], ok := true }
+
+-- the arguments of a call at the places the join point has a parameter for
+def ctArgs : List Bool → List Int → List Int
+  | true :: ks, y :: ys => y :: ctArgs ks ys
+  | false :: ks, _ :: ys => ctArgs ks ys
+  | _, _ => []
+
+mutual
+-- every call of f, each the last step of its body, is a jump to j with the arguments that the join point takes
+partial def ctJumps (f j : Nat) (keep : List Bool) (n : N) : N :=
+  if n.op == opVDecl then
+    let e := vdeclExpr n
+    if e.op == opFap && fapFn e == f then mkJmp j (ctArgs keep e.ys)
+    else { n with kids := [e, ctJumps f j keep (bodyOf n)] }
+  else if n.op == opJDecl then { n with kids := [ctJumps f j keep (jdeclBody n), ctJumps f j keep (bodyOf n)] }
+  else if n.op == opCase then { n with kids := ctJumpsAlts f j keep (caseAlts n) }
+  else if isTerminal n then n
+  else setBody n (ctJumps f j keep (bodyOf n))
+partial def ctJumpsAlts (f j : Nat) (keep : List Bool) : List N → List N
+  | [] => []
+  | alt :: alts => altSetBody alt (ctJumps f j keep (altBody alt)) :: ctJumpsAlts f j keep alts
+end
+
+-- g with f's body as a join point at its head, or none where f is no part of g
+def ctInto (nImg : Nat) (callerLimit : Option Nat) (seen : CtSeen) (fd gd : Decl) : Option Decl :=
+  match ctCommon fd.f gd.body none with
+  | none => none
+  | some alike =>
+    let ps := ctParams (ctOnce gd) fd.xs alike (declMaxIndex gd + 1) imEmpty
+    let fits := match callerLimit with
+      | none => true
+      | some cap => ilSizeUpTo cap 0 [gd.body, fd.body] + 2 <= cap
+    let ok := !fd.ext && !declIsClosed fd && !declIsClosed gd && fd.cloSlot.isNone &&
+      !fd.fuelFree && !gd.fuelFree && !isOwnFn nImg fd.f && !isOwnFn nImg gd.f &&
+      fd.xs.length == alike.length && ps.ok && fits
+    if !ok then none
+    else
+      let depth := (imFind seen.depth fd.f).toNat + 1
+      let c := normGo fd.body ps.m ps.next
+      let inner := if alike.contains argIrr then dropErasedCounts c.node else c.node
+      let j := c.next
+      let body := mkJDecl j ps.xs (mkGuard depth (ilDeepen nImg depth inner)) (ctJumps fd.f j ps.keep gd.body)
+      some { gd with body := body }
+
+def ctRun (nImg : Nat) (callerLimit : Option Nat) (seen : CtSeen) : List Int → DeclTab → DeclTab
+  | [], tab => tab
+  | fi :: order, tab =>
+    let own := imFind seen.owner fi.toNat
+    if own <= 0 then ctRun nImg callerLimit seen order tab
+    else
+      match dtFind tab fi.toNat with
+      | none => ctRun nImg callerLimit seen order tab
+      | some fd =>
+        match dtFind tab (own.toNat - 1) with
+        | none => ctRun nImg callerLimit seen order tab
+        | some gd =>
+          match ctInto nImg callerLimit seen fd gd with
+          | none => ctRun nImg callerLimit seen order tab
+          | some g2 => ctRun nImg callerLimit seen order (dtSet tab g2)
+
+-- `decls` are the image's functions in order (declaration i is function i); any other list is returned as it is
+def contifyWith (nImg : Nat) (decls : List Decl) (callerLimit : Option Nat) : List Decl :=
+  if !declsDense 0 decls then decls
+  else
+    let seen := ctScanDecls decls { owner := imEmpty, depth := imEmpty, form := imEmpty }
+    dtToList (ctRun nImg callerLimit seen (cgOrder (callScc decls).groups) (dtOfList decls))
+
+def contify (nImg : Nat) (decls : List Decl) : List Decl := contifyWith nImg decls none
 
 end Lrc

@@ -1,0 +1,427 @@
+-- W2 boxed adapters for the LeanNumber API. W1 represents Int as the
+-- two kernel constructors with a full Nat payload.
+-- provenance: lib/rt/LeanNumber.rsd lean_nat_abs, lean_int_neg; stock
+-- Lean 4.14 Init/Data/Int/Basic.lean Int.natAbs and Int.neg.
+import Semantics.Rsx.LowerLrc
+
+namespace Rsx.LowerLrc
+
+open Rsx.Lower
+
+private def intBoxedNat (word slot n : Nat) (rest : Lrc.N) : Lrc.N :=
+  Lrc.mkVDecl word Lrc.tyI64 (Lrc.mkLit (Int.ofNat n))
+    (Lrc.mkVDecl slot Lrc.tyTObj (Lrc.mkPrim Lrc.primBox 0 0 [Int.ofNat word]) rest)
+
+private def intPayloadLayout (p n : CtorLayout) : Bool :=
+  p.keep == [true] && n.keep == [true] && p.cache.isNone && n.cache.isNone &&
+    p.family == n.family && p.tag != n.tag
+
+private def intCtorInfo (c : CtorLayout) : Lrc.CtorInfo :=
+  { cidx := c.tag, size := 1, ssize := 0, tid := c.family + 16 }
+
+-- One of Int's two constructors: its cell and, under semantics/Rsx/LowerLrc.rsd `Layout.ints`, the worker that
+-- makes the value (an immediate when the Nat is one).
+private structure IntCtor where
+  info : Lrc.CtorInfo
+  make : Option Nat := none
+
+-- That layout's two readers (intTag, intMag). none is the layout of two cells.
+private structure IntRead where
+  tag : Nat
+  mag : Nat
+
+private def intCtorOf (c : CtorLayout) (make : Option Nat) : IntCtor := { info := intCtorInfo c, make }
+
+private def intReaders (layout : Layout) : Option IntRead :=
+  layout.intFns.map fun (_, _, tag, mag) => { tag, mag }
+
+private def intCtorReturn (c : IntCtor) (field result : Nat) : Lrc.N :=
+  Lrc.mkVDecl result Lrc.tyTObj
+    (match c.make with
+      | some fn => Lrc.mkFap fn [Int.ofNat field]
+      | none => Lrc.mkCtor c.info [Int.ofNat field])
+    (Lrc.mkRet [Int.ofNat result])
+
+-- The Nat in x's constructor.
+private def intPayload (rd : Option IntRead) (dst x : Nat) (rest : Lrc.N) : Lrc.N :=
+  Lrc.mkVDecl dst Lrc.tyTObj
+    (match rd with
+      | some r => Lrc.mkFap r.mag [Int.ofNat x]
+      | none => Lrc.mkProj 0 x) rest
+
+-- The case on x's constructor. With the readers three slots from `slot` hold the tag, the negative tag and the
+-- test.
+private def intCase (rd : Option IntRead) (positive negative : IntCtor) (x slot : Nat) (pos neg : Lrc.N) : Lrc.N :=
+  match rd with
+  | none => Lrc.mkCase x Lrc.tyTObj [Lrc.mkAltCtor positive.info pos, Lrc.mkAltCtor negative.info neg]
+  | some r =>
+    Lrc.mkVDecl slot Lrc.tyI64 (Lrc.mkFap r.tag [Int.ofNat x])
+      (Lrc.mkVDecl (slot + 1) Lrc.tyI64 (Lrc.mkLit (Int.ofNat negative.info.cidx))
+        (Lrc.mkVDecl (slot + 2) Lrc.tyU8 (Lrc.mkPrim Lrc.primEq 0 0 [Int.ofNat slot, Int.ofNat (slot + 1)])
+          (Lrc.mkIfW (slot + 2) neg pos)))
+
+-- Under `Layout.ints`: the words of immediate operands, and anything else to the general body. An immediate holds
+-- a value v with -2^56 <= v < 2^56 (the Nat of its constructor is below 2^56), so a sum, a difference and a
+-- negation never leave the word; `intInRange r` is that range as (r + 2^56) <u 2^57.
+private def intImmediateLimit : Int := 72057594037927936
+
+private def intWordSlot (slot : Nat) (e : Lrc.N) : Lrc.N := Lrc.mkVDecl slot Lrc.tyI64 e Lrc.mkUnreachable
+
+private def intTestSlot (slot : Nat) (e : Lrc.N) : Lrc.N := Lrc.mkVDecl slot Lrc.tyU8 e Lrc.mkUnreachable
+
+private def intSlowJoin : Nat := 90
+
+-- The result word in slot 75: boxed when it is in range, else the general body.
+private def intInRange : Lrc.N :=
+  Lrc.reshape
+    [intWordSlot 76 (Lrc.mkLit intImmediateLimit),
+     intWordSlot 77 (Lrc.mkPrim Lrc.primWAdd 0 0 [75, 76]),
+     intWordSlot 78 (Lrc.mkLit (2 * intImmediateLimit)),
+     intTestSlot 79 (Lrc.mkPrim Lrc.primWLt 0 0 [77, 78])]
+    (Lrc.mkIfW 79 (Lrc.mkVDecl 80 Lrc.tyTObj (Lrc.mkPrim Lrc.primBoxS 0 0 [75]) (Lrc.mkRet [80]))
+      (Lrc.mkJmp intSlowJoin []))
+
+-- Both operands immediate: their words in slots 73 and 74, then `fast`; else `slow`.
+private def intFastBinary (fast slow : Lrc.N) : Lrc.N :=
+  let words := Lrc.reshape
+    [intWordSlot 73 (Lrc.mkPrim Lrc.primUnboxS 0 0 [1]), intWordSlot 74 (Lrc.mkPrim Lrc.primUnboxS 0 0 [2])] fast
+  Lrc.mkJDecl intSlowJoin [] slow
+    (Lrc.mkVDecl 70 Lrc.tyU8 (Lrc.mkPrim Lrc.primIsScalar 0 0 [1])
+      (Lrc.mkIfW 70
+        (Lrc.mkVDecl 71 Lrc.tyU8 (Lrc.mkPrim Lrc.primIsScalar 0 0 [2])
+          (Lrc.mkIfW 71 words (Lrc.mkJmp intSlowJoin [])))
+        (Lrc.mkJmp intSlowJoin [])))
+
+-- The operand immediate: its word in slot 73, then `fast`; else `slow`.
+private def intFastUnary (fast slow : Lrc.N) : Lrc.N :=
+  Lrc.mkJDecl intSlowJoin [] slow
+    (Lrc.mkVDecl 70 Lrc.tyU8 (Lrc.mkPrim Lrc.primIsScalar 0 0 [1])
+      (Lrc.mkIfW 70 (Lrc.mkVDecl 73 Lrc.tyI64 (Lrc.mkPrim Lrc.primUnboxS 0 0 [1]) fast)
+        (Lrc.mkJmp intSlowJoin [])))
+
+-- A product stays a word when both factors are below 2^31 in magnitude: (v + 2^31) <u 2^32.
+private def intNarrowBoth (fast : Lrc.N) : Lrc.N :=
+  Lrc.reshape
+    [intWordSlot 81 (Lrc.mkLit 2147483648),
+     intWordSlot 82 (Lrc.mkLit 4294967296),
+     intWordSlot 83 (Lrc.mkPrim Lrc.primWAdd 0 0 [73, 81]),
+     intTestSlot 84 (Lrc.mkPrim Lrc.primWLt 0 0 [83, 82])]
+    (Lrc.mkIfW 84
+      (Lrc.reshape
+        [intWordSlot 85 (Lrc.mkPrim Lrc.primWAdd 0 0 [74, 81]),
+         intTestSlot 86 (Lrc.mkPrim Lrc.primWLt 0 0 [85, 82])]
+        (Lrc.mkIfW 86 fast (Lrc.mkJmp intSlowJoin [])))
+      (Lrc.mkJmp intSlowJoin []))
+
+private def intFastArithmetic (name : String) (slow : Lrc.N) : Lrc.N :=
+  let result := fun (op : Nat) => Lrc.reshape [intWordSlot 75 (Lrc.mkPrim op 0 0 [73, 74])] intInRange
+  match name with
+  | "add" => intFastBinary (result Lrc.primWAdd) slow
+  | "sub" => intFastBinary (result Lrc.primWSub) slow
+  | "mul" => intFastBinary (intNarrowBoth (result Lrc.primWMul)) slow
+  | _ => slow
+
+-- -v of an immediate v: in range but for v = -2^56.
+private def intFastNeg (slow : Lrc.N) : Lrc.N :=
+  intFastUnary (Lrc.reshape
+    [intWordSlot 72 (Lrc.mkLit 0), intWordSlot 75 (Lrc.mkPrim Lrc.primWSub 0 0 [72, 73])] intInRange) slow
+
+-- |v| of an immediate v as a Nat: an immediate Nat but for v = -2^56.
+private def intFastNatAbs (slow : Lrc.N) : Lrc.N :=
+  let boxed := fun (slot word : Nat) =>
+    Lrc.mkVDecl slot Lrc.tyTObj (Lrc.mkPrim Lrc.primBox 0 0 [Int.ofNat word]) (Lrc.mkRet [Int.ofNat slot])
+  let negative := Lrc.reshape
+    [intWordSlot 75 (Lrc.mkPrim Lrc.primWSub 0 0 [72, 73]),
+     intWordSlot 76 (Lrc.mkLit intImmediateLimit),
+     intTestSlot 77 (Lrc.mkPrim Lrc.primWLt 0 0 [75, 76])]
+    (Lrc.mkIfW 77 (boxed 78 75) (Lrc.mkJmp intSlowJoin []))
+  intFastUnary (Lrc.reshape
+    [intWordSlot 72 (Lrc.mkLit 0), intTestSlot 74 (Lrc.mkPrim Lrc.primLt 0 0 [73, 72])]
+    (Lrc.mkIfW 74 negative (boxed 79 73))) slow
+
+-- The general body of a link as a declaration of its own, called from the short path where the words do not answer
+-- (lean.h has its short forms in line and the library's function a call; lib/lrc/FromWire.rsd `magWrap` is the
+-- same cut on the wire route). The call runs at the caller's own fuel: the general body stood inside the link
+-- before, so its calls of the Nat library keep the fuel they had. It is marked cold (lib/lrc/Ir.rsd `fapCold`):
+-- it is the path seldom taken, it does not make its callee a function with one caller, and no pass writes the
+-- callee back into the short path.
+private def intSlowResult : Nat := 91
+
+private def intSlowCall (fn : Nat) (params : List Nat) : Lrc.N :=
+  Lrc.mkVDecl intSlowResult Lrc.tyTObj { Lrc.mkFapSame fn (params.map Int.ofNat) with d := 1 }
+    (Lrc.mkRet [Int.ofNat intSlowResult])
+
+-- One link: its reference, its parameters, its short path if it has one (a function of what runs where the words do
+-- not answer), and its general body.
+private structure IntLink where
+  ref : Nat
+  params : List Nat
+  quick : Option (Lrc.N → Lrc.N) := none
+  general : Lrc.N
+
+-- The links' declarations from `first`, in order. A link with a short path is two: the short path, which the
+-- reference names, and after it the general body; a link without one is its general body.
+private def intLinkDecl (f : Nat) (params : List Nat) (body : Lrc.N) : Lrc.Decl :=
+  { f, xs := params.map fun x => { x, ty := Lrc.tyTObj, borrow := true }
+    rets := [Lrc.tyTObj], body, ext := false }
+
+private def intLinkStep (acc : List Lrc.Decl × List (Nat × Nat) × Nat) (l : IntLink) :
+    List Lrc.Decl × List (Nat × Nat) × Nat :=
+  let (ds, rs, next) := acc
+  match l.quick with
+  | some quick =>
+    (ds ++ [intLinkDecl next l.params (quick (intSlowCall (next + 1) l.params)),
+      intLinkDecl (next + 1) l.params l.general], rs ++ [(l.ref, next)], next + 2)
+  | none => (ds ++ [intLinkDecl next l.params l.general], rs ++ [(l.ref, next)], next + 1)
+
+private def intLinkDecls (first : Nat) (links : List IntLink) : List Lrc.Decl × List (Nat × Nat) :=
+  let (decls, refs, _) := links.foldl intLinkStep ([], [], first)
+  (decls, refs)
+
+private def intSignedCase (rd : Option IntRead) (positive negative : IntCtor) (pos neg : Lrc.N) : Lrc.N :=
+  intPayload rd 2 1 (intCase rd positive negative 1 60 pos neg)
+
+private def intNatAbsBody (rd : Option IntRead) (positive negative : IntCtor) (add : Nat) : Lrc.N :=
+  let succ := intBoxedNat 3 4 1
+    (Lrc.mkVDecl 5 Lrc.tyTObj (Lrc.mkFap add [2, 4]) (Lrc.mkRet [5]))
+  intSignedCase rd positive negative (Lrc.mkRet [2]) succ
+
+private def intNegBody (rd : Option IntRead) (positive negative : IntCtor) (add sub eq : Nat) : Lrc.N :=
+  let negSucc := intBoxedNat 6 7 1
+    (Lrc.mkVDecl 8 Lrc.tyTObj (Lrc.mkFap sub [2, 7]) (intCtorReturn negative 8 9))
+  let negNat := intBoxedNat 3 4 0
+    (Lrc.mkVDecl 5 Lrc.tyU8 (Lrc.mkFap eq [2, 4])
+      (Lrc.mkIf 5 (Lrc.mkRet [1]) negSucc))
+  let toNat := intBoxedNat 3 4 1
+    (Lrc.mkVDecl 5 Lrc.tyTObj (Lrc.mkFap add [2, 4]) (intCtorReturn positive 5 6))
+  intSignedCase rd positive negative negNat toNat
+
+-- Supply the closure's exact Int constructor refs in layout. The caller
+-- resolves the native leaf refs and marks the selected globals rigid.
+def intUnaryLinks (lib : NatLibrary) (ofNat negSucc : Nat) (resolveInt : String → Option Nat)
+    (first : Nat) (layout : Layout) : Except String (List Lrc.Decl × List (Nat × Nat)) := do
+  let absRef := resolveInt "natAbs"
+  let negRef := resolveInt "neg"
+  if absRef.isNone && negRef.isNone then return ([], [])
+  let some p := layout.ctors.find? (·.ref == ofNat) | throw "rsx_lrc:int_layout:ofNat"
+  let some n := layout.ctors.find? (·.ref == negSucc) | throw "rsx_lrc:int_layout:negSucc"
+  unless intPayloadLayout p n do
+    throw "rsx_lrc:int_layout"
+  let some (_, add) := lib.ops.find? (fun (op, _) => op == .add)
+    | throw "rsx_lrc:int_library:add"
+  let rd := intReaders layout
+  let positive := intCtorOf p (layout.intFns.map (·.1))
+  let negative := intCtorOf n (layout.intFns.map (·.2.1))
+  -- with the readers, an immediate operand is answered in words before the general body
+  let fast := fun (quick : Lrc.N → Lrc.N) => if rd.isSome then some quick else none
+  let entries ← match negRef with
+    | none => pure []
+    | some ref => do
+      let some (_, sub) := lib.ops.find? (fun (op, _) => op == .sub)
+        | throw "rsx_lrc:int_library:sub"
+      let some (_, eq) := lib.preds.find? (fun (op, _) => op == .beq)
+        | throw "rsx_lrc:int_library:beq"
+      pure [({ ref, params := [1], quick := fast intFastNeg,
+               general := intNegBody rd positive negative add sub eq } : IntLink)]
+  let entries := (absRef.map fun ref =>
+    ({ ref, params := [1], quick := fast intFastNatAbs,
+       general := intNatAbsBody rd positive negative add } : IntLink)).toList ++ entries
+  return intLinkDecls first entries
+
+
+-- Nat arithmetic is supplied by the admitted W1 library. A negative Int
+-- stores the predecessor of its magnitude. All payload arithmetic stays boxed.
+private structure IntNatRoots where
+  add : Nat
+  sub : Nat
+  mul : Nat
+  div : Nat
+  mod : Nat
+  eq : Nat
+
+private def intNatCall (slot f a b : Nat) (rest : Lrc.N) : Lrc.N :=
+  Lrc.mkVDecl slot Lrc.tyTObj (Lrc.mkFap f [Int.ofNat a, Int.ofNat b]) rest
+
+private def intNatZero (r : IntNatRoots) (slot value zeroSlot : Nat) (yes no : Lrc.N) : Lrc.N :=
+  Lrc.mkVDecl slot Lrc.tyU8 (Lrc.mkFap r.eq [Int.ofNat value, Int.ofNat zeroSlot])
+    (Lrc.mkIf slot yes no)
+
+private def intNegMagnitude (r : IntNatRoots) (positive negative : IntCtor)
+    (value first : Nat) (zeroSlot one : Nat) : Lrc.N :=
+  intNatZero r first value zeroSlot (intCtorReturn positive zeroSlot (first + 1))
+    (intNatCall (first + 2) r.sub value one (intCtorReturn negative (first + 2) (first + 3)))
+
+-- Lean's subNatNat compares the truncated difference with zero.
+private def intDifference (r : IntNatRoots) (positive negative : IntCtor)
+    (lhs rhs first : Nat) (zeroSlot one : Nat) : Lrc.N :=
+  intNatCall first r.sub rhs lhs
+    (intNatZero r (first + 1) first zeroSlot
+      (intNatCall (first + 2) r.sub lhs rhs (intCtorReturn positive (first + 2) (first + 3)))
+      (intNatCall (first + 4) r.sub first one (intCtorReturn negative (first + 4) (first + 5))))
+
+-- Branch-local slots begin after the two payloads and the boxed 0 and 1.
+private def intBinaryCase (rd : Option IntRead) (positive negative : IntCtor)
+    (branch : Bool → Bool → Lrc.N) (withConstants : Bool := true) : Lrc.N :=
+  let rhs := fun neg => intCase rd positive negative 2 63 (branch neg false) (branch neg true)
+  let cases := intCase rd positive negative 1 60 (rhs false) (rhs true)
+  let body := if withConstants then intBoxedNat 5 6 0 (intBoxedNat 7 8 1 cases) else cases
+  intPayload rd 3 1 (intPayload rd 4 2 body)
+
+private def intAddSub (r : IntNatRoots) (positive negative : IntCtor)
+    (subtract ln rn : Bool) : Lrc.N :=
+  let a := if ln then 9 else 3
+  let b := if rn then 10 else 4
+  let total := intNatCall 11 r.add a b
+  let difference := fun x y => intDifference r positive negative x y 11 6 8
+  let finish :=
+    if subtract then
+      if ln == rn then
+        if ln then difference b a else difference a b
+      else
+        total (if ln then intNegMagnitude r positive negative 11 12 6 8
+               else intCtorReturn positive 11 12)
+    else if ln == rn then
+      total (if ln then intNegMagnitude r positive negative 11 12 6 8
+             else intCtorReturn positive 11 12)
+    else if ln then difference b a
+    else difference a b
+  let finish := if rn then intNatCall 10 r.add 4 8 finish else finish
+  if ln then intNatCall 9 r.add 3 8 finish else finish
+
+private def intMultiply (r : IntNatRoots) (positive negative : IntCtor) (ln rn : Bool) : Lrc.N :=
+  let a := if ln then 9 else 3
+  let b := if rn then 10 else 4
+  let finish := intNatCall 11 r.mul a b
+    (if ln == rn then intCtorReturn positive 11 12
+     else intNegMagnitude r positive negative 11 12 6 8)
+  let finish := if rn then intNatCall 10 r.add 4 8 finish else finish
+  if ln then intNatCall 9 r.add 3 8 finish else finish
+
+private def intQuotient (r : IntNatRoots) (positive negative : IntCtor) (ln rn : Bool) : Lrc.N :=
+  let rhs := if rn then 9 else 4
+  let quotient := intNatCall 10 r.div 3 rhs
+    (if rn then
+      if ln then intNatCall 11 r.add 10 8 (intCtorReturn positive 11 12)
+      else intNegMagnitude r positive negative 10 11 6 8
+     else if ln then intCtorReturn negative 10 11
+     else intCtorReturn positive 10 11)
+  if rn then intNatCall 9 r.add 4 8 quotient
+  else if ln then intNatZero r 9 4 6 (intCtorReturn positive 6 10) quotient
+  else quotient
+
+private def intRemainder (r : IntNatRoots) (positive negative : IntCtor) (ln rn : Bool) : Lrc.N :=
+  let rhs := if rn then 9 else 4
+  let remainder := intNatCall 10 r.mod 3 rhs
+    (if ln then intNatCall 11 r.add 10 8 (intDifference r positive negative rhs 11 12 6 8)
+     else intCtorReturn positive 10 11)
+  if rn then intNatCall 9 r.add 4 8 remainder else remainder
+
+def intArithmeticLinks (lib : NatLibrary) (ofNat negSucc : Nat) (resolveInt : String → Option Nat)
+    (first : Nat) (layout : Layout) : Except String (List Lrc.Decl × List (Nat × Nat)) := do
+  let names := ["add", "sub", "mul", "ediv", "emod"]
+  let selected := names.filterMap fun name => (resolveInt name).map fun ref => (name, ref)
+  if selected.isEmpty then return ([], [])
+  let some p := layout.ctors.find? (·.ref == ofNat) | throw "rsx_lrc:int_layout:ofNat"
+  let some n := layout.ctors.find? (·.ref == negSucc) | throw "rsx_lrc:int_layout:negSucc"
+  unless intPayloadLayout p n do
+    throw "rsx_lrc:int_layout"
+  let root (op : NatBinOp) : Except String Nat :=
+    match lib.ops.find? (fun (source, _) => source == op) with
+    | some (_, f) => .ok f
+    | none => .error "rsx_lrc:int_arithmetic_library"
+  let some (_, eq) := lib.preds.find? (fun (op, _) => op == .beq)
+    | throw "rsx_lrc:int_library:beq"
+  let roots : IntNatRoots := ⟨← root .add, ← root .sub, ← root .mul, ← root .div, ← root .mod, eq⟩
+  let rd := intReaders layout
+  let positive := intCtorOf p (layout.intFns.map (·.1))
+  let negative := intCtorOf n (layout.intFns.map (·.2.1))
+  let entries := selected.map fun (name, ref) =>
+    let branch := match name with
+      | "add" => intAddSub roots positive negative false
+      | "sub" => intAddSub roots positive negative true
+      | "mul" => intMultiply roots positive negative
+      | "ediv" => intQuotient roots positive negative
+      | _ => intRemainder roots positive negative
+    -- the sum, the difference and the product have a short path (`intFastArithmetic`)
+    ({ ref, params := [1, 2]
+       quick := if rd.isSome && ["add", "sub", "mul"].contains name then some (intFastArithmetic name) else none
+       general := intBinaryCase rd positive negative branch } : IntLink)
+  return intLinkDecls first entries
+
+
+-- Lean's negative constructor stores one less than the magnitude. Its
+-- payload ordering is reversed. Nat.beq and Nat.ble compare every digit.
+def intCompareLinks (lib : NatLibrary) (ofNat negSucc isFalse isTrue : Nat)
+    (resolveInt : String → Option Nat) (first : Nat) (layout : Layout) :
+    Except String (List Lrc.Decl × List (Nat × Nat)) := do
+  let selected := ["decEq", "decLe", "decLt", "decNonneg"].filterMap fun name =>
+    (resolveInt name).map fun ref => (name, ref)
+  if selected.isEmpty then return ([], [])
+  let lookup (ref : Nat) (valid : List Bool → Bool) : Except String CtorLayout := do
+    let some c := layout.ctors.find? (·.ref == ref) | throw s!"rsx_lrc:int_cmp_ctor:{ref}"
+    unless valid c.keep && c.cache.isNone do throw s!"rsx_lrc:int_cmp_mask:{ref}"
+    return c
+  let pos ← lookup ofNat (· == [true])
+  let neg ← lookup negSucc (· == [true])
+  unless pos.family == neg.family && pos.tag != neg.tag do
+    throw "rsx_lrc:int_cmp_family"
+  -- The 4.14 constructors carry only a proposition and a proof, so a
+  -- saturated result is its tag. Lean 4.36 uses `intro b h` and keeps `b`.
+  let infoOf (c : CtorLayout) : Lrc.CtorInfo :=
+    { cidx := c.tag, size := (c.keep.filter id).length, ssize := 0, tid := c.family + 16 }
+  let (ret, no, yes) ← if lib.decidableIntro == 0 then do
+      let erased := fun (fields : List Bool) => !(fields.any id)
+      let no ← lookup isFalse erased
+      let yes ← lookup isTrue erased
+      unless no.family == yes.family && no.tag != yes.tag do
+        throw "rsx_lrc:int_cmp_family"
+      pure (fun (c : CtorLayout) =>
+        Lrc.mkVDecl 6 Lrc.tyTObj (Lrc.mkCtor (infoOf c) []) (Lrc.mkRet [6]), no, yes)
+    else do
+      let some intro := layout.ctors.find? (·.ref == lib.decidableIntro)
+        | throw s!"rsx_lrc:int_cmp_ctor:{lib.decidableIntro}"
+      unless intro.keep == [false, true, false] do
+        throw s!"rsx_lrc:int_cmp_mask:{lib.decidableIntro}"
+      let some bf := layout.ctors.find? (·.ref == lib.decidableFalse)
+        | throw s!"rsx_lrc:int_cmp_ctor:{lib.decidableFalse}"
+      let some bt := layout.ctors.find? (·.ref == lib.decidableTrue)
+        | throw s!"rsx_lrc:int_cmp_ctor:{lib.decidableTrue}"
+      unless bf.keep == [] && bt.keep == [] && bf.family == bt.family && bf.tag != bt.tag do
+        throw "rsx_lrc:int_cmp_family"
+      let arm := fun (b : CtorLayout) =>
+        Lrc.mkVDecl 76 Lrc.tyTObj (Lrc.mkCtor (infoOf b) [])
+          (Lrc.mkVDecl 77 Lrc.tyTObj (Lrc.mkCtor (infoOf intro) [76]) (Lrc.mkRet [77]))
+      pure (fun (c : CtorLayout) => if c.ref == bt.ref then arm bt else arm bf, bf, bt)
+  let some (_, eq) := lib.preds.find? (fun (op, _) => op == .beq)
+    | throw "rsx_lrc:int_library:beq"
+  let some (_, le) := lib.preds.find? (fun (op, _) => op == .ble)
+    | throw "rsx_lrc:int_library:ble"
+  let rd := intReaders layout
+  let test := fun f args inverse =>
+    Lrc.mkVDecl 5 Lrc.tyU8 (Lrc.mkFap f args)
+      (if inverse then Lrc.mkIf 5 (ret no) (ret yes) else Lrc.mkIf 5 (ret yes) (ret no))
+  let entries := selected.map fun (name, ref) =>
+    let branch := fun ln rn =>
+      if ln != rn then ret (if name != "decEq" && ln then yes else no)
+      else if name == "decEq" then test eq [3, 4] false
+      else
+        let strict := name == "decLt"
+        let args := if strict == ln then [3, 4] else [4, 3]
+        test le args strict
+    let (params, body) := if name == "decNonneg" then
+        ([1], intCase rd (intCtorOf pos none) (intCtorOf neg none) 1 60 (ret yes) (ret no))
+      else ([1, 2], intBinaryCase rd (intCtorOf pos none) (intCtorOf neg none) branch false)
+    -- with the readers, two immediates compare as words
+    let quick := if rd.isNone || name == "decNonneg" then none
+      else
+        let answer := fun (op a b : Nat) (inverse : Bool) =>
+          Lrc.mkVDecl 75 Lrc.tyU8 (Lrc.mkPrim op 0 0 [Int.ofNat a, Int.ofNat b])
+            (if inverse then Lrc.mkIfW 75 (ret no) (ret yes) else Lrc.mkIfW 75 (ret yes) (ret no))
+        let words := if name == "decEq" then answer Lrc.primEq 73 74 false
+          else if name == "decLt" then answer Lrc.primLt 73 74 false
+          else answer Lrc.primLt 74 73 true
+        some (intFastBinary words)
+    ({ ref, params, quick, general := body } : IntLink)
+  return intLinkDecls first entries
+
+end Rsx.LowerLrc

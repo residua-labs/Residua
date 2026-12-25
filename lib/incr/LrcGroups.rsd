@@ -1,0 +1,443 @@
+-- provenance: ours (searched: lib/lrc/CallGraph.rsd, lib/lrc/NormIds.rsd, rsdc/Canon.rsd, lib/FnNF.rsd)
+import Lib.FnNF
+import Lib.Lrc.CallGraph
+import Lib.Lrc.NormIds
+
+namespace Lib.Incr.LrcGroups
+
+open Rsc.Lrc
+
+private def staticRef (n : N) : Bool := n.op == opFap || n.op == opPap
+
+-- Walk targets in first reference order. A breadth-first traversal assigns a
+-- member index independent of the module's declaration numbers.
+private structure Order where
+  slots : ITree
+  membersRev : List Int
+  next : Int
+
+private def visit (component : VSet) : List Int → Order → Order
+  | [], o => o
+  | f :: fs, o =>
+    let o' := if vsContainsI component f && itFind o.slots f < 0 then
+      { slots := itPut o.slots f o.next, membersRev := f :: o.membersRev, next := o.next + 1 }
+      else o
+    visit component fs o'
+
+private partial def visitLayers (adj : Map) (component : VSet)
+    (current : List Int) (o : Order) : Order :=
+  match current with
+  | [] => o
+  | _ =>
+    let next := current.foldl (fun layer f => visit component (mapXs adj f) layer)
+      { o with membersRev := [] }
+    visitLayers adj component next.membersRev.reverse
+      { next with membersRev := next.membersRev ++ o.membersRev }
+
+-- External ordinals carry aliasing within a group. The physical target in each
+-- ordinal is returned for observation and later placement.
+private structure Body where
+  bytesRev : List Int := []
+  externals : ITree := it0
+  readsRev : List Int := []
+  next : Int := 0
+
+private def utf8 (s : String) : List Int :=
+  s.toUTF8.data.toList.map (fun b => Int.ofNat b.toNat)
+
+private partial def serialize (slots : ITree) (emission : Bool) :
+    List N → List (List N) → Body → Body
+  | [], [], out => out
+  | [], next :: pending, out => serialize slots emission next pending out
+  | n :: ns, pending, out =>
+    let ref := staticRef n
+    let member := if ref then itFind slots n.a else -1
+    let seen := if ref && member < 0 then itFind out.externals n.a else -1
+    let fresh := ref && member < 0 && seen < 0
+    let target := if !ref then [0, n.a]
+      else if member >= 0 then [1, member]
+      else [2, if fresh then out.next else seen]
+    let rest :=
+      if emission && n.op == opAltCtor then
+        [if (infoOf n).isScalar then 0 else 1, 0, 0, Int.ofNat n.kids.length]
+      else
+        let tid := if emission && (n.op == opCtor || n.op == opReuse) then 0 else n.d
+        [n.b, n.c, tid, Int.ofNat n.kids.length]
+    let bytes := Lib.FnNF.putInt out.bytesRev (Int.ofNat n.op)
+    let bytes := Lib.FnNF.putInts bytes (target ++ rest)
+    let bytes := Lib.FnNF.putList bytes n.ys
+    let bytes := Lib.FnNF.putList bytes (utf8 n.s)
+    let out' := if fresh then
+      { bytesRev := bytes, externals := itPut out.externals n.a out.next,
+        readsRev := n.a :: out.readsRev, next := out.next + 1 }
+      else { out with bytesRev := bytes }
+    serialize slots emission n.kids (ns :: pending) out'
+
+-- Q-FORMAT scc: "(" ++ n ++ (":" ++ i ++ ":" ++ len(c) ++ ":" ++ c)* ++ ")".
+private def bodies (tab : DeclTab) (slots : ITree) :
+    List Int → Nat → Body → Option Body
+  | [], _, out => some { out with bytesRev := 41 :: out.bytesRev }
+  | f :: fs, i, out =>
+    match dtFind tab f.toNat with
+    | none => none
+    | some d =>
+      let member := { out with bytesRev := Lib.FnNF.putInt [] (if d.ext then 0 else 1) }
+      let member := if d.ext then member else serialize slots false [d.body] [] member
+      let header := utf8 (":" ++ toString i ++ ":" ++ toString member.bytesRev.length ++ ":")
+      bodies tab slots fs (i + 1)
+        { member with bytesRev := member.bytesRev ++ header.reverse ++ out.bytesRev }
+
+private def bytesLt : List Int → List Int → Bool
+  | [], b => !b.isEmpty
+  | _ :: _, [] => false
+  | a :: as, b :: bs => if a == b then bytesLt as bs else a < b
+
+structure Group where
+  -- Physical declaration numbers, indexed by their canonical member ordinal.
+  members : List Int
+  -- Canonical Lambda-RC group body preimage, including the extent of the SCC.
+  body : List Int
+  -- Physical target per external ordinal. The key's trace must resolve these.
+  reads : List Int
+
+def bodyQ (g : Group) : List Int := Lib.FnNF.qOf "scc" g.body
+
+structure MemberFacts where
+  iface : List Int
+  abi : List Int
+  optimization : List Int
+
+structure Facets where
+  ifaceQ : List Int
+  abiQ : List Int
+  bodyQ : List Int
+  optimizationQ : List Int
+
+-- A private declaration has no public interface. Retain that negative
+-- observation, independently of its lowered internal signature.
+def memberFacts (d : Decl) (sig : Option (List Int)) (optimization : List Int) : MemberFacts :=
+  let iface := match sig with
+    | none => [0]
+    | some words => 1 :: words
+  let abi := Lib.FnNF.encLL
+    [[if d.ext then 1 else 0],
+     d.xs.map (fun p => p.ty), d.xs.map (fun p => if p.borrow then 1 else 0), d.rets]
+  { iface := iface, abi := abi, optimization := optimization }
+
+-- The semantic projections preserve multiplicities. Their association with
+-- physical member and external ordinals belongs in the action trace.
+private def facetQ (tag : Int) (rows : List (List Int)) : List Int :=
+  let ordered := rows.mergeSort (fun a b => !bytesLt b a)
+  Lib.FnNF.qOf "nf-sig" (Lib.FnNF.encList (tag :: Lib.FnNF.encLL ordered))
+
+def facetsWithBody (body : List Int) (members : List MemberFacts) : Facets :=
+  {
+    ifaceQ := facetQ 0 (members.map MemberFacts.iface),
+    abiQ := facetQ 1 (members.map MemberFacts.abi), bodyQ := body,
+    optimizationQ := facetQ 2 (members.map MemberFacts.optimization) }
+
+def facetsOf (g : Group) (members : List MemberFacts) : Facets :=
+  facetsWithBody (bodyQ g) members
+
+def facets (g : Group) (facts : Array MemberFacts) : Option Facets :=
+  let members := g.members.filterMap (fun f => facts[f.toNat]?)
+  if members.length != g.members.length then none else some (facetsOf g members)
+
+private def placedParts (d : Decl) (emission : Bool) : List Int × List Int :=
+  if d.ext then ([], [])
+  else
+    let out := serialize it0 emission [d.body] [] {}
+    let refs := out.readsRev.reverse
+    (Lib.FnNF.encLL [out.bytesRev.reverse, refs], refs)
+
+-- Locals and physical callee identities remain part of the emitter's trace.
+def placedBody (d : Decl) : List Int := (placedParts d false).1
+
+-- After lowering, these constructor nodes carry a source type identifier.
+-- The emitter reads the allocation layout for constructors and the scalar
+-- classification for alternatives. The graph keeps the full body.
+def emissionBody (d : Decl) : List Int := (placedParts d true).1
+
+private def rooted (tab : DeclTab) (adj : Map) (component : VSet)
+    (size : Nat) (root : Int) : Option Group :=
+  let order := visitLayers adj component [root]
+    { slots := itPut it0 root 0, membersRev := [root], next := 1 }
+  if order.next != (size : Int) then none else
+    let members := order.membersRev.reverse
+    let initial : Body := { bytesRev := (utf8 ("(" ++ toString size)).reverse }
+    match bodies tab order.slots members 0 initial with
+    | none => none
+    | some out => some { members := members, body := out.bytesRev.reverse, reads := out.readsRev.reverse }
+
+private def least (tab : DeclTab) (adj : Map) (component : VSet) (size : Nat) :
+    List Int → Group → Option Group
+  | [], best => some best
+  | f :: fs, best =>
+    match rooted tab adj component size f with
+    | none => none
+    | some choice => least tab adj component size fs (if bytesLt choice.body best.body then choice else best)
+
+private def group (tab : DeclTab) (adj : Map) : List Int → Option Group
+  | [] => none
+  | root :: rest =>
+    let members := root :: rest
+    let component := vsInsertArgs vsEmpty members
+    let size := members.length
+    match rooted tab adj component size root with
+    | none => none
+    | some first => least tab adj component size rest first
+
+-- Exact structural equality, zero-allocation tree equality, pure UInt64
+-- structural fingerprinting (for exact-equality-verified in-memory buckets),
+-- and full injective serialization for `N` / `Decl`.
+mutual
+partial def nodeExactEq (a b : N) : Bool :=
+  a.op == b.op && a.a == b.a && a.b == b.b && a.c == b.c && a.d == b.d &&
+    a.ys == b.ys && a.s == b.s && nodesExactEq a.kids b.kids
+
+partial def nodesExactEq : List N → List N → Bool
+  | [], [] => true
+  | a :: as, b :: bs => nodeExactEq a b && nodesExactEq as bs
+  | _, _ => false
+end
+
+def paramExactEq (a b : Param) : Bool :=
+  a.x == b.x && a.borrow == b.borrow && a.ty == b.ty
+
+def paramsExactEq : List Param → List Param → Bool
+  | [], [] => true
+  | a :: as, b :: bs => paramExactEq a b && paramsExactEq as bs
+  | _, _ => false
+
+def declExactEq (a b : Decl) : Bool :=
+  a.f == b.f && a.ext == b.ext && a.fuelFree == b.fuelFree &&
+    a.cloSlot == b.cloSlot && a.rets == b.rets &&
+    paramsExactEq a.xs b.xs && nodeExactEq a.body b.body
+
+def declsExactEq : List Decl → List Decl → Bool
+  | [], [] => true
+  | a :: as, b :: bs => declExactEq a b && declsExactEq as bs
+  | _, _ => false
+
+def fpInit : UInt64 := 14695981039346656037
+
+def fpMix (h x : UInt64) : UInt64 :=
+  (h ^^^ x) * 1099511628211
+
+def fpInt (h : UInt64) (x : Int) : UInt64 :=
+  let v : UInt64 := if x >= 0 then UInt64.ofNat x.toNat * 2 else UInt64.ofNat (-x).toNat * 2 + 1
+  fpMix h v
+
+def fpInts (h : UInt64) : List Int → UInt64
+  | [] => fpMix h 0xff01
+  | x :: xs => fpInts (fpInt h x) xs
+
+def fingerprintIntList (xs : List Int) : UInt64 :=
+  fpInts fpInit xs
+
+mutual
+partial def fpNode (h : UInt64) (n : N) : UInt64 :=
+  let h1 := fpMix h (UInt64.ofNat n.op)
+  let h2 := fpInt (fpInt (fpInt (fpInt h1 n.a) n.b) n.c) n.d
+  let h3 := fpInts h2 n.ys
+  let h4 := if n.s.isEmpty then h3 else fpMix h3 (hash n.s)
+  fpNodes h4 n.kids
+
+partial def fpNodes (h : UInt64) : List N → UInt64
+  | [] => fpMix h 0xff02
+  | n :: ns => fpNodes (fpNode h n) ns
+end
+
+def fpParams (h : UInt64) : List Param → UInt64
+  | [] => fpMix h 0xff03
+  | p :: ps =>
+    let h1 := fpMix (fpMix h (UInt64.ofNat p.x)) (if p.borrow then 1 else 0)
+    fpParams (fpInt h1 p.ty) ps
+
+def fingerprintDecl (d : Decl) : UInt64 :=
+  let h0 := fpMix fpInit (UInt64.ofNat d.f)
+  let h1 := fpMix h0 ((if d.ext then 1 else 0) + (if d.fuelFree then 2 else 0))
+  let h2 := match d.cloSlot with
+    | none => fpMix h1 0
+    | some s => fpMix (fpMix h1 1) (UInt64.ofNat s)
+  let h3 := fpInts h2 d.rets
+  let h4 := fpParams h3 d.xs
+  fpNode h4 d.body
+
+private partial def encodeFullNodeGo : List N → List (List N) → List Int → List Int
+  | [], [], acc => acc.reverse
+  | [], next :: pending, acc => encodeFullNodeGo next pending acc
+  | n :: ns, pending, acc =>
+    let acc := Lib.FnNF.putInt acc (Int.ofNat n.op)
+    let acc := Lib.FnNF.putInts acc [n.a, n.b, n.c, n.d, Int.ofNat n.kids.length]
+    let acc := Lib.FnNF.putList acc n.ys
+    let acc := Lib.FnNF.putList acc (utf8 n.s)
+    encodeFullNodeGo n.kids (ns :: pending) acc
+
+def encodeFullNode (n : N) : List Int :=
+  encodeFullNodeGo [n] [] []
+
+def encodeFullDecl (d : Decl) : List Int :=
+  let clo : List Int := match d.cloSlot with
+    | none => [0]
+    | some s => [1, Int.ofNat s]
+  let ps : List Int := d.xs.foldr (fun p acc =>
+    Int.ofNat p.x :: (if p.borrow then (1 : Int) else 0) :: p.ty :: acc) []
+  Lib.FnNF.encLL [
+    [Int.ofNat d.f, if d.ext then 1 else 0, if d.fuelFree then 1 else 0],
+    clo,
+    d.rets,
+    ps,
+    encodeFullNode d.body
+  ]
+
+structure DeclInput where
+  body : List Int
+  emission : List Int
+  params : List Nat
+  edges : List Int
+  normalized : Decl
+  raw : Option Decl := none
+  refs : List Int := []
+
+structure SavedGroup where
+  component : List Int
+  group : Group
+
+structure Discovery where
+  decls : Array DeclInput := #[]
+  adjacency : Map := map0 0
+  components : List (List Int) := []
+  groups : Lib.Rsd.Store.QMap SavedGroup := .leaf
+
+structure Discovered where
+  state : Discovery
+  groups : List Group
+  reused : Nat
+  repartitioned : Bool
+
+-- Keep the graph partition across body-only changes. For a changed graph,
+-- Tarjan supplies the current components before any canonical body is reused.
+def extractFrom (decls : List Decl) (external : IMap) (prior : Discovery) : Option Discovered := do
+  if !declsDense 0 decls then none else do
+    let size := decls.length
+    let mut inputs : Array DeclInput := #[]
+    let mut changed := vsEmpty
+    let mut repartition := size != prior.decls.size
+    for d in decls do
+      let old := prior.decls[d.f]?
+      let exactOld := old.filter (fun a =>
+        match a.raw with
+        | some r => declExactEq r d
+        | none => false)
+      match exactOld with
+      | some a =>
+        let false := a.refs.any (fun f => f < 0 || (f >= (size : Int) && !imContains external f.toNat))
+          | none
+        let edges := if size == prior.decls.size then a.edges else a.refs.filter (· < (size : Int))
+        if a.edges != edges then repartition := true
+        inputs := inputs.push { a with edges := edges }
+      | none =>
+        let (body, refs) := placedParts d false
+        let params := d.xs.map Param.x
+        let saved := old.filter (fun a => a.body == body && a.params == params)
+        let false := refs.any (fun f => f < 0 || (f >= (size : Int) && !imContains external f.toNat))
+          | none
+        let edges := refs.filter (· < (size : Int))
+        let normalized := match saved with
+          | some a => a.normalized
+          | none => declNormalizeIds d
+        if !(old.map (fun a => a.edges == edges)).getD false then repartition := true
+        if saved.isNone then changed := vsInsert changed d.f
+        let emission := match saved with
+          | some a => a.emission
+          | none => emissionBody d
+        inputs := inputs.push { body := body, emission := emission, params := params, edges := edges, normalized := normalized, raw := some d, refs := refs }
+    let adj := if !repartition then prior.adjacency else
+      inputs.foldl (fun m a => mapPut m (Int.ofNat a.normalized.f) 1 0 0 a.edges) (map0 0)
+    let components := if !repartition then prior.components else
+      (tjFrom adj 0 size { disc := imEmpty, low := imEmpty, on := imEmpty, stk := [], clk := 0, groups := [] }).groups.reverse
+    let tab := dtOfList (inputs.toList.map DeclInput.normalized)
+    let mut groups := []
+    let mut next : Lib.Rsd.Store.QMap SavedGroup := .leaf
+    let mut reused := 0
+    for component in components do
+      let id := [component.headD (-1)]
+      let saved := (prior.groups.find id).filter (fun g =>
+        g.component == component && !component.any (fun f => vsContainsI changed f))
+      let g ← match saved with
+        | some cached => some cached.group
+        | none => group tab adj component
+      if saved.isSome then reused := reused + 1
+      groups := g :: groups
+      next := next.insert id { component := component, group := g }
+    let state : Discovery := {
+      decls := inputs, adjacency := adj, components := components, groups := next }
+    return { state := state, groups := groups.reverse, reused := reused, repartitioned := repartition }
+
+-- Reuse the compiler's Tarjan implementation and declaration table. Derive
+-- membership here so callers cannot key a strict subset of a recursive group.
+def extract (decls : List Decl) (external : IMap := imEmpty) : Option (List Group) :=
+  (extractFrom decls external {}).map Discovered.groups
+
+structure Graph where
+  component : ITree
+  callees : Map
+  readers : Map
+
+private def indexGroups (component : ITree) : List Group → Int → Map → Map → Option Graph
+  | [], _, callees, readers => some { component := component, callees := callees, readers := readers }
+  | g :: gs, i, callees, readers =>
+    let dependencies := g.reads.map (itFind component ·)
+    if dependencies.any (· >= i) then none
+    else
+      let calleeSet := vsInsertArgs vsEmpty (dependencies.filter (· >= 0))
+      let callees' := mapPut callees i 1 0 0 ((vsToList calleeSet).map Int.ofNat)
+      let readers' := g.reads.foldl (fun m f => mapPut m f 1 0 0 (i :: mapXs m f)) readers
+      indexGroups component gs (i + 1) callees' readers'
+
+-- Static references into earlier SCCs contribute to reachability. Physical
+-- references, including trimmed closed objects, also index their observers.
+def index (groups : List Group) : Option Graph :=
+  let component := groups.enum.foldl
+    (fun m (i, g) => sccCompIds (Int.ofNat i) g.members m) it0
+  indexGroups component groups 0 (map0 0) (map0 0)
+
+def callersOf (graph : Graph) (changed : List Int) : List Nat :=
+  vsToList (changed.foldl (fun pending f => vsInsertArgs pending (mapXs graph.readers f)) vsEmpty)
+
+structure Reach where
+  roots : VSet := vsEmpty
+  supports : ITree := it0
+
+def supportsOf (reach : Reach) (i : Int) : Int := max 0 (itFind reach.supports i)
+
+-- Only crossing zero changes the contribution of a caller. Each SCC has one
+-- contribution per live caller SCC, plus one per rooted declaration in it.
+-- Edges decrease component numbers, so recursively connected declarations
+-- gain or lose liveness together and cannot keep themselves alive.
+private partial def pushSupports (graph : Graph) (change : Int) :
+    List Int → List (List Int) → Reach → Option Reach
+  | [], [], reach => some reach
+  | [], next :: pending, reach => pushSupports graph change next pending reach
+  | i :: rest, pending, reach =>
+    let before := supportsOf reach i
+    let after := before + change
+    if after < 0 then none
+    else
+      let reach' := { reach with supports := itPut reach.supports i after }
+      if (before == 0) == (after == 0) then pushSupports graph change rest pending reach'
+      else pushSupports graph change (mapXs graph.callees i) (rest :: pending) reach'
+
+def setRoot (graph : Graph) (reach : Reach) (f : Nat) (live : Bool) : Option Reach :=
+  let i := itFind graph.component (Int.ofNat f)
+  if i < 0 then none
+  else if vsContains reach.roots f == live then some reach
+  else
+    let roots := if live then vsInsert reach.roots f else vsErase reach.roots f
+    pushSupports graph (if live then 1 else -1) [i] [] { reach with roots := roots }
+
+def isLive (graph : Graph) (reach : Reach) (f : Nat) : Bool :=
+  supportsOf reach (itFind graph.component (Int.ofNat f)) > 0
+
+end Lib.Incr.LrcGroups

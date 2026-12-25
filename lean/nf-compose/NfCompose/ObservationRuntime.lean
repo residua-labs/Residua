@@ -49,8 +49,5 @@ theorem runtime_value_coarsenings (V H E L : Type) :
   exact ⟨liftRuntime_mono h.1, liftRuntime_mono h.2.1, liftRuntime_mono h.2.2⟩
 -- ROUND1-CHECK NfCompose.Observation.runtime_value_coarsenings
 
-#print axioms liftRuntime_agreement
-#print axioms liftRuntime_mono
-#print axioms runtime_value_coarsenings
 
 end NfCompose.Observation

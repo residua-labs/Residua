@@ -29,9 +29,10 @@ import Lib.Lrc.CallGraph
 
 namespace Lrc
 
--- may this expression be shared; `calls`: calls too
+-- May this expression be shared. Host callbacks produce a fresh observation.
 def csKey (calls : Bool) (e : N) : Bool :=
-  (calls && e.op == opFap) || e.op == opPrim || e.op == opProj || e.op == opSProj || e.op == opLit || e.op == opLitStr
+  (calls && e.op == opFap) || (e.op == opPrim && primOp e != primIOHost)
+    || e.op == opProj || e.op == opSProj || e.op == opLit || e.op == opLitStr
     || (e.op == opCtor && (infoOf e).isScalar)
 
 -- the same computation: every field equal, the variables after the substitution
@@ -130,6 +131,8 @@ structure CsAvail where
   readHashes : LTree := lt0
   readVars : LTree := lt0
   hasMutable : Bool := false
+  mutDefs : NTree := nt0
+  mutByHash : NTree := nt0
   deriving Inhabited
 
 def csAvail0 : CsAvail := { defs := nt0, byHash := nt0, cells := [] }
@@ -186,6 +189,17 @@ def csHash (e : N) : Int :=
 def csAddDef (defs : NTree) (p : N) : NTree :=
   if p.ys.isEmpty then ntPut defs p.a [vdeclExpr p] else defs
 
+def csDefMutable (e : N) : Bool := csMayReadHeap e || (e.op == opCtor && (infoOf e).isRef)
+
+def csClearDef (t : NTree) (v : Int) : NTree := if (ntFind t v).isEmpty then t else ntPut t v []
+
+def csAddDefTo (av : CsAvail) (p : N) : CsAvail :=
+  if !p.ys.isEmpty then av
+  else
+    let e := vdeclExpr p
+    if csDefMutable e then { av with mutDefs := ntPut av.mutDefs p.a [e], defs := csClearDef av.defs p.a }
+    else { av with defs := ntPut av.defs p.a [e], mutDefs := csClearDef av.mutDefs p.a }
+
 def csRecordReads (av : CsAvail) (h v : Int) : List Int → CsAvail
   | [] => av
   | y :: rest =>
@@ -199,14 +213,15 @@ def csRecordReads (av : CsAvail) (h v : Int) : List Int → CsAvail
 def csAddKey (av : CsAvail) (p : N) : CsAvail :=
   let e := vdeclExpr p
   let h := csHash e
-  let av1 := { av with defs := csAddDef av.defs p, byHash := ntPut av.byHash h (p :: ntFind av.byHash h) }
+  let av0 := csAddDefTo av p
   if csMayReadHeap e then
+    let av1 := { av0 with mutByHash := ntPut av0.mutByHash h (p :: ntFind av0.mutByHash h) }
     let v := if p.ys.isEmpty then p.a else -1
     csRecordReads { av1 with hasMutable := true } h v e.ys
-  else av1
+  else { av0 with byHash := ntPut av0.byHash h (p :: ntFind av0.byHash h) }
 
 def csAddCell (av : CsAvail) (p : N) : CsAvail :=
-  { av with defs := csAddDef av.defs p, cells := p :: av.cells }
+  { csAddDefTo av p with cells := p :: av.cells }
 
 def csFilterVar (x : Int) : List N → List N
   | [] => []
@@ -250,8 +265,8 @@ def csDropAllMutable (av : CsAvail) : CsAvail :=
   if !av.hasMutable && av.cells.isEmpty then av
   else
     { av with
-      defs := ntFilterDefs av.defs,
-      byHash := ntFilterBinds av.byHash,
+      mutDefs := nt0,
+      mutByHash := nt0,
       cells := [],
       readHashes := lt0,
       readVars := lt0,
@@ -265,7 +280,8 @@ def csDropWrite (av : CsAvail) (x : Int) : CsAvail :=
     else
       { av with
         defs := csDropDefs av.defs vs,
-        byHash := csDropHashes x av.byHash hs,
+        mutDefs := csDropDefs av.mutDefs vs,
+        mutByHash := csDropHashes x av.mutByHash hs,
         readHashes := ltPut av.readHashes x [],
         readVars := ltPut av.readVars x [] }
   else csDropAllMutable av
@@ -326,7 +342,10 @@ def csBindFact (x : Int) (i : CtorInfo) (facts : List Int) : List Int :=
 def csDef (v : Int) (avail : CsAvail) : N :=
   match ntFind avail.defs v with
   | e :: _ => e
-  | [] => mkUnreachable
+  | [] =>
+    match ntFind avail.mutDefs v with
+    | e :: _ => e
+    | [] => mkUnreachable
 
 -- are the object fields, from index i on, x's own fields of the same indices
 def csFieldsOf (x : Int) (avail : CsAvail) : Nat → List Int → Bool
@@ -560,7 +579,7 @@ partial def csGo (calls counted : Bool) (tab : DeclTab) (writes : VSet) (facts :
         let avail1 := csAddFresh (csEscapeVars avail e.ys) n.a
         { n with kids := [e, csGo calls counted tab writes facts avail1 m (bodyOf n)] }
     else if csKey calls e then
-      match csFind e (csTypes (vdeclBinds n)) (ntFind avail.byHash (csHash e)) with
+      match csFind e (csTypes (vdeclBinds n)) (ntFind (if csMayReadHeap e then avail.mutByHash else avail.byHash) (csHash e)) with
       | some p => csGo calls counted tab writes facts avail (csSubst m (csVars (vdeclBinds n)) (csVars (vdeclBinds p))) (bodyOf n)
       | none =>
         let avail1 := csAddKey avail { n with kids := [e, mkUnreachable] }
@@ -864,5 +883,2707 @@ def cse (calls : Bool) (decls : List Decl) : List Decl :=
 -- Statement writes can change that value even with several owners.
 def cseBeforeRC (calls : Bool) (decls : List Decl) : List Decl :=
   cseCore calls false decls
+
+mutual
+/-- no instruction of the body writes a cell or asks who holds it; the scalar stores behind a constructor, with nothing
+but the literals they store between, are part of making its cell (lib/lrc/Closed.rsd `clEmitSSets` writes a closure's
+word so) -/
+def csStill (made : Int) : N → Bool
+  | ⟨op, a, _, _, _, _, _, kids⟩ =>
+    if op == opVDecl then
+      match kids with
+      | [e, k] => csStill (-1) e && csStill (if e.op == opCtor then a else if e.op == opLit then made else -1) k
+      | _ => false
+    else if op == opSSet then a == made && a >= 0 && csStillAll made kids
+    else
+      !(op == opSet || op == opUSet || op == opSetTag || op == opReset || op == opReuse || op == opIsShared
+          || op == opInc || op == opDec || op == opDel
+          || (op == opPrim && (a.toNat == primIOHost || a.toNat == primArrSetWUniq || a.toNat == primArrSwapUniq)))
+        && csStillAll (-1) kids
+def csStillAll (made : Int) : List N → Bool
+  | [] => true
+  | k :: ks => csStill made k && csStillAll made ks
+end
+
+/-- No code of the image writes a cell. The calls of an image are to its own functions and to the functions of the
+runtime, which write none, and an applied closure has one of those behind it; so no call writes one either. -/
+def cseStill (decls : List Decl) : Bool := decls.all (fun d => d.ext || csStill (-1) d.body)
+
+/-- `cseBeforeRC` on one declaration of an image with `cseStill`, with a step that makes reads equal which were not:
+while `step` says that there is more to merge, once again, at most `n` times. What such an image reads from a cell in
+front of a call is what it reads behind it. (`cseBeforeRC` takes every call that may reach an applied closure for one
+that writes, since that code may be anyone's; in the image of a checker that is nearly every call.) -/
+def cseRounds (calls : Bool) (tab : DeclTab) (step : Decl → Decl × Bool) : Nat → Decl → Decl
+  | 0, d => declCse calls false tab vsEmpty d
+  | n + 1, d =>
+    let (d, more) := step (declCse calls false tab vsEmpty d)
+    if more then cseRounds calls tab step n d else d
+
+private def cseRoundsGo (calls : Bool) (tab : DeclTab) (step : Decl → Decl × Bool) (n : Nat) : List Decl → List Decl → List Decl
+  | [], acc => revCseDecls acc []
+  | d :: ds, acc => cseRoundsGo calls tab step n ds (cseRounds calls tab step n d :: acc)
+
+def cseWholeWith (calls : Bool) (step : Decl → Decl × Bool) (n : Nat) (decls : List Decl) : List Decl :=
+  let decls := if calls then csCanonicalizeDeadParams decls else decls
+  cseRoundsGo calls (dtOfList decls) step n decls []
+
+-- ============================================================================
+-- Once-proved pass: `plRefusalNoCounts` (proved sound against `semantics/Lrc/Sem.rsd`
+-- in `lean/nf-rec/NfRec/PlRefusalNoCountsSound.lean`; per-compile check removed).
+-- Structurally total on `N` with zero `partial`.
+-- ============================================================================
+
+def rfIsPrimFailExpr (e : N) : Bool :=
+  e.op == opPrim && primOp e == primFail
+
+-- Straight-line refusal strip: returns `some (n', quiet)` iff `n` is a straight line
+-- of `vdecl`/`dec`/`inc`/`mdata` ending in `primFail` or `opUnreachable`, stripping
+-- every `dec` on the line and every `inc` from which only counts/marks precede the refusal.
+def rfLine : N → Option (N × Bool)
+  | ⟨op, fa, fb, fc, fd, ys, s, kids⟩ =>
+    let n : N := { op := op, a := fa, b := fb, c := fc, d := fd, ys := ys, s := s, kids := kids }
+    if op == opVDecl then
+      match kids with
+      | e :: b :: rest =>
+        if rfIsPrimFailExpr e then some (n, true)
+        else match rfLine b with
+          | some (b', _) => some ({ op := op, a := fa, b := fb, c := fc, d := fd, ys := ys, s := s, kids := e :: b' :: rest }, false)
+          | none => none
+      | _ => none
+    else if op == opDec then
+      match kids with
+      | b :: _ => rfLine b
+      | _ => none
+    else if op == opInc then
+      match kids with
+      | b :: rest =>
+        match rfLine b with
+        | some (b', q) =>
+          some (if q then b' else { op := op, a := fa, b := fb, c := fc, d := fd, ys := ys, s := s, kids := b' :: rest }, q)
+        | none => none
+      | _ => none
+    else if op == opMData then
+      match kids with
+      | b :: rest =>
+        match rfLine b with
+        | some (b', q) => some ({ op := op, a := fa, b := fb, c := fc, d := fd, ys := ys, s := s, kids := b' :: rest }, q)
+        | none => none
+      | _ => none
+    else if op == opUnreachable then
+      some (n, true)
+    else
+      none
+
+mutual
+def rfWalk : N → N
+  | ⟨op, fa, fb, fc, fd, ys, s, kids⟩ =>
+    let n : N := { op := op, a := fa, b := fb, c := fc, d := fd, ys := ys, s := s, kids := kids }
+    if op == opJDecl then
+      match kids with
+      | jb :: b :: rest =>
+        let jb' := match rfLine jb with | some p => p.1 | none => rfWalk jb
+        let b' := match rfLine b with | some p => p.1 | none => rfWalk b
+        { op := op, a := fa, b := fb, c := fc, d := fd, ys := ys, s := s, kids := jb' :: b' :: rest }
+      | _ => n
+    else if op == opCase then
+      { op := op, a := fa, b := fb, c := fc, d := fd, ys := ys, s := s, kids := rfAlts kids }
+    else if isTerminal n then n
+    else if op == opVDecl then
+      match kids with
+      | e :: b :: rest => { op := op, a := fa, b := fb, c := fc, d := fd, ys := ys, s := s, kids := e :: rfWalk b :: rest }
+      | _ => n
+    else
+      match kids with
+      | b :: rest => { op := op, a := fa, b := fb, c := fc, d := fd, ys := ys, s := s, kids := rfWalk b :: rest }
+      | _ => n
+
+def rfAlts : List N → List N
+  | [] => []
+  | alt :: alts =>
+    let alt' := match alt with
+      | ⟨op, fa, fb, fc, fd, ys, s, b :: rest⟩ =>
+        let b' := match rfLine b with | some p => p.1 | none => rfWalk b
+        { op := op, a := fa, b := fb, c := fc, d := fd, ys := ys, s := s, kids := b' :: rest }
+      | _ => alt
+    alt' :: rfAlts alts
+end
+
+def rfHead (n : N) : N :=
+  match rfLine n with
+  | some p => p.1
+  | none => rfWalk n
+
+def plRefusalNoCounts : List Decl → List Decl
+  | [] => []
+  | d :: ds => (if d.ext then d else { d with body := rfHead d.body }) :: plRefusalNoCounts ds
+
+-- ============================================================================
+-- Translation validator `open.tv_validator` (P13 / L7 / ASSIGN-opt-9) and
+-- compile-time untrusted rewrite pass `tvUntrustedPass`.
+-- Soundness against `semantics/Lrc/Sem.rsd` is proved in
+-- `lean/nf-rec/NfRec/TvValidatorSound.lean` (axioms `⊆ [propext, Quot.sound]`).
+-- Every definition below is structurally total (zero `partial`).
+-- ============================================================================
+
+inductive TvReason where
+  | declListLengthMismatch
+  | declIdentityMismatch
+  | declParamsChanged
+  | declRetsChanged
+  | joinSignatureMismatch
+  | unboundOrMismatchedVar
+  | impureOrEffectDropped
+  | mutableCtorAliasHazard
+  | unprovedWord64Domain
+  | primMismatch
+  | callMismatch
+  | caseAltMismatch
+  | terminalMismatch
+  | structuralMismatch
+  | addedDeclBadIdOrCloSlot
+  | uneliminatedAddedHelperCall
+  | inlineFuelDepthMismatch
+  | knownCtorOrProjMismatch
+  deriving BEq, DecidableEq, Repr, Inhabited
+
+def TvReason.name : TvReason → String
+  | .declListLengthMismatch => "declListLengthMismatch"
+  | .declIdentityMismatch => "declIdentityMismatch"
+  | .declParamsChanged => "declParamsChanged"
+  | .declRetsChanged => "declRetsChanged"
+  | .joinSignatureMismatch => "joinSignatureMismatch"
+  | .unboundOrMismatchedVar => "unboundOrMismatchedVar"
+  | .impureOrEffectDropped => "impureOrEffectDropped"
+  | .mutableCtorAliasHazard => "mutableCtorAliasHazard"
+  | .unprovedWord64Domain => "unprovedWord64Domain"
+  | .primMismatch => "primMismatch"
+  | .callMismatch => "callMismatch"
+  | .caseAltMismatch => "caseAltMismatch"
+  | .terminalMismatch => "terminalMismatch"
+  | .structuralMismatch => "structuralMismatch"
+  | .addedDeclBadIdOrCloSlot => "addedDeclBadIdOrCloSlot"
+  | .uneliminatedAddedHelperCall => "uneliminatedAddedHelperCall"
+  | .inlineFuelDepthMismatch => "inlineFuelDepthMismatch"
+  | .knownCtorOrProjMismatch => "knownCtorOrProjMismatch"
+
+instance : ToString TvReason where
+  toString := TvReason.name
+
+structure TvRefusal where
+  declId : Nat
+  reason : TvReason
+  detail : String
+  deriving BEq, DecidableEq, Repr, Inhabited
+
+instance : ToString TvRefusal where
+  toString r := s!"tv_refusal(f{r.declId}, {r.reason.name}): {r.detail}"
+
+-- Total structural equality helpers (used by both validator and proof).
+def tvIntsEq : List Int → List Int → Bool
+  | [], [] => true
+  | x :: xs, y :: ys => x == y && tvIntsEq xs ys
+  | _, _ => false
+
+def tvParamEq (p1 p2 : Param) : Bool :=
+  p1.x == p2.x && p1.borrow == p2.borrow && p1.ty == p2.ty
+
+def tvParamsEq : List Param → List Param → Bool
+  | [], [] => true
+  | p1 :: ps1, p2 :: ps2 => tvParamEq p1 p2 && tvParamsEq ps1 ps2
+  | _, _ => false
+
+def tvOptNatEq : Option Nat → Option Nat → Bool
+  | none, none => true
+  | some a, some b => a == b
+  | _, _ => false
+
+mutual
+def tvNodeEq : N → N → Bool
+  | ⟨op1, a1, b1, c1, d1, ys1, s1, ks1⟩, ⟨op2, a2, b2, c2, d2, ys2, s2, ks2⟩ =>
+    op1 == op2 && a1 == a2 && b1 == b2 && c1 == c2 && d1 == d2
+      && tvIntsEq ys1 ys2 && s1 == s2 && tvNodesEq ks1 ks2
+
+def tvNodesEq : List N → List N → Bool
+  | [], [] => true
+  | k1 :: ks1, k2 :: ks2 => tvNodeEq k1 k2 && tvNodesEq ks1 ks2
+  | _, _ => false
+end
+
+-- Canonical symbolic value domain for pure scalar & algebraic translation validation.
+inductive TvKind where
+  | bool01
+  | word64
+  | intVal
+  | boxVal
+  | strVal
+  | anyVal
+  deriving BEq, DecidableEq, Repr, Inhabited
+
+def tvIsBool01Kind (k : TvKind) : Bool :=
+  k == .bool01
+
+def tvIsWord64Kind (k : TvKind) : Bool :=
+  k == .bool01 || k == .word64
+
+def tvIsIntKind (k : TvKind) : Bool :=
+  k == .bool01 || k == .word64 || k == .intVal
+
+inductive TvSym where
+  | var (uid : Nat) (kind : TvKind)
+  | intLit (v : Int)
+  | boxLit (tag : Nat)
+  | strLit (s : String)
+  | uop (op : Nat) (imm : Int) (x : TvSym)
+  | bop (op : Nat) (x y : TvSym)
+  deriving BEq, DecidableEq, Repr, Inhabited
+
+def tvWModulus : Int := 18446744073709551616
+def tvI64Min : Int := -9223372036854775808
+def tvI64Max : Int := 9223372036854775807
+
+def tvI64InRange (n : Int) : Bool :=
+  !(n < tvI64Min || n > tvI64Max)
+
+def tvWordNat (n : Int) : Nat :=
+  (n % tvWModulus).toNat
+
+def tvWordInt (n : Int) : Int :=
+  let r := n % tvWModulus
+  if r > tvI64Max then r - tvWModulus else r
+
+def tvSymKind : TvSym → TvKind
+  | .var _ k => k
+  | .intLit n =>
+    if n == 0 || n == 1 then .bool01
+    else if tvI64InRange n then .word64
+    else .intVal
+  | .boxLit _ => .boxVal
+  | .strLit _ => .strVal
+  | .uop op _ _ =>
+    if op == 17 then .bool01
+    else if op == 75 then .word64
+    else .intVal
+  | .bop op x y =>
+    if op == 12 || op == 13 || op == 14 || op == 15 || op == 16 || op == 70 || op == 71 || op == 102 then .bool01
+    else if op == 69 then
+      if tvIsWord64Kind (tvSymKind x) then .word64
+      else match y with
+        | .intLit c => if tvWordNat c != 0 then .word64 else .intVal
+        | _ => .intVal
+    else if op >= 65 && op <= 77 then .word64
+    else .intVal
+
+-- Find `k ∈ [0..61]` such that `tvWordNat c == 2^k` (total structural search).
+def tvPow2ShiftGo (w : Nat) : Nat → Option Nat
+  | 0 => if w == 1 then some 0 else none
+  | k + 1 => if w == (1 <<< (k + 1)) then some (k + 1) else tvPow2ShiftGo w k
+
+def tvPow2Shift (c : Int) : Option Nat :=
+  tvPow2ShiftGo (tvWordNat c) 61
+
+def tvCommOp (op : Nat) : Bool :=
+  op == 65 || op == 67 || op == 72 || op == 73 || op == 74 || op == 14 || op == 15 || op == 16
+
+def tvSymLitLast (op : Nat) (x y : TvSym) : TvSym × TvSym :=
+  if !tvCommOp op then (x, y)
+  else match x, y with
+    | .intLit _, .intLit _ => (x, y)
+    | .intLit _, _ => (y, x)
+    | _, _ => (x, y)
+
+def tvNormUop (op : Nat) (imm : Int) (x : TvSym) : TvSym :=
+  match x with
+  | .intLit a =>
+    if op == 17 then .intLit (if a == 0 then 1 else 0)
+    else if op == 56 then .intLit (tvWordNat a : Int)
+    else if op == 75 then .intLit (tvWordInt (tvWModulus - 1 - a))
+    else if op == 116 then .intLit ((a.toNat >>> imm.toNat : Nat) : Int)
+    else .uop op imm x
+  | .uop op0 imm0 inner =>
+    if op == 75 && imm == 0 && op0 == 75 && imm0 == 0 && tvIsWord64Kind (tvSymKind inner) then inner
+    else if op == 17 && imm == 0 && op0 == 17 && imm0 == 0 && tvIsBool01Kind (tvSymKind inner) then inner
+    else .uop op imm x
+  | _ => .uop op imm x
+
+def tvEvalLitBop (op : Nat) (a b : Int) : Option Int :=
+  if op == 12 then some (if a < b then 1 else 0)
+  else if op == 13 then some (if a > b then 1 else 0)
+  else if op == 14 then some (if a == b then 1 else 0)
+  else if op == 15 then some (if a != 0 && b != 0 then 1 else 0)
+  else if op == 16 then some (if a != 0 || b != 0 then 1 else 0)
+  else if op == 65 then some (tvWordInt (a + b))
+  else if op == 66 then some (tvWordInt (a - b))
+  else if op == 67 then some (tvWordInt (a * b))
+  else if op == 68 then
+    let wb := tvWordNat b
+    some (if wb == 0 then 0 else tvWordInt ((tvWordNat a / wb : Nat) : Int))
+  else if op == 69 then
+    let wb := tvWordNat b
+    some (if wb == 0 then a else tvWordInt ((tvWordNat a % wb : Nat) : Int))
+  else if op == 70 then some (if tvWordNat a < tvWordNat b then 1 else 0)
+  else if op == 71 then some (if tvWordNat a <= tvWordNat b then 1 else 0)
+  else if op == 72 then some (tvWordInt ((tvWordNat a &&& tvWordNat b : Nat) : Int))
+  else if op == 73 then some (tvWordInt ((tvWordNat a ||| tvWordNat b : Nat) : Int))
+  else if op == 74 then some (tvWordInt ((tvWordNat a ^^^ tvWordNat b : Nat) : Int))
+  else if op == 76 then some (tvWordInt ((tvWordNat a <<< (tvWordNat b % 64) : Nat) : Int))
+  else if op == 77 then some (tvWordInt ((tvWordNat a >>> (tvWordNat b % 64) : Nat) : Int))
+  else none
+
+def tvNormShift (op : Nat) (x : TvSym) (k : Nat) : TvSym :=
+  let km := k % 64
+  if km == 0 && tvIsWord64Kind (tvSymKind x) then x
+  else match x with
+    | .bop op0 inner (.intLit k1) =>
+      if op0 == op && tvWordNat k1 % 64 + km < 64 then
+        .bop op inner (.intLit ((tvWordNat k1 % 64 + km : Nat) : Int))
+      else .bop op x (.intLit (km : Int))
+    | _ => .bop op x (.intLit (km : Int))
+
+def tvNormMask (x : TvSym) (m : Int) : TvSym :=
+  let mw := tvWordNat m
+  let mi := tvWordInt m
+  if mw == 0 then .intLit 0
+  else if mi == -1 && tvIsWord64Kind (tvSymKind x) then x
+  else match x with
+    | .bop op0 inner (.intLit m1) =>
+      if op0 == 72 then
+        let comb := tvWordNat m1 &&& mw
+        let combi := tvWordInt (comb : Int)
+        if comb == 0 then .intLit 0
+        else if combi == -1 && tvIsWord64Kind (tvSymKind inner) then inner
+        else .bop 72 inner (.intLit combi)
+      else .bop 72 x (.intLit mi)
+    | _ => .bop 72 x (.intLit mi)
+
+def tvNormBopAlg (op : Nat) (x y : TvSym) : TvSym :=
+  if op == 65 then
+    if x == y then tvNormShift 76 x 1
+    else match y with
+      | .intLit c =>
+        if tvWordNat c == 0 && tvIsWord64Kind (tvSymKind x) then x
+        else .bop 65 x (.intLit (tvWordInt c))
+      | _ =>
+        match x with
+        | .bop op0 a b =>
+          if op0 == 66 && b == y && tvIsWord64Kind (tvSymKind a) then a else .bop 65 x y
+        | _ => .bop 65 x y
+  else if op == 66 then
+    if x == y then .intLit 0
+    else match y with
+      | .intLit c =>
+        if tvWordNat c == 0 && tvIsWord64Kind (tvSymKind x) then x
+        else .bop 66 x (.intLit (tvWordInt c))
+      | _ =>
+        match x with
+        | .bop op0 a b =>
+          if op0 == 65 && b == y && tvIsWord64Kind (tvSymKind a) then a
+          else if op0 == 65 && a == y && tvIsWord64Kind (tvSymKind b) then b
+          else .bop 66 x y
+        | _ => .bop 66 x y
+  else if op == 67 then
+    match y with
+    | .intLit c =>
+      let wc := tvWordNat c
+      if wc == 0 then .intLit 0
+      else match tvPow2Shift c with
+        | some k => tvNormShift 76 x k
+        | none => .bop 67 x (.intLit (tvWordInt c))
+    | _ => .bop 67 x y
+  else if op == 68 then
+    match y with
+    | .intLit c =>
+      let wc := tvWordNat c
+      if wc == 0 then .intLit 0
+      else match tvPow2Shift c with
+        | some k => tvNormShift 77 x k
+        | none => .bop 68 x (.intLit (tvWordInt c))
+    | _ => .bop 68 x y
+  else if op == 69 then
+    match y with
+    | .intLit c =>
+      let wc := tvWordNat c
+      if wc == 0 then x
+      else if wc == 1 then .intLit 0
+      else match tvPow2Shift c with
+        | some k => tvNormMask x (((1 <<< k : Nat) - 1 : Nat) : Int)
+        | none => .bop 69 x (.intLit (tvWordInt c))
+    | _ => .bop 69 x y
+  else if op == 72 then
+    if x == y && tvIsWord64Kind (tvSymKind x) then x
+    else match y with
+      | .intLit m => tvNormMask x m
+      | _ => .bop 72 x y
+  else if op == 73 then
+    if x == y && tvIsWord64Kind (tvSymKind x) then x
+    else match y with
+      | .intLit c =>
+        if tvWordNat c == 0 && tvIsWord64Kind (tvSymKind x) then x
+        else if tvWordInt c == -1 then .intLit (-1)
+        else .bop 73 x (.intLit (tvWordInt c))
+      | _ => .bop 73 x y
+  else if op == 74 then
+    if x == y then .intLit 0
+    else match y with
+      | .intLit c =>
+        if tvWordNat c == 0 && tvIsWord64Kind (tvSymKind x) then x
+        else .bop 74 x (.intLit (tvWordInt c))
+      | _ =>
+        match x with
+        | .bop op0 a b =>
+          if op0 == 74 && b == y && tvIsWord64Kind (tvSymKind a) then a
+          else if op0 == 74 && a == y && tvIsWord64Kind (tvSymKind b) then b
+          else .bop 74 x y
+        | _ => .bop 74 x y
+  else if op == 76 then
+    match y with
+    | .intLit c => tvNormShift 76 x (tvWordNat c)
+    | _ => .bop 76 x y
+  else if op == 77 then
+    match y with
+    | .intLit c => tvNormShift 77 x (tvWordNat c)
+    | _ => .bop 77 x y
+  else if op == 70 then
+    if x == y then .intLit 0
+    else match y with
+      | .intLit c => if tvWordNat c == 0 then .intLit 0 else .bop 70 x y
+      | _ => .bop 70 x y
+  else if op == 71 then
+    if x == y then .intLit 1
+    else match x with
+      | .intLit c => if tvWordNat c == 0 then .intLit 1 else .bop 71 x y
+      | _ => .bop 71 x y
+  else if op == 12 || op == 13 then
+    if x == y then .intLit 0 else .bop op x y
+  else if op == 14 then
+    if x == y then .intLit 1 else .bop 14 x y
+  else
+    .bop op x y
+
+def tvNormBop (op : Nat) (x0 y0 : TvSym) : TvSym :=
+  let (x, y) := tvSymLitLast op x0 y0
+  match x, y with
+  | .intLit a, .intLit b =>
+    match tvEvalLitBop op a b with
+    | some r => .intLit r
+    | none => .bop op x y
+  | .strLit s1, .strLit s2 =>
+    if op == 102 then .intLit (if s1 == s2 then 1 else 0)
+    else .bop op x y
+  | _, _ => tvNormBopAlg op x y
+
+abbrev TvEnv := List (Nat × TvSym)
+
+def tvNoNarrowUnsigned (ty : Int) : Bool :=
+  !(ty == tyU8 || ty == tyU16C || ty == tyU32C)
+
+def tvIsTotalUop (p : Nat) : Bool :=
+  p == 17 || p == 56 || p == 75 || p == 116
+
+def tvIsTotalIntBop (p : Nat) : Bool :=
+  (p >= 12 && p <= 16) || (p >= 65 && p <= 74) || p == 76 || p == 77
+
+-- Strict `asInt` evaluation on all operands (excludes short-circuiting `15`/`16` and `68`/`69` on unknown divisor).
+def tvIsStrictLockstepBop (p : Nat) : Bool :=
+  (p >= 12 && p <= 14) || p == 65 || p == 66 || p == 67 || (p >= 70 && p <= 74) || p == 76 || p == 77
+
+-- Unconditionally total pure expression evaluation: never allocates, mutates, throws, or refuses.
+def tvPureExprTotal (env : TvEnv) (ty : Int) (e : N) : Option TvSym :=
+  if !tvNoNarrowUnsigned ty then none
+  else if e.op == opLit then some (.intLit e.a)
+  else if e.op == opLitStr && e.a == 0 && e.kids.isEmpty then some (.strLit e.s)
+  else if e.op == opCtor && (infoOf e).isScalar && e.kids.isEmpty && e.ys.isEmpty then
+    some (.boxLit (infoOf e).cidx)
+  else if e.op == opPrim then
+    let p := primOp e
+    match e.ys with
+    | [y] =>
+      if tvIsTotalUop p && (p == 116 || e.b == 0) && y >= 0 then
+        match env.lookup y.toNat with
+        | some sx => if tvIsIntKind (tvSymKind sx) then some (tvNormUop p e.b sx) else none
+        | none => none
+      else none
+    | [y1, y2] =>
+      if e.b == 0 && y1 >= 0 && y2 >= 0 then
+        match env.lookup y1.toNat, env.lookup y2.toNat with
+        | some s1, some s2 =>
+          if tvIsTotalIntBop p && tvIsIntKind (tvSymKind s1) && tvIsIntKind (tvSymKind s2) then
+            some (tvNormBop p s1 s2)
+          else if p == 102 && tvSymKind s1 == .strVal && tvSymKind s2 == .strVal then
+            some (tvNormBop 102 s1 s2)
+          else none
+        | _, _ => none
+      else none
+    | _ => none
+  else none
+
+-- Promote `.var uid .anyVal` to `.var uid .intVal` when evaluated through `asInt` in lockstep.
+def tvPromoteSym : TvSym → Option (TvSym × Option Nat)
+  | .var u .anyVal => some (.var u .intVal, some u)
+  | s => if tvIsIntKind (tvSymKind s) then some (s, none) else none
+
+def tvSortPairUids (o1 o2 : Option Nat) : List Nat :=
+  match o1, o2 with
+  | none, none => []
+  | some u, none => [u]
+  | none, some u => [u]
+  | some u1, some u2 =>
+    if u1 == u2 then [u1]
+    else if u1 < u2 then [u1, u2]
+    else [u2, u1]
+
+def tvAlgExprWithWitness (env : TvEnv) (ty : Int) (e : N) : Option (TvSym × List Nat) :=
+  if !tvNoNarrowUnsigned ty || e.op != opPrim then none
+  else
+    let p := primOp e
+    match e.ys with
+    | [y] =>
+      if tvIsTotalUop p && (p == 116 || e.b == 0) && y >= 0 then
+        match env.lookup y.toNat with
+        | some sx =>
+          match tvPromoteSym sx with
+          | some (sx', w) => some (tvNormUop p e.b sx', tvSortPairUids w none)
+          | none => none
+        | none => none
+      else none
+    | [y1, y2] =>
+      if e.b == 0 && y1 >= 0 && y2 >= 0 then
+        match env.lookup y1.toNat, env.lookup y2.toNat with
+        | some s1, some s2 =>
+          if tvIsStrictLockstepBop p then
+            match tvPromoteSym s1, tvPromoteSym s2 with
+            | some (s1', w1), some (s2', w2) => some (tvNormBop p s1' s2', tvSortPairUids w1 w2)
+            | _, _ => none
+          else if p == 68 || p == 69 then
+            -- `wdiv`/`wmod` call `asInt` on operand 1 only when `wordNat divisor != 0`.
+            match s2 with
+            | .intLit c =>
+              if tvWordNat c != 0 then
+                match tvPromoteSym s1 with
+                | some (s1', w1) => some (tvNormBop p s1' s2, tvSortPairUids w1 none)
+                | none => none
+              else none
+            | _ => none
+          else none
+        | _, _ => none
+      else none
+    | _ => none
+
+def tvPromoteSymBy (uids : List Nat) : TvSym → TvSym
+  | .var u .anyVal => if uids.contains u then .var u .intVal else .var u .anyVal
+  | .uop op imm x => .uop op imm (tvPromoteSymBy uids x)
+  | .bop op x y => .bop op (tvPromoteSymBy uids x) (tvPromoteSymBy uids y)
+  | s => s
+
+def tvPromoteEnv (uids : List Nat) : TvEnv → TvEnv
+  | [] => []
+  | (x, s) :: rest => (x, tvPromoteSymBy uids s) :: tvPromoteEnv uids rest
+
+def tvNatListEq : List Nat → List Nat → Bool
+  | [], [] => true
+  | x :: xs, y :: ys => x == y && tvNatListEq xs ys
+  | _, _ => false
+
+def tvIsHeapCtorOrLitObj (e : N) : Bool :=
+  (e.op == opCtor && !((infoOf e).isScalar && e.kids.isEmpty && e.ys.isEmpty)) || isLitObj e
+
+def tvSymMatch (env1 env2 : TvEnv) (x1 x2 : Nat) : Option (TvSym × TvSym) :=
+  match env1.lookup x1, env2.lookup x2 with
+  | some s1, some s2 => some (s1, s2)
+  | _, _ => none
+
+def tvDiagnoseSymPair (declId : Nat) (s1 s2 : TvSym) (ctx : String) : TvRefusal :=
+  match s1, s2 with
+  | .bop op (.var u k) (.intLit _), .var u2 _ =>
+    if op >= 65 && op <= 77 && u == u2 && !tvIsWord64Kind k then
+      { declId := declId, reason := .unprovedWord64Domain, detail := s!"{ctx}: unwrap of op {op} on non-word64 var" }
+    else { declId := declId, reason := .primMismatch, detail := s!"{ctx}: symbolic prim mismatch" }
+  | .var u2 _, .bop op (.var u k) (.intLit _) =>
+    if op >= 65 && op <= 77 && u == u2 && !tvIsWord64Kind k then
+      { declId := declId, reason := .unprovedWord64Domain, detail := s!"{ctx}: unwrap of op {op} on non-word64 var" }
+    else { declId := declId, reason := .primMismatch, detail := s!"{ctx}: symbolic prim mismatch" }
+  | .uop 75 0 (.uop 75 0 (.var u k)), .var u2 _ =>
+    if u == u2 && !tvIsWord64Kind k then
+      { declId := declId, reason := .unprovedWord64Domain, detail := s!"{ctx}: wnot(wnot) on non-word64 var" }
+    else { declId := declId, reason := .primMismatch, detail := s!"{ctx}: symbolic uop mismatch" }
+  | .var u2 _, .uop 75 0 (.uop 75 0 (.var u k)) =>
+    if u == u2 && !tvIsWord64Kind k then
+      { declId := declId, reason := .unprovedWord64Domain, detail := s!"{ctx}: wnot(wnot) on non-word64 var" }
+    else { declId := declId, reason := .primMismatch, detail := s!"{ctx}: symbolic uop mismatch" }
+  | .bop _ _ _, .bop _ _ _ | .bop _ _ _, .intLit _ | .intLit _, .bop _ _ _
+  | .uop _ _ _, .uop _ _ _ | .uop _ _ _, .intLit _ | .intLit _, .uop _ _ _
+  | .bop _ _ _, .uop _ _ _ | .uop _ _ _, .bop _ _ _ =>
+    { declId := declId, reason := .primMismatch, detail := s!"{ctx}: mismatched pure primitive expressions" }
+  | _, _ =>
+    { declId := declId, reason := .unboundOrMismatchedVar, detail := s!"{ctx}: mismatched variable values" }
+
+def tvCheckVar (declId : Nat) (env1 env2 : TvEnv) (x1 x2 : Nat) (ctx : String) : Except TvRefusal Unit :=
+  match tvSymMatch env1 env2 x1 x2 with
+  | some (s1, s2) =>
+    if s1 == s2 then .ok ()
+    else .error (tvDiagnoseSymPair declId s1 s2 ctx)
+  | none =>
+    .error { declId := declId, reason := .unboundOrMismatchedVar, detail := s!"{ctx}: unbound var x{x1}/x{x2}" }
+
+def tvCheckArg (declId : Nat) (env1 env2 : TvEnv) (y1 y2 : Int) (ctx : String) : Except TvRefusal Unit :=
+  if y1 < 0 && y2 < 0 then .ok ()
+  else if y1 >= 0 && y2 >= 0 then tvCheckVar declId env1 env2 y1.toNat y2.toNat ctx
+  else .error { declId := declId, reason := .unboundOrMismatchedVar, detail := s!"{ctx}: irr vs var arg" }
+
+def tvCheckArgs (declId : Nat) (env1 env2 : TvEnv) (ctx : String) : List Int → List Int → Except TvRefusal Unit
+  | [], [] => .ok ()
+  | y1 :: ys1, y2 :: ys2 =>
+    match tvCheckArg declId env1 env2 y1 y2 ctx with
+    | .ok () => tvCheckArgs declId env1 env2 ctx ys1 ys2
+    | .error err => .error err
+  | _, _ => .error { declId := declId, reason := .unboundOrMismatchedVar, detail := s!"{ctx}: arg list length mismatch" }
+
+def tvBindParamsPair (uid : Nat) (env1 env2 : TvEnv) : List Param → List Param → Option (Nat × TvEnv × TvEnv)
+  | [], [] => some (uid, env1, env2)
+  | p1 :: ps1, p2 :: ps2 =>
+    if p1.ty == p2.ty then
+      let s := TvSym.var uid .anyVal
+      tvBindParamsPair (uid + 1) ((p1.x, s) :: env1) ((p2.x, s) :: env2) ps1 ps2
+    else none
+  | _, _ => none
+
+def tvBindVDeclPairs (uid : Nat) (env1 env2 : TvEnv) : List Int → List Int → Option (Nat × TvEnv × TvEnv)
+  | [], [] => some (uid, env1, env2)
+  | x1 :: ty1 :: r1, x2 :: ty2 :: r2 =>
+    if ty1 == ty2 then
+      let s := TvSym.var uid .anyVal
+      tvBindVDeclPairs (uid + 1) ((x1.toNat, s) :: env1) ((x2.toNat, s) :: env2) r1 r2
+    else none
+  | _, _ => none
+
+def tvParamsContain (x : Nat) : List Param → Bool
+  | [] => false
+  | p :: ps => p.x == x || tvParamsContain x ps
+
+def tvJoinEnvSaved (ps : List Param) (cur : TvEnv) : TvEnv → Bool
+  | [] => true
+  | (x, s) :: rest =>
+    (tvParamsContain x ps || cur.lookup x == some s) && tvJoinEnvSaved ps cur rest
+
+structure TvJoinEntry where
+  j : Nat
+  ps1 : List Param
+  ps2 : List Param
+  env1 : TvEnv
+  env2 : TvEnv
+  deriving Inhabited
+
+def tvLookupJoin (j : Nat) : List TvJoinEntry → Option TvJoinEntry
+  | [] => none
+  | e :: es => if e.j == j then some e else tvLookupJoin j es
+
+def tvCheckGeneralExpr (declId : Nat) (env1 env2 : TvEnv) (e1 e2 : N) : Except TvRefusal Unit :=
+  if e1.op != e2.op then
+    if tvIsHeapCtorOrLitObj e1 || tvIsHeapCtorOrLitObj e2 then
+      .error { declId := declId, reason := .mutableCtorAliasHazard, detail := "ctor/litObj op mismatch" }
+    else if e1.op == opPrim || e2.op == opPrim then
+      .error { declId := declId, reason := .primMismatch, detail := "prim vs non-prim expr" }
+    else if e1.op == opFap || e2.op == opFap || e1.op == opPap || e2.op == opPap
+        || e1.op == opAp || e2.op == opAp || e1.op == opCInd || e2.op == opCInd then
+      .error { declId := declId, reason := .callMismatch, detail := "call vs non-call expr" }
+    else
+      .error { declId := declId, reason := .structuralMismatch, detail := s!"expr op {e1.op} vs {e2.op}" }
+  else if e1.op == opCtor then
+    if e1.a != e2.a || e1.b != e2.b || e1.c != e2.c || e1.d != e2.d || ctorUsize e1 != ctorUsize e2 then
+      .error { declId := declId, reason := .mutableCtorAliasHazard, detail := "ctor header mismatch" }
+    else tvCheckArgs declId env1 env2 "ctor" e1.ys e2.ys
+  else if e1.op == opReset then
+    if e1.a != e2.a then .error { declId := declId, reason := .structuralMismatch, detail := "reset count mismatch" }
+    else tvCheckVar declId env1 env2 (resetVar e1) (resetVar e2) "reset"
+  else if e1.op == opReuse then
+    if e1.a != e2.a || e1.b != e2.b || e1.c != e2.c || e1.d != e2.d || reuseUpdt e1 != reuseUpdt e2 then
+      .error { declId := declId, reason := .mutableCtorAliasHazard, detail := "reuse header mismatch" }
+    else match tvCheckVar declId env1 env2 (reuseVar e1) (reuseVar e2) "reuse" with
+      | .ok () => tvCheckArgs declId env1 env2 "reuseArgs" (reuseArgs e1) (reuseArgs e2)
+      | .error err => .error err
+  else if e1.op == opProj then
+    if projIdx e1 != projIdx e2 then .error { declId := declId, reason := .structuralMismatch, detail := "proj idx mismatch" }
+    else tvCheckVar declId env1 env2 (projVar e1) (projVar e2) "proj"
+  else if e1.op == opSProj then
+    if sprojN e1 != sprojN e2 || sprojOff e1 != sprojOff e2 || sprojWidth e1 != sprojWidth e2 then
+      .error { declId := declId, reason := .structuralMismatch, detail := "sproj layout mismatch" }
+    else tvCheckVar declId env1 env2 (sprojVar e1) (sprojVar e2) "sproj"
+  else if e1.op == opUProj then
+    if uprojIdx e1 != uprojIdx e2 then .error { declId := declId, reason := .structuralMismatch, detail := "uproj idx mismatch" }
+    else tvCheckVar declId env1 env2 (uprojVar e1) (uprojVar e2) "uproj"
+  else if e1.op == opFap then
+    if fapFn e1 != fapFn e2 || fapDepth e1 != fapDepth e2 || fapSame e1 != fapSame e2 then
+      .error { declId := declId, reason := .callMismatch, detail := "fap target/depth mismatch" }
+    else match tvCheckArgs declId env1 env2 "fap" e1.ys e2.ys with
+      | .ok () => .ok ()
+      | .error err =>
+        if err.reason == .unboundOrMismatchedVar then
+          .error { declId := declId, reason := .callMismatch, detail := err.detail }
+        else .error err
+  else if e1.op == opCInd then
+    if cindArity e1 != cindArity e2 || cindDepth e1 != cindDepth e2 then
+      .error { declId := declId, reason := .callMismatch, detail := "cind arity/depth mismatch" }
+    else match tvCheckVar declId env1 env2 (cindIdx e1) (cindIdx e2) "cindIdx" with
+      | .ok () => tvCheckArgs declId env1 env2 "cindArgs" (cindArgs e1) (cindArgs e2)
+      | .error err => .error err
+  else if e1.op == opPrim then
+    if primOp e1 != primOp e2 || e1.b != e2.b || e1.s != e2.s then
+      .error { declId := declId, reason := .primMismatch, detail := s!"prim {primOp e1} vs {primOp e2}" }
+    else match tvCheckArgs declId env1 env2 "prim" e1.ys e2.ys with
+      | .ok () => .ok ()
+      | .error err =>
+        if err.reason == .unboundOrMismatchedVar then
+          .error { declId := declId, reason := .primMismatch, detail := err.detail }
+        else .error err
+  else if e1.op == opLit then
+    if e1.a != e2.a then .error { declId := declId, reason := .primMismatch, detail := "lit mismatch" }
+    else .ok ()
+  else if isLitObj e1 || isLitObj e2 then
+    if !(isLitObj e1 && isLitObj e2 && litObjTag e1 == litObjTag e2 && tvIntsEq (litObjFields e1) (litObjFields e2)) then
+      .error { declId := declId, reason := .mutableCtorAliasHazard, detail := "litObj mismatch" }
+    else .ok ()
+  else if e1.op == opLitStr then
+    if e1.s != e2.s || !tvIntsEq (litBytes e1) (litBytes e2) then
+      .error { declId := declId, reason := .structuralMismatch, detail := "litStr mismatch" }
+    else .ok ()
+  else if e1.op == opIsShared then
+    tvCheckVar declId env1 env2 (isSharedVar e1) (isSharedVar e2) "isShared"
+  else if e1.op == opPap then
+    if papFn e1 != papFn e2 then .error { declId := declId, reason := .callMismatch, detail := "pap target mismatch" }
+    else tvCheckArgs declId env1 env2 "pap" (papArgs e1) (papArgs e2)
+  else if e1.op == opAp then
+    match tvCheckVar declId env1 env2 (apVar e1) (apVar e2) "apFn" with
+    | .ok () => tvCheckArgs declId env1 env2 "apArgs" (apArgs e1) (apArgs e2)
+    | .error err => .error err
+  else if e1.op == opBox then
+    if boxTy e1 != boxTy e2 then .error { declId := declId, reason := .structuralMismatch, detail := "box ty mismatch" }
+    else tvCheckVar declId env1 env2 (boxVar e1) (boxVar e2) "box"
+  else if e1.op == opUnbox then
+    if unboxTy e1 != unboxTy e2 then .error { declId := declId, reason := .structuralMismatch, detail := "unbox ty mismatch" }
+    else tvCheckVar declId env1 env2 (unboxVar e1) (unboxVar e2) "unbox"
+  else
+    .error { declId := declId, reason := .structuralMismatch, detail := s!"unknown expr op {e1.op}" }
+
+-- Structural size of an IR body, providing a strictly decreasing recursion budget.
+mutual
+def tvNodeSize : N → Nat
+  | ⟨_, _, _, _, _, _, _, kids⟩ => 1 + tvNodesSize kids
+
+def tvNodesSize : List N → Nat
+  | [] => 0
+  | k :: ks => tvNodeSize k + tvNodesSize ks
+end
+
+-- Check whether a single-binder `vdecl` is an unpeelable word64 unwrap attempt on an unproved operand.
+def tvIsUnprovedWord64Unwrap (env : TvEnv) (e : N) : Bool :=
+  if e.op != opPrim then false
+  else
+    let p := primOp e
+    match e.ys with
+    | [y1, y2] =>
+      if p >= 65 && p <= 77 && e.b == 0 && y1 >= 0 && y2 >= 0 then
+        match env.lookup y1.toNat, env.lookup y2.toNat with
+        | some s1, some (.intLit c) =>
+          !tvIsWord64Kind (tvSymKind s1) &&
+            ((p == 65 || p == 66 || p == 73 || p == 74) && tvWordNat c == 0
+              || (p == 67 || p == 68) && tvWordNat c == 1
+              || p == 72 && tvWordInt c == -1
+              || (p == 76 || p == 77) && tvWordNat c % 64 == 0)
+        | some (.intLit c), some s2 =>
+          !tvIsWord64Kind (tvSymKind s2) &&
+            ((p == 65 || p == 73 || p == 74) && tvWordNat c == 0
+              || p == 67 && tvWordNat c == 1
+              || p == 72 && tvWordInt c == -1)
+        | some s1, some s2 =>
+          !tvIsWord64Kind (tvSymKind s1) && s1 == s2 && (p == 72 || p == 73)
+        | _, _ => false
+      else false
+    | [y] =>
+      p == 75 && e.b == 0 && y >= 0 &&
+        match env.lookup y.toNat with
+        | some s => !tvIsWord64Kind (tvSymKind s)
+        | none => false
+    | _ => false
+
+def tvDiagnoseUnpairedVDecl (declId : Nat) (env : TvEnv) (n : N) : TvRefusal :=
+  let e := vdeclExpr n
+  if tvIsHeapCtorOrLitObj e then
+    { declId := declId, reason := .mutableCtorAliasHazard, detail := "unpaired heap-allocating ctor/litObj vdecl" }
+  else if tvIsUnprovedWord64Unwrap env e then
+    { declId := declId, reason := .unprovedWord64Domain, detail := "word64 identity dropped/introduced on unproved operand" }
+  else
+    { declId := declId, reason := .impureOrEffectDropped, detail := s!"unpaired non-pure vdecl (expr op {e.op})" }
+
+mutual
+def tvCheckBody (declId : Nat) : Nat → Nat → TvEnv → TvEnv → List TvJoinEntry → N → N → Except TvRefusal Unit
+  | 0, _, _, _, _, _, _ =>
+    .error { declId := declId, reason := .structuralMismatch, detail := "validator fuel exhausted" }
+  | fuel + 1, uid, env1, env2, jps, n1, n2 =>
+    -- 1. Peel pure total single-binder `vdecl` on LHS.
+    let peel1 :=
+      if n1.op == opVDecl && n1.a >= 0 && n1.ys.isEmpty then
+        match n1.kids with
+        | [e1, b1] =>
+          match tvPureExprTotal env1 (vdeclTy n1) e1 with
+          | some sym1 => some (b1, (vdeclVar n1, sym1) :: env1)
+          | none => none
+        | _ => none
+      else none
+    match peel1 with
+    | some (b1, env1') => tvCheckBody declId fuel uid env1' env2 jps b1 n2
+    | none =>
+      -- 2. Peel pure total single-binder `vdecl` on RHS.
+      let peel2 :=
+        if n2.op == opVDecl && n2.a >= 0 && n2.ys.isEmpty then
+          match n2.kids with
+          | [e2, b2] =>
+            match tvPureExprTotal env2 (vdeclTy n2) e2 with
+            | some sym2 => some (b2, (vdeclVar n2, sym2) :: env2)
+            | none => none
+          | _ => none
+        else none
+      match peel2 with
+      | some (b2, env2') => tvCheckBody declId fuel uid env1 env2' jps n1 b2
+      | none =>
+        -- 3. Lockstep statements.
+        if n1.op == opVDecl && n2.op == opVDecl then
+          match n1.kids, n2.kids with
+          | [e1, b1], [e2, b2] =>
+            let algTry :=
+              if n1.a >= 0 && n2.a >= 0 && n1.ys.isEmpty && n2.ys.isEmpty then
+                match tvAlgExprWithWitness env1 (vdeclTy n1) e1, tvAlgExprWithWitness env2 (vdeclTy n2) e2 with
+                | some (sym1, w1), some (sym2, w2) =>
+                  if sym1 == sym2 && tvNatListEq w1 w2 then some (sym1, w1) else none
+                | _, _ => none
+              else none
+            match algTry with
+            | some (sym, w) =>
+              let env1' := (vdeclVar n1, sym) :: tvPromoteEnv w env1
+              let env2' := (vdeclVar n2, sym) :: tvPromoteEnv w env2
+              tvCheckBody declId fuel uid env1' env2' jps b1 b2
+            | none =>
+              match tvBindVDeclPairs uid env1 env2 (vdeclBinds n1) (vdeclBinds n2) with
+              | none => .error { declId := declId, reason := .structuralMismatch, detail := "vdecl binder shape mismatch" }
+              | some (uid', env1', env2') =>
+                match tvCheckGeneralExpr declId env1 env2 e1 e2 with
+                | .ok () => tvCheckBody declId fuel uid' env1' env2' jps b1 b2
+                | .error err => .error err
+          | _, _ => .error { declId := declId, reason := .structuralMismatch, detail := "malformed vdecl kids" }
+        else if n1.op == opVDecl then
+          .error (tvDiagnoseUnpairedVDecl declId env1 n1)
+        else if n2.op == opVDecl then
+          .error (tvDiagnoseUnpairedVDecl declId env2 n2)
+        else if n1.op == opJDecl && n2.op == opJDecl then
+          match n1.kids, n2.kids with
+          | [jb1, b1], [jb2, b2] =>
+            let j1 := jdeclId n1
+            let j2 := jdeclId n2
+            let ps1 := jdeclParams n1
+            let ps2 := jdeclParams n2
+            if j1 != j2 then
+              .error { declId := declId, reason := .joinSignatureMismatch, detail := s!"jdecl id {j1} vs {j2}" }
+            else if (tvLookupJoin j1 jps).isSome then
+              .error { declId := declId, reason := .joinSignatureMismatch, detail := s!"shadowed jdecl j{j1}" }
+            else match tvBindParamsPair uid env1 env2 ps1 ps2 with
+              | none => .error { declId := declId, reason := .joinSignatureMismatch, detail := s!"jdecl j{j1} params mismatch" }
+              | some (uid', jenv1, jenv2) =>
+                match tvCheckBody declId fuel uid' jenv1 jenv2 jps jb1 jb2 with
+                | .ok () =>
+                  let entry : TvJoinEntry := { j := j1, ps1 := ps1, ps2 := ps2, env1 := env1, env2 := env2 }
+                  tvCheckBody declId fuel uid' env1 env2 (entry :: jps) b1 b2
+                | .error err => .error err
+          | _, _ => .error { declId := declId, reason := .joinSignatureMismatch, detail := "malformed jdecl kids" }
+        else if n1.op == opCase && n2.op == opCase then
+          if caseTy n1 != caseTy n2 then
+            .error { declId := declId, reason := .caseAltMismatch, detail := "case type mismatch" }
+          else match tvCheckArg declId env1 env2 n1.a n2.a "case" with
+            | .ok () => tvCheckAlts declId fuel uid env1 env2 jps n1.kids n2.kids
+            | .error err =>
+              if err.reason == .unboundOrMismatchedVar then
+                .error { declId := declId, reason := .caseAltMismatch, detail := err.detail }
+              else .error err
+        else if n1.op == opSet && n2.op == opSet then
+          match n1.kids, n2.kids with
+          | [b1], [b2] =>
+            match tvCheckArg declId env1 env2 n1.a n2.a "setObj" with
+            | .error err => .error err
+            | .ok () =>
+              if setIsAt n1 != setIsAt n2 then
+                .error { declId := declId, reason := .structuralMismatch, detail := "set mode mismatch" }
+              else
+                let idxChk :=
+                  if setIsAt n1 then tvCheckVar declId env1 env2 (setAtVar n1) (setAtVar n2) "setAt"
+                  else if setIdx n1 != setIdx n2 then
+                    .error { declId := declId, reason := .structuralMismatch, detail := "set idx mismatch" }
+                  else .ok ()
+                match idxChk with
+                | .error err => .error err
+                | .ok () =>
+                  match tvCheckArg declId env1 env2 (setArg n1) (setArg n2) "setArg" with
+                  | .error err => .error err
+                  | .ok () => tvCheckBody declId fuel uid env1 env2 jps b1 b2
+          | _, _ => .error { declId := declId, reason := .structuralMismatch, detail := "malformed set kids" }
+        else if n1.op == opSetTag && n2.op == opSetTag then
+          match n1.kids, n2.kids with
+          | [b1], [b2] =>
+            match tvCheckArg declId env1 env2 n1.a n2.a "setTag" with
+            | .error err => .error err
+            | .ok () =>
+              if n1.b != n2.b then .error { declId := declId, reason := .structuralMismatch, detail := "setTag tag mismatch" }
+              else tvCheckBody declId fuel uid env1 env2 jps b1 b2
+          | _, _ => .error { declId := declId, reason := .structuralMismatch, detail := "malformed setTag kids" }
+        else if n1.op == opSSet && n2.op == opSSet then
+          match n1.kids, n2.kids with
+          | [b1], [b2] =>
+            match tvCheckArg declId env1 env2 n1.a n2.a "ssetObj" with
+            | .error err => .error err
+            | .ok () =>
+              if ssetN n1 != ssetN n2 || ssetOff n1 != ssetOff n2 || n1.d != n2.d then
+                .error { declId := declId, reason := .structuralMismatch, detail := "sset layout mismatch" }
+              else match tvCheckVar declId env1 env2 (ssetArg n1) (ssetArg n2) "ssetVal" with
+                | .error err => .error err
+                | .ok () => tvCheckBody declId fuel uid env1 env2 jps b1 b2
+          | _, _ => .error { declId := declId, reason := .structuralMismatch, detail := "malformed sset kids" }
+        else if n1.op == opUSet && n2.op == opUSet then
+          match n1.kids, n2.kids with
+          | [b1], [b2] =>
+            match tvCheckArg declId env1 env2 n1.a n2.a "usetObj" with
+            | .error err => .error err
+            | .ok () =>
+              if usetIdx n1 != usetIdx n2 then
+                .error { declId := declId, reason := .structuralMismatch, detail := "uset idx mismatch" }
+              else match tvCheckVar declId env1 env2 (usetArg n1) (usetArg n2) "usetVal" with
+                | .error err => .error err
+                | .ok () => tvCheckBody declId fuel uid env1 env2 jps b1 b2
+          | _, _ => .error { declId := declId, reason := .structuralMismatch, detail := "malformed uset kids" }
+        else if (n1.op == opInc && n2.op == opInc) || (n1.op == opDec && n2.op == opDec) then
+          match n1.kids, n2.kids with
+          | [b1], [b2] =>
+            match tvCheckArg declId env1 env2 n1.a n2.a "rcVar" with
+            | .error err => .error err
+            | .ok () =>
+              if rcN n1 != rcN n2 || rcCheck n1 != rcCheck n2 || rcPersistent n1 != rcPersistent n2 then
+                .error { declId := declId, reason := .structuralMismatch, detail := "rc header mismatch" }
+              else tvCheckBody declId fuel uid env1 env2 jps b1 b2
+          | _, _ => .error { declId := declId, reason := .structuralMismatch, detail := "malformed rc kids" }
+        else if n1.op == opDel && n2.op == opDel then
+          match n1.kids, n2.kids with
+          | [b1], [b2] =>
+            match tvCheckArg declId env1 env2 n1.a n2.a "delVar" with
+            | .error err => .error err
+            | .ok () => tvCheckBody declId fuel uid env1 env2 jps b1 b2
+          | _, _ => .error { declId := declId, reason := .structuralMismatch, detail := "malformed del kids" }
+        else if n1.op == opMData && n2.op == opMData then
+          match n1.kids, n2.kids with
+          | [b1], [b2] =>
+            if n1.a != n2.a || n1.b != n2.b then
+              .error { declId := declId, reason := .impureOrEffectDropped, detail := "mdata guard mismatch" }
+            else tvCheckBody declId fuel uid env1 env2 jps b1 b2
+          | _, _ => .error { declId := declId, reason := .structuralMismatch, detail := "malformed mdata kids" }
+        else if n1.op == opRet && n2.op == opRet then
+          tvCheckArgs declId env1 env2 "ret" n1.ys n2.ys
+        else if n1.op == opJmp && n2.op == opJmp then
+          let j1 := jmpId n1
+          let j2 := jmpId n2
+          if j1 != j2 then
+            .error { declId := declId, reason := .terminalMismatch, detail := s!"jmp target j{j1} vs j{j2}" }
+          else match tvLookupJoin j1 jps with
+            | none => .error { declId := declId, reason := .joinSignatureMismatch, detail := s!"jmp to unknown j{j1}" }
+            | some je =>
+              if n1.ys.length != je.ps1.length || n2.ys.length != je.ps2.length then
+                .error { declId := declId, reason := .joinSignatureMismatch, detail := s!"jmp j{j1} arity mismatch" }
+              else if !tvJoinEnvSaved je.ps1 env1 je.env1 || !tvJoinEnvSaved je.ps2 env2 je.env2 then
+                .error { declId := declId, reason := .unboundOrMismatchedVar, detail := s!"jmp j{j1} captured variable shadowed" }
+              else tvCheckArgs declId env1 env2 "jmp" n1.ys n2.ys
+        else if n1.op == opUnreachable && n2.op == opUnreachable then
+          .ok ()
+        else if n1.op == opSet || n2.op == opSet || n1.op == opSSet || n2.op == opSSet
+            || n1.op == opUSet || n2.op == opUSet || n1.op == opSetTag || n2.op == opSetTag
+            || n1.op == opMData || n2.op == opMData then
+          .error { declId := declId, reason := .impureOrEffectDropped, detail := s!"effect/guard op {n1.op} vs {n2.op}" }
+        else if isTerminal n1 && isTerminal n2 then
+          .error { declId := declId, reason := .terminalMismatch, detail := s!"terminal op {n1.op} vs {n2.op}" }
+        else
+          .error { declId := declId, reason := .structuralMismatch, detail := s!"body op {n1.op} vs {n2.op}" }
+
+def tvCheckAlts (declId : Nat) : Nat → Nat → TvEnv → TvEnv → List TvJoinEntry → List N → List N → Except TvRefusal Unit
+  | _, _, _, _, _, [], [] => .ok ()
+  | 0, _, _, _, _, _, _ => .error { declId := declId, reason := .caseAltMismatch, detail := "alt fuel exhausted" }
+  | fuel + 1, uid, env1, env2, jps, a1 :: as1, a2 :: as2 =>
+    if a1.op != a2.op then
+      .error { declId := declId, reason := .caseAltMismatch, detail := s!"alt op {a1.op} vs {a2.op}" }
+    else if a1.op == opAltCtor && a1.a != a2.a then
+      .error { declId := declId, reason := .caseAltMismatch, detail := s!"alt tag {a1.a} vs {a2.a}" }
+    else if a1.op != opAltCtor && a1.op != opAltDefault then
+      .error { declId := declId, reason := .caseAltMismatch, detail := s!"invalid alt op {a1.op}" }
+    else match tvCheckBody declId fuel uid env1 env2 jps (altBody a1) (altBody a2) with
+      | .ok () => tvCheckAlts declId fuel uid env1 env2 jps as1 as2
+      | .error err => .error err
+  | _, _, _, _, _, _, _ => .error { declId := declId, reason := .caseAltMismatch, detail := "case alt count mismatch" }
+end
+
+def tvValidateDecl (d1 d2 : Decl) : Except TvRefusal Unit :=
+  if d1.f != d2.f || d1.ext != d2.ext || !tvOptNatEq d1.cloSlot d2.cloSlot || d1.fuelFree != d2.fuelFree then
+    .error { declId := d1.f, reason := .declIdentityMismatch, detail := s!"decl header mismatch f{d1.f}/f{d2.f}" }
+  else if !tvParamsEq d1.xs d2.xs then
+    .error { declId := d1.f, reason := .declParamsChanged, detail := s!"params changed in f{d1.f}" }
+  else if !tvIntsEq d1.rets d2.rets then
+    .error { declId := d1.f, reason := .declRetsChanged, detail := s!"rets changed in f{d1.f}" }
+  else if d1.ext || tvNodeEq d1.body d2.body then
+    .ok ()
+  else match tvBindParamsPair 0 [] [] d1.xs d2.xs with
+    | none => .error { declId := d1.f, reason := .declParamsChanged, detail := "param bind failed" }
+    | some (uid, env1, env2) =>
+      let fuel := tvNodeSize d1.body + tvNodeSize d2.body + 1
+      tvCheckBody d1.f fuel uid env1 env2 [] d1.body d2.body
+
+def tvValidateDeclsGo : List Decl → List Decl → Except TvRefusal Unit
+  | [], [] => .ok ()
+  | d1 :: ds1, d2 :: ds2 =>
+    match tvValidateDecl d1 d2 with
+    | .ok () => tvValidateDeclsGo ds1 ds2
+    | .error err => .error err
+  | _, _ => .error { declId := 0, reason := .declListLengthMismatch, detail := "decl list length mismatch" }
+
+def tvValidateDecls (ds1 ds2 : List Decl) : Except TvRefusal Unit :=
+  if ds1.length != ds2.length then
+    .error { declId := 0, reason := .declListLengthMismatch, detail := s!"length {ds1.length} vs {ds2.length}" }
+  else tvValidateDeclsGo ds1 ds2
+
+-- ============================================================================
+-- Untrusted scalar/algebraic/CSE/DCE rewrite pass admitted via `tvValidateDecl`.
+-- Structurally total (zero `partial`). Soundness depends ONLY on `tvValidateDecl`.
+-- ============================================================================
+
+def tvSubstArg (sub : List (Nat × Nat)) (y : Int) : Int :=
+  if y < 0 then y
+  else match sub.lookup y.toNat with
+    | some v => (v : Int)
+    | none => y
+
+def tvSubstArgs (sub : List (Nat × Nat)) : List Int → List Int
+  | [] => []
+  | y :: ys => tvSubstArg sub y :: tvSubstArgs sub ys
+
+def tvSubstExpr (sub : List (Nat × Nat)) (e : N) : N :=
+  if e.op == opLit || e.op == opLitStr then e
+  else if e.op == opReuse then
+    match e.ys with
+    | v :: u :: rest => { e with ys := tvSubstArg sub v :: u :: tvSubstArgs sub rest }
+    | _ => e
+  else { e with ys := tvSubstArgs sub e.ys }
+
+def tvArgsUseVar (x : Nat) : List Int → Bool
+  | [] => false
+  | y :: ys => (y >= 0 && y.toNat == x) || tvArgsUseVar x ys
+
+def tvExprUsesVar (x : Nat) (e : N) : Bool :=
+  if e.op == opLit || e.op == opLitStr then false
+  else if e.op == opReuse then
+    match e.ys with
+    | v :: _ :: rest => (v >= 0 && v.toNat == x) || tvArgsUseVar x rest
+    | _ => false
+  else tvArgsUseVar x e.ys
+
+def tvBindsContain (x : Nat) : List Int → Bool
+  | v :: _ :: rest => (v >= 0 && v.toNat == x) || tvBindsContain x rest
+  | _ => false
+
+mutual
+def tvBodyUsesVar (x : Nat) : N → Bool
+  | ⟨op, fa, fb, fc, fd, ys, s, kids⟩ =>
+    let n : N := { op := op, a := fa, b := fb, c := fc, d := fd, ys := ys, s := s, kids := kids }
+    if op == opVDecl then
+      match kids with
+      | [e, b] => tvExprUsesVar x e || (!tvBindsContain x (vdeclBinds n) && tvBodyUsesVar x b)
+      | _ => false
+    else if op == opJDecl then
+      match kids with
+      | [jb, b] => (!tvParamsContain x (jdeclParams n) && tvBodyUsesVar x jb) || tvBodyUsesVar x b
+      | _ => false
+    else if op == opCase then
+      (fa >= 0 && fa.toNat == x) || tvAltsUseVar x kids
+    else if op == opRet || op == opJmp then
+      tvArgsUseVar x ys
+    else if op == opUnreachable then
+      false
+    else if op == opSet then
+      (fa >= 0 && fa.toNat == x) || tvArgsUseVar x ys ||
+        match kids with | b :: _ => tvBodyUsesVar x b | [] => false
+    else if op == opSSet || op == opUSet then
+      (fa >= 0 && fa.toNat == x) || tvArgsUseVar x ys ||
+        match kids with | b :: _ => tvBodyUsesVar x b | [] => false
+    else if op == opSetTag || op == opInc || op == opDec || op == opDel then
+      (fa >= 0 && fa.toNat == x) ||
+        match kids with | b :: _ => tvBodyUsesVar x b | [] => false
+    else
+      match kids with | b :: _ => tvBodyUsesVar x b | [] => false
+
+def tvAltsUseVar (x : Nat) : List N → Bool
+  | [] => false
+  | alt :: alts =>
+    let used := match alt with
+      | ⟨_, _, _, _, _, _, _, b :: _⟩ => tvBodyUsesVar x b
+      | _ => false
+    used || tvAltsUseVar x alts
+end
+
+def tvLookupSymVar (sym : TvSym) : List (TvSym × Nat) → Option Nat
+  | [] => none
+  | (s, x) :: rest => if s == sym then some x else tvLookupSymVar sym rest
+
+def tvEraseSub (x : Nat) : List (Nat × Nat) → List (Nat × Nat)
+  | [] => []
+  | (k, v) :: rest => if k == x || v == x then tvEraseSub x rest else (k, v) :: tvEraseSub x rest
+
+def tvEraseSymVar (x : Nat) : List (TvSym × Nat) → List (TvSym × Nat)
+  | [] => []
+  | (s, v) :: rest => if v == x then tvEraseSymVar x rest else (s, v) :: tvEraseSymVar x rest
+
+def tvBindUnkParams (uid : Nat) (env : TvEnv) (sub : List (Nat × Nat)) (s2v : List (TvSym × Nat)) :
+    List Param → (Nat × TvEnv × List (Nat × Nat) × List (TvSym × Nat))
+  | [] => (uid, env, sub, s2v)
+  | p :: ps =>
+    let sym := TvSym.var uid .anyVal
+    tvBindUnkParams (uid + 1) ((p.x, sym) :: env) (tvEraseSub p.x sub) ((sym, p.x) :: tvEraseSymVar p.x s2v) ps
+
+def tvBindUnkVDecl (uid : Nat) (env : TvEnv) (sub : List (Nat × Nat)) (s2v : List (TvSym × Nat)) :
+    List Int → (Nat × TvEnv × List (Nat × Nat) × List (TvSym × Nat))
+  | x :: _ :: rest =>
+    let vx := x.toNat
+    let sym := TvSym.var uid .anyVal
+    tvBindUnkVDecl (uid + 1) ((vx, sym) :: env) (tvEraseSub vx sub) ((sym, vx) :: tvEraseSymVar vx s2v) rest
+  | _ => (uid, env, sub, s2v)
+
+def tvMaxVarList : List Int → Nat → Nat
+  | [], m => m
+  | y :: ys, m => tvMaxVarList ys (if y >= 0 && y.toNat > m then y.toNat else m)
+
+def tvMaxVarParams : List Param → Nat → Nat
+  | [], m => m
+  | p :: ps, m => tvMaxVarParams ps (if p.x > m then p.x else m)
+
+mutual
+def tvMaxVarNode : N → Nat → Nat
+  | ⟨op, fa, _, _, _, ys, _, kids⟩, m =>
+    let m1 := if (op == opVDecl || op == opCase || op == opSet || op == opSSet || op == opUSet
+                  || op == opSetTag || op == opInc || op == opDec || op == opDel)
+                 && fa >= 0 && fa.toNat > m then fa.toNat else m
+    let m2 := if op == opJDecl then tvMaxVarParams (paramsOf ys) m1 else tvMaxVarList ys m1
+    tvMaxVarNodes kids m2
+
+def tvMaxVarNodes : List N → Nat → Nat
+  | [], m => m
+  | k :: ks, m => tvMaxVarNodes ks (tvMaxVarNode k m)
+end
+
+-- Untrusted strength-reduction helper on a single-binder `opPrim`:
+-- returns `some (newConst, newPrimOp, lhsArg)` when `e` can be reduced to `let c := newConst; newPrimOp lhsArg c`.
+def tvStrengthReduce (env : TvEnv) (e : N) : Option (Int × Nat × Int) :=
+  if e.op != opPrim || e.b != 0 then none
+  else
+    let p := primOp e
+    match e.ys with
+    | [y1, y2] =>
+      if y1 >= 0 && y2 >= 0 then
+        if p == 65 && y1 == y2 then some (1, 76, y1)
+        else match env.lookup y1.toNat, env.lookup y2.toNat with
+          | some _, some (.intLit c) =>
+            match tvPow2Shift c with
+            | some k =>
+              if p == 67 && k > 0 then some ((k : Int), 76, y1)
+              else if p == 68 && k > 0 then some ((k : Int), 77, y1)
+              else if p == 69 && k > 0 then some ((((1 <<< k : Nat) - 1 : Nat) : Int), 72, y1)
+              else none
+            | none => none
+          | some (.intLit c), some _ =>
+            match tvPow2Shift c with
+            | some k => if p == 67 && k > 0 then some ((k : Int), 76, y2) else none
+            | none => none
+          | _, _ => none
+      else none
+    | _ => none
+
+mutual
+def tvOptBody (uid nextVar : Nat) (env : TvEnv) (sub : List (Nat × Nat)) (s2v : List (TvSym × Nat)) :
+    N → (Nat × N)
+  | ⟨op, fa, fb, fc, fd, ys, s, kids⟩ =>
+    let n : N := { op := op, a := fa, b := fb, c := fc, d := fd, ys := ys, s := s, kids := kids }
+    if op == opVDecl then
+      match kids with
+      | [e0, b] =>
+        let e := tvSubstExpr sub e0
+        if fa >= 0 && ys.isEmpty then
+          let x := fa.toNat
+          match tvPureExprTotal env fb e with
+          | some sym =>
+            -- Already computed in scope (CSE / copy-prop / word64 identity)?
+            match tvLookupSymVar sym s2v with
+            | some prev =>
+              if prev != x then
+                let env' := (x, sym) :: env
+                let sub' := (x, prev) :: tvEraseSub x sub
+                let s2v' := tvEraseSymVar x s2v
+                tvOptBody uid nextVar env' sub' s2v' b
+              else
+                let env' := (x, sym) :: env
+                let sub' := tvEraseSub x sub
+                let s2v' := (sym, x) :: tvEraseSymVar x s2v
+                let (nv1, b') := tvOptBody uid nextVar env' sub' s2v' b
+                if !tvBodyUsesVar x b' then (nv1, b')
+                else (nv1, { op := op, a := fa, b := fb, c := fc, d := fd, ys := ys, s := s, kids := [e, b'] })
+            | none =>
+              -- Constant-folded literal?
+              let eFold := match sym with
+                | .intLit c => if e.op != opLit then mkLit c else e
+                | _ => e
+              let env' := (x, sym) :: env
+              let sub' := tvEraseSub x sub
+              let s2v' := (sym, x) :: tvEraseSymVar x s2v
+              match tvStrengthReduce env eFold with
+              | some (kLit, newOp, lhs) =>
+                let cVar := nextVar
+                let e2 := mkPrim newOp 0 0 [lhs, (cVar : Int)]
+                let (nv1, b') := tvOptBody uid (nextVar + 1) env' sub' s2v' b
+                if !tvBodyUsesVar x b' then (nv1, b')
+                else (nv1, mkVDecl cVar tyI64 (mkLit kLit)
+                  { op := op, a := fa, b := fb, c := fc, d := fd, ys := ys, s := s, kids := [e2, b'] })
+              | none =>
+                let (nv1, b') := tvOptBody uid nextVar env' sub' s2v' b
+                if !tvBodyUsesVar x b' then (nv1, b')
+                else (nv1, { op := op, a := fa, b := fb, c := fc, d := fd, ys := ys, s := s, kids := [eFold, b'] })
+          | none =>
+            -- Not pure-total (e.g. `.anyVal` parameter operand): try lockstep algebraic strength reduction!
+            match tvAlgExprWithWitness env fb e with
+            | some (sym, w) =>
+              let envProm := tvPromoteEnv w env
+              let env' := (x, sym) :: envProm
+              let sub' := tvEraseSub x sub
+              let s2v' := (sym, x) :: tvEraseSymVar x s2v
+              match tvStrengthReduce env e with
+              | some (kLit, newOp, lhs) =>
+                let cVar := nextVar
+                let e2 := mkPrim newOp 0 0 [lhs, (cVar : Int)]
+                let (nv1, b') := tvOptBody uid (nextVar + 1) env' sub' s2v' b
+                (nv1, mkVDecl cVar tyI64 (mkLit kLit)
+                  { op := op, a := fa, b := fb, c := fc, d := fd, ys := ys, s := s, kids := [e2, b'] })
+              | none =>
+                let (nv1, b') := tvOptBody uid nextVar env' sub' s2v' b
+                (nv1, { op := op, a := fa, b := fb, c := fc, d := fd, ys := ys, s := s, kids := [e, b'] })
+            | none =>
+              let (uid', env', sub', s2v') := tvBindUnkVDecl uid env sub s2v (vdeclBinds n)
+              let (nv1, b') := tvOptBody uid' nextVar env' sub' s2v' b
+              (nv1, { op := op, a := fa, b := fb, c := fc, d := fd, ys := ys, s := s, kids := [e, b'] })
+        else
+          let (uid', env', sub', s2v') := tvBindUnkVDecl uid env sub s2v (vdeclBinds n)
+          let (nv1, b') := tvOptBody uid' nextVar env' sub' s2v' b
+          (nv1, { op := op, a := fa, b := fb, c := fc, d := fd, ys := ys, s := s, kids := [e, b'] })
+      | _ => (nextVar, n)
+    else if op == opJDecl then
+      match kids with
+      | [jb, b] =>
+        let ps := paramsOf ys
+        let (uid1, jenv, jsub, js2v) := tvBindUnkParams uid env sub s2v ps
+        let (nv1, jb') := tvOptBody uid1 nextVar jenv jsub js2v jb
+        -- Keep outer env untouched for continuation, advancing uid past join params.
+        let (nv2, b') := tvOptBody uid1 nv1 env sub s2v b
+        (nv2, { op := op, a := fa, b := fb, c := fc, d := fd, ys := ys, s := s, kids := [jb', b'] })
+      | _ => (nextVar, n)
+    else if op == opCase then
+      let (nv1, alts') := tvOptAlts uid nextVar env sub s2v kids
+      (nv1, { op := op, a := tvSubstArg sub fa, b := fb, c := fc, d := fd, ys := ys, s := s, kids := alts' })
+    else if op == opRet || op == opJmp then
+      (nextVar, { op := op, a := fa, b := fb, c := fc, d := fd, ys := tvSubstArgs sub ys, s := s, kids := kids })
+    else if op == opUnreachable then
+      (nextVar, n)
+    else if op == opSet || op == opSSet || op == opUSet then
+      match kids with
+      | [b] =>
+        let (nv1, b') := tvOptBody uid nextVar env sub s2v b
+        (nv1, { op := op, a := tvSubstArg sub fa, b := fb, c := fc, d := fd, ys := tvSubstArgs sub ys, s := s, kids := [b'] })
+      | _ => (nextVar, n)
+    else if op == opSetTag || op == opInc || op == opDec || op == opDel then
+      match kids with
+      | [b] =>
+        let (nv1, b') := tvOptBody uid nextVar env sub s2v b
+        (nv1, { op := op, a := tvSubstArg sub fa, b := fb, c := fc, d := fd, ys := ys, s := s, kids := [b'] })
+      | _ => (nextVar, n)
+    else if op == opMData then
+      match kids with
+      | [b] =>
+        let (nv1, b') := tvOptBody uid nextVar env sub s2v b
+        (nv1, { op := op, a := fa, b := fb, c := fc, d := fd, ys := ys, s := s, kids := [b'] })
+      | _ => (nextVar, n)
+    else
+      (nextVar, n)
+
+def tvOptAlts (uid nextVar : Nat) (env : TvEnv) (sub : List (Nat × Nat)) (s2v : List (TvSym × Nat)) :
+    List N → (Nat × List N)
+  | [] => (nextVar, [])
+  | alt :: alts =>
+    let (nv1, alt') := match alt with
+      | ⟨op, fa, fb, fc, fd, ys, s, b :: rest⟩ =>
+        let (nv', b') := tvOptBody uid nextVar env sub s2v b
+        (nv', { op := op, a := fa, b := fb, c := fc, d := fd, ys := ys, s := s, kids := b' :: rest })
+      | _ => (nextVar, alt)
+    let (nv2, alts') := tvOptAlts uid nv1 env sub s2v alts
+    (nv2, alt' :: alts')
+end
+
+def tvUntrustedOptimizeDecl (d : Decl) : Decl :=
+  if d.ext || declIsClosed d then d
+  else
+    let nextVar := tvMaxVarNode d.body (tvMaxVarParams d.xs 0) + 1
+    let (uid, env, sub, s2v) := tvBindUnkParams 0 [] [] [] d.xs
+    let (_, body') := tvOptBody uid nextVar env sub s2v d.body
+    { d with body := body' }
+
+def tvUntrustedOptimize : List Decl → List Decl
+  | [] => []
+  | d :: ds => tvUntrustedOptimizeDecl d :: tvUntrustedOptimize ds
+
+def tvAdmitUntrusted (ds : List Decl) : Except TvRefusal (List Decl) :=
+  let ds' := tvUntrustedOptimize ds
+  match tvValidateDecls ds ds' with
+  | .ok () => .ok ds'
+  | .error e => .error e
+
+def tvUntrustedPass : List Decl → List Decl
+  | [] => []
+  | d :: ds =>
+    let d' :=
+      if d.ext || declIsClosed d then d
+      else
+        let cand := tvUntrustedOptimizeDecl d
+        match tvValidateDecl d cand with
+        | .ok () => cand
+        | .error _ => d
+    d' :: tvUntrustedPass ds
+
+-- ============================================================================
+-- P13 Stage 2 (`open.tv_validator` simplifier coverage):
+-- Trusted normalizer (`tvSimpNormMask`), cross-function translation validator
+-- (`tvValidateSimp`), and untrusted simplifier pass (`tvUntrustedSimpPass`).
+-- Soundness against `semantics/Lrc/Sem.rsd` is proved in
+-- `lean/nf-rec/NfRec/TvSimpValidatorSound.lean` (axioms `⊆ [propext, Quot.sound]`).
+-- Every definition below is structurally total (zero `partial`).
+-- ============================================================================
+
+def tvsPow32 : Nat := 4294967296
+
+inductive TvDeclTrie where
+  | leaf
+  | node (val : Option Decl) (even odd : TvDeclTrie)
+  deriving Inhabited
+
+def tvTrieInsert : Nat → Nat → Decl → TvDeclTrie → TvDeclTrie
+  | 0, _, d, .leaf => .node (some d) .leaf .leaf
+  | 0, _, d, .node v l r =>
+    match v with
+    | some _ => .node v l r
+    | none => .node (some d) l r
+  | b + 1, f, d, .leaf =>
+    if f % 2 == 0 then .node none (tvTrieInsert b (f / 2) d .leaf) .leaf
+    else .node none .leaf (tvTrieInsert b (f / 2) d .leaf)
+  | b + 1, f, d, .node v l r =>
+    if f % 2 == 0 then .node v (tvTrieInsert b (f / 2) d l) r
+    else .node v l (tvTrieInsert b (f / 2) d r)
+
+def tvTrieFind : Nat → Nat → TvDeclTrie → Option Decl
+  | _, _, .leaf => none
+  | 0, _, .node v _ _ => v
+  | b + 1, f, .node _ l r =>
+    if f % 2 == 0 then tvTrieFind b (f / 2) l
+    else tvTrieFind b (f / 2) r
+
+def tvTrieOfDeclsGo : List Decl → TvDeclTrie → TvDeclTrie
+  | [], t => t
+  | d :: ds, t => tvTrieOfDeclsGo ds (tvTrieInsert 32 d.f d t)
+
+def tvTrieOfDecls (ds : List Decl) : TvDeclTrie :=
+  tvTrieOfDeclsGo ds .leaf
+
+def tvsAllIdsLtPow32 : List Decl → Bool
+  | [] => true
+  | d :: ds => decide (d.f < tvsPow32) && tvsAllIdsLtPow32 ds
+
+def tvLookupDecl (fast : Bool) (tab : TvDeclTrie) (ds : List Decl) (f : Nat) : Option Decl :=
+  if fast && f < tvsPow32 then tvTrieFind 32 f tab else declAt f ds
+
+def tvsNatMem (x : Nat) : List Nat → Bool
+  | [] => false
+  | y :: ys => y == x || tvsNatMem x ys
+
+def tvsNatNodup : List Nat → Bool
+  | [] => true
+  | x :: xs => !tvsNatMem x xs && tvsNatNodup xs
+
+def tvsParamVars : List Param → List Nat
+  | [] => []
+  | p :: ps => p.x :: tvsParamVars ps
+
+def tvsParamsNodup (ps : List Param) : Bool := tvsNatNodup (tvsParamVars ps)
+
+def tvsLiveBindsOf : List Int → Option (List Param)
+  | [] => some []
+  | x :: ty :: rest =>
+    if x >= 0 then
+      match tvsLiveBindsOf rest with
+      | some ps => some ({ x := x.toNat, borrow := false, ty := ty } :: ps)
+      | none => none
+    else none
+  | _ => none
+
+def tvsArgIn (vs : List Nat) (y : Int) : Bool :=
+  y < 0 || tvsNatMem y.toNat vs
+
+def tvsArgsIn (vs : List Nat) : List Int → Bool
+  | [] => true
+  | y :: ys => tvsArgIn vs y && tvsArgsIn vs ys
+
+def tvsNatIn (vs : List Nat) (y : Int) : Bool :=
+  y >= 0 && tvsNatMem y.toNat vs
+
+def tvsExprOk (vs : List Nat) (e : N) : Bool :=
+  if e.op == opCtor then tvsArgsIn vs e.ys
+  else if e.op == opReset then
+    match e.ys with | v :: _ => tvsNatIn vs v | [] => false
+  else if e.op == opReuse then
+    match e.ys with | v :: _ :: rest => tvsNatIn vs v && tvsArgsIn vs rest | _ => false
+  else if e.op == opProj || e.op == opSProj || e.op == opUProj
+      || e.op == opBox || e.op == opUnbox || e.op == opIsShared then
+    match e.ys with | v :: _ => tvsNatIn vs v | [] => false
+  else if e.op == opFap || e.op == opPap || e.op == opPrim then
+    tvsArgsIn vs e.ys
+  else if e.op == opCInd then
+    match e.ys with | v :: rest => tvsNatIn vs v && tvsArgsIn vs rest | [] => false
+  else if e.op == opAp then
+    tvsNatIn vs e.a && tvsArgsIn vs e.ys
+  else if e.op == opLit || e.op == opLitStr then true
+  else false
+
+def tvsPushVars (uniq : Bool) : List Nat → List Nat → Option (List Nat)
+  | [], seen => some seen
+  | x :: xs, seen =>
+    if uniq && tvsNatMem x seen then none
+    else tvsPushVars uniq xs (x :: seen)
+
+def tvsPrependVars : List Nat → List Nat → List Nat
+  | [], vs => vs
+  | x :: xs, vs => tvsPrependVars xs (x :: vs)
+
+mutual
+def tvsCheckBody (uniq : Bool) (vs jps seenV seenJ : List Nat) : N → Option (List Nat × List Nat)
+  | ⟨op, fa, fb, fc, fd, ys, s, kids⟩ =>
+    let n : N := { op := op, a := fa, b := fb, c := fc, d := fd, ys := ys, s := s, kids := kids }
+    if op == opVDecl then
+      match kids with
+      | [e, b] =>
+        if tvsExprOk vs e then
+          match tvsLiveBindsOf (vdeclBinds n) with
+          | some ps =>
+            let bvs := tvsParamVars ps
+            if tvsNatNodup bvs then
+              match tvsPushVars uniq bvs seenV with
+              | some seenV1 => tvsCheckBody uniq (tvsPrependVars bvs vs) jps seenV1 seenJ b
+              | none => none
+            else none
+          | none => none
+        else none
+      | _ => none
+    else if op == opJDecl then
+      match kids with
+      | [jb, b] =>
+        let ps := paramsOf ys
+        let pvs := tvsParamVars ps
+        if fa >= 0 && tvIntsEq (paramsTo ps) ys && tvsNatNodup pvs
+            && !tvsNatMem fa.toNat jps && (!uniq || !tvsNatMem fa.toNat seenJ) then
+          match tvsPushVars uniq pvs seenV with
+          | some seenV1 =>
+            match tvsCheckBody uniq (tvsPrependVars pvs vs) jps seenV1 (fa.toNat :: seenJ) jb with
+            | some (seenV2, seenJ2) =>
+              tvsCheckBody uniq vs (fa.toNat :: jps) seenV2 seenJ2 b
+            | none => none
+          | none => none
+        else none
+      | _ => none
+    else if op == opSet then
+      match kids with
+      | [b] =>
+        let ok := tvsNatIn vs fa &&
+          if fc == 1 then match ys with | [y, i] => tvsArgIn vs y && tvsNatIn vs i | _ => false
+          else match ys with | [y] => tvsArgIn vs y | _ => false
+        if ok then tvsCheckBody uniq vs jps seenV seenJ b else none
+      | _ => none
+    else if op == opSetTag then
+      match kids with
+      | [b] => if tvsNatIn vs fa then tvsCheckBody uniq vs jps seenV seenJ b else none
+      | _ => none
+    else if op == opSSet || op == opUSet then
+      match kids with
+      | [b] =>
+        let ok := tvsNatIn vs fa && match ys with | [y] => tvsNatIn vs y | _ => false
+        if ok then tvsCheckBody uniq vs jps seenV seenJ b else none
+      | _ => none
+    else if op == opInc || op == opDec then
+      match kids with
+      | [b] => if tvsArgIn vs fa then tvsCheckBody uniq vs jps seenV seenJ b else none
+      | _ => none
+    else if op == opDel then
+      match kids with
+      | [b] => if tvsNatIn vs fa then tvsCheckBody uniq vs jps seenV seenJ b else none
+      | _ => none
+    else if op == opMData then
+      match kids with
+      | [b] => tvsCheckBody uniq vs jps seenV seenJ b
+      | _ => none
+    else if op == opCase then
+      if tvsNatIn vs fa then tvsCheckAlts uniq vs jps seenV seenJ kids else none
+    else if op == opRet then
+      if tvsArgsIn vs ys then some (seenV, seenJ) else none
+    else if op == opJmp then
+      if fa >= 0 && tvsNatMem fa.toNat jps && tvsArgsIn vs ys then some (seenV, seenJ) else none
+    else if op == opUnreachable then
+      some (seenV, seenJ)
+    else none
+
+def tvsCheckAlts (uniq : Bool) (vs jps seenV seenJ : List Nat) : List N → Option (List Nat × List Nat)
+  | [] => some (seenV, seenJ)
+  | ⟨aop, _, _, _, _, _, _, akids⟩ :: alts =>
+    if aop == opAltCtor || aop == opAltDefault then
+      match akids with
+      | [ab] =>
+        match tvsCheckBody uniq vs jps seenV seenJ ab with
+        | some (seenV1, seenJ1) => tvsCheckAlts uniq vs jps seenV1 seenJ1 alts
+        | none => none
+      | _ => none
+    else none
+end
+
+def tvsScopedDecl (d : Decl) : Bool :=
+  let pvs := tvsParamVars d.xs
+  !d.ext && tvsNatNodup pvs && (tvsCheckBody false pvs [] pvs [] d.body).isSome
+
+def tvsUniqueDecl (d : Decl) : Bool :=
+  let pvs := tvsParamVars d.xs
+  !d.ext && tvsNatNodup pvs && (tvsCheckBody true pvs [] pvs [] d.body).isSome
+
+def tvsMaxInt (y : Int) (m : Nat) : Nat :=
+  if y >= 0 && y.toNat > m then y.toNat else m
+
+def tvsMaxInts : List Int → Nat → Nat
+  | [], m => m
+  | y :: ys, m => tvsMaxInts ys (tvsMaxInt y m)
+
+mutual
+def tvsMaxIdNode : N → Nat → Nat
+  | ⟨_, fa, _, _, _, ys, _, kids⟩, m =>
+    tvsMaxIdNodes kids (tvsMaxInts ys (tvsMaxInt fa m))
+
+def tvsMaxIdNodes : List N → Nat → Nat
+  | [], m => m
+  | k :: ks, m => tvsMaxIdNodes ks (tvsMaxIdNode k m)
+end
+
+def tvsMaxIdDecl (d : Decl) : Nat :=
+  tvsMaxIdNode d.body (tvMaxVarParams d.xs 0)
+
+-- Check whether variable `x` is ever read in a `Nat`-only (non-arg) position where negative `argIrr` is invalid.
+def tvsExprUsesAsNat (x : Nat) (e : N) : Bool :=
+  if e.op == opReset || e.op == opProj || e.op == opSProj || e.op == opUProj
+      || e.op == opBox || e.op == opUnbox || e.op == opIsShared || e.op == opCInd then
+    match e.ys with | v :: _ => v >= 0 && v.toNat == x | [] => false
+  else if e.op == opReuse then
+    match e.ys with | v :: _ :: _ => v >= 0 && v.toNat == x | _ => false
+  else if e.op == opAp then
+    e.a >= 0 && e.a.toNat == x
+  else false
+
+mutual
+def tvsBodyUsesAsNat (x : Nat) : N → Bool
+  | ⟨op, fa, fb, fc, fd, ys, s, kids⟩ =>
+    let n : N := { op := op, a := fa, b := fb, c := fc, d := fd, ys := ys, s := s, kids := kids }
+    if op == opVDecl then
+      match kids with
+      | [e, b] => tvsExprUsesAsNat x e || (!tvBindsContain x (vdeclBinds n) && tvsBodyUsesAsNat x b)
+      | _ => false
+    else if op == opJDecl then
+      match kids with
+      | [jb, b] => (!tvParamsContain x (paramsOf ys) && tvsBodyUsesAsNat x jb) || tvsBodyUsesAsNat x b
+      | _ => false
+    else if op == opSet then
+      (fa >= 0 && fa.toNat == x) ||
+        (fc == 1 && match ys with | [_, i] => i >= 0 && i.toNat == x | _ => false) ||
+        match kids with | [b] => tvsBodyUsesAsNat x b | _ => false
+    else if op == opSetTag || op == opDel then
+      (fa >= 0 && fa.toNat == x) ||
+        match kids with | [b] => tvsBodyUsesAsNat x b | _ => false
+    else if op == opSSet || op == opUSet then
+      (fa >= 0 && fa.toNat == x) ||
+        (match ys with | [y] => y >= 0 && y.toNat == x | _ => false) ||
+        match kids with | [b] => tvsBodyUsesAsNat x b | _ => false
+    else if op == opCase then
+      (fa >= 0 && fa.toNat == x) || tvsAltsUseAsNat x kids
+    else if op == opInc || op == opDec || op == opMData then
+      match kids with | [b] => tvsBodyUsesAsNat x b | _ => false
+    else false
+
+def tvsAltsUseAsNat (x : Nat) : List N → Bool
+  | [] => false
+  | ⟨_, _, _, _, _, _, _, [ab]⟩ :: alts => tvsBodyUsesAsNat x ab || tvsAltsUseAsNat x alts
+  | _ :: alts => tvsAltsUseAsNat x alts
+end
+
+def tvsZipParamsSafe (body : N) : List Param → List Int → Option (List (Nat × Int))
+  | [], [] => some []
+  | p :: ps, y :: ys =>
+    if y >= 0 || !tvsBodyUsesAsNat p.x body then
+      match tvsZipParamsSafe body ps ys with
+      | some m => some ((p.x, y) :: m)
+      | none => none
+    else none
+  | _, _ => none
+
+-- Exact variable-mention check (including `opAp.a`, `opReuse` head and args, `opLit`/`opLitStr` ignored).
+def tvsExprMentionsVar (x : Nat) (e : N) : Bool :=
+  if e.op == opLit || e.op == opLitStr then false
+  else if e.op == opReuse then
+    match e.ys with | v :: _ :: rest => (v >= 0 && v.toNat == x) || tvArgsUseVar x rest | _ => false
+  else if e.op == opAp then
+    (e.a >= 0 && e.a.toNat == x) || tvArgsUseVar x e.ys
+  else tvArgsUseVar x e.ys
+
+mutual
+def tvsBodyMentionsVar (x : Nat) : N → Bool
+  | ⟨op, fa, fb, fc, fd, ys, s, kids⟩ =>
+    let n : N := { op := op, a := fa, b := fb, c := fc, d := fd, ys := ys, s := s, kids := kids }
+    if op == opVDecl then
+      match kids with
+      | [e, b] => tvsExprMentionsVar x e || (!tvBindsContain x (vdeclBinds n) && tvsBodyMentionsVar x b)
+      | _ => false
+    else if op == opJDecl then
+      match kids with
+      | [jb, b] => (!tvParamsContain x (paramsOf ys) && tvsBodyMentionsVar x jb) || tvsBodyMentionsVar x b
+      | _ => false
+    else if op == opCase then
+      (fa >= 0 && fa.toNat == x) || tvsAltsMentionVar x kids
+    else if op == opRet || op == opJmp then
+      tvArgsUseVar x ys
+    else if op == opUnreachable then false
+    else if op == opMData then
+      match kids with | [b] => tvsBodyMentionsVar x b | _ => false
+    else if op == opSet || op == opSSet || op == opUSet then
+      (fa >= 0 && fa.toNat == x) || tvArgsUseVar x ys ||
+        match kids with | [b] => tvsBodyMentionsVar x b | _ => false
+    else if op == opSetTag || op == opInc || op == opDec || op == opDel then
+      (fa >= 0 && fa.toNat == x) ||
+        match kids with | [b] => tvsBodyMentionsVar x b | _ => false
+    else true
+
+def tvsAltsMentionVar (x : Nat) : List N → Bool
+  | [] => false
+  | ⟨_, _, _, _, _, _, _, [ab]⟩ :: alts => tvsBodyMentionsVar x ab || tvsAltsMentionVar x alts
+  | _ :: alts => tvsAltsMentionVar x alts
+end
+
+-- Unified total renamer / instantiator (used by freshen, join canonicalization, callee unfolding, and join beta).
+def tvsRenArg (vm : List (Nat × Int)) (y : Int) : Int :=
+  if y < 0 then y
+  else match vm.lookup y.toNat with
+    | some v => v
+    | none => y
+
+def tvsRenArgs (vm : List (Nat × Int)) : List Int → List Int
+  | [] => []
+  | y :: ys => tvsRenArg vm y :: tvsRenArgs vm ys
+
+def tvsRenExpr (vm : List (Nat × Int)) (e : N) : N :=
+  if e.op == opLit || e.op == opLitStr then e
+  else if e.op == opReuse then
+    match e.ys with
+    | v :: u :: rest => { e with ys := tvsRenArg vm v :: u :: tvsRenArgs vm rest }
+    | _ => e
+  else if e.op == opAp then
+    { e with a := tvsRenArg vm e.a, ys := tvsRenArgs vm e.ys }
+  else { e with ys := tvsRenArgs vm e.ys }
+
+def tvsRenParams (renV : Bool) (vm : List (Nat × Int)) (next : Nat) : List Param → Nat × List (Nat × Int) × List Param
+  | [] => (next, vm, [])
+  | p :: ps =>
+    if renV then
+      let (n1, vm1, ps1) := tvsRenParams true ((p.x, (next : Int)) :: vm) (next + 1) ps
+      (n1, vm1, { p with x := next } :: ps1)
+    else
+      let (n1, vm1, ps1) := tvsRenParams false ((p.x, (p.x : Int)) :: vm) next ps
+      (n1, vm1, p :: ps1)
+
+def tvsBindsToExtra : List Param → List Int
+  | [] => []
+  | p :: ps => (p.x : Int) :: p.ty :: tvsBindsToExtra ps
+
+mutual
+def tvsRenBody (vm : List (Nat × Int)) (jm : List (Nat × Nat)) (renV renJ : Bool) (next : Nat) : N → Nat × N
+  | ⟨op, fa, fb, fc, fd, ys, s, kids⟩ =>
+    let n : N := { op := op, a := fa, b := fb, c := fc, d := fd, ys := ys, s := s, kids := kids }
+    if op == opVDecl then
+      match kids with
+      | [e, b] =>
+        let e' := tvsRenExpr vm e
+        match tvsLiveBindsOf (vdeclBinds n) with
+        | some (p0 :: pr) =>
+          let (n1, vm1, ps') := tvsRenParams renV vm next (p0 :: pr)
+          let (n2, b') := tvsRenBody vm1 jm renV renJ n1 b
+          match ps' with
+          | q0 :: qr =>
+            (n2, { op := opVDecl, a := (q0.x : Int), b := q0.ty, c := fc, d := fd,
+                   ys := tvsBindsToExtra qr, s := s, kids := [e', b'] })
+          | [] => (n2, n)
+        | _ => (next, n)
+      | _ => (next, n)
+    else if op == opJDecl then
+      match kids with
+      | [jb, b] =>
+        let j := fa.toNat
+        let (j', n1) := if renJ then (next, next + 1) else (j, next)
+        let (n2, vmJ, ps') := tvsRenParams renV vm n1 (paramsOf ys)
+        let (n3, jb') := tvsRenBody vmJ jm renV renJ n2 jb
+        let jm' := if renJ then (j, j') :: jm else (j, j) :: jm
+        let (n4, b') := tvsRenBody vm jm' renV renJ n3 b
+        (n4, { op := opJDecl, a := (j' : Int), b := fb, c := fc, d := fd,
+               ys := paramsTo ps', s := s, kids := [jb', b'] })
+      | _ => (next, n)
+    else if op == opCase then
+      let (n1, alts') := tvsRenAlts vm jm renV renJ next kids
+      (n1, { n with a := tvsRenArg vm fa, kids := alts' })
+    else if op == opRet then
+      (next, { n with ys := tvsRenArgs vm ys })
+    else if op == opJmp then
+      let j' := (jm.lookup fa.toNat).getD fa.toNat
+      (next, { n with a := (j' : Int), ys := tvsRenArgs vm ys })
+    else if op == opUnreachable then
+      (next, n)
+    else if op == opMData then
+      match kids with
+      | [b] =>
+        let (n1, b') := tvsRenBody vm jm renV renJ next b
+        (n1, { n with kids := [b'] })
+      | _ => (next, n)
+    else if op == opSet || op == opSSet || op == opUSet then
+      match kids with
+      | [b] =>
+        let (n1, b') := tvsRenBody vm jm renV renJ next b
+        (n1, { n with a := tvsRenArg vm fa, ys := tvsRenArgs vm ys, kids := [b'] })
+      | _ => (next, n)
+    else if op == opSetTag || op == opInc || op == opDec || op == opDel then
+      match kids with
+      | [b] =>
+        let (n1, b') := tvsRenBody vm jm renV renJ next b
+        (n1, { n with a := tvsRenArg vm fa, kids := [b'] })
+      | _ => (next, n)
+    else (next, n)
+
+def tvsRenAlts (vm : List (Nat × Int)) (jm : List (Nat × Nat)) (renV renJ : Bool) (next : Nat) : List N → Nat × List N
+  | [] => (next, [])
+  | ⟨aop, aa, ab, ac, ad, ays, as_, akids⟩ :: alts =>
+    match akids with
+    | [kb] =>
+      let (n1, kb') := tvsRenBody vm jm renV renJ next kb
+      let (n2, alts') := tvsRenAlts vm jm renV renJ n1 alts
+      (n2, { op := aop, a := aa, b := ab, c := ac, d := ad, ys := ays, s := as_, kids := [kb'] } :: alts')
+    | _ =>
+      let (n2, alts') := tvsRenAlts vm jm renV renJ next alts
+      (n2, { op := aop, a := aa, b := ab, c := ac, d := ad, ys := ays, s := as_, kids := akids } :: alts')
+end
+
+def tvsMapMask (f : Decl → Decl) : List Bool → List Decl → List Decl
+  | _, [] => []
+  | [], ds => ds
+  | m :: ms, d :: ds => (if m && !d.ext && !declIsClosed d then f d else d) :: tvsMapMask f ms ds
+
+-- Micro-Pass 1: Freshen local variable binders into strict SSA uniqueness (`d.xs` and `jdecl` IDs untouched).
+-- Requires `tvsUniqueDecl` because `Lrc.Sem.exec` evaluates join-point bodies in the caller's live `Frame`.
+def tvFreshenDecl (d : Decl) : Decl :=
+  if tvsUniqueDecl d then
+    { d with body := (tvsRenBody [] [] true false (tvsMaxIdDecl d + 1) d.body).2 }
+  else d
+
+def tvFreshenMask (mask : List Bool) (ds : List Decl) : List Decl :=
+  tvsMapMask tvFreshenDecl mask ds
+
+-- Final canonicalizer: Renumber ONLY `jdecl`/`jmp` IDs in pre-order `1, 2, 3, ...` independent of `vdecl` counts.
+def tvCanonJoinDecl (d : Decl) : Decl :=
+  if tvsScopedDecl d then
+    { d with body := (tvsRenBody [] [] false true 1 d.body).2 }
+  else d
+
+def tvCanonJoinMask (mask : List Bool) (ds : List Decl) : List Decl :=
+  tvsMapMask tvCanonJoinDecl mask ds
+
+-- Micro-Pass 2: Fuel-exact non-recursive callee unfolding (`opFap`).
+mutual
+def tvsMentionsFn (f : Nat) : N → Bool
+  | ⟨op, fa, _, _, _, _, _, kids⟩ =>
+    ((op == opFap || op == opPap) && fa.toNat == f) || tvsMentionsFnList f kids
+
+def tvsMentionsFnList (f : Nat) : List N → Bool
+  | [] => false
+  | k :: ks => tvsMentionsFn f k || tvsMentionsFnList f ks
+end
+
+mutual
+def tvsAllRetsArity (m : Nat) : N → Bool
+  | ⟨op, _, _, _, _, ys, _, kids⟩ =>
+    if op == opRet then ys.length == m
+    else if op == opVDecl then match kids with | [_, b] => tvsAllRetsArity m b | _ => true
+    else if op == opJDecl then match kids with | [jb, b] => tvsAllRetsArity m jb && tvsAllRetsArity m b | _ => true
+    else if op == opCase then tvsAllRetsArityAlts m kids
+    else if op == opJmp || op == opUnreachable then true
+    else match kids with | [b] => tvsAllRetsArity m b | _ => true
+
+def tvsAllRetsArityAlts (m : Nat) : List N → Bool
+  | [] => true
+  | ⟨_, _, _, _, _, _, _, [ab]⟩ :: alts => tvsAllRetsArity m ab && tvsAllRetsArityAlts m alts
+  | _ :: alts => tvsAllRetsArityAlts m alts
+end
+
+mutual
+def tvsCanDeepen (nImg : Nat) : N → Bool
+  | ⟨op, fa, fb, _, _, _, _, kids⟩ =>
+    if op == opVDecl then
+      match kids with
+      | [e, b] =>
+        let eOk :=
+          if e.op == opAp then false
+          else if e.op == opCInd then e.b >= 0
+          else if e.op == opFap then !(nImg > 0 && isOwnFn nImg (fapFn e)) && e.b >= -1
+          else true
+        eOk && tvsCanDeepen nImg b
+      | _ => false
+    else if op == opJDecl then
+      match kids with | [jb, b] => tvsCanDeepen nImg jb && tvsCanDeepen nImg b | _ => false
+    else if op == opMData then
+      (fa != 1 || fb >= 0) && match kids with | [b] => tvsCanDeepen nImg b | _ => false
+    else if op == opCase then tvsCanDeepenAlts nImg kids
+    else if op == opRet || op == opJmp || op == opUnreachable then true
+    else match kids with | [b] => tvsCanDeepen nImg b | _ => false
+
+def tvsCanDeepenAlts (nImg : Nat) : List N → Bool
+  | [] => true
+  | ⟨_, _, _, _, _, _, _, [ab]⟩ :: alts => tvsCanDeepen nImg ab && tvsCanDeepenAlts nImg alts
+  | _ :: _ => false
+end
+
+mutual
+def tvsDeepen (shift : Nat) : N → N
+  | ⟨op, fa, fb, fc, fd, ys, s, kids⟩ =>
+    let n : N := { op := op, a := fa, b := fb, c := fc, d := fd, ys := ys, s := s, kids := kids }
+    if op == opVDecl then
+      match kids with
+      | [e, b] =>
+        let e' := if e.op == opFap || e.op == opCInd then { e with b := e.b + (shift : Int) } else e
+        { n with kids := [e', tvsDeepen shift b] }
+      | _ => n
+    else if op == opJDecl then
+      match kids with | [jb, b] => { n with kids := [tvsDeepen shift jb, tvsDeepen shift b] } | _ => n
+    else if op == opMData then
+      match kids with
+      | [b] => { n with b := (if fa == 1 then fb + (shift : Int) else fb), kids := [tvsDeepen shift b] }
+      | _ => n
+    else if op == opCase then { n with kids := tvsDeepenAlts shift kids }
+    else if op == opRet || op == opJmp || op == opUnreachable then n
+    else match kids with | [b] => { n with kids := [tvsDeepen shift b] } | _ => n
+
+def tvsDeepenAlts (shift : Nat) : List N → List N
+  | [] => []
+  | ⟨aop, aa, ab, ac, ad, ays, as_, akids⟩ :: alts =>
+    let alt' := match akids with
+      | [kb] => { op := aop, a := aa, b := ab, c := ac, d := ad, ys := ays, s := as_, kids := [tvsDeepen shift kb] }
+      | _ => { op := aop, a := aa, b := ab, c := ac, d := ad, ys := ays, s := as_, kids := akids }
+    alt' :: tvsDeepenAlts shift alts
+end
+
+mutual
+def tvsRetToJmp (j : Nat) : N → N
+  | ⟨op, fa, fb, fc, fd, ys, s, kids⟩ =>
+    let n : N := { op := op, a := fa, b := fb, c := fc, d := fd, ys := ys, s := s, kids := kids }
+    if op == opRet then mkJmp j ys
+    else if op == opVDecl then
+      match kids with | [e, b] => { n with kids := [e, tvsRetToJmp j b] } | _ => n
+    else if op == opJDecl then
+      match kids with | [jb, b] => { n with kids := [tvsRetToJmp j jb, tvsRetToJmp j b] } | _ => n
+    else if op == opCase then { n with kids := tvsRetToJmpAlts j kids }
+    else if op == opJmp || op == opUnreachable then n
+    else match kids with | [b] => { n with kids := [tvsRetToJmp j b] } | _ => n
+
+def tvsRetToJmpAlts (j : Nat) : List N → List N
+  | [] => []
+  | ⟨aop, aa, ab, ac, ad, ays, as_, akids⟩ :: alts =>
+    let alt' := match akids with
+      | [kb] => { op := aop, a := aa, b := ab, c := ac, d := ad, ys := ays, s := as_, kids := [tvsRetToJmp j kb] }
+      | _ => { op := aop, a := aa, b := ab, c := ac, d := ad, ys := ays, s := as_, kids := akids }
+    alt' :: tvsRetToJmpAlts j alts
+end
+
+def tvUnfoldMaxSize : Nat := 64
+
+def tvsTryUnfold (nImg curF maxCalleeSz : Nat) (fast : Bool) (tab : TvDeclTrie) (ds : List Decl)
+    (e : N) (psRet : List Param) (next : Nat) : Option (Nat × Nat × N) :=
+  if e.op == opFap && e.kids.isEmpty && !fapClosed e && !fapCold e && e.b >= -1 then
+    let f := fapFn e
+    if f == curF then none
+    else match tvLookupDecl fast tab ds f with
+      | some g =>
+        let isOwn := nImg > 0 && isOwnFn nImg f
+        let depthShift := if isOwn || e.b < 0 then 0 else e.b.toNat + 1
+        if !g.ext && !declIsClosed g && tvNodeSize g.body <= maxCalleeSz && !tvsMentionsFn g.f g.body
+            && tvsUniqueDecl g && tvsAllRetsArity psRet.length g.body
+            && (depthShift == 0 || tvsCanDeepen nImg g.body) then
+          match tvsZipParamsSafe g.body g.xs e.ys with
+          | some vm =>
+            let (n1, gb1) := tvsRenBody vm [] true true next g.body
+            let gb2 := if depthShift == 0 then gb1 else tvsDeepen depthShift gb1
+            let gb3 := if isOwn then gb2 else mkGuard depthShift gb2
+            let jCont := n1
+            some (jCont, n1 + 1, tvsRetToJmp jCont gb3)
+          | none => none
+        else none
+      | none => none
+  else none
+
+mutual
+def tvsUnfoldBody (nImg curF maxCalleeSz : Nat) (fast : Bool) (tab : TvDeclTrie) (ds : List Decl)
+    (next : Nat) : N → Nat × N
+  | ⟨op, fa, fb, fc, fd, ys, s, kids⟩ =>
+    let n : N := { op := op, a := fa, b := fb, c := fc, d := fd, ys := ys, s := s, kids := kids }
+    if op == opVDecl then
+      match kids with
+      | [e, k] =>
+        match tvsLiveBindsOf (vdeclBinds n) with
+        | some psRet =>
+          match tvsTryUnfold nImg curF maxCalleeSz fast tab ds e psRet next with
+          | some (jCont, n1, inlBody) =>
+            let (n2, k') := tvsUnfoldBody nImg curF maxCalleeSz fast tab ds n1 k
+            (n2, mkJDecl jCont psRet k' inlBody)
+          | none =>
+            let (n1, k') := tvsUnfoldBody nImg curF maxCalleeSz fast tab ds next k
+            (n1, { n with kids := [e, k'] })
+        | none => (next, n)
+      | _ => (next, n)
+    else if op == opJDecl then
+      match kids with
+      | [jb, b] =>
+        let (n1, jb') := tvsUnfoldBody nImg curF maxCalleeSz fast tab ds next jb
+        let (n2, b') := tvsUnfoldBody nImg curF maxCalleeSz fast tab ds n1 b
+        (n2, { n with kids := [jb', b'] })
+      | _ => (next, n)
+    else if op == opCase then
+      let (n1, alts') := tvsUnfoldAlts nImg curF maxCalleeSz fast tab ds next kids
+      (n1, { n with kids := alts' })
+    else if op == opRet || op == opJmp || op == opUnreachable then
+      (next, n)
+    else match kids with
+      | [b] =>
+        let (n1, b') := tvsUnfoldBody nImg curF maxCalleeSz fast tab ds next b
+        (n1, { n with kids := [b'] })
+      | _ => (next, n)
+
+def tvsUnfoldAlts (nImg curF maxCalleeSz : Nat) (fast : Bool) (tab : TvDeclTrie) (ds : List Decl)
+    (next : Nat) : List N → Nat × List N
+  | [] => (next, [])
+  | ⟨aop, aa, ab, ac, ad, ays, as_, akids⟩ :: alts =>
+    match akids with
+    | [kb] =>
+      let (n1, kb') := tvsUnfoldBody nImg curF maxCalleeSz fast tab ds next kb
+      let (n2, alts') := tvsUnfoldAlts nImg curF maxCalleeSz fast tab ds n1 alts
+      (n2, { op := aop, a := aa, b := ab, c := ac, d := ad, ys := ays, s := as_, kids := [kb'] } :: alts')
+    | _ =>
+      let (n2, alts') := tvsUnfoldAlts nImg curF maxCalleeSz fast tab ds next alts
+      (n2, { op := aop, a := aa, b := ab, c := ac, d := ad, ys := ays, s := as_, kids := akids } :: alts')
+end
+
+def tvUnfoldStepDeclWith (nImg maxCalleeSz : Nat) (fast : Bool) (tab : TvDeclTrie) (ds : List Decl) (d : Decl) : Decl :=
+  if tvsUniqueDecl d then
+    { d with body := (tvsUnfoldBody nImg d.f maxCalleeSz fast tab ds (tvsMaxIdDecl d + 1) d.body).2 }
+  else d
+
+def tvUnfoldStepMask (nImg : Nat) (mask : List Bool) (ds : List Decl) : List Decl :=
+  let fast := tvsAllIdsLtPow32 ds
+  let tab := if fast then tvTrieOfDecls ds else .leaf
+  tvsMapMask (tvUnfoldStepDeclWith nImg tvUnfoldMaxSize fast tab ds) mask ds
+
+-- Micro-Pass 3: Join-point beta reduction (`cnt == 0` drop, `cnt == 1` inline, `cnt == 2 && size <= 10` inline).
+mutual
+def tvsCountJmp (j : Nat) : N → Nat
+  | ⟨op, fa, _, _, _, _, _, kids⟩ =>
+    if op == opJmp then (if fa.toNat == j then 1 else 0)
+    else if op == opVDecl then match kids with | [_, b] => tvsCountJmp j b | _ => 0
+    else if op == opJDecl then match kids with | [jb, b] => tvsCountJmp j jb + tvsCountJmp j b | _ => 0
+    else if op == opCase then tvsCountJmpAlts j kids
+    else if op == opRet || op == opUnreachable then 0
+    else match kids with | [b] => tvsCountJmp j b | _ => 0
+
+def tvsCountJmpAlts (j : Nat) : List N → Nat
+  | [] => 0
+  | ⟨_, _, _, _, _, _, _, [ab]⟩ :: alts => tvsCountJmp j ab + tvsCountJmpAlts j alts
+  | _ :: alts => tvsCountJmpAlts j alts
+end
+
+mutual
+def tvsAllJmpsSafe (j : Nat) (ps : List Param) (jb : N) : N → Bool
+  | ⟨op, fa, _, _, _, ys, _, kids⟩ =>
+    if op == opJmp then
+      if fa.toNat == j then (tvsZipParamsSafe jb ps ys).isSome else true
+    else if op == opVDecl then match kids with | [_, b] => tvsAllJmpsSafe j ps jb b | _ => true
+    else if op == opJDecl then
+      fa.toNat != j && match kids with | [cjb, b] => tvsAllJmpsSafe j ps jb cjb && tvsAllJmpsSafe j ps jb b | _ => true
+    else if op == opCase then tvsAllJmpsSafeAlts j ps jb kids
+    else if op == opRet || op == opUnreachable then true
+    else match kids with | [b] => tvsAllJmpsSafe j ps jb b | _ => true
+
+def tvsAllJmpsSafeAlts (j : Nat) (ps : List Param) (jb : N) : List N → Bool
+  | [] => true
+  | ⟨_, _, _, _, _, _, _, [ab]⟩ :: alts => tvsAllJmpsSafe j ps jb ab && tvsAllJmpsSafeAlts j ps jb alts
+  | _ :: alts => tvsAllJmpsSafeAlts j ps jb alts
+end
+
+mutual
+def tvsReplaceJmps (j : Nat) (ps : List Param) (jb : N) (next : Nat) : N → Nat × N
+  | ⟨op, fa, fb, fc, fd, ys, s, kids⟩ =>
+    let n : N := { op := op, a := fa, b := fb, c := fc, d := fd, ys := ys, s := s, kids := kids }
+    if op == opJmp && fa.toNat == j then
+      match tvsZipParamsSafe jb ps ys with
+      | some vm => tvsRenBody vm [] true true next jb
+      | none => (next, n)
+    else if op == opVDecl then
+      match kids with
+      | [e, b] =>
+        let (n1, b') := tvsReplaceJmps j ps jb next b
+        (n1, { n with kids := [e, b'] })
+      | _ => (next, n)
+    else if op == opJDecl then
+      match kids with
+      | [cjb, b] =>
+        let (n1, cjb') := tvsReplaceJmps j ps jb next cjb
+        let (n2, b') := tvsReplaceJmps j ps jb n1 b
+        (n2, { n with kids := [cjb', b'] })
+      | _ => (next, n)
+    else if op == opCase then
+      let (n1, alts') := tvsReplaceJmpsAlts j ps jb next kids
+      (n1, { n with kids := alts' })
+    else if op == opRet || op == opJmp || op == opUnreachable then (next, n)
+    else match kids with
+      | [b] =>
+        let (n1, b') := tvsReplaceJmps j ps jb next b
+        (n1, { n with kids := [b'] })
+      | _ => (next, n)
+
+def tvsReplaceJmpsAlts (j : Nat) (ps : List Param) (jb : N) (next : Nat) : List N → Nat × List N
+  | [] => (next, [])
+  | ⟨aop, aa, ab, ac, ad, ays, as_, akids⟩ :: alts =>
+    match akids with
+    | [kb] =>
+      let (n1, kb') := tvsReplaceJmps j ps jb next kb
+      let (n2, alts') := tvsReplaceJmpsAlts j ps jb n1 alts
+      (n2, { op := aop, a := aa, b := ab, c := ac, d := ad, ys := ays, s := as_, kids := [kb'] } :: alts')
+    | _ =>
+      let (n2, alts') := tvsReplaceJmpsAlts j ps jb next alts
+      (n2, { op := aop, a := aa, b := ab, c := ac, d := ad, ys := ays, s := as_, kids := akids } :: alts')
+end
+
+mutual
+def tvsJoinBetaBody (next : Nat) : N → Nat × N
+  | ⟨op, fa, fb, fc, fd, ys, s, kids⟩ =>
+    let n : N := { op := op, a := fa, b := fb, c := fc, d := fd, ys := ys, s := s, kids := kids }
+    if op == opJDecl then
+      match kids with
+      | [jb, b] =>
+        let (n1, jb') := tvsJoinBetaBody next jb
+        let (n2, b') := tvsJoinBetaBody n1 b
+        let j := fa.toNat
+        let ps := paramsOf ys
+        let cnt := tvsCountJmp j b'
+        if cnt == 0 then (n2, b')
+        else if (cnt == 1 || (cnt == 2 && tvNodeSize jb' <= 10)) && tvsAllJmpsSafe j ps jb' b' then
+          tvsReplaceJmps j ps jb' n2 b'
+        else (n2, { n with kids := [jb', b'] })
+      | _ => (next, n)
+    else if op == opVDecl then
+      match kids with
+      | [e, b] =>
+        let (n1, b') := tvsJoinBetaBody next b
+        (n1, { n with kids := [e, b'] })
+      | _ => (next, n)
+    else if op == opCase then
+      let (n1, alts') := tvsJoinBetaAlts next kids
+      (n1, { n with kids := alts' })
+    else if op == opRet || op == opJmp || op == opUnreachable then (next, n)
+    else match kids with
+      | [b] =>
+        let (n1, b') := tvsJoinBetaBody next b
+        (n1, { n with kids := [b'] })
+      | _ => (next, n)
+
+def tvsJoinBetaAlts (next : Nat) : List N → Nat × List N
+  | [] => (next, [])
+  | ⟨aop, aa, ab, ac, ad, ays, as_, akids⟩ :: alts =>
+    match akids with
+    | [kb] =>
+      let (n1, kb') := tvsJoinBetaBody next kb
+      let (n2, alts') := tvsJoinBetaAlts n1 alts
+      (n2, { op := aop, a := aa, b := ab, c := ac, d := ad, ys := ays, s := as_, kids := [kb'] } :: alts')
+    | _ =>
+      let (n2, alts') := tvsJoinBetaAlts next alts
+      (n2, { op := aop, a := aa, b := ab, c := ac, d := ad, ys := ays, s := as_, kids := akids } :: alts')
+end
+
+def tvJoinBetaDecl (d : Decl) : Decl :=
+  if tvsUniqueDecl d then
+    { d with body := (tvsJoinBetaBody (tvsMaxIdDecl d + 1) d.body).2 }
+  else d
+
+def tvJoinBetaMask (mask : List Bool) (ds : List Decl) : List Decl :=
+  tvsMapMask tvJoinBetaDecl mask ds
+
+-- Micro-Pass 4: Known-tag `case` folding and known read-only constructor `proj` beta substitution (`st1 = st2`).
+-- Note: `opCtor` bindings stay in place here; Micro-Pass 5 removes dead ones under `HeapBij`.
+def tvsCtorReadOnlyExpr (x nFields : Nat) (e : N) : Bool :=
+  if e.op == opProj && projVar e == x then projIdx e < nFields
+  else !tvsExprMentionsVar x e
+
+mutual
+def tvsCtorReadOnly (x nFields : Nat) : N → Bool
+  | ⟨op, fa, fb, fc, fd, ys, s, kids⟩ =>
+    let n : N := { op := op, a := fa, b := fb, c := fc, d := fd, ys := ys, s := s, kids := kids }
+    if op == opVDecl then
+      match kids with
+      | [e, b] =>
+        tvsCtorReadOnlyExpr x nFields e &&
+          (tvBindsContain x (vdeclBinds n) || tvsCtorReadOnly x nFields b)
+      | _ => false
+    else if op == opJDecl then
+      match kids with
+      | [jb, b] =>
+        (tvParamsContain x (paramsOf ys) || tvsCtorReadOnly x nFields jb) &&
+          tvsCtorReadOnly x nFields b
+      | _ => false
+    else if op == opCase then
+      tvsCtorReadOnlyAlts x nFields kids
+    else if op == opRet || op == opJmp then
+      !tvArgsUseVar x ys
+    else if op == opUnreachable then true
+    else if op == opMData then
+      match kids with | [b] => tvsCtorReadOnly x nFields b | _ => false
+    else if op == opSet || op == opSSet || op == opUSet then
+      !(fa >= 0 && fa.toNat == x) && !tvArgsUseVar x ys &&
+        match kids with | [b] => tvsCtorReadOnly x nFields b | _ => false
+    else if op == opSetTag || op == opInc || op == opDec || op == opDel then
+      !(fa >= 0 && fa.toNat == x) &&
+        match kids with | [b] => tvsCtorReadOnly x nFields b | _ => false
+    else false
+
+def tvsCtorReadOnlyAlts (x nFields : Nat) : List N → Bool
+  | [] => true
+  | ⟨_, _, _, _, _, _, _, [ab]⟩ :: alts => tvsCtorReadOnly x nFields ab && tvsCtorReadOnlyAlts x nFields alts
+  | _ :: _ => false
+end
+
+def tvsFindAltCtor (t : Int) : List N → Option N
+  | [] => none
+  | alt :: alts =>
+    if alt.op == opAltCtor && alt.a == t then some alt else tvsFindAltCtor t alts
+
+def tvsFindAltDef : List N → Option N
+  | [] => none
+  | alt :: alts =>
+    if alt.op == opAltDefault then some alt else tvsFindAltDef alts
+
+def tvsFindAlt (t : Int) (alts : List N) : Option N :=
+  match tvsFindAltCtor t alts with
+  | some alt => some alt
+  | none => tvsFindAltDef alts
+
+def tvsListGet : List Int → Nat → Option Int
+  | [], _ => none
+  | y :: _, 0 => some y
+  | _ :: ys, i + 1 => tvsListGet ys i
+
+mutual
+def tvsFoldBody (sub : List (Nat × Int)) (tags : List (Nat × Int)) (ctors : List (Nat × List Int)) : N → N
+  | ⟨op, fa, fb, fc, fd, ys, s, kids⟩ =>
+    let n : N := { op := op, a := fa, b := fb, c := fc, d := fd, ys := ys, s := s, kids := kids }
+    if op == opVDecl then
+      match kids with
+      | [e, b] =>
+        let e' := tvsRenExpr sub e
+        if fa >= 0 && ys.isEmpty then
+          let x := fa.toNat
+          if e'.op == opProj then
+            match ctors.lookup (projVar e') with
+            | some flds =>
+              match tvsListGet flds (projIdx e') with
+              | some yf =>
+                if yf >= 0 || !tvsBodyUsesAsNat x b then
+                  tvsFoldBody ((x, yf) :: sub) tags ctors b
+                else { n with kids := [e', tvsFoldBody sub tags ctors b] }
+              | none => { n with kids := [e', tvsFoldBody sub tags ctors b] }
+            | none => { n with kids := [e', tvsFoldBody sub tags ctors b] }
+          else if e'.op == opLit then
+            { n with kids := [e', tvsFoldBody sub ((x, e'.a) :: tags) ctors b] }
+          else if e'.op == opCtor then
+            let info := infoOf e'
+            let usize := ctorUsize e'
+            if info.isScalar && usize == 0 then
+              { n with kids := [e', tvsFoldBody sub ((x, (info.cidx : Int)) :: tags) ctors b] }
+            else if info.cidx <= 244 && tvsCtorReadOnly x e'.ys.length b then
+              { n with kids := [e', tvsFoldBody sub ((x, (info.cidx : Int)) :: tags) ((x, e'.ys) :: ctors) b] }
+            else { n with kids := [e', tvsFoldBody sub tags ctors b] }
+          else { n with kids := [e', tvsFoldBody sub tags ctors b] }
+        else { n with kids := [e', tvsFoldBody sub tags ctors b] }
+      | _ => n
+    else if op == opJDecl then
+      match kids with
+      | [jb, b] => { n with kids := [tvsFoldBody sub tags ctors jb, tvsFoldBody sub tags ctors b] }
+      | _ => n
+    else if op == opCase then
+      let a' := tvsRenArg sub fa
+      let alts' := tvsFoldAlts sub tags ctors kids
+      let folded :=
+        if a' >= 0 then
+          match tags.lookup a'.toNat with
+          | some t =>
+            match tvsFindAlt t alts' with
+            | some ⟨_, _, _, _, _, _, _, [ab]⟩ => some ab
+            | _ => none
+          | none => none
+        else none
+      match folded with
+      | some ab => ab
+      | none => { n with a := a', kids := alts' }
+    else if op == opRet then
+      { n with ys := tvsRenArgs sub ys }
+    else if op == opJmp then
+      { n with ys := tvsRenArgs sub ys }
+    else if op == opUnreachable then n
+    else if op == opMData then
+      match kids with | [b] => { n with kids := [tvsFoldBody sub tags ctors b] } | _ => n
+    else if op == opSet || op == opSSet || op == opUSet then
+      match kids with
+      | [b] => { n with a := tvsRenArg sub fa, ys := tvsRenArgs sub ys, kids := [tvsFoldBody sub tags ctors b] }
+      | _ => n
+    else if op == opSetTag || op == opInc || op == opDec || op == opDel then
+      match kids with
+      | [b] => { n with a := tvsRenArg sub fa, kids := [tvsFoldBody sub tags ctors b] }
+      | _ => n
+    else n
+
+def tvsFoldAlts (sub : List (Nat × Int)) (tags : List (Nat × Int)) (ctors : List (Nat × List Int)) : List N → List N
+  | [] => []
+  | ⟨aop, aa, ab, ac, ad, ays, as_, akids⟩ :: alts =>
+    let alt' := match akids with
+      | [kb] => { op := aop, a := aa, b := ab, c := ac, d := ad, ys := ays, s := as_, kids := [tvsFoldBody sub tags ctors kb] }
+      | _ => { op := aop, a := aa, b := ab, c := ac, d := ad, ys := ays, s := as_, kids := akids }
+    alt' :: tvsFoldAlts sub tags ctors alts
+end
+
+def tvFoldKnownCaseProjDecl (d : Decl) : Decl :=
+  if tvsUniqueDecl d then
+    { d with body := tvsFoldBody [] [] [] d.body }
+  else d
+
+def tvFoldKnownCaseProjMask (mask : List Bool) (ds : List Decl) : List Decl :=
+  tvsMapMask tvFoldKnownCaseProjDecl mask ds
+
+-- Micro-Pass 5: Dead unconditionally-total `opCtor` elimination (`HeapBij` `liftLeft` / `liftRight`).
+mutual
+def tvsDropDeadCtorBody (vs : List Nat) : N → N
+  | ⟨op, fa, fb, fc, fd, ys, s, kids⟩ =>
+    let n : N := { op := op, a := fa, b := fb, c := fc, d := fd, ys := ys, s := s, kids := kids }
+    if op == opVDecl then
+      match kids with
+      | [e, b] =>
+        let vs' := match tvsLiveBindsOf (vdeclBinds n) with
+          | some ps => tvsPrependVars (tvsParamVars ps) vs
+          | none => vs
+        let b' := tvsDropDeadCtorBody vs' b
+        if fa >= 0 && ys.isEmpty && e.op == opCtor && tvsArgsIn vs e.ys && !tvsBodyMentionsVar fa.toNat b' then b'
+        else { n with kids := [e, b'] }
+      | _ => n
+    else if op == opJDecl then
+      match kids with
+      | [jb, b] =>
+        let vsJ := tvsPrependVars (tvsParamVars (paramsOf ys)) vs
+        { n with kids := [tvsDropDeadCtorBody vsJ jb, tvsDropDeadCtorBody vs b] }
+      | _ => n
+    else if op == opCase then { n with kids := tvsDropDeadCtorAlts vs kids }
+    else if op == opRet || op == opJmp || op == opUnreachable then n
+    else match kids with | [b] => { n with kids := [tvsDropDeadCtorBody vs b] } | _ => n
+
+def tvsDropDeadCtorAlts (vs : List Nat) : List N → List N
+  | [] => []
+  | ⟨aop, aa, ab, ac, ad, ays, as_, akids⟩ :: alts =>
+    let alt' := match akids with
+      | [kb] => { op := aop, a := aa, b := ab, c := ac, d := ad, ys := ays, s := as_, kids := [tvsDropDeadCtorBody vs kb] }
+      | _ => { op := aop, a := aa, b := ab, c := ac, d := ad, ys := ays, s := as_, kids := akids }
+    alt' :: tvsDropDeadCtorAlts vs alts
+end
+
+def tvDropDeadCtorDecl (d : Decl) : Decl :=
+  if tvsUniqueDecl d then
+    { d with body := tvsDropDeadCtorBody (tvsParamVars d.xs) d.body }
+  else d
+
+def tvDropDeadCtorMask (mask : List Bool) (ds : List Decl) : List Decl :=
+  tvsMapMask tvDropDeadCtorDecl mask ds
+
+-- Composed trusted normalizer (`tvSimpNormMask`).
+def tvDefaultSimpRounds : Nat := 3
+
+def tvSimpRoundMask (mask : List Bool) (nImg : Nat) (ds : List Decl) : List Decl :=
+  let ds1 := tvFreshenMask mask ds
+  let ds2 := tvUnfoldStepMask nImg mask ds1
+  let ds3 := tvFreshenMask mask ds2
+  let ds4 := tvJoinBetaMask mask ds3
+  let ds5 := tvFreshenMask mask ds4
+  let ds6 := tvFoldKnownCaseProjMask mask ds5
+  tvDropDeadCtorMask mask ds6
+
+def tvSimpNormMask (mask : List Bool) (nImg : Nat) : Nat → List Decl → List Decl
+  | 0, ds => tvCanonJoinMask mask (tvFreshenMask mask ds)
+  | r + 1, ds => tvSimpNormMask mask nImg r (tvSimpRoundMask mask nImg ds)
+
+-- Added-declaration checks matching `W17AddedCalls.pureExec_addedCalls_bwd`.
+def tvsAddedFreshIds (nImg : Nat) (fast1 : Bool) (tab1 : TvDeclTrie) (ds1 : List Decl) :
+    List Decl → List Nat → Bool
+  | [], _ => true
+  | g :: gs, seen =>
+    !g.ext && g.f > 0 && g.f < tvsPow32 && !(nImg > 0 && isOwnFn nImg g.f) && g.f >= nImg &&
+      (tvLookupDecl fast1 tab1 ds1 g.f).isNone && !tvsNatMem g.f seen &&
+      g.cloSlot.isNone && tvsAddedFreshIds nImg fast1 tab1 ds1 gs (g.f :: seen)
+
+mutual
+def tvsNoAddedFnN (fastA : Bool) (tabA : TvDeclTrie) (added : List Decl) : N → Bool
+  | ⟨op, fa, _, _, _, _, _, kids⟩ =>
+    (!(op == opFap || op == opPap) || (tvLookupDecl fastA tabA added fa.toNat).isNone) &&
+      tvsNoAddedFnList fastA tabA added kids
+
+def tvsNoAddedFnList (fastA : Bool) (tabA : TvDeclTrie) (added : List Decl) : List N → Bool
+  | [] => true
+  | k :: ks => tvsNoAddedFnN fastA tabA added k && tvsNoAddedFnList fastA tabA added ks
+end
+
+def tvsNoAddedFnDecls (fastA : Bool) (tabA : TvDeclTrie) (added : List Decl) : List Decl → Bool
+  | [] => true
+  | d :: ds => (d.ext || tvsNoAddedFnN fastA tabA added d.body) && tvsNoAddedFnDecls fastA tabA added ds
+
+mutual
+def tvsNoFakeCloN (fastA : Bool) (tabA : TvDeclTrie) (added : List Decl) : N → Bool
+  | ⟨op, fa, fb, fc, fd, ys, s, kids⟩ =>
+    let e : N := { op := op, a := fa, b := fb, c := fc, d := fd, ys := ys, s := s, kids := kids }
+    let okHere :=
+      if op == opPap then (tvLookupDecl fastA tabA added (papFn e % tvsPow32)).isNone
+      else if op == opCtor || op == opReuse then (infoOf e).cidx != cloTag
+      else if isLitObj e then litObjTag e != cloTag
+      else if op == opSetTag then fb.toNat != cloTag
+      else true
+    okHere && tvsNoFakeCloList fastA tabA added kids
+
+def tvsNoFakeCloList (fastA : Bool) (tabA : TvDeclTrie) (added : List Decl) : List N → Bool
+  | [] => true
+  | k :: ks => tvsNoFakeCloN fastA tabA added k && tvsNoFakeCloList fastA tabA added ks
+end
+
+def tvsNoFakeCloDecls (fastA : Bool) (tabA : TvDeclTrie) (added : List Decl) : List Decl → Bool
+  | [] => true
+  | d :: ds => (d.ext || tvsNoFakeCloN fastA tabA added d.body) && tvsNoFakeCloDecls fastA tabA added ds
+
+def tvsCheckHeaders : List Decl → List Decl → Except TvRefusal Unit
+  | [], [] => .ok ()
+  | d1 :: r1, d2 :: r2 =>
+    if d1.f != d2.f || d1.ext != d2.ext || !tvOptNatEq d1.cloSlot d2.cloSlot || d1.fuelFree != d2.fuelFree then
+      .error { declId := d1.f, reason := .declIdentityMismatch, detail := s!"decl header mismatch f{d1.f}/f{d2.f}" }
+    else if !tvParamsEq d1.xs d2.xs then
+      .error { declId := d1.f, reason := .declParamsChanged, detail := s!"params changed in f{d1.f}" }
+    else if !tvIntsEq d1.rets d2.rets then
+      .error { declId := d1.f, reason := .declRetsChanged, detail := s!"rets changed in f{d1.f}" }
+    else tvsCheckHeaders r1 r2
+  | _, _ => .error { declId := 0, reason := .declListLengthMismatch, detail := "decl header length mismatch" }
+
+def tvsDiffMask : List Decl → List Decl → List Bool
+  | d1 :: r1, d2 :: r2 => (!d1.ext && !tvNodeEq d1.body d2.body) :: tvsDiffMask r1 r2
+  | _, _ => []
+
+def tvsAnyTrue : List Bool → Bool
+  | [] => false
+  | b :: bs => b || tvsAnyTrue bs
+
+mutual
+def tvsHasOp (target : Nat) : N → Bool
+  | ⟨op, _, _, _, _, _, _, kids⟩ => op == target || tvsHasOpList target kids
+
+def tvsHasOpList (target : Nat) : List N → Bool
+  | [] => false
+  | k :: ks => tvsHasOp target k || tvsHasOpList target ks
+end
+
+def tvsRefineSimpRefusal (ds1 : List Decl) (err : TvRefusal) : TvRefusal :=
+  if err.reason == .impureOrEffectDropped &&
+      (err.detail == "mdata guard mismatch" || err.detail.startsWith "effect/guard op 9"
+        || err.detail.endsWith " vs 9") then
+    { err with reason := .inlineFuelDepthMismatch }
+  else if err.reason == .callMismatch && err.detail == "fap target/depth mismatch" then
+    { err with reason := .inlineFuelDepthMismatch }
+  else if err.reason == .unboundOrMismatchedVar || err.reason == .caseAltMismatch then
+    match declAt err.declId ds1 with
+    | some d =>
+      if !d.ext && (tvsHasOp opProj d.body || tvsHasOp opCase d.body) then
+        { err with reason := .knownCtorOrProjMismatch }
+      else err
+    | none => err
+  else err
+
+def tvValidateSimp (nImg : Nat) (ds1 ds2 : List Decl) : Except TvRefusal Unit :=
+  if ds2.length < ds1.length then
+    .error { declId := 0, reason := .declListLengthMismatch, detail := s!"length {ds2.length} < {ds1.length}" }
+  else
+    let ds2Base := ds2.take ds1.length
+    let ds2Added := ds2.drop ds1.length
+    match tvsCheckHeaders ds1 ds2Base with
+    | .error err => .error err
+    | .ok () =>
+      let addedOk :=
+        if ds2Added.isEmpty then true
+        else
+          let fast1 := tvsAllIdsLtPow32 ds1
+          let tab1 := if fast1 then tvTrieOfDecls ds1 else .leaf
+          let fastA := tvsAllIdsLtPow32 ds2Added
+          let tabA := if fastA then tvTrieOfDecls ds2Added else .leaf
+          tvsAddedFreshIds nImg fast1 tab1 ds1 ds2Added [] &&
+            tvsNoAddedFnDecls fastA tabA ds2Added ds1 &&
+            tvsNoFakeCloDecls fastA tabA ds2Added ds1 &&
+            tvsNoFakeCloDecls fastA tabA ds2Added ds2
+      if !addedOk then
+        .error { declId := 0, reason := .addedDeclBadIdOrCloSlot, detail := "added decl id/cloSlot/fakeClo invalid" }
+      else
+        let mask := tvsDiffMask ds1 ds2Base
+        if ds2Added.isEmpty && !tvsAnyTrue mask then .ok ()
+        else
+          let ds1Nf := tvSimpNormMask mask nImg tvDefaultSimpRounds ds1
+          let ds2Nf := tvSimpNormMask (mask ++ List.replicate ds2Added.length false) nImg tvDefaultSimpRounds ds2
+          let ds2BaseNf := ds2Nf.take ds1.length
+          let ds2AddedNf := ds2Nf.drop ds1.length
+          let elimOk :=
+            if ds2Added.isEmpty then true
+            else
+              let fastAn := tvsAllIdsLtPow32 ds2AddedNf
+              let tabAn := if fastAn then tvTrieOfDecls ds2AddedNf else .leaf
+              tvsNoAddedFnDecls fastAn tabAn ds2AddedNf ds2BaseNf &&
+                tvsNoFakeCloDecls fastAn tabAn ds2AddedNf ds2BaseNf &&
+                tvsNoFakeCloDecls fastAn tabAn ds2AddedNf ds2AddedNf
+          if !elimOk then
+            .error { declId := 0, reason := .uneliminatedAddedHelperCall, detail := "added helper still called after normalization" }
+          else
+            match tvValidateDecls ds1Nf ds2BaseNf with
+            | .ok () => .ok ()
+            | .error err => .error (tvsRefineSimpRefusal ds1 err)
+
+-- ============================================================================
+-- Untrusted simplifier pass admitted through `tvValidateSimp`.
+-- Structurally total (zero `partial`). Soundness depends ONLY on `tvValidateSimp`.
+-- ============================================================================
+
+def tvsOptMaxDeclSize : Nat := 1024
+def tvsOptMaxCalleeSize : Nat := 32
+
+mutual
+def tvsCountCtorFap : N → Nat
+  | ⟨op, _, _, _, _, _, _, kids⟩ =>
+    (if op == opCtor || op == opFap || op == opProj then 1 else 0) + tvsCountCtorFapList kids
+
+def tvsCountCtorFapList : List N → Nat
+  | [] => 0
+  | k :: ks => tvsCountCtorFap k + tvsCountCtorFapList ks
+end
+
+def tvsMaxFnId : List Decl → Nat → Nat
+  | [], m => m
+  | d :: ds, m => tvsMaxFnId ds (if d.f > m then d.f else m)
+
+-- Renumber local variables and join IDs with ONE counter `> maxParam` so downstream `declUniqueIds` holds,
+-- while keeping `d.xs` unchanged.
+def tvsFreshenDisjointDecl (d : Decl) : Decl :=
+  if tvsUniqueDecl d then
+    { d with body := (tvsRenBody [] [] true true (tvMaxVarParams d.xs 0 + 1) d.body).2 }
+  else d
+
+def tvsOptSimpCandidate (nImg : Nat) (fast : Bool) (tab : TvDeclTrie) (ds : List Decl) (d : Decl) : Decl :=
+  if d.ext || declIsClosed d || tvNodeSize d.body > tvsOptMaxDeclSize || !tvsUniqueDecl d then d
+  else
+    let d1 := tvDropDeadCtorDecl (tvFoldKnownCaseProjDecl (tvFreshenDecl (tvJoinBetaDecl (tvFreshenDecl
+      (tvUnfoldStepDeclWith nImg tvsOptMaxCalleeSize fast tab ds (tvFreshenDecl d))))))
+    let d2 := tvDropDeadCtorDecl (tvFoldKnownCaseProjDecl (tvFreshenDecl (tvJoinBetaDecl (tvFreshenDecl
+      (tvUnfoldStepDeclWith nImg tvsOptMaxCalleeSize fast tab ds (tvFreshenDecl d1))))))
+    let d3 := tvUntrustedOptimizeDecl d2
+    let d4 := tvDropDeadCtorDecl (tvFoldKnownCaseProjDecl (tvFreshenDecl d3))
+    let d5 := tvsFreshenDisjointDecl d4
+    let sz0 := tvNodeSize d.body
+    let sz5 := tvNodeSize d5.body
+    if !tvNodeEq d.body d5.body &&
+        (sz5 < sz0 || (tvsCountCtorFap d5.body < tvsCountCtorFap d.body && sz5 <= sz0 + 16)) then
+      d5
+    else d
+
+def tvsOptLocalMap (nImg : Nat) (fast : Bool) (tab : TvDeclTrie) (ds : List Decl) : List Decl → List Decl
+  | [] => []
+  | d :: rest => tvsOptSimpCandidate nImg fast tab ds d :: tvsOptLocalMap nImg fast tab ds rest
+
+-- Specialize a non-recursive small callee on a known first literal or scalar-ctor argument when
+-- `g.body` folds a `case` on `g.xs[0].x` and `g` is above the inline threshold.
+inductive TvSpecArg where
+  | lit (v : Int)
+  | box (tag : Nat)
+  deriving Inhabited
+
+def tvSpecArgEq (x y : TvSpecArg) : Bool :=
+  match x with
+  | .lit a => match y with | .lit b => a == b | .box _ => false
+  | .box a => match y with | .lit _ => false | .box b => a == b
+
+def tvsSpecEnvLookupEq (x : Nat) (sa : TvSpecArg) : List (Nat × TvSpecArg) → Bool
+  | [] => false
+  | (k, v) :: rest => if k == x then tvSpecArgEq v sa else tvsSpecEnvLookupEq x sa rest
+
+def tvsMakeSpecDecl (g : Decl) (newF : Nat) (sa : TvSpecArg) : Option Decl :=
+  match g.xs with
+  | p0 :: _ =>
+    if !tvsUniqueDecl g then none
+    else
+      let gf := tvFreshenDecl g
+      let tag : Int := match sa with | .lit v => v | .box t => (t : Int)
+      let body1 := tvsFoldBody [] [(p0.x, tag)] [] gf.body
+      if tvNodeEq body1 gf.body then none
+      else some (tvsFreshenDisjointDecl { g with f := newF, cloSlot := none, body := body1 })
+  | [] => none
+
+def tvsFindSpecSite (nImg curF : Nat) (fast : Bool) (tab : TvDeclTrie) (ds : List Decl)
+    (env : List (Nat × TvSpecArg)) : N → Option (Decl × TvSpecArg)
+  | ⟨op, fa, _, _, _, ys, _, kids⟩ =>
+    if op == opVDecl then
+      match kids with
+      | [e, b] =>
+        let found :=
+          if e.op == opFap && e.kids.isEmpty && !fapClosed e && !fapCold e && e.b >= 0 then
+            let f := fapFn e
+            if f != curF && !(nImg > 0 && isOwnFn nImg f) then
+              match e.ys, tvLookupDecl fast tab ds f with
+              | y0 :: _, some g =>
+                if y0 >= 0 && !g.ext && !declIsClosed g && tvNodeSize g.body > tvsOptMaxCalleeSize
+                    && tvNodeSize g.body <= tvUnfoldMaxSize && !tvsMentionsFn g.f g.body
+                    && g.xs.length == e.ys.length then
+                  match env.lookup y0.toNat with
+                  | some sa => some (g, sa)
+                  | none => none
+                else none
+              | _, _ => none
+            else none
+          else none
+        match found with
+        | some r => some r
+        | none =>
+          let env' :=
+            if fa >= 0 && ys.isEmpty then
+              if e.op == opLit then (fa.toNat, .lit e.a) :: env
+              else if e.op == opCtor && (infoOf e).isScalar && ctorUsize e == 0 then
+                (fa.toNat, .box (infoOf e).cidx) :: env
+              else env
+            else env
+          tvsFindSpecSite nImg curF fast tab ds env' b
+      | _ => none
+    else none
+
+def tvsRewriteSpecCalls (origF specF : Nat) (sa : TvSpecArg) (env : List (Nat × TvSpecArg)) : N → N
+  | ⟨op, fa, fb, fc, fd, ys, s, kids⟩ =>
+    let n : N := { op := op, a := fa, b := fb, c := fc, d := fd, ys := ys, s := s, kids := kids }
+    if op == opVDecl then
+      match kids with
+      | [e, b] =>
+        let e' :=
+          if e.op == opFap && e.kids.isEmpty && fapFn e == origF && !fapClosed e && !fapCold e && e.b >= 0 then
+            match e.ys with
+            | y0 :: _ =>
+              if y0 >= 0 && tvsSpecEnvLookupEq y0.toNat sa env then { e with a := (specF : Int) } else e
+            | [] => e
+          else e
+        let env' :=
+          if fa >= 0 && ys.isEmpty then
+            if e.op == opLit then (fa.toNat, .lit e.a) :: env
+            else if e.op == opCtor && (infoOf e).isScalar && ctorUsize e == 0 then
+              (fa.toNat, .box (infoOf e).cidx) :: env
+            else env
+          else env
+        { n with kids := [e', tvsRewriteSpecCalls origF specF sa env' b] }
+      | _ => n
+    else n
+
+def tvsOptSpecPass (nImg nextF budget : Nat) (fast : Bool) (tab : TvDeclTrie) (ds : List Decl) :
+    List Decl → List Decl × List Decl
+  | [] => ([], [])
+  | d :: rest =>
+    if budget == 0 || d.ext || declIsClosed d || tvNodeSize d.body > tvsOptMaxDeclSize then
+      let (r1, a1) := tvsOptSpecPass nImg nextF budget fast tab ds rest
+      (d :: r1, a1)
+    else
+      match tvsFindSpecSite nImg d.f fast tab ds [] d.body with
+      | some (g, sa) =>
+        match tvsMakeSpecDecl g nextF sa with
+        | some specD =>
+          if tvNodeSize specD.body <= tvUnfoldMaxSize then
+            let d' := { d with body := tvsRewriteSpecCalls g.f nextF sa [] d.body }
+            let (r1, a1) := tvsOptSpecPass nImg (nextF + 1) (budget - 1) fast tab ds rest
+            (d' :: r1, specD :: a1)
+          else
+            let (r1, a1) := tvsOptSpecPass nImg nextF budget fast tab ds rest
+            (d :: r1, a1)
+        | none =>
+          let (r1, a1) := tvsOptSpecPass nImg nextF budget fast tab ds rest
+          (d :: r1, a1)
+      | none =>
+        let (r1, a1) := tvsOptSpecPass nImg nextF budget fast tab ds rest
+        (d :: r1, a1)
+
+def tvUntrustedSimpOptimizeNoAdd (nImg : Nat) (ds : List Decl) : List Decl :=
+  let fast := tvsAllIdsLtPow32 ds
+  let tab := if fast then tvTrieOfDecls ds else .leaf
+  tvsOptLocalMap nImg fast tab ds ds
+
+def tvUntrustedSimpOptimize (nImg : Nat) (ds : List Decl) : List Decl :=
+  let fast := tvsAllIdsLtPow32 ds
+  let tab := if fast then tvTrieOfDecls ds else .leaf
+  let (base1, added) :=
+    if tvsNoFakeCloDecls true .leaf [] ds then
+      let minF := if nImg > 0 then nImg + nHelpers else 1
+      let startF := ds.length
+      if startF >= minF && startF > tvsMaxFnId ds 0 && startF + 8 < tvsPow32 then
+        tvsOptSpecPass nImg startF 4 fast tab ds ds
+      else (ds, [])
+    else (ds, [])
+  if added.isEmpty then tvsOptLocalMap nImg fast tab ds ds
+  else base1 ++ added
+
+def tvAdmitUntrustedSimp (nImg : Nat) (ds : List Decl) : Except TvRefusal (List Decl) :=
+  let cand := tvUntrustedSimpOptimize nImg ds
+  match tvValidateSimp nImg ds cand with
+  | .ok () => .ok cand
+  | .error e => .error e
+
+def tvUntrustedSimpPass (nImg : Nat) (ds : List Decl) : List Decl :=
+  if tvsNoFakeCloDecls true .leaf [] ds then
+    let cand := tvUntrustedSimpOptimize nImg ds
+    match tvValidateSimp nImg ds cand with
+    | .ok () => cand
+    | .error _ =>
+      let cand0 := tvUntrustedSimpOptimizeNoAdd nImg ds
+      match tvValidateSimp nImg ds cand0 with
+      | .ok () => cand0
+      | .error _ => ds
+  else ds
 
 end Lrc

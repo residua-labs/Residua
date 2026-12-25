@@ -1,4 +1,4 @@
-# VERIFY-RELEASE — checking a 0.4.1 release archive
+# VERIFY-RELEASE — checking a release archive
 
 What a reader or automated agent can check with only the release files,
 `sha256sum` (`shasum -a 256` on macOS), `cmp`, `tar`, `sed`, `awk`,
@@ -7,7 +7,7 @@ bootstrap and example run. All digests below are SHA-256 (FIPS 180-4).
 
 The shipped digest tables under `bootstrap/seed/stage-14274/` are:
 - `SHA256SUMS` — the two committed [seed](GLOSSARY.md) modules and the two whole-module source snapshots
-- `SOURCE-MEMBERS-SHA256SUMS` — the compiler source members
+- `SOURCE-MEMBERS-SHA256SUMS` — the compiler source members at the time this seed was cut (0.4.2); the files under `lib/`, `rsc/` and `rsdc/` have moved on since, so the list describes the two snapshots in `sources/` (section 3), not those files
 - `SEED-HOST-SHA256SUMS` — the C11 host bridge `seed-host.c`
 - `REBUILT-SHA256SUMS` — the recipe's four rebuilt outputs (`rsdc.rscm`, `rsc.rscm`, `rsdc.wasm`, `rsc.wasm`)
 - `WASMTIME-SHA256SUMS` and `BINARYEN-SHA256SUMS` — the pinned runtime and `wasm-opt` archives downloaded by the recipe
@@ -56,13 +56,22 @@ test ! -s "$work/prior.missing"
 
 ```sh
 ( cd bootstrap/seed/stage-14274 && sha256sum -c SHA256SUMS )
-sha256sum -c bootstrap/seed/stage-14274/SOURCE-MEMBERS-SHA256SUMS
 sha256sum -c bootstrap/seed/stage-14274/SEED-HOST-SHA256SUMS
 ```
 
 Expected: every line `OK`. The four seed and snapshot digests are
 listed in `SHA256SUMS`. The host digest is listed in
 `SEED-HOST-SHA256SUMS`.
+
+Until 0.4.5 this section also checked `SOURCE-MEMBERS-SHA256SUMS`
+against the files of the archive. That check fails since 0.4.3, because
+those files have changed and the seed has not. The sources that the seed
+rebuilds are the two snapshots covered by `SHA256SUMS`; section 3
+compares the member list with them.
+
+The compiler in `bootstrap/seed/rsx/` has its own check: the first part
+of the quick start in the `README.md` lets it compile its own closure
+and compares the result with the shipped module byte for byte.
 
 ### What changed in the 0.4 seed host
 
@@ -132,7 +141,7 @@ and run the three-module CLI `examples/app04/{Stats,Table,Main}.rsd`
 - **`rsd` tool planted-row checks**: `release/checks/rsd-tool/README.md`
   runs under stock Lean 4.14.0 where a Lean toolchain is installed.
 
-## 7. Open limits in 0.4.1
+## 7. Open limits
 
 See `release/GAPS.tsv` for what is not runnable from this archive alone:
 building `rsd`'s full native compiler worker without repository-side

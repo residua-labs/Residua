@@ -1,0 +1,163 @@
+#!/bin/sh
+# Assemble the direct Nat source resource and the Lean modules used by W11Resources.
+set -eu
+# usage: w11-bootstrap.recipe OUT [fresh]
+# Step 3a's compiler is a function of its sources and the toolchain. The build tool keys an entry by them (mode
+# `shared`) and takes a kept entry only when the entry's digest matches its receipt. On a host that keeps such
+# entries between runs RSDC_SHARED_STORE names their directory (KEY/rsdc, KEY/receipt), and a one-argument
+# run uses it: a kept entry is taken after the tool's check, a missing one is built here and published by one
+# rename, one that the tool refuses is built here again and moved aside. Without the variable, or with `fresh`
+# as the second argument, the compiler is built in this run whatever is kept. The kept entries only save the
+# build: a directory that is not there means the build in this run, and an entry that cannot be published is
+# reported and the run goes on with the compiler it built.
+case "$#" in
+  1) if [ -n "${RSDC_SHARED_STORE:-}" ]; then rsdc_mode=shared; else rsdc_mode=fresh; fi ;;
+  2) test "$2" = fresh; rsdc_mode=fresh ;;
+  *) exit 64 ;;
+esac
+out=$1
+boot="$out/boot"
+mkdir -p "$boot"
+export ELAN_TOOLCHAIN=leanprover/lean4:v4.14.0
+export LC_ALL=C
+case "$(uname -s)" in Darwin) SHASUM="shasum -a 256" ;; *) SHASUM=sha256sum ;; esac
+
+section() {
+  awk -v first="$2" -v last="$3" '
+    index($0, last) == 1 && in_section { ended++; in_section = 0 }
+    index($0, first) == 1 { started++; in_section = 1 }
+    in_section { print }
+    END { if (started != 1 || ended != 1) { print "FAIL_SECTION:", FILENAME, first, last, "started=" started, "ended=" ended > "/dev/stderr"; exit 1 } }
+  ' "$1"
+}
+# 3a. The source compiler admits the Nat definitions directly to lambda-RC.
+cat reports/frontend-boot/LowerLrcNatStage.rsd reports/rsx-lrc/LowerLrcNatPower.rsd \
+  reports/rsx-lrc/LowerLrcNatBits.rsd > "$out/LowerLrcNatBits.rsd"
+rsdc_tool=rsd/RsdBuild.rsd
+if [ "$rsdc_mode" = shared ] && [ ! -d "$RSDC_SHARED_STORE" ]; then
+  echo "rsdc_shared=unavailable"
+  rsdc_mode=fresh
+fi
+if [ "$rsdc_mode" = fresh ]; then
+  lean --run "$rsdc_tool" "$out/rsdc-store" "$out/rsdc-output" fresh
+else
+  kept=$(cd "$RSDC_SHARED_STORE" && pwd -P)
+  mkdir -p "$out/rsdc-store/rsdc-v2"
+  store=$(cd "$out/rsdc-store" && pwd -P)
+  # The kept entries stand in this run's own store under their keys. The tool computes this tree's key and
+  # reads the entry of that key alone; what it builds stays in this run's store until it is published below.
+  for entry in "$kept"/*; do
+    key=${entry##*/}
+    case "$key" in ''|*[!0-9a-f]*) continue ;; esac
+    link=$store/rsdc-v2/$key
+    if [ -L "$link" ]; then rm "$link"; fi
+    if [ -d "$entry" ] && [ ! -e "$link" ]; then ln -s "$entry" "$link"; fi
+  done
+  shared_tool() {
+    RSD_STORE="$store" RSD_INCREMENTAL_MODULES=0 \
+      lean --run "$rsdc_tool" "$store" "$out/rsdc-output" shared > "$out/rsdc.log" 2>&1
+  }
+  refused=
+  if ! shared_tool; then
+    # The one failure answered here is the tool's refusal of a kept entry: that entry is dropped and the
+    # compiler is built in this run. Any other failure ends the recipe with the tool's own text.
+    cat "$out/rsdc.log"
+    refused=$(sed -n 's/^.*rsdc: receipt mismatch for \([0-9a-f][0-9a-f]*\)$/\1/p' "$out/rsdc.log" | head -n 1)
+    test -n "$refused"
+    test -L "$store/rsdc-v2/$refused"
+    rm "$store/rsdc-v2/$refused"
+    echo "rsdc_shared=refused key=$refused"
+    shared_tool
+  fi
+  cat "$out/rsdc.log"
+  line=$(grep '^RSDC key=' "$out/rsdc.log" | tail -n 1)
+  key=$(printf '%s\n' "$line" | sed -n 's/^RSDC key=\([0-9a-f][0-9a-f]*\) .* status=\([a-z][a-z]*\) .*$/\1/p')
+  status=$(printf '%s\n' "$line" | sed -n 's/^RSDC key=\([0-9a-f][0-9a-f]*\) .* status=\([a-z][a-z]*\) .*$/\2/p')
+  test -n "$key"
+  echo "rsdc_shared=$status key=$key"
+  if [ "$status" = built ]; then
+    made=$store/rsdc-v2/$key
+    test ! -L "$made"
+    test -s "$made/rsdc"
+    test -s "$made/receipt"
+    # rename(2) puts a directory in the place of nothing or of an empty directory, never of an entry: the
+    # first complete entry under a key stays, and a reader sees a whole entry or none.
+    cat > "$out/Rename.lean" <<'LEAN'
+def main : List String → IO UInt32
+  | [source, target] => do
+    try
+      IO.FS.rename source target
+      return 0
+    catch failure =>
+      IO.eprintln s!"{failure}"
+      return 1
+  | _ => return 2
+LEAN
+    stage=$(mktemp -d "$kept/.publish.XXXXXXXX" 2> /dev/null) || stage=
+    if [ -n "$stage" ] && cp -pR "$made" "$stage/entry" 2> /dev/null; then
+      if [ "$refused" = "$key" ]; then
+        lean --run "$out/Rename.lean" "$kept/$key" "$kept/$key.refused" || true
+      fi
+      if lean --run "$out/Rename.lean" "$stage/entry" "$kept/$key"; then
+        echo "rsdc_shared=published key=$key"
+      else
+        echo "rsdc_shared=not_published key=$key"
+      fi
+    else
+      echo "rsdc_shared=not_published key=$key"
+    fi
+    # what is left of the staging directory goes with it
+    if [ -n "$stage" ]; then rm -rf "$stage"; fi
+  else
+    test "$status" = reused
+  fi
+fi
+"$out/rsdc-output/rsdc" nat-resource "$out/LowerLrcNatBits.rsd" "$out/NatRows.lean"
+nat_actual=$($SHASUM "$out/NatRows.lean" | awk '{print $1}')
+echo "step3a_nat_direct=ok sha256=$nat_actual"
+
+# 3b. Build WasmLrcResources.lean from source and verify pinned SHA-256.
+export LEAN_PATH="$boot"
+{
+  for f in lib/Limb.rsd lib/Vec.rsd lib/Num.rsd lib/Coll.rsd lib/Float.rsd semantics/F64.rsd; do
+    grep -v '^import ' "$f"
+  done
+} > "$boot/F64.lean"
+lean -j 1 --root="$boot" -o "$boot/F64.olean" "$boot/F64.lean"
+
+boot_mod() {
+  parent=$1; name=$2; shift 2
+  {
+    printf 'import %s\nset_option maxRecDepth 100000\nset_option maxHeartbeats 0\n' "$parent"
+    for f in "$@"; do sed '/^import /d' "$f"; printf '\n'; done
+  } > "$boot/$name.lean"
+  lean -j 1 --root="$boot" -o "$boot/$name.olean" "$boot/$name.lean"
+}
+boot_mod F64 CarbonLrcSupport lib/AvlMap.rsd lib/lrc/Ir.rsd lib/lrc/Prim.rsd lib/lrc/Set.rsd \
+  lib/lrc/FreeVars.rsd lib/lrc/Closures.rsd
+boot_mod CarbonLrcSupport CarbonLrcWire lib/ObjectLayout.rsd lib/Fuel.rsd lib/RscBase.rsd \
+  lib/lrc/Classes.rsd lib/lrc/NormIds.rsd lib/lrc/Boundary.rsd lib/lrc/FromWire.rsd
+{
+  printf '%s\n' 'import CarbonLrcWire' 'set_option maxRecDepth 100000' 'set_option maxHeartbeats 0'
+  printf '%s\n' 'namespace Lrc'
+  section lib/lrc/Emit.rsd 'def flatWords :' '-- The internal function'
+  printf '%s\n' 'end Lrc'
+  for f in lib/RuntimeIR.rsd lib/RuntimeLower.rsd rsdc/RuntimeFront.rsd rsdc/port/RuntimeScope.rsd; do
+    sed '/^import /d' "$f"; printf '\n'
+  done
+  section rsc/RscCore.rsd 'structure RtCompiled where' 'def rtDecodeSource '
+  section rsc/RscCore.rsd 'def rtCompileFns ' 'def rtCompileSource '
+} > "$boot/CarbonLrcImage.lean"
+lean -j 1 --root="$boot" -o "$boot/CarbonLrcImage.olean" "$boot/CarbonLrcImage.lean"
+
+{
+  printf '%s\n' 'import CarbonLrcWire' 'namespace Rsx.Lower'
+  section semantics/Rsx/Lower.rsd 'inductive NatBinOp : Type' 'structure LitRefs where'
+  printf '%s\n' 'end Rsx.Lower' 'namespace Rsx.LowerLrc' 'open Rsx.Lower'
+  section semantics/Rsx/LowerLrc.rsd 'structure NatLibrary where' 'private def fieldMask '
+  printf '%s\n' 'end Rsx.LowerLrc'
+} > "$boot/Candidate.lean"
+lean -j 1 --root="$boot" -o "$boot/Candidate.olean" "$boot/Candidate.lean"
+
+cp reports/frontend-boot/LowerLrcNatLibrary.lean "$boot/LowerLrcNatLibrary.lean"
+lean -j 1 --root="$boot" -o "$boot/LowerLrcNatLibrary.olean" "$boot/LowerLrcNatLibrary.lean"

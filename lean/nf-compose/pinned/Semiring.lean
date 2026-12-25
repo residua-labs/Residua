@@ -4,6 +4,7 @@
 -- Census line counts are area totals. This file does not invent a per-file w.
 -- closure_claim = 0.
 import Hyper
+import Round2.Semiring
 import Lean.Data.Json
 import Std.Data.HashSet
 
@@ -18,15 +19,10 @@ def boolS : Semiring Bool :=
 
 /-- A missing path is absorbing. A reachable path may cost zero. -/
 def maxPlus : Semiring (Option Nat) where
-  zero := none
-  one := some 0
-  plus
-    | none, w => w
-    | w, none => w
-    | some a, some b => some (max a b)
-  times
-    | some a, some b => some (a + b)
-    | _, _ => none
+  zero := Round2.Weighted.maxPlus.zero
+  one := Round2.Weighted.maxPlus.one
+  plus := Round2.Weighted.maxPlus.add
+  times := Round2.Weighted.maxPlus.mul
 
 def sameB (a b : Bool) : Bool := a == b
 def sameN (a b : Option Nat) : Bool := a == b
@@ -90,6 +86,81 @@ def unitEdges (pins : Array Pin) : List (Edge (Option Nat)) :=
     p.edges.foldl (init := acc) fun acc t =>
       { head := pq t, prem := [pq p.q], w := some 1 } :: acc
 
+/-- The shared weighted equation uses a finite index for each node in the
+    root's forward cone. The incumbent worklist still supplies its ordered
+    application count and its cycle/fuel refusal names. -/
+def cycleCone (m : Mem (Option Nat)) (root : String) : List String :=
+  let rec go (fuel : Nat) (seen : Std.HashSet String)
+      (acc queue : List String) : List String :=
+    match fuel, queue with
+    | 0, _ => acc.reverse
+    | _, [] => acc.reverse
+    | fuel + 1, q :: qs =>
+      if seen.contains q then go fuel seen acc qs
+      else
+        let next := (m.fetch.byPrem (pq q)).map (fun e => e.head.q)
+        go fuel (seen.insert q) (q :: acc) (next ++ qs)
+    termination_by fuel
+  go (m.edges.length + 1) (Std.HashSet.empty 32) [] [root]
+
+def cycleFindFin (nodes : List String) (q : String) : Option (Fin nodes.length) :=
+  let rec go (i : Nat) (rest : List String) : Option (Fin nodes.length) :=
+    match rest with
+    | [] => none
+    | x :: xs =>
+      if x == q then
+        if h : i < nodes.length then some ⟨i, h⟩ else none
+      else go (i + 1) xs
+    termination_by rest.length
+  go 0 nodes
+
+def cycleWeightedEdges (m : Mem (Option Nat)) (nodes : List String) :
+    Option (List (Round2.Hypergraph.Edge nodes.length × Option Nat)) :=
+  let raw := nodes.flatMap (fun q => m.fetch.byPrem (pq q))
+  raw.foldl (init := some []) fun acc e =>
+    match acc, e.prem, cycleFindFin nodes e.head.q with
+    | some es, [owner], some h =>
+      match cycleFindFin nodes owner.q with
+      | some o => some (({ head := h, prem := [o] }, e.w) :: es)
+      | none => none
+    | _, _, _ => none
+
+def cycleBase (nodes : List String) (root : String) : Fin nodes.length → Option Nat :=
+  fun i => if nodes.get i == root then some 0 else none
+
+structure CycleTable (n : Nat) where
+  cells : Array (Option Nat)
+  sized : cells.size = n
+
+def CycleTable.read (t : CycleTable n) (v : Fin n) : Option Nat :=
+  t.cells[v.val]'(t.sized.symm ▸ v.isLt)
+
+def cycleStore (f : Fin n → Option Nat) : CycleTable n :=
+  ⟨Array.ofFn f, by simp only [Array.size_ofFn]⟩
+
+def cycleRounds (E : List (Round2.Hypergraph.Edge n × Option Nat))
+    (b : Fin n → Option Nat) : Nat → CycleTable n
+  | 0 => cycleStore (fun _ => none)
+  | k + 1 => cycleStore (Round2.Weighted.wStep Round2.Weighted.maxPlus E b
+      (cycleRounds E b k).read)
+
+/-- A successful worklist row is accepted only when the shared max-plus
+    table has stabilized and agrees at every node in that root's cone. -/
+def cycleSharedAgrees (m : Mem (Option Nat)) (root : String)
+    (p : Pack (Option Nat)) : Bool := Id.run do
+  let nodes := cycleCone m root
+  match cycleWeightedEdges m nodes with
+  | none => return false
+  | some E =>
+    let b := cycleBase nodes root
+    let t := cycleRounds E b (nodes.length + 1)
+    let next := cycleStore (Round2.Weighted.wStep Round2.Weighted.maxPlus E b t.read)
+    if next.cells != t.cells then return false
+    return nodes.all fun q =>
+      match cycleFindFin nodes q with
+      | none => false
+      | some i => t.read i == weightAt Round2.Weighted.maxPlus.zero p.value (nqKey (pq q))
+
 def factB (q : String) : KV (Cell Bool) :=
   let n := pq q
   { k := nqKey n, v := { nq := n, w := true } }
@@ -105,6 +176,12 @@ def trueQs (value : List (KV (Cell Bool))) : List String :=
 def appliedOf : Ans Bool → Int
   | Ans.ok p => p.applied
   | Ans.refuse _ p => p.applied
+
+def logRefusal (root phase : String) : Ans Bool → IO Nat
+  | Ans.ok _ => pure 0
+  | Ans.refuse reason p => do
+      IO.println s!"delta {root} phase={phase} refuse={reason} partial_n={(trueQs p.value).length} applied={p.applied}"
+      pure 1
 
 def runBool (m : Mem Bool) (start : Start) (base : List (KV (Cell Bool))) (fuel : Int) : Ans Bool :=
   fixpoint sameB boolS true m base start fuel
@@ -145,8 +222,11 @@ def runCycle (pinsPath : String) : IO UInt32 := do
       IO.println s!"cycle {r} refuse={n}"
       if n == cycleName then refused := refused + 1
     | Ans.ok p =>
-      IO.println s!"cycle {r} terminate applied={p.applied}"
-      okN := okN + 1
+      if cycleSharedAgrees m r p then
+        IO.println s!"cycle {r} terminate applied={p.applied}"
+        okN := okN + 1
+      else
+        IO.println s!"cycle {r} refuse=[hyper_shared_mismatch]"
   IO.println s!"cycle roots={roots.size} terminate={okN} unstable={refused}"
   IO.println "28-node call component: SCM_CYCLES lists paths and not edges; pin edges inside the listed set are not that cycle"
   IO.println "critical path on the condensation was not run: no per-file line count"
@@ -172,18 +252,41 @@ def ownersOf (pins : Array Pin) (miss : Std.HashSet String) : List String :=
 def showS (xs : List String) : String :=
   String.intercalate "," xs
 
+/-- Count the actual entries in the production premise index. Duplicate
+    targets still cost one application each. -/
+def boolBatchSize (es : List (Edge Bool)) : Nat :=
+  ((build es).byPrem.map (fun row => row.v.length)).sum
+
+/-- A sufficient roots budget for one root and this exact built graph. -/
+def boolRootsFuel (es : List (Edge Bool)) : Nat :=
+  1 + (memOf (build es)).seed.length +
+    boolBatchSize es * (1 + es.length)
+
+/-- A sufficient delta budget when at most `wakeMax` roots can be woken. -/
+def boolDeltaFuel (es : List (Edge Bool)) (wakeMax : Nat) : Nat :=
+  1 + boolBatchSize es * (wakeMax + es.length)
+
+/-- One budget covers the full, bare, and subsequent filtered-owner delta
+    calls, so their worklist results share the same initial fuel. -/
+def boolRunFuel (full bare : List (Edge Bool)) (wakeMax : Nat) : Int :=
+  Int.ofNat (max (boolRootsFuel full)
+    (max (boolRootsFuel bare) (boolDeltaFuel full wakeMax)))
+
 def runDelta (pinsPath invPath : String) : IO UInt32 := do
   let pins ← loadPins pinsPath
   let (miss, nbad, firstMiss) ← loadMissing invPath
   let owners := ownersOf pins miss
   let keepAll : Std.HashSet String := Std.HashSet.empty 0
-  let fullM := memOf (build (hyperEdges pins keepAll))
-  let bareM := memOf (build (hyperEdges pins miss))
-  let fuel : Int := 256
+  let fullEdges := hyperEdges pins keepAll
+  let bareEdges := hyperEdges pins miss
+  let fullM := memOf (build fullEdges)
+  let bareM := memOf (build bareEdges)
+  let fuel := boolRunFuel fullEdges bareEdges owners.length
   let mut fullApps : Int := 0
   let mut deltaApps : Int := 0
   let mut bad := 0
   let mut n := 0
+  let mut refusedCalls : Nat := 0
   for r in roots do
     let base0 := [factB r]
     let fullAns := runBool fullM (Start.roots [pq r]) base0 fuel
@@ -198,6 +301,9 @@ def runDelta (pinsPath invPath : String) : IO UInt32 := do
       | Ans.refuse _ _ => bareAns
       | Ans.ok p =>
         runBool fullM (Start.delta (wake.map pq)) p.value fuel
+    refusedCalls := refusedCalls + (← logRefusal r "full" fullAns)
+    refusedCalls := refusedCalls + (← logRefusal r "bare" bareAns)
+    refusedCalls := refusedCalls + (← logRefusal r "delta" dAns)
     let fs := match fullAns with | Ans.ok p => trueQs p.value | Ans.refuse _ p => trueQs p.value
     let ds := match dAns with | Ans.ok p => trueQs p.value | Ans.refuse _ p => trueQs p.value
     let fa := appliedOf fullAns
@@ -209,17 +315,20 @@ def runDelta (pinsPath invPath : String) : IO UInt32 := do
     IO.println s!"delta {r} eq={eq} full_applied={fa} delta_applied={da} full_n={fs.length} delta_n={ds.length}"
     n := n + 1
   let ratio := if fullApps == 0 then 0 else deltaApps * 1000 / fullApps
-  IO.println s!"delta roots={n} bad_rows={nbad} owners={owners.length} disagree={bad} full_applied={fullApps} delta_applied={deltaApps} ratio_milli={ratio}"
+  IO.println s!"delta roots={n} bad_rows={nbad} owners={owners.length} disagree={bad} refused_calls={refusedCalls} full_applied={fullApps} delta_applied={deltaApps} ratio_milli={ratio}"
   -- Deletion is a full recompute. No incremental deletion.
   let one := roots[1]!
   let mut oneMiss : Std.HashSet String := Std.HashSet.empty 4
   oneMiss := oneMiss.insert firstMiss
-  let delM := memOf (build (hyperEdges pins oneMiss))
-  let del := runBool delM (Start.roots [pq one]) [factB one] fuel
+  let delEdges := hyperEdges pins oneMiss
+  let delM := memOf (build delEdges)
+  let del := runBool delM (Start.roots [pq one]) [factB one]
+    (Int.ofNat (boolRootsFuel delEdges))
   IO.println s!"deletion root={one} full_recompute applied={appliedOf del} refuse={match del with | Ans.refuse n _ => n | Ans.ok _ => ""}"
+  refusedCalls := refusedCalls + (← logRefusal one "deletion" del)
   IO.println "deletion: no incremental deletion claimed; open route is support counts or DRed"
   IO.println "closure_claim = 0"
-  return if bad == 0 && n == roots.size then 0 else 1
+  return if bad == 0 && refusedCalls == 0 && n == roots.size then 0 else 1
 
 end Hyper.Semiring
 

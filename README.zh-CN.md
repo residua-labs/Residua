@@ -10,11 +10,11 @@ Residua 是一个可以逐字节核对自身构建的编译器：提交的 WebAs
 
 ## 状态
 
-rsd 0.4.5。RSD 0.4.1 表层语言规格、playground 数据和验收摘要；编译链不变
+rsd 0.4.6 带来 0.4.3 以来的第一个新编译器。它修复了此前每个版本都有的一处错误编译；它与编译出它的闭包一同发布，因此只需一个 C 编译器就能重建自己。由同一源码构建的原生命令行编译器（归档中没有它的构建产物）在比较的 26177 行基本数据中，有 26177 行与官方 Lean `4.14.0` 结果相同。在这些行之外，已知有七个操作会给出错误结果且没有任何提示，发布说明逐一列出。[发布说明](release/notes/0.4.6.zh-CN.md)。
 
 ## 快速开始
 
-需要 C11 编译器（`cc`）、POSIX `sh`、`awk`、`curl`、`tar`（支持 `xz`）及 `sha256sum`（macOS 为 `shasum -a 256`）。不需要 Lean、Node、Python 或 OCaml。0.4 版的快速开始在 Linux x86-64 上用时约 `193 s`，在 macOS arm64 上用时约 `337 s`。
+下面两次运行只需要本归档、一个 C 编译器和网络。第一次，本版本的编译器重建它自己；第二次，较早的 seed 重建读取 `.rsd` 文本的两个编译器，并用它们编译一个命令行程序。两者都不需要 Lean、Node、Python 或 OCaml。
 
 在任意非 `.git` 目录下校验并解压源码归档：
 
@@ -23,7 +23,61 @@ sha256sum -c rsd-src.tar.sha256       # macOS：shasum -a 256 -c rsd-src.tar.sha
 mkdir rsd-src && tar -xf rsd-src.tar -C rsd-src && cd rsd-src
 ```
 
-随后在解压后的归档根目录以干净环境（`env -i PATH=/usr/bin:/bin /bin/sh -eu`）运行以下脚本，从 seed 重建 `rsdc` 与 `rsc`、核对逐字节不动点，并编译与运行 `examples/app04`：
+### 编译器从自己的闭包重建自己
+
+`bootstrap/seed/rsx/` 以编译器所编译的形式存放编译器自身：全部定义的内核项（`n_stripped.rsxb2`）、说明这些定义如何执行的绑定（`n_bindings.rsxb2`），以及按内容指明这两个文件的回执（`w11.receipt`）。三者合称它的闭包。旁边是编译器由这个闭包产出的 WebAssembly 模块（`SELF1.wasm.gz`；`SELF1.abi` 描述其入口）。脚本让该模块再次编译这个闭包，并把新模块与随附模块逐字节比较。
+
+需要 C11 编译器（`cc`）、POSIX `sh`、`curl`、`grep`、`cmp`、`gzip`、`tar`（支持 `xz`），以及 `sha256sum` 或 `shasum`。C 编译器只用来编译把模块载入 Wasmtime 的宿主程序。重建在 Linux x86-64 上用时 `1,389 s`、内存 `3.6 GiB`。在 macOS arm64 上重建得到同一个模块；我们没有在空闲的机器上记录它的用时。其中几乎全部是编译时间，编译结束之前不会打印任何内容。
+
+在解压后的归档根目录以干净环境（`env -i PATH=/usr/bin:/bin /bin/sh -eu`）运行：
+
+```sh
+set -eu
+export LC_ALL=C
+pins=$PWD/bootstrap/seed/stage-14274
+out=$PWD/out/self-run
+case "$(uname -s)-$(uname -m)" in
+    Linux-x86_64) sdk=wasmtime-v50.0.1-x86_64-linux-c-api; LDL=-ldl ;;
+    Darwin-arm64) sdk=wasmtime-v50.0.1-aarch64-macos-c-api; LDL= ;;
+    *) printf 'unsupported host: %s\n' "$(uname -s)-$(uname -m)" >&2; exit 1 ;;
+esac
+mkdir -p "$out/tools" "$out/seed"
+command -v sha256sum > /dev/null || {
+    printf '#!/bin/sh\nexec shasum -a 256 "$@"\n' > "$out/tools/sha256sum"
+    chmod +x "$out/tools/sha256sum"
+    PATH=$PATH:$out/tools
+}
+
+# 1. 下载固定版本的 Wasmtime，编译 C 宿主
+[ -f "$out/tools/$sdk.tar.xz" ] || curl -fsSL --retry 3 -o "$out/tools/$sdk.tar.xz" \
+    "https://github.com/bytecodealliance/wasmtime/releases/download/v50.0.1/$sdk.tar.xz"
+grep " $sdk.tar.xz\$" "$pins/WASMTIME-SHA256SUMS" > "$out/tools/pin"
+( cd "$out/tools" && sha256sum -c pin && tar -xf "$sdk.tar.xz" )
+cc -O0 -std=c11 -I "$out/tools/$sdk/include" reports/frontend-boot/SeedWasmtime.c \
+    "$out/tools/$sdk/lib/libwasmtime.a" -lpthread -lm $LDL -o "$out/runner"
+
+# 2. 把编译器解压到它的闭包旁边
+for f in SELF1.abi n_stripped.rsxb2 n_bindings.rsxb2 w11.receipt; do
+    cp "bootstrap/seed/rsx/$f" "$out/seed/$f"
+done
+gzip -dc bootstrap/seed/rsx/SELF1.wasm.gz > "$out/seed/SELF1.wasm"
+
+# 3. 编译器编译自己的闭包，并逐字节比较结果
+sh reports/rsx-entry/seed-rsx-entry.recipe rebuild "$out/runner" "$out/seed" "$out/rebuilt"
+cat "$out/rebuilt/self.log" "$out/rebuilt/inputs-products.sha256"
+```
+
+两个模块相同时，运行打印 `seed_rsx_entry fixpoint=1`；不同时以 `seed_rsx_entry_refusal=rebuild_byte_difference` 停止。最后几行是摘要，`SELF1.wasm` 与 `SELF2.wasm` 的摘要都是 `f307ccf44f2c976ba535ac65545a7cf6459b84d1f95139a7c49051231f579995`。要再运行一次，先删除 `out/self-run/rebuilt`。
+
+这说明归档中的模块正是编译器由自己的闭包得到的结果，并不说明闭包本身正确。在本归档中，闭包是编译器的权威形式；`lib/lrc/`、`semantics/Rsx/` 和 `reports/rsx-lrc/` 下的 `.rsd` 与 `.lean` 文件是产生它的文本。
+
+### 读取文本的编译器与 `examples/app04`
+
+需要 C11 编译器（`cc`）、POSIX `sh`、`awk`、`curl`、`tar`（支持 `xz`）及 `sha256sum`（macOS 为 `shasum -a 256`）。不需要 Lean、Node、Python 或 OCaml。0.4 版的快速开始在 Linux x86-64 上用时约 `193 s`，在 macOS arm64 上用时约 `337 s`。
+
+这份 seed 自 0.4.2 起随附，内容未变。切出它的源码是 `bootstrap/seed/stage-14274/sources/` 中的两个文件，由 `SHA256SUMS` 覆盖。`lib/`、`rsc/` 和 `rsdc/` 下的文件在那之后已经改动，因此成员清单 `SOURCE-MEMBERS-SHA256SUMS` 不再描述它们，脚本也不再检查它。这份 seed 也不含本版本的修复，见[发布说明](release/notes/0.4.6.zh-CN.md)。
+
+在解压后的归档根目录以干净环境（`env -i PATH=/usr/bin:/bin /bin/sh -eu`）运行以下脚本，从 seed 重建 `rsdc` 与 `rsc`、核对逐字节不动点，并编译与运行 `examples/app04`：
 
 ```sh
 set -eu
@@ -47,7 +101,6 @@ esac
 
 mkdir -p "$out/tools" "$out/translated" "$out/rebuilt" "$out/app"
 ( cd "$seed" && $SHASUM -c SHA256SUMS )
-$SHASUM -c "$seed/SOURCE-MEMBERS-SHA256SUMS"
 $SHASUM -c "$seed/SEED-HOST-SHA256SUMS"
 
 [ -f "$out/tools/$binaryen_tar" ] || curl -fsSL --retry 3 -o "$out/tools/$binaryen_tar" \
@@ -199,6 +252,7 @@ def main : Proc := do {
 | [0.4.3](https://github.com/residua-labs/Residua/releases/tag/rsd-0.4.3) | 2026-12-07 | `d4f3086f…` | R-CIC 语料一致性闭合：承载 1,132/1,132 条回执和 15,089/15,089 个语料组，变异控制被捕获 |
 | [0.4.4](https://github.com/residua-labs/Residua/releases/tag/rsd-0.4.4) | 2026-12-15 | `f6800f28…` | 补丁：修复 0.4.3 的发布记录；实现不变 |
 | [0.4.5](https://github.com/residua-labs/Residua/releases/tag/rsd-0.4.5) | 2026-12-17 | `c0b52796…` | RSD 0.4.1 表层语言规格、playground 数据和验收摘要；编译链不变 |
+| [0.4.6](https://github.com/residua-labs/Residua/releases/tag/rsd-0.4.6) | 2026-12-25 | `26296b43…` | 新编译器，可从自己的闭包重建自己；修复一处错误编译；用同一源码的原生命令行编译器，在 26177 行上与官方 Lean 比较基本数据。在这些行之外，已知有七个操作会给出错误结果且没有任何提示，发布说明逐一列出。 |
 
 完整历史：[CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md)。
 

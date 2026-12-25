@@ -1,0 +1,355 @@
+-- provenance: lean4@v4.14.0 via ir (get_cnstr_info_core and Lean.Compiler.IR.EmitC.emitOffset)
+-- The constructor offsets use lib/ObjectLayout.rsd.
+import ObjectLayout
+import Lib.Lrc.Closures
+
+namespace Lrc.TypeIndex
+
+/-- The part of a source type needed by layout. An erased value carries no
+    indexed fields. Function types keep that information through partial application. -/
+inductive Ty where
+  | erased
+  | family (id : Nat)
+  | arrow (arg result : Ty)
+  deriving BEq, Inhabited
+
+structure Field where
+  slotClass : Int
+  valueType : Ty := .erased
+  deriving BEq, Inhabited
+
+structure Constructor where
+  family : Nat
+  tag : Nat
+  fields : List Field
+  deriving Inhabited
+
+/-- The names are SSA variables of this declaration, including its parameters
+    and join parameters. Unlisted variables have the erased representation. -/
+structure Signature where
+  fn : Nat
+  variables : List (Nat × Ty) := []
+  results : List Ty
+  deriving Inhabited
+
+structure Index where
+  constructors : List Constructor := []
+  signatures : List Signature := []
+  deriving Inhabited
+
+private structure Prepared where
+  decl : Constructor
+  layout : ObjectLayout
+  objects : List Ty
+  scalarSlots : List (Nat × Nat)
+
+private def distinct [BEq α] : List α → Bool
+  | [] => true
+  | x :: xs => !xs.contains x && distinct xs
+
+private def typeKnown (idx : Index) : Ty → Bool
+  | .erased => true
+  | .family f => idx.constructors.any (·.family == f)
+  | .arrow a b => typeKnown idx a && typeKnown idx b
+
+private def prepare (idx : Index) (d : Constructor) : Option Prepared := do
+  let layout := objectLayout (d.fields.map (·.slotClass))
+  guard layout.ok
+  guard (d.fields.all fun f =>
+    typeKnown idx f.valueType && (f.slotClass == 0 || f.valueType == .erased))
+  let base := 8 + 8 * layout.objects + 8 * layout.usizes
+  let slots := (d.fields.zip layout.offsets).filterMap fun (f, offset) =>
+    if f.slotClass == 0 || f.slotClass == 16 then none
+    else some ((offset - (base : Int)).toNat, f.slotClass.toNat)
+  return { decl := d, layout, objects := (d.fields.filter (·.slotClass == 0)).map (·.valueType),
+           scalarSlots := slots }
+
+private structure Ctx where
+  index : Index
+  table : DeclTab
+  decls : List Decl
+  constructors : List Prepared
+
+private def Ctx.ctor (cx : Ctx) (family tag : Nat) : Option Prepared :=
+  cx.constructors.find? fun c => c.decl.family == family && c.decl.tag == tag
+
+private def Ctx.signature (cx : Ctx) (d : Decl) : Signature :=
+  (cx.index.signatures.find? (·.fn == d.f)).getD
+    { fn := d.f, results := d.rets.map (fun _ => .erased) }
+
+private def Signature.varType (s : Signature) (v : Nat) : Ty :=
+  (s.variables.lookup v).getD .erased
+
+private def Signature.argType (s : Signature) (v : Int) : Ty :=
+  if argIsVar v then s.varType v.toNat else .erased
+
+private def allows (ty : Int) (value : Ty) : Bool :=
+  value == .erased || tyIsObj ty
+
+private def binderTypes (s : Signature) : List Int → Option (List Ty)
+  | [] => some []
+  | v :: ty :: more => do
+    let value := s.argType v
+    guard (allows ty value)
+    return value :: (← binderTypes s more)
+  | [_] => none
+
+private abbrev Refinements := List (Nat × Prepared)
+private abbrev Joins := List (Nat × List Ty)
+
+-- With a constructor in scope its tag selects a row. A load outside a case
+-- must have the same offset for every alternative of the declared family.
+private def choices (cx : Ctx) (s : Signature) (refs : Refinements) (v : Nat) :
+    Option (List Prepared) :=
+  match s.varType v with
+  | .erased => some []
+  | .arrow .. => none
+  | .family f =>
+    match refs.lookup v with
+    | some c => some [c]
+    | none =>
+      let cs := cx.constructors.filter (·.decl.family == f)
+      if cs.isEmpty then none else some cs
+
+private def shape (info : CtorInfo) (usize : Nat) (c : Prepared) : Bool :=
+  c.layout.objects == info.size && c.layout.usizes == usize && c.layout.scalarBytes == info.ssize
+
+private def argsHave (s : Signature) (args : List Int) (types : List Ty) : Bool :=
+  args.map s.argType == types
+
+private def arrow (arg result : Ty) : Ty :=
+  if arg == .erased && result == .erased then .erased else .arrow arg result
+
+private def applyTypes : Ty → List Ty → Option Ty
+  | ty, [] => some ty
+  | .arrow a b, x :: xs => if a == x then applyTypes b xs else none
+  | .erased, x :: xs => if x == .erased then applyTypes .erased xs else none
+  | .family _, _ :: _ => none
+
+private def paramTypes (s : Signature) (xs : List Param) : List Ty :=
+  xs.map fun p => s.varType p.x
+
+private def callTypes (cx : Ctx) (s : Signature) (f : Nat) (args : List Int)
+    (out : List Ty) (partialApp : Bool) : Bool := Id.run do
+  let some d := dtFind cx.table f | return false
+  let sig := cx.signature d
+  let params := paramTypes sig d.xs
+  if !partialApp then return argsHave s args params && out == sig.results
+  if d.ext || args.length >= params.length || params.length >= lwCodeMul ||
+      args.length > 255 || liveCount d.rets != 1 then return false
+  let [result] := sig.results | return false
+  return argsHave s args (params.take args.length) &&
+    out == [(params.drop args.length).foldr arrow result]
+
+private def scalarOffset (cs : List Prepared) (objects off width : Nat) : Option Nat := do
+  let c :: rest := cs | return off
+  let good := fun (r : Prepared) =>
+    r.layout.objects == objects && r.scalarSlots.contains (off, width) &&
+    r.layout.usizes == c.layout.usizes
+  guard (good c && rest.all good)
+  return 8 * c.layout.usizes + off
+
+private def usizeObjects (cs : List Prepared) (i : Nat) : Option Nat := do
+  let c :: rest := cs | none
+  guard (i < c.layout.usizes && rest.all fun r =>
+    r.layout.objects == c.layout.objects && i < r.layout.usizes)
+  return c.layout.objects
+
+private def ctorExpr (cx : Ctx) (s : Signature) (e : N) (out : List Ty) : Option N := do
+  let info := infoOf e
+  let reuse := e.op == opReuse
+  let args := if reuse then reuseArgs e else ctorArgs e
+  let u := if reuse then 0 else ctorUsize e
+  let some c := cx.ctor info.tid info.cidx | do
+    guard (!(cx.index.constructors.any (·.family == info.tid)) && u == 0 && out == [.erased])
+    guard (args.all fun v => s.argType v == .erased)
+    guard (!reuse || s.varType (reuseVar e) == .erased)
+    return e
+  guard (out == [.family info.tid] && shape info u c && argsHave s args c.objects)
+  guard (!reuse || s.varType (reuseVar e) == .family info.tid)
+  if u == 0 then return e
+  return mkCtor { info with ssize := c.layout.scalarBytes + 8 * c.layout.usizes } args
+
+private def expr (cx : Ctx) (s : Signature) (refs : Refinements) (e : N)
+    (out : List Ty) : Option N := do
+  if e.op == opCtor || e.op == opReuse then return ← ctorExpr cx s e out
+  if e.op == opReset then
+    guard (out == [s.varType (resetVar e)])
+  else if e.op == opProj then
+    let cs ← choices cx s refs (projVar e)
+    guard (if cs.isEmpty then out == [.erased] else
+      cs.all fun c => (c.objects[projIdx e]?).map (fun t => [t]) == some out)
+  else if e.op == opUProj then
+    guard (out == [.erased])
+    let cs ← choices cx s refs (uprojVar e)
+    let n ← usizeObjects cs (uprojIdx e)
+    return mkSProj n (8 * uprojIdx e) (uprojVar e)
+  else if e.op == opSProj then
+    guard (out == [.erased])
+    let cs ← choices cx s refs (sprojVar e)
+    let off ← scalarOffset cs (sprojN e) (sprojOff e) (sprojWidth e)
+    return { e with b := off }
+  else if e.op == opUnbox && s.varType (unboxVar e) != .erased then
+    let v := unboxVar e
+    let ty := unboxTy e
+    guard (out == [.erased] && (ty == tyI64 || ty == tyFloatC))
+    let cs ← choices cx s refs v
+    let c :: _ := cs | none
+    -- Resolve the logical byte-zero slot before folding usize lanes into scalar bytes.
+    let slot ← c.scalarSlots.find? (fun p => p.1 == 0 && p.2 < 8)
+    let off ← scalarOffset cs c.layout.objects 0 slot.2
+    return mkSProjW c.layout.objects off slot.2 v
+  else if e.op == opFap || e.op == opPap then
+    guard (callTypes cx s (fapFn e) e.ys out (e.op == opPap))
+  else if e.op == opAp then
+    let t ← applyTypes (s.varType (apVar e)) ((apArgs e).map s.argType)
+    guard (out == [t])
+  else if e.op == opCInd then
+    guard (s.varType (cindIdx e) == .erased && cx.decls.all fun d =>
+      d.cloSlot.isNone || d.xs.length != cindArity e ||
+      callTypes cx s d.f (cindArgs e) out false)
+    guard (out.all (· == .erased) && (cindArgs e).all fun v => s.argType v == .erased)
+  else if e.op == opIsShared || (e.op == opPrim &&
+      (primOp e == primTagOf || primOp e == primIsScalar)) then
+    guard (out == [.erased])
+  else
+    guard (out.all (· == .erased) && (exprArgs e).all fun v => s.argType v == .erased)
+  return e
+
+private def instruction (cx : Ctx) (s : Signature) (refs : Refinements) (n : N) :
+    Option N := do
+  if n.op == opUSet then
+    guard (s.varType (usetArg n) == .erased)
+    let cs ← choices cx s refs (usetVar n)
+    let count ← usizeObjects cs (usetIdx n)
+    return mkSSet (usetVar n) count (8 * usetIdx n) (usetArg n) tyUSizeC mkUnreachable
+  if n.op == opSSet then
+    guard (s.varType (ssetArg n) == .erased)
+    let cs ← choices cx s refs (ssetVar n)
+    let off ← scalarOffset cs (ssetN n) (ssetOff n) (tyWidth n.d)
+    return { n with c := off }
+  if n.op == opSet then
+    let cs ← choices cx s refs (setVar n)
+    let t := s.argType (setArg n)
+    guard (if cs.isEmpty then t == .erased else cs.all fun c =>
+      if setIsAt n then c.objects.all (· == t) else c.objects[setIdx n]? == some t)
+  else if n.op == opSetTag then
+    let cs ← choices cx s refs n.a.toNat
+    if let c :: _ := cs then
+      let dest ← cx.ctor c.decl.family n.b.toNat
+      guard (cs.all fun src => src.decl.fields == dest.decl.fields)
+  else guard ([opInc, opDec, opDel, opMData].contains n.op)
+  return n
+
+private def altHeader (cx : Ctx) (s : Signature) (refs : Refinements) (v : Nat) (alt : N) :
+    Option (N × Refinements) := do
+  if altIsDefault alt then return (alt, refs)
+  guard (alt.op == opAltCtor)
+  let info := infoOf alt
+  let u := altUsize alt
+  match s.varType v with
+  | .erased =>
+    guard (u == 0 && !(cx.index.constructors.any (·.family == info.tid)))
+    return (alt, refs)
+  | .family f =>
+    guard (info.tid == f)
+    let c ← cx.ctor f info.cidx
+    guard (shape info u c)
+    let dest := if u == 0 then alt else
+      { withInfo alt {info with ssize := c.layout.scalarBytes + 8 * c.layout.usizes} with ys := [] }
+    return (dest, (v, c) :: refs)
+  | .arrow .. => none
+
+mutual
+private def body (cx : Ctx) (s : Signature) (refs : Refinements) (joins : Joins) : N → Option N
+  | ⟨op, a, b, c, d, ys, str, kids⟩ => do
+    let n : N := ⟨op, a, b, c, d, ys, str, kids⟩
+    if op == opVDecl then
+      let [e, k] := kids | none
+      let out ← binderTypes s (vdeclBinds n)
+      let e' ← expr cx s refs e out
+      let ref := if e.op == opCtor || e.op == opReuse then
+        cx.ctor (infoOf e).tid (infoOf e).cidx else none
+      let bound := bindVars (vdeclBinds n)
+      let refs := refs.filter fun p => !bound.contains p.1
+      let refs := match ref with | some r => (vdeclVar n, r) :: refs | none => refs
+      return { n with kids := [e', ← body cx s refs joins k] }
+    if op == opJDecl then
+      let [j, k] := kids | none
+      let xs := jdeclParams n
+      guard (xs.all fun p => allows p.ty (s.varType p.x))
+      let joins := (jdeclId n, paramTypes s xs) :: joins
+      let refs' := refs.filter fun pair => !(xs.any (·.x == pair.1))
+      return { n with kids := [← body cx s refs' joins j, ← body cx s refs joins k] }
+    if op == opCase then
+      return { n with kids := ← alts cx s refs joins (caseVar n) kids }
+    if op == opJmp then
+      let ts ← joins.lookup (jmpId n)
+      guard (argsHave s (jmpArgs n) ts)
+      return n
+    if op == opRet then
+      guard (argsHave s (retArgs n) s.results)
+      return n
+    if op == opUnreachable then return n
+    let [k] := kids | none
+    let n' ← instruction cx s refs n
+    return setBody n' (← body cx s refs joins k)
+private def alts (cx : Ctx) (s : Signature) (refs : Refinements) (joins : Joins) (v : Nat) :
+    List N → Option (List N)
+  | [] => some []
+  | ⟨op, a, b, c, d, ys, str, kids⟩ :: rest => do
+    let [k] := kids | none
+    let alt : N := ⟨op, a, b, c, d, ys, str, kids⟩
+    let (alt', refs') ← altHeader cx s refs v alt
+    return altSetBody alt' (← body cx s refs' joins k) :: (← alts cx s refs joins v rest)
+end
+
+private def checkBody (cx : Ctx) (d : Decl) : Option N := do
+  let s := cx.signature d
+  guard (distinct (s.variables.map Prod.fst) && s.results.length == d.rets.length)
+  guard (s.variables.all fun v => typeKnown cx.index v.2)
+  guard ((d.rets.zip s.results).all fun (ty, t) => allows ty t && typeKnown cx.index t)
+  guard (d.xs.all fun p => allows p.ty (s.varType p.x))
+  if d.ext then return d.body
+  body cx s [] [] d.body
+
+private def prepareContext (idx : Index) (ds : List Decl) : Option Ctx := do
+  guard (distinct (idx.constructors.map fun c => (c.family, c.tag)))
+  guard (distinct (idx.signatures.map (·.fn)))
+  let tab := dtOfList ds
+  -- dtOfList has already checked that indexed declarations are numbered consecutively.
+  guard (distinct (tab.rest.map (·.f)))
+  guard (idx.signatures.all fun s => (dtFind tab s.fn).isSome)
+  let cs ← idx.constructors.mapM (prepare idx)
+  return ⟨idx, tab, ds, cs⟩
+
+/-- A packed closure uses the ordinary constructor header's one-byte field
+    count. A partial application always fixes fewer arguments than its arity. -/
+def maxPapArity : Nat := 256
+
+def papAritiesFit (ds : List Decl) : Bool :=
+  let wide := ds.filter fun d => maxPapArity < d.xs.length
+  if wide.isEmpty then true else
+    let targets := (lwScanDecls ds [] 0).cfs
+    !(wide.any fun d => targets.contains d.f)
+
+/-- Check nominal flow through constructors, calls, returns and joins. Each
+    accepted access uses the constructor's prepared layout. Only bodies change. -/
+def check (idx : Index) (ds : List Decl) : Option (List Decl) := do
+  guard (papAritiesFit ds)
+  let cx ← prepareContext idx ds
+  ds.mapM fun d => (checkBody cx d).map fun b => {d with body := b}
+
+/-- Report the closure representation limit at the production boundary. -/
+def validate (idx : Index) (ds : List Decl) : Except String (List Decl) :=
+  match check idx ds with
+  | some mid => .ok mid
+  | none =>
+    if papAritiesFit ds then .error "rsx_lrc:type_index"
+    else .error "rsx_lrc:pap_arity_limit"
+
+/-- Production R2 lowering after successful static layout validation. -/
+def lower (idx : Index) (ds : List Decl) : Option (List Decl) :=
+  (check idx ds).map lowerR2
+
+end Lrc.TypeIndex

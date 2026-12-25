@@ -165,6 +165,15 @@ def checkField (deltaPred : Name → Bool) (thms : Array Name)
   let fmt ← ppExpr ty
   let text := (fmt.pretty 1000000).replace "\n" " "
   let mut rep : FieldReport := { field := field, stmt := text }
+  -- a direct-row table names the theorem that is its own evidence.  Such a
+  -- row needs no plug carrier: the constant's type is the row statement, and
+  -- the constant is a complete proof of it.  Structure-projection tables
+  -- (lrc-wasm0) still use the carrier scan below unchanged.
+  if isThm ci then
+    let axs ← collectAxioms projName
+    let ax := String.intercalate ";" (axs.toList.map toString)
+    rep := { rep with carriers := rep.carriers.push projName,
+                       proofs := rep.proofs.push (projName, projName, ax) }
   for carrier in carriersAll do
     let cci ← getConstInfo carrier
     let res? ← attempt (forallTelescope cci.type fun _fvars concl => do
@@ -203,22 +212,28 @@ def checkField (deltaPred : Name → Bool) (thms : Array Name)
 def isQ (s : String) : Bool :=
   s.length == 64 && s.all (fun c => c.isDigit || ('a' ≤ c && c ≤ 'f'))
 
-/-- parse the table: (field, projection name, listed q) per row. The
-`lean_field` column is the last, `statement_q` the third. -/
+/-- parse the table: (field, projection name, listed q) per row.  The
+`statement_q` column is the third; `lean_field` is found by its header (with
+the historical last-column layout as fallback). -/
 def parseTable (cfg : Config) : IO (Array (String × Name × String)) := do
   let txt ← IO.FS.readFile cfg.table
   let mut rows : Array (String × Name × String) := #[]
   let mut first := true
+  let mut leanFieldIdx : Option Nat := none
   for line in txt.splitOn "\n" do
     if line.isEmpty then
       continue
+    let cols := line.splitOn "\t"
     if first then
       first := false
+      leanFieldIdx := cols.findIdx? (fun c => c.trim == "lean_field")
       continue
-    let cols := line.splitOn "\t"
     if cols.length < 3 then
       continue
-    let lf := cols[cols.length - 1]!.trim
+    let lfIdx := leanFieldIdx.getD (cols.length - 1)
+    if cols.length ≤ lfIdx then
+      continue
+    let lf := cols[lfIdx]!.trim
     let q := cols[2]!.trim
     unless (lf.splitOn ".").length > 1 && isQ q do
       continue

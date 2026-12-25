@@ -1,0 +1,389 @@
+-- provenance: ours (searched: leanprover/lean4@v4.14.0 src/Lean/Compiler/LCNF/Simp/Main.lean `inlineApp?` and src/library/compiler/csimp.cpp `float_cases_on_core`: both move the arguments behind a match into its alternatives, inside one function; a call whose result is applied stays a call there)
+-- LRC: a function whose result is applied at once takes those arguments itself (PERF-PLAN P2 "calls of unknown
+-- functions"). closure_claim = 0.
+import Lib.Lrc.KnownApply
+
+namespace Lrc.ResultArity
+
+open Lrc.KnownApply
+
+/-! ## A call whose result is only applied
+
+`x := f as; .. y := x e` with no other use of x builds a closure to take it apart: f returns a partial application,
+which holds f's fields and variables, and the apply worker reads them out of it again and calls the target. Matches
+in functions of a monad are written so (the match returns an action, the action is applied to the state), and so is
+every match with an argument behind its alternatives (`casesOn` with a proof or an `else`). Where the function is
+expanded at the call the simplifier sees the partial application and calls the target (lib/lrc/KnownApply.rsd
+`rewriteApply`, `threadJoins`); a function that is no candidate, or whose caller is above the budget, kept both calls
+and the closure between them.
+
+Such a function gets a second form that takes the arguments too:
+
+    f+ as es = f's body, each `ret r` as `y := r es; ret y`,
+
+and the call goes to the place of the application: `y := f+ as es`. In the form the partial applications that f
+returned are known where they are applied, so the simplifier makes direct calls of their targets; a match's
+alternatives that are parameters of f get all their arguments at once. A form's body has calls of the same kind
+where f returned another function's result, and is written with them.
+
+A form is written where it can do that: some value that f returns is a partial application, the result of an
+application, a parameter of a join point, or the result of a function of which the same holds (`useful`). For every
+other function the two calls stay.
+
+What changes, and what does not:
+
+* The value: `f+ as es` returns what the application of `f as` to `es` returns.
+* The work: x has one use, so the call runs at most where the application ran, once; it no longer runs on a path
+  that did not apply it. The step is for programs that reach no host (`Region.dropDeadCalls`): the call moves past
+  the instructions between.
+* A function without parameters keeps its call: its value is computed once (`Region.onceConsts`).
+* Fuel. Every call has at least the fuel it had. Of k arguments applied one at a time, the i-th d_i calls below its
+  place, f+ applies the i-th k - i calls below its own, as the lowering writes a spine; so with the call of f at depth
+  d_0 the form may run at the caller's fuel less h, for h at most d_0 + 1 and at most every d_i + i - k (`Held.depth`).
+  It is called at depth h - 1, and for h = 0 at the caller's own fuel (lib/lrc/Ir.rsd `mkFapSame`). Where some
+  d_i + i - k is below 0 the arguments before are given to a form and the last application stays.
+* Every cycle of calls that the pass changes still has a call that gives less fuel: a call at the caller's own fuel
+  that the pass writes goes to a form, and `formsGiveFuel` checks on the result that no form lies on a cycle of such
+  calls. In a form a returned call of a function on a cycle of calls stays an ordinary call with an application behind
+  it. -/
+
+-- how often each variable is read (2 stands for every larger number), and whether it is the function of an application
+private structure Reads where
+  count : Array Nat
+  head : Array Nat
+
+private def noteRead (r : Reads) (y : Int) : Reads :=
+  if y < 0 || y.toNat >= r.count.size then r
+  else { r with count := r.count.set! y.toNat (min 2 (r.count.getD y.toNat 0 + 1)) }
+
+private def noteReads (r : Reads) (ys : List Int) : Reads := ys.foldl noteRead r
+
+private def isApply (region : Region) (e : N) : Bool :=
+  e.op == opFap && region.isApplyFn (fapFn e) && !fapSame e && e.ys.length >= 2
+
+private def noteExpr (region : Region) (r : Reads) (e : N) : Reads :=
+  let r := noteReads r (exprArgs e)
+  if isApply region e then
+    let f := intAt 0 e.ys
+    if f >= 0 && f.toNat < r.head.size then { r with head := r.head.set! f.toNat 1 } else r
+  else r
+
+private partial def readsGo (region : Region) : List N → Reads → Reads
+  | [], r => r
+  | n :: rest, r =>
+    if n.op == opVDecl then readsGo region (bodyOf n :: rest) (noteExpr region r (vdeclExpr n))
+    else
+      let r := noteReads r (if n.op == opCase then [n.a] else if n.op == opRet || n.op == opJmp then n.ys else insUses n)
+      if n.op == opJDecl then readsGo region (jdeclBody n :: bodyOf n :: rest) r
+      else if n.op == opCase then readsGo region ((caseAlts n).map altBody ++ rest) r
+      else if isTerminal n then readsGo region rest r
+      else readsGo region (bodyOf n :: rest) r
+
+private def readsOf (region : Region) (d : Decl) : Reads :=
+  let size := declMaxIndex d + 1
+  readsGo region [d.body] { count := arrFill size 0, head := arrFill size 0 }
+
+-- is x read once, as the function of an application
+private def onlyApplied (r : Reads) (x : Nat) : Bool := r.count.getD x 0 == 1 && r.head.getD x 0 == 1
+
+/-! ### The functions for which a form is of use -/
+
+-- the functions a form can be written of
+private def formable (region : Region) (d : Decl) : Bool :=
+  !d.ext && d.f >= region.first && !region.isApplyFn d.f && !d.xs.isEmpty && !d.fuelFree && d.cloSlot.isNone &&
+    (d.rets == [tyObj] || d.rets == [tyTObj]) && d.body.op != opUnreachable
+
+-- What a body returns: 1 a value that a form can use where it is applied; and the functions whose results it returns.
+private structure Returned where
+  use : Bool := false
+  via : List Nat := []
+
+-- `how`: 1 for a variable bound to such a value or by a join point; f + 2 for one bound to a call of f
+private partial def returnedGo (region : Region) (how : Array Nat) : List N → Returned → Returned
+  | [], r => r
+  | n :: rest, r =>
+    if r.use then r
+    else if n.op == opVDecl then
+      let e := vdeclExpr n
+      let x := vdeclVar n
+      let mark := if e.op == opPap || e.op == opAp || isApply region e then 1
+        else if e.op == opFap && !e.ys.isEmpty && !fapSame e then fapFn e + 2 else 0
+      returnedGo region (if mark == 0 then how else how.set! x mark) (bodyOf n :: rest) r
+    else if n.op == opJDecl then
+      let how := (jdeclParams n).foldl (fun (m : Array Nat) p => m.set! p.x 1) how
+      returnedGo region how (jdeclBody n :: bodyOf n :: rest) r
+    else if n.op == opCase then returnedGo region how ((caseAlts n).map altBody ++ rest) r
+    else if n.op == opRet then
+      let m := match n.ys with | [y] => if y < 0 then 0 else how.getD y.toNat 0 | _ => 0
+      returnedGo region how rest
+        (if m == 1 then { r with use := true } else if m >= 2 then { r with via := (m - 2) :: r.via } else r)
+    else if isTerminal n then returnedGo region how rest r
+    else returnedGo region how (bodyOf n :: rest) r
+
+private partial def spread (callers : Std.HashMap Nat (List Nat)) (marks : Array Nat) : List Nat → Array Nat
+  | [] => marks
+  | f :: rest =>
+    let more := (callers.getD f []).filter fun g => marks.getD g 1 == 0
+    spread callers (more.foldl (fun (m : Array Nat) g => m.set! g 1) marks) (more ++ rest)
+
+-- a flag for each function number
+private def usefulOf (region : Region) (decls : List Decl) (size : Nat) : Array Nat :=
+  let (marks, callers, start) := decls.foldl (fun (marks, callers, start) d =>
+    if !formable region d || d.f >= size then (marks, callers, start)
+    else
+      let r := returnedGo region (arrFill (declMaxIndex d + 1) 0) [d.body] {}
+      if r.use then (marks.set! d.f 1, callers, d.f :: start)
+      else (marks, r.via.foldl (fun (m : Std.HashMap Nat (List Nat)) g => m.insert g (d.f :: m.getD g [])) callers, start))
+    (arrFill size 0, ({} : Std.HashMap Nat (List Nat)), ([] : List Nat))
+  spread callers marks start
+
+/-! ### The forms -/
+
+private structure FormSt where
+  tab : DeclTab
+  useful : Array Nat
+  -- the functions on a cycle of direct calls
+  recs : VSet
+  next : Nat
+  -- the form of a function for a number of arguments
+  forms : Std.HashMap (Nat × Nat) Nat := {}
+  -- the forms whose bodies are to be written: form, function, arguments
+  todo : List (Nat × Nat × Nat) := []
+  sites : Nat := 0
+  -- the number of declarations of the given program, and the forms of earlier runs that this run writes again
+  size : Nat := 0
+  again : List Nat := []
+
+-- A call that waits for its application: its binding, the callee, its arguments and those applied so far. `cap`: one
+-- more than the call's own depth; `low`: the least d_i + i of the applications so far.
+private structure Held where
+  bnd : N
+  fn : Nat
+  args : List Int
+  extra : List Int := []
+  cap : Nat
+  low : Nat := 1000000000
+
+-- how far below the caller's fuel the form runs
+private def Held.depth (h : Held) : Nat := min h.cap (h.low - h.extra.length)
+
+-- the call with one application more, `none` where no form gives it its fuel
+private def Held.apply (h : Held) (bnd : N) (ys : List Int) (depth : Nat) : Option Held :=
+  let extra := h.extra ++ ys
+  let low := min h.low (depth + extra.length)
+  if low < extra.length then none else some { h with bnd, extra, low }
+
+private def formOf (st : FormSt) (f count : Nat) : FormSt × Nat :=
+  match st.forms[(f, count)]? with
+  | some g =>
+    -- A form of an earlier run keeps its number (`Carry`): one that the simplifier emptied since, when its last
+    -- caller went to a copy, is written again in its place.
+    if g >= st.size || st.again.contains g ||
+        (match dtFind st.tab g with | some d => d.body.op != opUnreachable | none => false) then (st, g)
+    else ({ st with again := g :: st.again, todo := (g, f, count) :: st.todo }, g)
+  | none =>
+    ({ st with next := st.next + 1, forms := st.forms.insert (f, count) st.next, todo := (st.next, f, count) :: st.todo },
+      st.next)
+
+-- `inForm`: the body is a form's
+private def holds (region : Region) (st : FormSt) (inForm : Bool) (e : N) : Bool :=
+  e.op == opFap && !fapSame e && e.c == 0 && e.d == 0 && st.useful.getD (fapFn e) 0 != 0 &&
+    !(inForm && vsContains st.recs (fapFn e)) &&
+    (match dtFind st.tab (fapFn e) with
+     | some d => formable region d && d.xs.length == e.ys.length
+     | none => false)
+
+-- the binding of a call that waited, with the call of the form
+private def Held.call (h : Held) (g : Nat) : N :=
+  let args := h.args ++ h.extra
+  let call := if h.depth == 0 then mkFapSame g args else mkFapAt (h.depth - 1) g args
+  { h.bnd with kids := [call, mkUnreachable] }
+
+mutual
+private partial def siteGo (region : Region) (inForm : Bool) (reads : Reads) (held : Std.HashMap Nat Held) (st : FormSt)
+    (n : N) (rev : List N) : FormSt × N :=
+  if n.op == opVDecl then
+    let e := vdeclExpr n
+    let x := vdeclVar n
+    let go := fun (held : Std.HashMap Nat Held) (st : FormSt) (rev : List N) =>
+      siteGo region inForm reads held st (bodyOf n) rev
+    let same := setBody n mkUnreachable
+    if n.ys.isEmpty && onlyApplied reads x && holds region st inForm e then
+      go (held.insert x { bnd := same, fn := fapFn e, args := e.ys, cap := fapDepth e + 1 }) st rev
+    else if isApply region e && intAt 0 e.ys >= 0 then
+      match held[(intAt 0 e.ys).toNat]? with
+      | none => go held st (same :: rev)
+      | some h =>
+        match h.apply same (e.ys.drop 1) (fapDepth e) with
+        | some h =>
+          if n.ys.isEmpty && onlyApplied reads x then go (held.insert x h) st rev
+          else
+            let (st, g) := formOf st h.fn h.extra.length
+            go held { st with sites := st.sites + 1 } (h.call g :: rev)
+        | none =>
+          let (st, g) := formOf st h.fn h.extra.length
+          go held { st with sites := st.sites + 1 } (same :: h.call g :: rev)
+    else go held st (same :: rev)
+  else if n.op == opJDecl then
+    let (st, body) := siteGo region inForm reads held st (jdeclBody n) []
+    siteGo region inForm reads held st (bodyOf n) (setBody (jdeclSetBody n body) mkUnreachable :: rev)
+  else if n.op == opCase then
+    let (st, alts) := siteAlts region inForm reads held st (caseAlts n)
+    (st, reshapeRev rev { n with kids := alts })
+  else if isTerminal n then (st, reshapeRev rev n)
+  else siteGo region inForm reads held st (bodyOf n) (setBody n mkUnreachable :: rev)
+
+private partial def siteAlts (region : Region) (inForm : Bool) (reads : Reads) (held : Std.HashMap Nat Held)
+    (st : FormSt) : List N → FormSt × List N
+  | [] => (st, [])
+  | alt :: alts =>
+    let (st, body) := siteGo region inForm reads held st (altBody alt) []
+    let (st, rest) := siteAlts region inForm reads held st alts
+    (st, altSetBody alt body :: rest)
+end
+
+-- each `ret r` as the applications of r to the form's further parameters, one argument at a time, the first one the
+-- deepest, as the lowering writes an application of several arguments
+mutual
+private partial def appliedGo (applyFn : Nat) (ty : Int) (extra : List Int) (n : N) (next : Nat) (rev : List N) : N × Nat :=
+  if n.op == opJDecl then
+    let (body, next) := appliedGo applyFn ty extra (jdeclBody n) next []
+    appliedGo applyFn ty extra (bodyOf n) next (setBody (jdeclSetBody n body) mkUnreachable :: rev)
+  else if n.op == opCase then
+    let (alts, next) := appliedAlts applyFn ty extra (caseAlts n) next
+    (reshapeRev rev { n with kids := alts }, next)
+  else if n.op == opRet then
+    let (r, _, next, rev) := extra.foldl (fun (r, left, next, rev) y =>
+        (Int.ofNat next, left - 1, next + 1, mkVDecl next ty (mkFapAt (left - 1) applyFn [r, y]) mkUnreachable :: rev))
+      (intAt 0 n.ys, extra.length, next, rev)
+    (reshapeRev rev (mkRet [r]), next)
+  else if isTerminal n then (reshapeRev rev n, next)
+  else appliedGo applyFn ty extra (bodyOf n) next (setBody n mkUnreachable :: rev)
+
+private partial def appliedAlts (applyFn : Nat) (ty : Int) (extra : List Int) : List N → Nat → List N × Nat
+  | [], next => ([], next)
+  | alt :: alts, next =>
+    let (body, next) := appliedGo applyFn ty extra (altBody alt) next []
+    let (rest, next) := appliedAlts applyFn ty extra alts next
+    (altSetBody alt body :: rest, next)
+end
+
+-- `apply`: the declaration of the wrapper of one argument, whose parameter and result types the form takes over
+private def formDecl (apply : Decl) (d : Decl) (g count : Nat) : Decl :=
+  let first := declMaxIndex d + 1
+  let more := (List.range count).map fun i => first + i
+  let arg := apply.xs.getD 1 { x := 0, borrow := false, ty := tyObj }
+  let (body, _) := appliedGo apply.f (apply.rets.headD tyTObj) (more.map Int.ofNat) d.body (first + count) []
+  { d with f := g, xs := d.xs ++ more.map fun x => { arg with x }, rets := apply.rets, body }
+
+private partial def formsGo (region : Region) (apply : Decl) (st : FormSt) (out : List Decl) : FormSt × List Decl :=
+  match st.todo with
+  | [] => (st, out)
+  | (g, f, count) :: todo =>
+    let st := { st with todo }
+    match dtFind st.tab f with
+    | none => formsGo region apply st out
+    | some d =>
+      let form := formDecl apply d g count
+      let (st, body) := siteGo region true (readsOf region form) {} st form.body []
+      formsGo region apply st ({ form with body } :: out)
+
+/-! ### The check that calls still give fuel -/
+
+private partial def sameCalls : List N → List Nat → List Nat
+  | [], acc => acc
+  | n :: rest, acc =>
+    if n.op == opVDecl then
+      let e := vdeclExpr n
+      sameCalls (bodyOf n :: rest) (if fapSame e && !fapClosed e then fapFn e :: acc else acc)
+    else if n.op == opJDecl then sameCalls (jdeclBody n :: bodyOf n :: rest) acc
+    else if n.op == opCase then sameCalls ((caseAlts n).map altBody ++ rest) acc
+    else if isTerminal n then sameCalls rest acc
+    else sameCalls (bodyOf n :: rest) acc
+
+/-- No function from `first` on lies on a cycle that consists of calls at the caller's own fuel. (The stage's own loops
+call themselves so; they end by the structure they walk. Every such call this pass writes names a form it wrote.) -/
+def formsGiveFuel (first : Nat) (decls : List Decl) : Bool :=
+  let only := decls.map fun d =>
+    if d.ext then d
+    else { d with body := (sameCalls [d.body] []).foldl (fun k f => mkVDecl 0 tyTObj (mkFap f []) k) mkUnreachable }
+  let recs := (callScc only).recs
+  decls.all fun d => d.f < first || !vsContains recs d.f
+
+/-- The same for the functions of `forms` (the forms of earlier runs, which stand below the new ones). -/
+def formsGiveFuelOf (forms : VSet) (decls : List Decl) : Bool :=
+  let only := decls.map fun d =>
+    if d.ext then d
+    else { d with body := (sameCalls [d.body] []).foldl (fun k f => mkVDecl 0 tyTObj (mkFap f []) k) mkUnreachable }
+  let recs := (callScc only).recs
+  decls.all fun d => !vsContains forms d.f || !vsContains recs d.f
+
+/-- What a run hands to the next: the form of each function for each number of arguments. The specializer's rounds
+ask for the form of the same function again (lib/lrc/Specialize.rsd `roundsWith`): the form's number is what the
+specializer's key names, so the same request must give the same number, also when the simplifier has emptied the
+form in between. -/
+structure Carry where
+  forms : Std.HashMap (Nat × Nat) Nat := {}
+  deriving Inhabited
+
+structure Result where
+  decls : List Decl
+  -- the forms of case functions: the simplifier takes them as case functions (`Region.caseForms`)
+  caseForms : VSet := vsEmpty
+  forms : Nat := 0
+  sites : Nat := 0
+  -- the declarations with a changed body, and the forms
+  changed : List Nat := []
+  carry : Carry := {}
+  deriving Inhabited
+
+/-- `decls`: the program before the closures are lowered, declaration i the function i. `carry`: the forms of
+earlier runs on this program. -/
+def runFrom (region : Region) (carry : Carry) (decls : List Decl) : Result :=
+  let as := { decls, caseForms := region.caseForms, carry : Result }
+  if !region.resultArity || !region.dropDeadCalls || !declsDense 0 decls then as
+  else match decls.find? (fun d => d.f == region.applyFn && !d.ext && d.xs.length == 2) with
+    | none => as
+    | some apply =>
+      let size := decls.length
+      let useful := usefulOf region decls size
+      if !useful.any (· != 0) then as
+      else
+        let st : FormSt :=
+          { tab := dtOfList decls, useful, recs := (callScc decls).recs, next := size, forms := carry.forms, size }
+        let (st, revs, changed) := decls.foldl (fun (st, out, changed) d =>
+          if d.ext || d.f < region.first || region.isApplyFn d.f || d.body.op == opUnreachable then (st, d :: out, changed)
+          else
+            let (st', body) := siteGo region false (readsOf region d) {} st d.body []
+            if st'.sites == st.sites then (st, d :: out, changed)
+            else (st', { d with body } :: out, d.f :: changed)) (st, ([] : List Decl), ([] : List Nat))
+        let (st, forms) := formsGo region apply st []
+        -- a form of an earlier run that is written again stands where it stood; the new ones follow the program
+        let (redone, fresh) := forms.partition (fun d => d.f < size)
+        let out := (if redone.isEmpty then revs.reverse
+            else revs.reverse.map fun d => (redone.find? (·.f == d.f)).getD d) ++
+          fresh.mergeSort (fun l r => l.f <= r.f)
+        let earlier := carry.forms.fold (fun (s : VSet) _ g => vsInsert s g) vsEmpty
+        if st.sites == 0 || !formsGiveFuel size out || !formsGiveFuelOf earlier out then as
+        else
+          let cases := st.forms.fold (fun (s : VSet) (f, _) g => if region.isCase f then vsInsert s g else s) region.caseForms
+          { decls := out, caseForms := cases, forms := st.forms.size, sites := st.sites,
+            changed := changed ++ forms.map (·.f), carry := { forms := st.forms } }
+
+def run (region : Region) (decls : List Decl) : Result := runFrom region {} decls
+
+/-- The pass on a program the simplifier left at its fixed point, and the simplifier again from what it changed.
+With `region.specForms` the forms of the earlier runs on this program are the region's (`arityForms`), and this
+run's forms go there with them. -/
+def again (region : Region) (decls : List Decl) (maps : Maps := {}) : Region × List Decl :=
+  let r := runFrom region (if region.specForms then { forms := region.arityForms } else {}) decls
+  if r.changed.isEmpty then (region, decls)
+  else
+    let region := { region with
+      caseForms := r.caseForms,
+      arityForms := (if region.specForms then r.carry.forms else region.arityForms) }
+    -- (a form of a function whose copies the specializer's rounds hold is held from the visit that follows on)
+    let region := region.holdForms r.changed
+    (region, (optimizeAfter region decls r.decls r.changed maps).decls)
+
+end Lrc.ResultArity

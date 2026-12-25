@@ -1,0 +1,591 @@
+-- Limb arithmetic for the word types (ELAB-2, family 2).
+--
+-- Word8, Word16, and Word32 are one generator, parameterized by width.
+-- Word64 and usize (one profile value, 64) are two base-2^32 limbs.
+-- Every product and shift stays inside the checked i64 range (below 2^63):
+-- a 32×32 multiply is four 16-bit products, and a shift by 31 is split into
+-- a low bit and a high half rather than one product near 2^63.
+--
+-- 64-bit division is restoring division, the single-digit case of Knuth,
+-- TAOCP vol. 2, §4.3.1, Algorithm D. Multi-limb division (below) is the same
+-- algorithm with the quotient digit found by an exact binary search, not by
+-- the "at most two too high" estimate. The digit base 2^32 is the GMP-free
+-- choice in Lean's mpn.cpp (Apache-2.0, Copyright Microsoft Corporation;
+-- the file is the semantic reference, the source is not copied).
+-- mixHash is hash() from Lean's hash.h (Apache-2.0, Microsoft): the
+-- MurmurHash64A constants (Austin Appleby, public domain) with the second
+-- step an xor of the constant, not a second multiply.
+-- UInt64.toFloat is IEEE 754 binary64, round-ties-to-even (IEEE 754-2008).
+namespace Lib.Limb
+
+def base : Nat := 4294967296
+def half : Nat := 65536
+
+def modulus (w : Nat) : Nat :=
+  if w == 8 then 256
+  else if w == 16 then 65536
+  else base
+
+def pow2 : Nat → Nat
+  | 0 => 1
+  | n + 1 => pow2 n * 2
+
+structure Pair where
+  hi : Nat
+  lo : Nat
+
+/-- 32×32 → 64. Each half-product is below 2^32, and the cross sum is below 2^34. -/
+def mul32 (a b : Nat) : Pair :=
+  let a0 := a % half
+  let a1 := a / half
+  let b0 := b % half
+  let b1 := b / half
+  let p00 := a0 * b0
+  let p01 := a0 * b1
+  let p10 := a1 * b0
+  let p11 := a1 * b1
+  let mid := (p01 % half) * half + (p10 % half) * half
+  let lowSum := p00 + mid
+  let lo := lowSum % base
+  let cLo := lowSum / base
+  let hi := p11 + p01 / half + p10 / half + cLo
+  { hi, lo }
+
+structure U64 where
+  lo : Nat
+  hi : Nat
+
+def uZero : U64 := { lo := 0, hi := 0 }
+
+def bitZip : Nat → Nat → Nat → Nat → Nat
+  | _, 0, _, _ => 0
+  | op, k + 1, a, b =>
+    let ab := a % 2
+    let bb := b % 2
+    let bit :=
+      if op == 0 then
+        if ab == 1 && bb == 1 then 1 else 0
+      else if op == 1 then
+        if ab == 1 || bb == 1 then 1 else 0
+      else
+        if ab != bb then 1 else 0
+    bit + bitZip op k (a / 2) (b / 2) * 2
+
+def log2Nat : Nat → Nat → Nat
+  | _, 0 => 0
+  | _, 1 => 0
+  | 0, _ => 0
+  | k + 1, n => 1 + log2Nat k (n / 2)
+
+def addW (w a b : Nat) : Nat :=
+  let m := modulus w
+  (a % m + b % m) % m
+
+def subW (w a b : Nat) : Nat :=
+  let m := modulus w
+  let a := a % m
+  let b := b % m
+  if b <= a then a - b else m - b + a
+
+def mulW (w a b : Nat) : Nat :=
+  let m := modulus w
+  let a := a % m
+  let b := b % m
+  if w <= 16 then (a * b) % m else (mul32 a b).lo
+
+def divW (w a b : Nat) : Nat :=
+  let m := modulus w
+  let a := a % m
+  let b := b % m
+  if b == 0 then 0 else a / b
+
+def modW (w a b : Nat) : Nat :=
+  let m := modulus w
+  let a := a % m
+  let b := b % m
+  if b == 0 then a else a % b
+
+/-- Logical shift. The count is reduced mod the width, matching `a << (b % w)`. -/
+def shlW (w a s : Nat) : Nat :=
+  let m := modulus w
+  let a := a % m
+  let s := s % w
+  if s == 0 then a
+  else if w <= 16 || s <= 30 then (a * pow2 s) % m
+  else (a % 2) * 2147483648
+
+def shrW (w a s : Nat) : Nat :=
+  let m := modulus w
+  let a := a % m
+  let s := s % w
+  if s == 0 then a else a / pow2 s
+
+/-- op 0 land, 1 lor, 2 xor. One loop for every width below 64. -/
+def zipW (op w a b : Nat) : Nat :=
+  let m := modulus w
+  bitZip op w (a % m) (b % m)
+
+def notW (w a : Nat) : Nat :=
+  let m := modulus w
+  let a := a % m
+  m - 1 - a
+
+def log2W (w a : Nat) : Nat :=
+  log2Nat 40 ((a % modulus w))
+
+def ofNatW (w : Nat) (xs : List Nat) : Nat :=
+  match xs with
+  | [] => 0
+  | a :: _ => a % modulus w
+
+def zext (a : Nat) : U64 := { lo := a % base, hi := 0 }
+
+/-- Little-endian base-2^32 digits. A lone digit may be larger than the base. -/
+def low64 (xs : List Nat) : U64 :=
+  match xs with
+  | [] => uZero
+  | a :: [] => { lo := a % base, hi := (a / base) % base }
+  | a :: b :: _ => { lo := a % base, hi := b % base }
+
+/-- Lib natural: empty is zero, one digit when the high limb is zero. -/
+def digits (u : U64) : List Nat :=
+  if u.hi == 0 then
+    if u.lo == 0 then [] else [u.lo]
+  else [u.lo, u.hi]
+
+def eq64 (a b : U64) : Bool :=
+  a.lo == b.lo && a.hi == b.hi
+
+def lt64 (a b : U64) : Bool :=
+  if a.hi < b.hi then true
+  else if b.hi < a.hi then false
+  else a.lo < b.lo
+
+def le64 (a b : U64) : Bool :=
+  lt64 a b || eq64 a b
+
+def add64 (a b : U64) : U64 :=
+  let s := a.lo + b.lo
+  let lo := s % base
+  let c := s / base
+  let t := a.hi + b.hi + c
+  { lo, hi := t % base }
+
+def subLimb (a b br : Nat) : Pair :=
+  let y := b + br
+  if y <= a then { hi := 0, lo := a - y }
+  else { hi := 1, lo := base + a - y }
+
+def sub64 (a b : U64) : U64 :=
+  let d0 := subLimb a.lo b.lo 0
+  let d1 := subLimb a.hi b.hi d0.hi
+  { lo := d0.lo, hi := d1.lo }
+
+/-- Two's complement of a non-zero word: `2^64 - d`. -/
+def neg64 (d : U64) : U64 :=
+  if d.lo == 0 then
+    if d.hi == 0 then uZero
+    else { lo := 0, hi := base - d.hi }
+  else { lo := base - d.lo, hi := (base - 1) - d.hi }
+
+def sub64m (a b : U64) : U64 :=
+  if le64 b a then sub64 a b else neg64 (sub64 b a)
+
+def mul64 (a b : U64) : U64 :=
+  let p00 := mul32 a.lo b.lo
+  let p01 := mul32 a.lo b.hi
+  let p10 := mul32 a.hi b.lo
+  let s := p00.hi + p01.lo + p10.lo
+  { lo := p00.lo, hi := s % base }
+
+def zip64 (op : Nat) (a b : U64) : U64 :=
+  { lo := bitZip op 32 a.lo b.lo, hi := bitZip op 32 a.hi b.hi }
+
+def shlLimb (x s : Nat) : Nat :=
+  if s == 0 then x % base
+  else if s <= 30 then (x * pow2 s) % base
+  else (x % 2) * 2147483648
+
+def shrLimb (x s : Nat) : Nat :=
+  if s == 0 then x else x / pow2 s
+
+def shl64 (u : U64) (s : Nat) : U64 :=
+  let s := s % 64
+  if s == 0 then u
+  else if s >= 32 then { lo := 0, hi := shlLimb u.lo (s - 32) }
+  else if s <= 30 then
+    let p := pow2 s
+    let lp := u.lo * p
+    let c := lp / base
+    { lo := lp % base, hi := (u.hi * p + c) % base }
+  else
+    let lo := (u.lo % 2) * 2147483648
+    let c := u.lo / 2
+    { lo, hi := (u.hi % 2) * 2147483648 + c }
+
+def shr64 (u : U64) (s : Nat) : U64 :=
+  let s := s % 64
+  if s == 0 then u
+  else if s >= 32 then { lo := shrLimb u.hi (s - 32), hi := 0 }
+  else
+    let p := pow2 s
+    { lo := u.lo / p + (u.hi % p) * pow2 (32 - s), hi := u.hi / p }
+
+def log264 (u : U64) : Nat :=
+  if u.hi == 0 then log2Nat 40 u.lo else 32 + log2Nat 40 u.hi
+
+structure Wide where
+  top : Nat
+  w : U64
+
+def bitOf (u : U64) (i : Nat) : Nat :=
+  if i < 32 then (u.lo / pow2 i) % 2
+  else (u.hi / pow2 (i - 32)) % 2
+
+def shl1 (u : U64) (bit : Nat) : U64 :=
+  let s := u.lo * 2 + bit % 2
+  let lo := s % base
+  let c := s / base
+  let t := u.hi * 2 + c
+  { lo, hi := t % base }
+
+/-- Shift a 65-bit remainder left one, bringing in `bit`. The incoming top is 0. -/
+def wideShl1 (r : Wide) (bit : Nat) : Wide :=
+  let s := r.w.lo * 2 + bit % 2
+  let lo := s % base
+  let c := s / base
+  let t := r.w.hi * 2 + c
+  { top := t / base, w := { lo, hi := t % base } }
+
+def wideGe (r : Wide) (v : U64) : Bool :=
+  if r.top == 0 then not (lt64 r.w v) else true
+
+def subWide (r : Wide) (v : U64) : Wide :=
+  if r.top == 0 then { top := 0, w := sub64 r.w v }
+  else if lt64 r.w v then { top := 0, w := add64 (neg64 v) r.w }
+  else { top := 1, w := sub64 r.w v }
+
+structure QR where
+  q : U64
+  r : U64
+
+/-- Restoring division, high bit first. Divisor 0 yields quotient 0 and remainder `u`. -/
+def divGo : Nat → U64 → U64 → Wide → U64 → QR
+  | 0, _, _, rem, q => { q, r := rem.w }
+  | n + 1, u, v, rem, q =>
+    let rem1 := wideShl1 rem (bitOf u n)
+    if wideGe rem1 v then divGo n u v (subWide rem1 v) (shl1 q 1)
+    else divGo n u v rem1 (shl1 q 0)
+
+def divMod64 (u v : U64) : QR :=
+  if v.lo == 0 && v.hi == 0 then { q := uZero, r := u }
+  else divGo 64 u v { top := 0, w := uZero } uZero
+
+def amt64 (s : U64) : Nat := s.lo % 64
+
+def packFloat (exp frac : Nat) : U64 :=
+  { lo := frac % base, hi := frac / base + exp * 1048576 }
+
+/-- Round a 64-bit integer to binary64, ties to even. Bits are a `U64`. -/
+def toFloat64 (u : U64) : U64 :=
+  if u.lo == 0 && u.hi == 0 then uZero
+  else
+    let e := log264 u
+    if e < 53 then
+      let shifted := shl64 u (52 - e)
+      let frac := (shifted.lo + shifted.hi * base) - 4503599627370496
+      packFloat (e + 1023) frac
+    else
+      let sh := e - 52
+      let main := shr64 u sh
+      let mainN := main.lo + main.hi * base
+      let rem := u.lo % pow2 sh
+      let half := pow2 (sh - 1)
+      let roundUp := rem > half || (rem == half && mainN % 2 == 1)
+      let main2 := if roundUp then mainN + 1 else mainN
+      if main2 == 9007199254740992 then packFloat (e + 1 + 1023) 0
+      else packFloat (e + 1023) (main2 - 4503599627370496)
+
+/-- hash() from hash.h: `k *= m; k ^= k >> 47; k ^= m; h ^= k; h *= m`. -/
+def mixHash64 (h k : U64) : U64 :=
+  let m : U64 := { lo := 0x5bd1e995, hi := 0xc6a4a793 }
+  let k1 := mul64 k m
+  let k2 := zip64 2 k1 (shr64 k1 47)
+  let k3 := zip64 2 k2 m
+  let h1 := zip64 2 h k3
+  mul64 h1 m
+
+/-- Native `UInt64` form of `mixHash64`; the two-limb form stays as its oracle. -/
+def mixHash64W (h k : UInt64) : UInt64 :=
+  let m : UInt64 := 14313749767032793493
+  let k1 := k * m
+  let k2 := k1 ^^^ (k1 >>> 47)
+  let k3 := k2 ^^^ m
+  (h ^^^ k3) * m
+
+-- Multi-limb naturals: little-endian base 2^32, no high zeros. `[]` is zero.
+-- `smallMax` is 2^62-1. Two values at most that size sum to at most 2^63-2,
+-- which the checked i64 range still holds. rsc's bare-word path is this bound.
+
+def smallMax : Nat := 4611686018427387903
+
+def llen : List Nat → Nat
+  | [] => 0
+  | _ :: xs => llen xs + 1
+
+def trim : List Nat → List Nat
+  | [] => []
+  | x :: xs =>
+    match trim xs with
+    | [] => if x == 0 then [] else [x]
+    | ys => x :: ys
+
+def revL : List Nat → List Nat → List Nat
+  | [], acc => acc
+  | x :: xs, acc => revL xs (x :: acc)
+
+def zeros : Nat → List Nat
+  | 0 => []
+  | k + 1 => 0 :: zeros k
+
+def dropN : Nat → List Nat → List Nat
+  | 0, xs => xs
+  | _, [] => []
+  | k + 1, _ :: xs => dropN k xs
+
+def packSmall (n : Nat) : List Nat :=
+  let lo := n % base
+  let hi := n / base
+  if hi == 0 then
+    if lo == 0 then [] else [lo]
+  else [lo, hi]
+
+/-- A bare word when the value is ≤ `smallMax`. -/
+def fitsSmall : List Nat → Option Nat
+  | xs =>
+    match trim xs with
+    | [] => some 0
+    | a :: [] => if a <= smallMax then some a else none
+    | a :: b :: [] =>
+      if b <= 1073741823 then some (a + b * base) else none
+    | _ => none
+
+def eqT : List Nat → List Nat → Bool
+  | [], [] => true
+  | x :: xs, y :: ys => x == y && eqT xs ys
+  | _, _ => false
+
+def eqL (xs ys : List Nat) : Bool :=
+  eqT (trim xs) (trim ys)
+
+def ltRev : List Nat → List Nat → Bool
+  | [], [] => false
+  | x :: xs, y :: ys =>
+    if x < y then true else if y < x then false else ltRev xs ys
+  | _, _ => false
+
+def ltL (xs ys : List Nat) : Bool :=
+  let xs := trim xs
+  let ys := trim ys
+  let nx := llen xs
+  let ny := llen ys
+  if nx < ny then true
+  else if ny < nx then false
+  else ltRev (revL xs []) (revL ys [])
+
+def addGo : List Nat → List Nat → Nat → List Nat
+  | [], [], 0 => []
+  | [], [], c => if c < base then [c] else [c % base, c / base]
+  | [], y :: ys, c =>
+    let s := y + c
+    (s % base) :: addGo [] ys (s / base)
+  | x :: xs, [], c =>
+    let s := x + c
+    (s % base) :: addGo xs [] (s / base)
+  | x :: xs, y :: ys, c =>
+    let s := x + y + c
+    (s % base) :: addGo xs ys (s / base)
+
+def addL (xs ys : List Nat) : List Nat :=
+  trim (addGo (trim xs) (trim ys) 0)
+
+def subGo : List Nat → List Nat → Nat → List Nat
+  | [], _, _ => []
+  | x :: xs, [], 0 => x :: xs
+  | x :: xs, [], br =>
+    let d := subLimb x 0 br
+    d.lo :: subGo xs [] d.hi
+  | x :: xs, y :: ys, br =>
+    let d := subLimb x y br
+    d.lo :: subGo xs ys d.hi
+
+/-- Subtract, assuming `xs ≥ ys`. -/
+def subL (xs ys : List Nat) : List Nat :=
+  trim (subGo (trim xs) (trim ys) 0)
+
+def mulStep (d : Nat) : List Nat → Nat → List Nat
+  | [], 0 => []
+  | [], c => if c < base then [c] else [c % base, c / base]
+  | x :: xs, c =>
+    let p := mul32 x d
+    let s := p.lo + c
+    (s % base) :: mulStep d xs (p.hi + s / base)
+
+def mulD (xs : List Nat) (d : Nat) : List Nat :=
+  let d := d % base
+  if d == 0 then [] else trim (mulStep d (trim xs) 0)
+
+def mulL : List Nat → List Nat → List Nat
+  | [], _ => []
+  | _, [] => []
+  | xs, y :: ys => addL (mulD xs y) (0 :: mulL xs ys)
+
+def limbShl1 : List Nat → Nat → List Nat
+  | [], 0 => []
+  | [], c => [c]
+  | x :: xs, c =>
+    let s := x * 2 + c
+    if s < base then s :: limbShl1 xs 0 else (s - base) :: limbShl1 xs 1
+
+def shlBits (xs : List Nat) (d : Nat) : List Nat :=
+  match d with
+  | 0 => xs
+  | k + 1 => shlBits (limbShl1 xs 0) k
+
+def shlN (xs : List Nat) (k : Nat) : List Nat :=
+  zeros k ++ trim xs
+
+def shrBE : List Nat → Nat → List Nat
+  | [], _ => []
+  | x :: xs, bring => (x / 2 + bring) :: shrBE xs ((x % 2) * 2147483648)
+
+def shr1 (xs : List Nat) : List Nat :=
+  trim (revL (shrBE (revL (trim xs) []) 0) [])
+
+def shrBits (xs : List Nat) (d : Nat) : List Nat :=
+  match d with
+  | 0 => trim xs
+  | k + 1 => shrBits (shr1 xs) k
+
+/-- Extra zero limbs for a shift count that has limbs above the first.
+    `unit` is the number of zero limbs contributed by one unit of the
+    current limb (`2^27`, then `2^59`, ...). Rows never pass a count ≥ 2^32. -/
+def padUnit (xs : List Nat) (rs : List Nat) (unit : Nat) : List Nat :=
+  match rs with
+  | [] => trim xs
+  | r :: rs => padUnit (zeros (r * unit) ++ xs) rs (unit * base)
+
+def shlBy (xs k : List Nat) : List Nat :=
+  let xs := trim xs
+  if xs == [] then []
+  else
+    match trim k with
+    | [] => xs
+    | s :: rest =>
+      let xs := shlBits xs (s % 32)
+      padUnit (zeros (s / 32) ++ xs) (trim rest) 134217728
+
+def shrBy (xs k : List Nat) : List Nat :=
+  let xs := trim xs
+  match trim k with
+  | [] => xs
+  | s :: rest =>
+    let bits := s % 32
+    let limbs := s / 32
+    match trim rest with
+    | [] => if limbs >= llen xs then [] else shrBits (dropN limbs xs) bits
+    | r :: rs =>
+      -- A further limb is a shift of at least 2^59 limbs.
+      if rs != [] then []
+      else
+        let extra := r * 134217728
+        if limbs + extra >= llen xs then []
+        else shrBits (dropN (limbs + extra) xs) bits
+
+def zipL : Nat → List Nat → List Nat → List Nat
+  | _, [], [] => []
+  | 0, [], _ => []
+  | 0, _, [] => []
+  | _, [], ys => ys
+  | _, xs, [] => xs
+  | op, x :: xs, y :: ys => bitZip op 32 x y :: zipL op xs ys
+
+def zipTrim (op : Nat) (xs ys : List Nat) : List Nat :=
+  trim (zipL op (trim xs) (trim ys))
+
+def lastL : List Nat → Nat
+  | [] => 0
+  | [x] => x
+  | _ :: xs => lastL xs
+
+def logL (xs : List Nat) : List Nat :=
+  let xs := trim xs
+  match xs with
+  | [] => []
+  | xs =>
+    let n := llen xs
+    packSmall ((n - 1) * 32 + log2Nat 40 (lastL xs))
+
+def findQ (u v : List Nat) (place steps lo hi : Nat) : Nat :=
+  match steps with
+  | 0 => lo
+  | k + 1 =>
+    let mid := (lo + hi) / 2
+    if ltL u (shlN (mulD v mid) place) then findQ u v place k lo mid
+    else findQ u v place k mid hi
+
+def placeDigit (q place : Nat) (rest : List Nat) : List Nat :=
+  let rest := trim rest
+  trim (rest ++ zeros (place - llen rest) ++ (if q == 0 then [] else [q]))
+
+structure LR where
+  q : List Nat
+  r : List Nat
+
+/-- Knuth D, quotient digit by exact binary search over `0 .. base`. -/
+def divRec : Nat → List Nat → List Nat → LR
+  | 0, u, _ => { q := [], r := trim u }
+  | k + 1, u, v =>
+    let u := trim u
+    let v := trim v
+    if v == [] then { q := [], r := u }
+    else if ltL u v then { q := [], r := u }
+    else
+      let place0 := llen u - llen v
+      let place := if place0 > 0 && ltL u (shlN v place0) then place0 - 1 else place0
+      let qdig := findQ u v place 32 0 base
+      let rem := subL u (shlN (mulD v qdig) place)
+      let rest := divRec k rem v
+      { q := placeDigit qdig place rest.q, r := rest.r }
+
+def divL (xs ys : List Nat) : List Nat :=
+  (divRec (llen (trim xs) + 4) xs ys).q
+
+def modL (xs ys : List Nat) : List Nat :=
+  if trim ys == [] then trim xs else (divRec (llen (trim xs) + 4) xs ys).r
+
+def gcdF : Nat → List Nat → List Nat → List Nat
+  | 0, a, _ => trim a
+  | k + 1, a, b =>
+    let b := trim b
+    if b == [] then trim a else gcdF k b (modL a b)
+
+def powBin : Nat → List Nat → List Nat → List Nat → List Nat
+  | 0, _, _, acc => trim acc
+  | k + 1, b, e, acc =>
+    match trim e with
+    | [] => trim acc
+    | z :: _ =>
+      let acc := if z % 2 == 1 then mulL acc b else acc
+      powBin k (mulL b b) (shr1 e) acc
+
+def powL (b e : List Nat) : List Nat :=
+  let b := trim b
+  let e := trim e
+  if e == [] then [1]
+  else if b == [] then []
+  else if b == [1] then [1]
+  else if e == [1] then b
+  else powBin (llen e * 32 + 1) b e [1]
+
+end Lib.Limb

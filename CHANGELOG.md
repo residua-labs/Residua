@@ -10,6 +10,28 @@ test suites; the inputs of the bootstrap recipe unchanged) is numbered
 0.x.y. A published tag is never moved. Each release lists the SHA-256 of its
 source archive; the repository tree at the tag equals the archive.
 
+## [0.4.6] — 2026-12-25
+
+### Fixed
+
+- **A record updated twice in place** (`lib/lrc/ExpandResetReuse.rsd`): when a second update put back the value that a field had before the first one, the compiler left that store out. The record kept the first update's value, and where that value was an object, the record referred to memory already released. Versions 0.1 to 0.4.5 have this fault. The [release notes](release/notes/0.4.6.md) say which programs it can reach.
+- **The quick start**: since 0.4.3 the member list `SOURCE-MEMBERS-SHA256SUMS` no longer matches the files under `lib/`, `rsc/` and `rsdc/`, so the quick start of 0.4.4 and 0.4.5 and section 2 of `docs/VERIFY-RELEASE.md` stopped at that check. The check is gone from both. The seed itself and its sources are still checked.
+
+### Added
+
+- **The compiler's own closure**: `bootstrap/seed/rsx/` now carries the receipt `w11.receipt` beside `n_stripped.rsxb2` and `n_bindings.rsxb2`, and the compiler's module compressed as `SELF1.wasm.gz`. `reports/rsx-entry/seed-rsx-entry.recipe` lets the module compile its closure and compares the bytes; `reports/frontend-boot/SeedWasmtime.c` is the C host for it. The quick start in the [README](README.md) begins with this run.
+- **Basic data against official Lean**: `tests/basic-data-wasm/` holds the generators, the row lists, the comparison recipes and result tables of earlier compiler builds for `Nat`, `Int`, `UInt8` to `UInt64`, `String`, `Array`, `ByteArray` and hash maps. A new run with the native command-line compiler built from the source of this version gives 26177 of 26177 rows from 353 programs equal to Lean `4.14.0`. Seven known operations outside these rows give a wrong result without a message; the release notes list them. The archive holds no built copy of that compiler, and the module in `bootstrap/seed/rsx/` was not measured this way.
+- **The text of the compiler's route** from kernel terms to WebAssembly: `semantics/Rsx/`, `reports/rsx-lrc/` and further modules under `lib/lrc/`.
+
+### Removed
+
+- One internal tool that nothing in this archive uses.
+
+### Changed
+
+- `bootstrap/seed/rsx/` holds the compiler of this version. The uncompressed `SELF1.wasm` of 0.4.5 is replaced by `SELF1.wasm.gz`; the [release notes](release/notes/0.4.6.md) list the digests of both forms.
+- `perf/HISTORY.tsv` has new rows marked 0.4.5 and 0.4.6. They come from native builds of the compiler from the source of each version; the note of each row names the commit. The compiler that the archive of 0.4.5 carried was that of 0.4.3, and it was not measured.
+
 ## [0.4.5] — 2026-12-17
 
 ### Added

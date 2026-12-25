@@ -1,0 +1,213 @@
+-- provenance: ours (searched: lib/FnNF.rsd, lib/rsd/store.rsd, lib/incr/LrcEmit.rsd, rsd/rsdc.rsd)
+-- Single shared Layer-1 QBE store seam (`one QBE, not two`, QBE-0 / QBE-DEV-0 / MSTNF-LAYERS-0 §5.3).
+-- Uses strictly Layer-1 `Lib.FnNF.qOf` (Q-FORMAT 1 kinds) and `Lib.Rsd.Store` with zero duplicated
+-- hashing, key encoding, or store implementations.
+-- closure_claim = 0.
+import Lib.FnNF
+
+namespace Lib.Incr.QbeSeam
+
+open Lib.FnNF
+open Lib.Rsd.Store
+
+def divergenceTag : String := "receipt_recompute_divergence"
+def provenanceRefusedTag : String := "receipt_provenance_refused"
+def corruptReceiptTag : String := "receipt_verification_failed"
+
+-- Canonical byte-list ordering for deterministic read-set keys.
+def lexIntList : List Int → List Int → Ordering
+  | [], [] => .eq
+  | [], _ :: _ => .lt
+  | _ :: _, [] => .gt
+  | a :: as, b :: bs =>
+    if a < b then .lt
+    else if a > b then .gt
+    else lexIntList as bs
+
+def dedupSortedRows : List (List Int) → List (List Int)
+  | [] => []
+  | [x] => [x]
+  | x :: y :: rest =>
+    if x == y then dedupSortedRows (y :: rest)
+    else x :: dedupSortedRows (y :: rest)
+
+def canonicalRows (rows : List (List Int)) : List (List Int) :=
+  let sorted := (rows.toArray.qsort (fun a b => lexIntList a b == .lt)).toList
+  dedupSortedRows sorted
+
+-- MST-NF §5.3 consumer-observable interface projection: hashes ONLY consumer-observable facets
+-- (public ABI, exported signatures, and exposed inlinable facets), cutting off internal edits
+-- whose observable interface is unchanged.
+def observableInterfaceQ (ifaceRows : List (List Int)) : List Int :=
+  qOf "nf-sig" (encLL ifaceRows)
+
+-- Actual read-set digest over canonical sorted/deduped dependency reads
+-- (each row encodes `(declQ, contentQ)` or `(calleeId, sigFacet)` actually read by the unit).
+def actualReadSetQ (reads : List (List Int)) : List Int :=
+  qOf "nf-sig" (encLL (canonicalRows reads))
+
+-- Compile-unit identity for Compile-Level QBE (`f = f ∘ σ` on reachable normal form + actual read-set).
+structure CompileUnitInput where
+  normalFormQ : List Int
+  readSetQ : List Int
+  compilerQ : List Int
+  profileQ : List Int
+  layersQ : List Int
+  provenanceOk : Bool := true
+  deriving BEq, Inhabited
+
+-- Verified compile-unit receipt payload stored in the single Layer-1 store.
+structure CompileReceipt where
+  wasmBytes : List Int
+  mainWire : Int
+  mainRet : Int
+  procStep : Option Int := none
+  mainPs : List Int := []
+  wireArena : Bool := false
+  deriving BEq, Inhabited
+
+def compileUnitKeyAndBytes (u : CompileUnitInput) : List Int × List Int :=
+  -- Magic prefix "QBE1" = [81, 66, 69, 49]
+  let kb := [81, 66, 69, 49] ++ encLL [u.normalFormQ, u.readSetQ, u.compilerQ, u.profileQ, u.layersQ]
+  (qOf "nf-key" kb, kb)
+
+def encodeCompileReceipt (r : CompileReceipt) : List (List Int) :=
+  let hasProc : Int := if r.procStep.isSome then 1 else 0
+  let procVal : Int := r.procStep.getD 0
+  let arenaBit : Int := if r.wireArena then 1 else 0
+  [ [1, r.mainWire, r.mainRet, hasProc, procVal, arenaBit]
+  , r.mainPs
+  , r.wasmBytes
+  ]
+
+def decodeCompileReceipt : List (List Int) → Option CompileReceipt
+  | [[1, mainWire, mainRet, hasProc, procVal, arenaBit], mainPs, wasmBytes] =>
+    if (hasProc != 0 && hasProc != 1) || (arenaBit != 0 && arenaBit != 1) then none
+    else some {
+      wasmBytes := wasmBytes
+      mainWire := mainWire
+      mainRet := mainRet
+      procStep := if hasProc == 1 then some procVal else none
+      mainPs := mainPs
+      wireArena := arenaBit == 1
+    }
+  | _ => none
+
+-- Deterministic sampled re-audit ρ: derives a uniform bucket from the Layer-1 `qOf "blob"` digest
+-- of `(hitSeq :: sampleSeed)`. `rhoDenom == 0` disables sampling; `rhoDenom == 1` re-audits every hit.
+def sampleWordOf : List Int → Nat
+  | b0 :: b1 :: b2 :: b3 :: _ =>
+    b0.toNat + b1.toNat * 256 + b2.toNat * 65536 + b3.toNat * 16777216
+  | _ => 0
+
+def shouldReaudit (rhoDenom : Nat) (sampleSeed : List Int) (hitSeq : Nat) : Bool :=
+  if rhoDenom == 0 then false
+  else if rhoDenom == 1 then true
+  else
+    let h := qOf "blob" (encList (Int.ofNat hitSeq :: sampleSeed))
+    sampleWordOf h % rhoDenom == 0
+
+inductive CompileLookupOutcome where
+  | miss
+  | hit (receipt : CompileReceipt)
+  | reaudit (receipt : CompileReceipt)
+  | refused (reason : String)
+  deriving BEq, Inhabited
+
+def lookupCompileReceipt (store : Store) (u : CompileUnitInput)
+    (rhoDenom hitSeq : Nat) : CompileLookupOutcome :=
+  if !u.provenanceOk then
+    .refused provenanceRefusedTag
+  else
+    let (key, kb) := compileUnitKeyAndBytes u
+    match Lib.FnNF.recall store key kb with
+    | .miss => .miss
+    | .refused _ _ => .refused corruptReceiptTag
+    | .hit rows =>
+      match decodeCompileReceipt rows with
+      | none => .refused corruptReceiptTag
+      | some rec =>
+        if shouldReaudit rhoDenom key hitSeq then .reaudit rec else .hit rec
+
+def verifyCompileReaudit (cached fresh : CompileReceipt) : Except String Unit :=
+  if cached == fresh then .ok () else .error divergenceTag
+
+def recordCompileReceipt (store : Store) (u : CompileUnitInput) (r : CompileReceipt) :
+    Store × List Int :=
+  if !u.provenanceOk then (store, [])
+  else
+    let (key, kb) := compileUnitKeyAndBytes u
+    (Lib.FnNF.record store key kb (encodeCompileReceipt r), key)
+
+-- ============================================================================
+-- Call-Level Compile-Time Store Receipt API (shares the exact same Layer-1 Store)
+-- ============================================================================
+
+structure CallReceiptInput where
+  fnSccQ : List Int
+  argClassQ : List Int
+  fuelBudget : Int
+  provenanceOk : Bool := true
+  deriving BEq, Inhabited
+
+structure CallReceipt where
+  minFuelNeed : Int
+  resultWords : List Int
+  deriving BEq, Inhabited
+
+def callReceiptKeyAndBytes (u : CallReceiptInput) : List Int × List Int :=
+  -- Magic prefix "QBEC" = [81, 66, 69, 67]
+  let kb := [81, 66, 69, 67] ++ encLL [u.fnSccQ, u.argClassQ]
+  (qOf "nf-key" kb, kb)
+
+def encodeCallReceipt (r : CallReceipt) : List (List Int) :=
+  [[1, r.minFuelNeed], r.resultWords]
+
+def decodeCallReceipt : List (List Int) → Option CallReceipt
+  | [[1, minFuelNeed], resultWords] =>
+    if minFuelNeed < 0 then none
+    else some { minFuelNeed := minFuelNeed, resultWords := resultWords }
+  | _ => none
+
+inductive CallLookupOutcome where
+  | miss
+  | fuelInsufficient (need : Int)
+  | hit (receipt : CallReceipt)
+  | reaudit (receipt : CallReceipt)
+  | refused (reason : String)
+  deriving BEq, Inhabited
+
+def lookupCallReceipt (store : Store) (u : CallReceiptInput)
+    (rhoDenom hitSeq : Nat) : CallLookupOutcome :=
+  if !u.provenanceOk then
+    .refused provenanceRefusedTag
+  else
+    let (key, kb) := callReceiptKeyAndBytes u
+    match Lib.FnNF.recall store key kb with
+    | .miss => .miss
+    | .refused _ _ => .refused corruptReceiptTag
+    | .hit rows =>
+      match decodeCallReceipt rows with
+      | none => .refused corruptReceiptTag
+      | some rec =>
+        if u.fuelBudget < rec.minFuelNeed then
+          .fuelInsufficient rec.minFuelNeed
+        else if shouldReaudit rhoDenom key hitSeq then
+          .reaudit rec
+        else
+          .hit rec
+
+def verifyCallReaudit (cached fresh : CallReceipt) : Except String Unit :=
+  if cached.resultWords == fresh.resultWords && cached.minFuelNeed == fresh.minFuelNeed then
+    .ok ()
+  else
+    .error divergenceTag
+
+def recordCallReceipt (store : Store) (u : CallReceiptInput) (r : CallReceipt) :
+    Store × List Int :=
+  if !u.provenanceOk || r.minFuelNeed < 0 then (store, [])
+  else
+    let (key, kb) := callReceiptKeyAndBytes u
+    (Lib.FnNF.record store key kb (encodeCallReceipt r), key)
+
+end Lib.Incr.QbeSeam

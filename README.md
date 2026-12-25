@@ -10,7 +10,7 @@ The longer-term design is a language where a program and a proof are terms of a 
 
 ## Status
 
-rsd 0.4.5. the RSD 0.4.1 surface language specification, playground data and acceptance summary; no compiler change
+rsd 0.4.6 ships the first new compiler since 0.4.3. It repairs a wrong compilation that every earlier version has, and it comes together with the closure it was compiled from, so that it can rebuild itself with nothing but a C compiler at hand. The native command-line compiler built from the same source, of which the archive holds no built copy, gives the results of official Lean `4.14.0` for basic data on 26177 of 26177 compared rows. Outside these rows, seven operations are known to give a wrong result without any message; the release notes name them. [Release notes](release/notes/0.4.6.md).
 
 ## Evaluation
 
@@ -28,7 +28,7 @@ benchmarks.
 
 ## Quick start
 
-You need a C11 compiler (`cc`), POSIX `sh`, `awk`, `curl`, `tar` (with `xz`), and `sha256sum` (`shasum -a 256` on macOS). No Lean, Node, Python or OCaml. The 0.4 quick start took about `193 s` on Linux x86-64 and `337 s` on macOS arm64.
+Two runs need only this archive, a C compiler and a network connection. In the first the compiler of this version rebuilds itself. In the second the older seed rebuilds the compilers that read `.rsd` text and builds a command-line program with them. Neither needs Lean, Node, Python or OCaml.
 
 Unpack and verify the source archive (outside any `.git` checkout):
 
@@ -37,7 +37,61 @@ sha256sum -c rsd-src.tar.sha256       # macOS: shasum -a 256 -c rsd-src.tar.sha2
 mkdir rsd-src && tar -xf rsd-src.tar -C rsd-src && cd rsd-src
 ```
 
-Then run in a clean environment (`env -i PATH=/usr/bin:/bin /bin/sh -eu`) from the unpacked archive root to rebuild `rsdc` and `rsc` from the seed, verify byte-for-byte seed reproduction, and compile and run `examples/app04`:
+### The compiler rebuilds itself from its own closure
+
+`bootstrap/seed/rsx/` holds the compiler in the form it compiles: all its definitions as kernel terms (`n_stripped.rsxb2`), the bindings that say how they are executed (`n_bindings.rsxb2`), and a receipt that names both files by content (`w11.receipt`). Together they are its closure. Beside them stands the WebAssembly module that the compiler produced from this closure (`SELF1.wasm.gz`; `SELF1.abi` describes its entry point). The script lets the module compile the closure again and compares the new module with the shipped one byte for byte.
+
+You need a C11 compiler (`cc`), POSIX `sh`, `curl`, `grep`, `cmp`, `gzip`, `tar` (with `xz`), and `sha256sum` or `shasum`. The C compiler builds only the host program that loads the module into Wasmtime. The rebuild took `1,389 s` and `3.6 GiB` of memory on Linux x86-64. On macOS arm64 it gave the same module; we did not record its time on an idle machine. Almost all of that time is the compilation, which prints nothing until it ends.
+
+Run it in a clean environment (`env -i PATH=/usr/bin:/bin /bin/sh -eu`) from the unpacked archive root:
+
+```sh
+set -eu
+export LC_ALL=C
+pins=$PWD/bootstrap/seed/stage-14274
+out=$PWD/out/self-run
+case "$(uname -s)-$(uname -m)" in
+    Linux-x86_64) sdk=wasmtime-v50.0.1-x86_64-linux-c-api; LDL=-ldl ;;
+    Darwin-arm64) sdk=wasmtime-v50.0.1-aarch64-macos-c-api; LDL= ;;
+    *) printf 'unsupported host: %s\n' "$(uname -s)-$(uname -m)" >&2; exit 1 ;;
+esac
+mkdir -p "$out/tools" "$out/seed"
+command -v sha256sum > /dev/null || {
+    printf '#!/bin/sh\nexec shasum -a 256 "$@"\n' > "$out/tools/sha256sum"
+    chmod +x "$out/tools/sha256sum"
+    PATH=$PATH:$out/tools
+}
+
+# 1. Fetch the pinned Wasmtime and build the C host
+[ -f "$out/tools/$sdk.tar.xz" ] || curl -fsSL --retry 3 -o "$out/tools/$sdk.tar.xz" \
+    "https://github.com/bytecodealliance/wasmtime/releases/download/v50.0.1/$sdk.tar.xz"
+grep " $sdk.tar.xz\$" "$pins/WASMTIME-SHA256SUMS" > "$out/tools/pin"
+( cd "$out/tools" && sha256sum -c pin && tar -xf "$sdk.tar.xz" )
+cc -O0 -std=c11 -I "$out/tools/$sdk/include" reports/frontend-boot/SeedWasmtime.c \
+    "$out/tools/$sdk/lib/libwasmtime.a" -lpthread -lm $LDL -o "$out/runner"
+
+# 2. Unpack the compiler beside its closure
+for f in SELF1.abi n_stripped.rsxb2 n_bindings.rsxb2 w11.receipt; do
+    cp "bootstrap/seed/rsx/$f" "$out/seed/$f"
+done
+gzip -dc bootstrap/seed/rsx/SELF1.wasm.gz > "$out/seed/SELF1.wasm"
+
+# 3. The compiler compiles its own closure; the result is compared byte for byte
+sh reports/rsx-entry/seed-rsx-entry.recipe rebuild "$out/runner" "$out/seed" "$out/rebuilt"
+cat "$out/rebuilt/self.log" "$out/rebuilt/inputs-products.sha256"
+```
+
+The run prints `seed_rsx_entry fixpoint=1` when the two modules are equal and stops with `seed_rsx_entry_refusal=rebuild_byte_difference` when they are not. The last lines are digests; `SELF1.wasm` and `SELF2.wasm` both have `f307ccf44f2c976ba535ac65545a7cf6459b84d1f95139a7c49051231f579995`. To repeat the run, remove `out/self-run/rebuilt` first.
+
+This shows that the module in the archive is what the compiler makes of its own closure. It does not show that the closure is correct. In this archive the closure is the authoritative form of the compiler; the `.rsd` and `.lean` files under `lib/lrc/`, `semantics/Rsx/` and `reports/rsx-lrc/` are the text it was made from.
+
+### The compilers that read text, and `examples/app04`
+
+You need a C11 compiler (`cc`), POSIX `sh`, `awk`, `curl`, `tar` (with `xz`), and `sha256sum` (`shasum -a 256` on macOS). No Lean, Node, Python or OCaml. The 0.4 quick start took about `193 s` on Linux x86-64 and `337 s` on macOS arm64.
+
+This seed is the one shipped since 0.4.2, unchanged. The sources it was cut from are the two files in `bootstrap/seed/stage-14274/sources/`, and `SHA256SUMS` covers them. The files under `lib/`, `rsc/` and `rsdc/` have moved on since that cut, so its member list `SOURCE-MEMBERS-SHA256SUMS` no longer describes them and the script does not check it. The seed also does not have the repair of this version; see the [release notes](release/notes/0.4.6.md).
+
+Run in a clean environment (`env -i PATH=/usr/bin:/bin /bin/sh -eu`) from the unpacked archive root to rebuild `rsdc` and `rsc` from the seed, verify byte-for-byte seed reproduction, and compile and run `examples/app04`:
 
 ```sh
 set -eu
@@ -61,7 +115,6 @@ esac
 
 mkdir -p "$out/tools" "$out/translated" "$out/rebuilt" "$out/app"
 ( cd "$seed" && $SHASUM -c SHA256SUMS )
-$SHASUM -c "$seed/SOURCE-MEMBERS-SHA256SUMS"
 $SHASUM -c "$seed/SEED-HOST-SHA256SUMS"
 
 [ -f "$out/tools/$binaryen_tar" ] || curl -fsSL --retry 3 -o "$out/tools/$binaryen_tar" \
@@ -213,6 +266,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md). Development happens in the project's pri
 | [0.4.3](https://github.com/residua-labs/Residua/releases/tag/rsd-0.4.3) | 2026-12-07 | `d4f3086f…` | R-CIC corpus agreement closed: 1,132 of 1,132 receipt rows and 15,089 of 15,089 corpus groups carried, with mutant controls caught |
 | [0.4.4](https://github.com/residua-labs/Residua/releases/tag/rsd-0.4.4) | 2026-12-15 | `f6800f28…` | patch: publication record repaired for 0.4.3; no implementation change |
 | [0.4.5](https://github.com/residua-labs/Residua/releases/tag/rsd-0.4.5) | 2026-12-17 | `c0b52796…` | the RSD 0.4.1 surface language specification, playground data and acceptance summary; no compiler change |
+| [0.4.6](https://github.com/residua-labs/Residua/releases/tag/rsd-0.4.6) | 2026-12-25 | `26296b43…` | a new compiler that rebuilds itself from its own closure, the repair of a wrong compilation, and a comparison of basic data with official Lean on 26177 rows, made with the native command-line compiler of the same source. Outside these rows, seven operations are known to give a wrong result without any message; the release notes name them. |
 
 Full history: [CHANGELOG.md](CHANGELOG.md).
 

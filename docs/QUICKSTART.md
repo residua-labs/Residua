@@ -24,16 +24,15 @@ Run the Quick start script in [`README.md`](../README.md) (or the
 standalone bootstrap recipe in `bootstrap/seed/stage-14274/README.md`)
 inside `env -i PATH=/usr/bin:/bin /bin/sh -eu`:
 
-1. **Verify seed pins** (`SHA256SUMS`, `SOURCE-MEMBERS-SHA256SUMS`,
-   `SEED-HOST-SHA256SUMS`) and download pinned `wasmtime` v50.0.1 C API
+1. **Verify seed pins** (`SHA256SUMS`, `SEED-HOST-SHA256SUMS`) and download pinned `wasmtime` v50.0.1 C API
    and `binaryen` `version_133` (`wasm-opt`), checking both against
    `WASMTIME-SHA256SUMS` and `BINARYEN-SHA256SUMS`.
 2. **Translate and build hosts**: `wasm-opt --all-features --translate-to-exnref`
    recodes the seed modules' legacy `try`/`catch` instructions to
    `exnref`; `cc` compiles `seed-host.c` (`$out/run`) and
    `glue/host/procwt.c` (`$out/procwt`).
-3. **Rebuild `rsdc` and `rsc`**: `$out/run` executes `rsdc` (`f896`) and
-   `rsc` (`f2615`, word `14274`) on `sources/{rsdc,rsc}.rsd`, checks
+3. **Rebuild `rsdc` and `rsc`**: `$out/run` executes `rsdc` (`f933`) and
+   `rsc` (`f3395`, word `14274`) on `sources/{rsdc,rsc}.rsd`, checks
    byte-equality with the committed seeds and `REBUILT-SHA256SUMS`
    (`105 s` on Linux x86-64, `191 s` on macOS arm64), and translates the
    rebuilt modules for `wasmtime`.

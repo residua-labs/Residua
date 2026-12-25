@@ -16,7 +16,9 @@
 -- path is approximated at `top` before the depth bound. The mark needs the type's shape, which the IR
 -- does not carry (`CtorInfo.tid` is a number, not a name the environment can hold). Under the oracle's
 -- naming (`T<tid>.c<cidx>`, or `Bool` for tid 0) `env.find?` never returns a recursive `inductInfo`, so
--- Lean takes every type as not recursive there; the port does the same and keeps the depth bound alone.
+-- Lean takes every type as not recursive there; the port does the same. What the mark keeps small in Lean, the
+-- values of a type with many constructors that hold values of the type itself, a bound on the number of values
+-- keeps small here (`edbMaxValues` below); a value within both bounds is the one Lean's widening gives.
 --
 -- A declaration with `ext = true` has no body: a call to it is an unknown value (Lean reads a function
 -- that is not among the compiled declarations and has no summary as `top`, ElimDeadBranches:202-210).
@@ -119,8 +121,7 @@ def edbAnyTop : List EdbV → Bool
   | v :: vs => edbBeq v edbTop || edbAnyTop vs
 
 mutual
--- ElimDeadBranches:94 truncate: the depth bound only (the header says why the mark on recursive
--- types is not ported).
+-- ElimDeadBranches:94 truncate, at a depth (the header says why the mark on recursive types is not ported).
 partial def edbTruncGo (v : EdbV) : Nat → EdbV
   | 0 => edbTop
   | d + 1 =>
@@ -134,7 +135,32 @@ partial def edbTruncKids : List EdbV → Nat → List EdbV
   | v :: vs, d => edbTruncGo v d :: edbTruncKids vs d
 end
 
-def edbTruncate (v : EdbV) : EdbV := edbTruncGo v edbMaxDepth
+-- The depth bound leaves the breadth free: a type with c constructors of k fields of the type itself has values of
+-- (c * k)^4 values within eight levels, a choice of the constructors at every other level. For the syntax trees of a
+-- front end that is millions, in the summary of every function that returns one. So a value that holds more than
+-- this many values at the depth bound is cut at the largest depth at which it holds no more. A cut value contains
+-- the value it was cut from, whatever the depth: the summaries still only grow, and there are finitely many
+-- values within the two bounds.
+def edbMaxValues : Nat := 1024
+
+mutual
+-- What is left of `n` when one is taken for each value of `edbTruncGo v d`, and 0 when there are `n` or more of
+-- them: the count ends there, so it never walks all of a value that is too large.
+partial def edbRoom (v : EdbV) (d n : Nat) : Nat :=
+  if n == 0 then 0
+  else if d != 0 && (v.tag == 2 || v.tag == 3) then edbRoomKids v.vs (d - 1) (n - 1)
+  else n - 1
+partial def edbRoomKids : List EdbV → Nat → Nat → Nat
+  | [], _, n => n
+  | v :: vs, d, n => if n == 0 then 0 else edbRoomKids vs d (edbRoom v d n)
+end
+
+-- the largest depth of at most `d` at which the value holds at most `edbMaxValues` values
+def edbCutDepth (v : EdbV) : Nat → Nat
+  | 0 => 0
+  | d + 1 => if edbRoom v (d + 1) (edbMaxValues + 1) != 0 then d + 1 else edbCutDepth v d
+
+def edbTruncate (v : EdbV) : EdbV := edbTruncGo v (edbCutDepth v edbMaxDepth)
 
 -- ElimDeadBranches:121 widening
 def edbWiden (a b : EdbV) : EdbV := edbTruncate (edbMerge a b)
@@ -503,8 +529,132 @@ def edbInferGroups (ctx : EdbCtx) : List (List Int) → EdbState → EdbState
 -- until none moves; here the components of the call graph are taken callees first, each until
 -- its own summaries rest: a callee's summary is then final before a caller reads it, and the
 -- last pass over a declaration ran with every summary it reads final, as Lean's last round does.
+-- the positions of the closed declarations (lib/lrc/Closed.rsd), in the list's order
+def edbClosedFns : List Decl → Nat → List Int
+  | [], _ => []
+  | d :: ds, i => if declIsClosed d then (i : Int) :: edbClosedFns ds (i + 1) else edbClosedFns ds (i + 1)
+
+-- The closed declarations first, until none of their summaries moves. A closed declaration names the closed
+-- declarations its cell holds, and the call graph gives a closed declaration no callees (lib/lrc/CallGraph.rsd
+-- `cgAdj`), so the order of the components does not put a constant behind the constants it holds: a constant
+-- whose declaration came later was read as `bot`.
+partial def edbInferClosed (ctx : EdbCtx) (fs : List Int) (s : EdbState) : EdbState :=
+  let r := edbStepOrder fs ctx false s
+  if r.modified then edbInferClosed ctx fs r.s else r.s
+
 def edbInfer (ctx : EdbCtx) (s : EdbState) : EdbState :=
-  if ctx.dense then edbInferGroups ctx ctx.scc.groups s else edbInferAll ctx s
+  if ctx.dense then edbInferGroups ctx ctx.scc.groups (edbInferClosed ctx (edbClosedFns ctx.decls 0) s)
+  else edbInferAll ctx s
+
+/-! ## The check of the assignment (the pass's certificate)
+
+`edbInfer` leaves an assignment: a value for every variable of every declaration, a summary for every
+declaration, and the join points it reached. However it was found, it justifies the rewrite below when it is
+closed under one step of every body, and one walk over the bodies shows that (the check of a certificate apart
+from its search, as lib/lrc/Range.rsd `rangeAccepts` is for the range facts):
+  * a parameter's value is `top`, and so is every further result of a call;
+  * a binding's value contains what its expression gives under the assignment (`edbExpr`: a constructor of its
+    arguments' values, a field of its subject's value, a callee's summary, else `top`);
+  * a join point's parameters contain the arguments of every jump to it, and a jump goes to a join point that
+    the assignment has as reached;
+  * the declaration's summary contains every returned value;
+  * a store into a cell is contained in that field of the cell's value, and a cell whose tag is written is `top`.
+Code that the assignment has as not reached (an alternative whose constructor its subject's value does not
+hold, the body of a join point that is not reached) is not walked: the rewrite makes exactly that code
+`unreachable`, and by the points above no walked code leads there. A declaration with a body that no pass
+walked fails. The walk reads, it searches nothing: an assignment that a wrong order of the passes, a missing
+edge of the call graph or a fault of the interpreter left too small fails at the first binding, jump or return
+it does not cover, and the declarations are then returned as they are (`elimDeadBranchesChecked` below). -/
+
+mutual
+-- every value of a is a value of b
+partial def edbLe (a b : EdbV) : Bool :=
+  if a.tag == 0 || b.tag == 1 then true
+  else if a.tag == 1 || b.tag == 0 then false
+  else if a.tag == 3 then edbAllLe a.vs b
+  else if b.tag == 2 then edbInfoEq a b && edbLeKids a.vs b.vs
+  else edbAnyGe a b.vs
+partial def edbLeKids : List EdbV → List EdbV → Bool
+  | [], [] => true
+  | a :: as, b :: bs => edbLe a b && edbLeKids as bs
+  | _, _ => false
+partial def edbAllLe : List EdbV → EdbV → Bool
+  | [], _ => true
+  | a :: as, b => edbLe a b && edbAllLe as b
+partial def edbAnyGe (a : EdbV) : List EdbV → Bool
+  | [] => false
+  | b :: bs => edbLe a b || edbAnyGe a bs
+end
+
+def edbParamsTop : List Param → EdbCtx → EdbState → Bool
+  | [], _, _ => true
+  | p :: ps, ctx, s => (edbFindVar p.x ctx s).tag == 1 && edbParamsTop ps ctx s
+
+def edbExtrasTop : List Int → EdbCtx → EdbState → Bool
+  | x :: _ :: rest, ctx, s => (edbFindVar x.toNat ctx s).tag == 1 && edbExtrasTop rest ctx s
+  | _, _, _ => true
+
+-- the arguments of a jump against the join point's parameters, as far as both go (`edbUpdJP`)
+def edbJmpLe : List Param → List Int → EdbCtx → EdbState → Bool
+  | y :: ys, x :: xs, ctx, s => edbLe (edbFindArg x ctx s) (edbFindVar y.x ctx s) && edbJmpLe ys xs ctx s
+  | _, _, _, _ => true
+
+-- The first place where the assignment is not closed, as `[declaration, kind, variable or join point]`; `[]`
+-- when there is none. Kinds: 1 a parameter that is not `top`; 2 a binding; 3 a further result that is not `top`;
+-- 4 a jump's argument; 5 a jump to a join point that is not reached or not in scope; 6 a returned value;
+-- 7 a store into a field; 8 a written tag; 9 a declaration with a body that no pass walked.
+mutual
+partial def edbChk (n : N) (ctx : EdbCtx) (s : EdbState) (bad : List Int) : List Int :=
+  if !bad.isEmpty then bad
+  else if n.op == opVDecl then
+    let x := vdeclVar n
+    if !edbLe (edbExpr (vdeclExpr n) ctx s) (edbFindVar x ctx s) then [(ctx.curr : Int), 2, (x : Int)]
+    else if !edbExtrasTop (vdeclExtra n) ctx s then [(ctx.curr : Int), 3, (x : Int)]
+    else edbChk (bodyOf n) ctx s bad
+  else if n.op == opJDecl then
+    let jp : EdbJP := { j := jdeclId n, xs := jdeclParams n, b := jdeclBody n }
+    let ctx1 := { ctx with jps := jp :: ctx.jps }
+    let bad := edbChk (bodyOf n) ctx1 s bad
+    if !(edbMarked jp.j ctx s) then bad else edbChk jp.b ctx1 s bad
+  else if n.op == opCase then edbChkAlts (caseAlts n) (edbFindVar (caseVar n) ctx s) ctx s bad
+  else if n.op == opRet then
+    if edbLe (edbRetVal (retArgs n) ctx s) (evGet s.funVals (ctx.curr : Int) 0) then bad else [(ctx.curr : Int), 6, 0]
+  else if n.op == opJmp then
+    match edbFindJP (jmpId n) ctx.jps with
+    | none => [(ctx.curr : Int), 5, (jmpId n : Int)]
+    | some jp =>
+      if !(edbMarked jp.j ctx s) then [(ctx.curr : Int), 5, (jmpId n : Int)]
+      else if edbJmpLe jp.xs (jmpArgs n) ctx s then bad else [(ctx.curr : Int), 4, (jmpId n : Int)]
+  else if isTerminal n then bad
+  else if n.op == opSet && !setIsAt n
+      && !edbLe (edbFindArg (setArg n) ctx s) (edbProjV (edbFindVar (setVar n) ctx s) (setIdx n)) then
+    [(ctx.curr : Int), 7, (setVar n : Int)]
+  else if (n.op == opSetTag || (n.op == opSet && setIsAt n)) && n.a >= 0 && (edbFindVar n.a.toNat ctx s).tag != 1 then
+    [(ctx.curr : Int), 8, n.a]
+  else edbChk (bodyOf n) ctx s bad
+partial def edbChkAlts : List N → EdbV → EdbCtx → EdbState → List Int → List Int
+  | [], _, _, _, bad => bad
+  | alt :: alts, v, ctx, s, bad =>
+    let bad := if alt.op == opAltCtor && !edbHasCtor v (infoOf alt) then bad else edbChk (altBody alt) ctx s bad
+    edbChkAlts alts v ctx s bad
+end
+
+def edbChkDecls : List Decl → Nat → EdbCtx → EdbState → List Int → List Int
+  | [], _, _, _, bad => bad
+  | d :: ds, idx, ctx, s, bad =>
+    if !bad.isEmpty then bad
+    else if d.ext then edbChkDecls ds (idx + 1) ctx s bad
+    else
+      let ep := imFind s.last idx
+      if ep < 0 then [(idx : Int), 9, 0]
+      else
+        let ictx := { ctx with curr := idx, jps := [] }
+        let si := { s with ep := ep.toNat }
+        let bad := if edbParamsTop d.xs ictx si then edbChk d.body ictx si bad else [(idx : Int), 1, 0]
+        edbChkDecls ds (idx + 1) ctx s bad
+
+-- `[]`: the assignment is closed
+def edbCertBad (ctx : EdbCtx) (s : EdbState) : List Int := edbChkDecls ctx.decls 0 ctx s []
 
 /-! ## Rewriting with the assignments -/
 
@@ -533,13 +683,23 @@ def edbElimDecls (s : EdbState) : Nat → List Decl → List Decl
   | _, [] => []
   | i, d :: ds => edbElimDecl s.assigns i (imFind s.last i).toNat d :: edbElimDecls s (i + 1) ds
 
--- ElimDeadBranches:328 elimDeadBranches (`mkPArray decls.size Value.bot` is the empty map: an
--- absent summary reads as `bot`)
-def elimDeadBranches (decls : List Decl) : List Decl :=
+-- the assignment the pass finds for `decls`, and the context it was found in (`mkPArray decls.size Value.bot` of
+-- ElimDeadBranches:328 is the empty map: an absent summary reads as `bot`)
+def edbAssignment (decls : List Decl) : EdbCtx × EdbState :=
   let dense := declsDense 0 decls
   let scc : CallScc := if dense then callScc decls else { adj := map0 0, groups := [], recs := vsEmpty, comps := map0 0 }
   let ctx : EdbCtx := { curr := 0, decls := decls, tab := dtOfList decls, scc := scc, dense := dense, jps := [] }
-  let s := edbInfer ctx { assigns := ev0, funVals := ev0, ep := 0, last := imEmpty, marks := ev0 }
-  edbElimDecls s 0 decls
+  (ctx, edbInfer ctx { assigns := ev0, funVals := ev0, ep := 0, last := imEmpty, marks := ev0 })
+
+-- ElimDeadBranches:328 elimDeadBranches: the step alone, as the gates read it (gates/irsem/Hop.rsd,
+-- instruments/lrc-host/CheckElimDeadBranches.rsd)
+def elimDeadBranches (decls : List Decl) : List Decl :=
+  edbElimDecls (edbAssignment decls).2 0 decls
+
+-- The pipeline's step: the rewrite only on an assignment that its check accepts ("The check of the assignment"
+-- above); the declarations as they were given where it refuses.
+def elimDeadBranchesChecked (decls : List Decl) : List Decl :=
+  let found := edbAssignment decls
+  if (edbCertBad found.1 found.2).isEmpty then edbElimDecls found.2 0 decls else decls
 
 end Lrc

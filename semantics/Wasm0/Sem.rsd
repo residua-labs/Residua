@@ -1,5 +1,5 @@
 -- semantics/Wasm0/Sem.rsd: the formal semantics of wasm0, the wasm subset the chain emits, hole 15 unit 2.
--- closure_claim = 0.
+-- Revision 5 keeps the catching frame's current locals when an exception unwinds. closure_claim = 0.
 --
 -- Source of the semantics: the WebAssembly Core Specification, release 2.0, chapter 4 (Execution):
 -- 4.2 runtime structure (values, stack, labels, frames), 4.4.1 numeric instructions, 4.4.4
@@ -52,6 +52,23 @@ inductive Val where
   | i64 (n : Nat)
   | f64 (bits : Nat)
   deriving BEq, Inhabited, Repr
+
+/-- The declared type of one non-parameter local. -/
+inductive LocalTy where
+  | i32 | i64 | f64
+  deriving BEq, Inhabited, DecidableEq, Repr
+
+def LocalTy.zero : LocalTy → Val
+  | .i32 => .i32 0
+  | .i64 => .i64 0
+  | .f64 => .f64 0
+
+/-- Decoded local declarations retain the parameter arity so a declaration
+    cannot silently move to a different function signature. -/
+structure LocalDecl where
+  params : Nat
+  types : List LocalTy
+  deriving Inhabited, DecidableEq
 
 def m32 : Nat := 4294967296
 def m64 : Nat := 18446744073709551616
@@ -171,13 +188,78 @@ structure Module where
   memBytes : Nat
   table : List Nat := []
   globals : List Val := []
+  memMaxPages : Option Nat := none
+  /-- The decoded memory uses i64 addresses. Execution support is gated at
+      NF byte admission until its memory instructions are mode aware. -/
+  mem64 : Bool := false
+  /-- `none` is the legacy i64-only abstract module. Decoded modules set
+      `some` with exactly one declaration per function. -/
+  localDecls : Option (List LocalDecl) := none
   deriving Inhabited
+
+def Module.localKinds (m : Module) (f : Nat) (fn : Func) : Option (List LocalTy) :=
+  match m.localDecls with
+  | none => some (List.replicate fn.nlocals .i64)
+  | some decls => do
+      let decl ← decls.get? f
+      if decl.params == fn.params && decl.types.length == fn.nlocals then
+        some decl.types
+      else none
+
+def Module.localZeros (m : Module) (f : Nat) (fn : Func) : Option (List Val) :=
+  (m.localKinds f fn).map (List.map LocalTy.zero)
+
+/-- The address value type is selected by the decoded memory mode. -/
+def Module.memoryAddress (m : Module) (v : Val) : Option Nat :=
+  match m.mem64, v with
+  | false, .i32 a => some a
+  | true, .i64 a => some a
+  | _, _ => none
 
 structure Store where
   mem : List (Nat × Nat)
   memBytes : Nat
   globals : List Val := []
   deriving Inhabited
+
+/-- A memory32 instance is bounded by its declared limit and by the address space. -/
+def Module.memoryPageLimit (m : Module) : Nat := min 65536 (m.memMaxPages.getD 65536)
+
+/-- WebAssembly memory.grow returns the old page count on success or the i32
+all-ones word on failure. Fresh bytes of this sparse store read as zero. -/
+def growMemory (m : Module) (st : Store) (delta : Nat) : Nat × Store :=
+  let old := st.memBytes / 65536
+  if old + delta > m.memoryPageLimit then (m32 - 1, st)
+  else (old, { st with memBytes := st.memBytes + delta * 65536 })
+
+theorem growMemory_over_limit (m : Module) (st : Store) (delta : Nat)
+    (over : m.memoryPageLimit < st.memBytes / 65536 + delta) :
+    growMemory m st delta = (m32 - 1, st) := by simp [growMemory, over]
+
+theorem growMemory_within_limit (m : Module) (st : Store) (delta : Nat)
+    (fits : st.memBytes / 65536 + delta ≤ m.memoryPageLimit) :
+    growMemory m st delta =
+      (st.memBytes / 65536, { st with memBytes := st.memBytes + delta * 65536 }) := by
+  simp [growMemory, Nat.not_lt_of_ge fits]
+
+/-- Memory64 has a 2^32-page address space and an i64 failure result. -/
+def Module.memoryPageLimit64 (m : Module) : Nat :=
+  min (2 ^ 32) (m.memMaxPages.getD (2 ^ 32))
+
+def growMemory64 (m : Module) (st : Store) (delta : Nat) : Nat × Store :=
+  let old := st.memBytes / 65536
+  if old + delta > m.memoryPageLimit64 then (m64 - 1, st)
+  else (old, { st with memBytes := st.memBytes + delta * 65536 })
+
+theorem growMemory64_over_limit (m : Module) (st : Store) (delta : Nat)
+    (over : m.memoryPageLimit64 < st.memBytes / 65536 + delta) :
+    growMemory64 m st delta = (m64 - 1, st) := by simp [growMemory64, over]
+
+theorem growMemory64_within_limit (m : Module) (st : Store) (delta : Nat)
+    (fits : st.memBytes / 65536 + delta ≤ m.memoryPageLimit64) :
+    growMemory64 m st delta =
+      (st.memBytes / 65536, { st with memBytes := st.memBytes + delta * 65536 }) := by
+  simp [growMemory64, Nat.not_lt_of_ge fits]
 
 -- how a sequence of instructions ends (spec 4.4.8: a branch to a label, a return, a trap; and the
 -- exception proposal's throw)
@@ -188,6 +270,16 @@ inductive Res where
   | thrown (st : Store)
   | trap (why : String)
   deriving Inhabited
+
+/-- During execution a thrown exception carries the live locals of this frame.
+A tail call has already removed this frame and its handlers, denoted by `none`.
+An ordinary caller resumes unwinding with its own locals. -/
+inductive FrameResult where
+  | normal (stack : List Val) (locals : List Val) (st : Store)
+  | branch (depth : Nat) (stack : List Val) (locals : List Val) (st : Store)
+  | returned (stack : List Val) (st : Store)
+  | thrown (locals : Option (List Val)) (st : Store)
+  | trap (why : String)
 
 def listSet : List α → Nat → α → List α
   | [], _, _ => []
@@ -352,11 +444,11 @@ def signExt32 (w v : Nat) : Nat :=
   if v < top then v else (v + m32 - 2 ^ (8 * w)) % m32
 
 -- the interpreter: `steps` bounds the work; `stack` is the operand stack (top first)
-def exec (m : Module) : Nat → List Instr → List Val → List Val → Store → Res
+def execFrame (m : Module) : Nat → List Instr → List Val → List Val → Store → FrameResult
   | 0, _, _, _, _ => .trap "steps"
   | _, [], stack, locals, st => .normal stack locals st
   | k + 1, i :: is, stack, locals, st =>
-    let next (stack' : List Val) (locals' : List Val) (st' : Store) : Res := exec m k is stack' locals' st'
+    let next (stack' : List Val) (locals' : List Val) (st' : Store) : FrameResult := execFrame m k is stack' locals' st'
     match i with
     | .unreachable => .trap "unreachable"
     | .nop => next stack locals st
@@ -441,57 +533,75 @@ def exec (m : Module) : Nat → List Instr → List Val → List Val → Store �
       | .i32 a :: s => next (.i64 (u64 (s32 a)) :: s) locals st
       | _ => .trap "type"
     | .load w sgn off => match stack with
-      | .i32 a :: s =>
-        let ea := a + off
-        if ea + w > st.memBytes then .trap "out of bounds memory access"
-        else
-          let v := readLE st ea w
-          next (.i64 (if sgn then signExt w v else v) :: s) locals st
+      | addr :: s =>
+        match m.memoryAddress addr with
+        | some a =>
+          let ea := a + off
+          if ea + w > st.memBytes then .trap "out of bounds memory access"
+          else
+            let v := readLE st ea w
+            next (.i64 (if sgn then signExt w v else v) :: s) locals st
+        | none => .trap "type"
       | _ => .trap "type"
     | .load32 w sgn off => match stack with
-      | .i32 a :: s =>
-        let ea := a + off
-        if ea + w > st.memBytes then .trap "out of bounds memory access"
-        else
-          let v := readLE st ea w
-          next (.i32 (if sgn then signExt32 w v else v) :: s) locals st
+      | addr :: s =>
+        match m.memoryAddress addr with
+        | some a =>
+          let ea := a + off
+          if ea + w > st.memBytes then .trap "out of bounds memory access"
+          else
+            let v := readLE st ea w
+            next (.i32 (if sgn then signExt32 w v else v) :: s) locals st
+        | none => .trap "type"
       | _ => .trap "type"
     | .store w off => match stack with
-      | .i64 v :: .i32 a :: s =>
-        let ea := a + off
-        if ea + w > st.memBytes then .trap "out of bounds memory access"
-        else next s locals (writeLE st ea v w)
+      | .i64 v :: addr :: s =>
+        match m.memoryAddress addr with
+        | some a =>
+          let ea := a + off
+          if ea + w > st.memBytes then .trap "out of bounds memory access"
+          else next s locals (writeLE st ea v w)
+        | none => .trap "type"
       | _ => .trap "type"
     | .store32 w off => match stack with
-      | .i32 v :: .i32 a :: s =>
-        let ea := a + off
-        if ea + w > st.memBytes then .trap "out of bounds memory access"
-        else next s locals (writeLE st ea v w)
+      | .i32 v :: addr :: s =>
+        match m.memoryAddress addr with
+        | some a =>
+          let ea := a + off
+          if ea + w > st.memBytes then .trap "out of bounds memory access"
+          else next s locals (writeLE st ea v w)
+        | none => .trap "type"
       | _ => .trap "type"
-    -- memory.size answers the size in 65536-byte pages; memory.grow pops an i32 delta, answers
-    -- the old size and grows the memory, or answers -1 over the MVP's 65536-page maximum
-    | .memSize => next (.i32 (st.memBytes / 65536) :: stack) locals st
+    -- Memory64 uses i64 addresses and page counts; memory32 uses i32.
+    | .memSize =>
+      if m.mem64 then next (.i64 (st.memBytes / 65536) :: stack) locals st
+      else next (.i32 (st.memBytes / 65536) :: stack) locals st
     | .memGrow => match stack with
       | .i32 d :: s =>
-        let old := st.memBytes / 65536
-        if old + d > 65536 then next (.i32 (m32 - 1) :: s) locals st
-        else next (.i32 old :: s) locals { st with memBytes := st.memBytes + d * 65536 }
+        if m.mem64 then .trap "type" else
+          let (result, st') := growMemory m st d
+          next (.i32 result :: s) locals st'
+      | .i64 d :: s =>
+        if m.mem64 then
+          let (result, st') := growMemory64 m st d
+          next (.i64 result :: s) locals st'
+        else .trap "type"
       | _ => .trap "type"
     | .block bt body =>
-      match exec m k body [] locals st with
+      match execFrame m k body [] locals st with
       | .normal s' l' st' => next (s'.take bt.arity ++ stack) l' st'
       | .branch 0 s' l' st' => next (s'.take bt.arity ++ stack) l' st'
       | .branch (d + 1) s' l' st' => .branch d s' l' st'
       | r => r
     | .loop bt body =>
-      match exec m k body [] locals st with
+      match execFrame m k body [] locals st with
       | .normal s' l' st' => next (s'.take bt.arity ++ stack) l' st'
       -- a branch to a loop's label restarts the loop (spec 4.4.8 loop: the label's arity is 0)
-      | .branch 0 _ l' st' => exec m k (.loop bt body :: is) stack l' st'
+      | .branch 0 _ l' st' => execFrame m k (.loop bt body :: is) stack l' st'
       | .branch (d + 1) s' l' st' => .branch d s' l' st'
       | r => r
     | .ifElse bt th el => match stack with
-      | .i32 c :: s => exec m k (.block bt (if c != 0 then th else el) :: is) s locals st
+      | .i32 c :: s => execFrame m k (.block bt (if c != 0 then th else el) :: is) s locals st
       | _ => .trap "type"
     | .br d => .branch d stack locals st
     | .brIf d => match stack with
@@ -502,25 +612,29 @@ def exec (m : Module) : Nat → List Instr → List Val → List Val → Store �
       | .i32 i :: s => .branch (ts.getD i dflt) s locals st
       | _ => .trap "type"
     | .ret => .returned stack st
-    | .throw => .thrown st
+    | .throw => .thrown (some locals) st
     | .tryCatchAll bt body handler =>
-      match exec m k body [] locals st with
+      match execFrame m k body [] locals st with
       | .normal s' l' st' => next (s'.take bt.arity ++ stack) l' st'
       | .branch 0 s' l' st' => next (s'.take bt.arity ++ stack) l' st'
       | .branch (d + 1) s' l' st' => .branch d s' l' st'
-      | .thrown st' => exec m k (.block bt handler :: is) stack locals st'
+      | .thrown (some l') st' => execFrame m k (.block bt handler :: is) stack l' st'
       | r => r
     | .call f => match m.funcs.get? f with
       | none => .trap "call of an unknown function"
       | some fn =>
-        if stack.length < fn.params then .trap "stack" else
-        let args := (stack.take fn.params).reverse
-        let locals0 := args ++ List.replicate fn.nlocals (.i64 0)
-        match exec m k fn.body [] locals0 st with
-        | .normal s' _ st' => next (s'.take fn.results ++ stack.drop fn.params) locals st'
-        | .returned s' st' => next (s'.take fn.results ++ stack.drop fn.params) locals st'
-        | .branch _ s' _ st' => next (s'.take fn.results ++ stack.drop fn.params) locals st'
-        | r => r
+        match m.localZeros f fn with
+        | none => .trap "invalid local declarations"
+        | some zeros =>
+          if stack.length < fn.params then .trap "stack" else
+          let args := (stack.take fn.params).reverse
+          let locals0 := args ++ zeros
+          match execFrame m k fn.body [] locals0 st with
+          | .normal s' _ st' => next (s'.take fn.results ++ stack.drop fn.params) locals st'
+          | .returned s' st' => next (s'.take fn.results ++ stack.drop fn.params) locals st'
+          | .branch _ s' _ st' => next (s'.take fn.results ++ stack.drop fn.params) locals st'
+          | .thrown _ st' => .thrown (some locals) st'
+          | r => r
     -- call_indirect (spec 4.4.8): the i32 top indexes the table; the callee's signature must
     -- match the instruction's, else the call traps
     | .callIndirect p r => match stack with
@@ -531,14 +645,18 @@ def exec (m : Module) : Nat → List Instr → List Val → List Val → Store �
           | none => .trap "undefined element"
           | some fn =>
             if fn.params != p || fn.results != r then .trap "indirect call type mismatch"
-            else if s.length < fn.params then .trap "stack" else
-            let args := (s.take fn.params).reverse
-            let locals0 := args ++ List.replicate fn.nlocals (.i64 0)
-            match exec m k fn.body [] locals0 st with
-            | .normal s' _ st' => next (s'.take fn.results ++ s.drop fn.params) locals st'
-            | .returned s' st' => next (s'.take fn.results ++ s.drop fn.params) locals st'
-            | .branch _ s' _ st' => next (s'.take fn.results ++ s.drop fn.params) locals st'
-            | r => r
+            else match m.localZeros f fn with
+            | none => .trap "invalid local declarations"
+            | some zeros =>
+              if s.length < fn.params then .trap "stack" else
+              let args := (s.take fn.params).reverse
+              let locals0 := args ++ zeros
+              match execFrame m k fn.body [] locals0 st with
+              | .normal s' _ st' => next (s'.take fn.results ++ s.drop fn.params) locals st'
+              | .returned s' st' => next (s'.take fn.results ++ s.drop fn.params) locals st'
+              | .branch _ s' _ st' => next (s'.take fn.results ++ s.drop fn.params) locals st'
+              | .thrown _ st' => .thrown (some locals) st'
+              | r => r
       | _ => .trap "type"
     | .f64Const bits => next (.f64 (bits % m64) :: stack) locals st
     | .f64Bin op => match stack with
@@ -568,28 +686,47 @@ def exec (m : Module) : Nat → List Instr → List Val → List Val → Store �
       | .f64 a :: s => next (.i64 (a % m64) :: s) locals st
       | _ => .trap "type"
     | .memCopy => match stack with
-      | .i32 n :: .i32 src :: .i32 dst :: s =>
-        if src + n > st.memBytes || dst + n > st.memBytes then .trap "out of bounds memory access"
-        else
-          let bs := (List.range n).map (fun j => readByte st (src + j))
-          next s locals (writeBytes st dst bs)
+      | length :: source :: target :: s =>
+        match m.memoryAddress length, m.memoryAddress source, m.memoryAddress target with
+        | some n, some src, some dst =>
+          if src + n > st.memBytes || dst + n > st.memBytes then .trap "out of bounds memory access"
+          else
+            let bs := (List.range n).map (fun j => readByte st (src + j))
+            next s locals (writeBytes st dst bs)
+        | _, _, _ => .trap "type"
       | _ => .trap "type"
     | .memFill => match stack with
-      | .i32 n :: .i32 val :: .i32 dst :: s =>
-        if dst + n > st.memBytes then .trap "out of bounds memory access"
-        else next s locals (writeBytes st dst (List.replicate n (val % 256)))
+      | length :: .i32 val :: target :: s =>
+        match m.memoryAddress length, m.memoryAddress target with
+        | some n, some dst =>
+          if dst + n > st.memBytes then .trap "out of bounds memory access"
+          else next s locals (writeBytes st dst (List.replicate n (val % 256)))
+        | _, _ => .trap "type"
       | _ => .trap "type"
     | .returnCall f => match m.funcs.get? f with
       | none => .trap "call of an unknown function"
       | some fn =>
-        if stack.length < fn.params then .trap "stack" else
-        let args := (stack.take fn.params).reverse
-        let locals0 := args ++ List.replicate fn.nlocals (.i64 0)
-        match exec m k fn.body [] locals0 st with
-        | .normal s' _ st' => .returned (s'.take fn.results) st'
-        | .returned s' st' => .returned (s'.take fn.results) st'
-        | .branch _ s' _ st' => .returned (s'.take fn.results) st'
-        | r => r
+        match m.localZeros f fn with
+        | none => .trap "invalid local declarations"
+        | some zeros =>
+          if stack.length < fn.params then .trap "stack" else
+          let args := (stack.take fn.params).reverse
+          let locals0 := args ++ zeros
+          match execFrame m k fn.body [] locals0 st with
+          | .normal s' _ st' => .returned (s'.take fn.results) st'
+          | .returned s' st' => .returned (s'.take fn.results) st'
+          | .branch _ s' _ st' => .returned (s'.take fn.results) st'
+          | .thrown _ st' => .thrown none st'
+          | r => r
+
+-- At an observation boundary only the store travels with an uncaught exception.
+def exec (m : Module) (k : Nat) (is : List Instr) (stack locals : List Val) (st : Store) : Res :=
+  match execFrame m k is stack locals st with
+  | .normal s l st' => .normal s l st'
+  | .branch d s l st' => .branch d s l st'
+  | .returned s st' => .returned s st'
+  | .thrown _ st' => .thrown st'
+  | .trap w => .trap w
 
 -- Invoke function f with arguments (spec 4.5.5 invocation): the results, top of stack first, and the memory.
 inductive Outcome where

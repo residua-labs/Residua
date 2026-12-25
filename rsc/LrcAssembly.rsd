@@ -1,0 +1,507 @@
+-- provenance: rsc/rsc.rsd@a3b5fc116c0a877027d3570e034120a34d5179c1 via import
+import RscCore
+
+-- LRC: the stage runs under the ctor layer, with counting
+-- and reuse on and arrays off. The emitter names the runtime's functions by their index under
+-- those layers, and `kid` is a reserved form only there (`heapKindWithLayers`).
+-- LRC: an image the stage does not take is a failed compile under the stage's word, never a quiet
+-- build by the present lowering. The outcome's code holds the
+-- refusal's class and the function the stage stopped at (lib/lrc/FromWire.rsd `Residue`,
+-- `refusalClass`, `refusalFn`; a function past 998 reads 999). The present lowering is asked for by
+-- a word without the ctor bit.
+def lrcRefusedBase : Int := 7000000
+def lrcRefused (e : Lrc.Residue) : Int :=
+  lrcRefusedBase + ((Lrc.refusalClass e * 1000 + (if Lrc.refusalFn e < 1000 then Lrc.refusalFn e else 999) : Nat) : Int)
+
+def postWFns (doRi doReg : Bool) (dup drop : WFn) : List WFn → List WFn → List WFn
+  | [], acc => revWFns acc []
+  | f :: fs, acc =>
+    let f1 := if doRi then riFunction dup drop f else f
+    let f2 := if doReg then rgFn f1 else f1
+    postWFns doRi doReg dup drop fs (f2 :: acc)
+
+-- `postWFns` with each function's bytes packed in words as soon as it is done (lib/RscBase.rsd `packWFn`: a byte of
+-- code is a list cell of 24 bytes before and 6 after), so the unpacked function is not kept.
+def postPackOne (doRi doReg : Bool) (dup drop : WFn) (f : WFn) : WFnP :=
+  let f1 := if doRi then riFunction dup drop f else f
+  let f2 := if doReg then rgFn f1 else f1
+  packWFn f2
+
+def postWFnsPack (doRi doReg : Bool) (dup drop : WFn) : List WFn → List WFnP → List WFnP
+  | [], acc => revWFnsP acc []
+  | f :: fs, acc => postWFnsPack doRi doReg dup drop fs (postPackOne doRi doReg dup drop f :: acc)
+
+def okWFns : Except Nat (List WFn) → Option (List WFn)
+  | Except.ok xs => some xs
+  | Except.error _ => none
+
+-- The closure slots are dense in declaration order. A declaration at offset i
+-- has module function index rtBase + n + i.
+def cloTable : List Lrc.Decl → Nat → List Nat → List Nat
+  | [], idx, acc => acc.reverse
+  | d :: ds, idx, acc =>
+    cloTable ds (idx + 1) (if d.cloSlot.isSome then idx :: acc else acc)
+
+-- LRC: the module of an image whose functions are IR declarations. The runtime functions come first, then the image's public entries, then its
+-- internal functions (lib/lrc/Emit.rsd `emitFns`).
+structure LrcModulePlan where
+  lay : Layers
+  n : Nat
+  rtBase : Nat
+  heap : Nat
+  fw : Nat
+  conv : Nat
+  lits : List Int
+  addrs : Lrc.IMap
+  staticEnd : Int
+  pubMap : Lrc.ITree
+  emitDecls : List Lrc.Decl
+  stringEntries : List Int
+  indBase : Nat
+  indTys : List Nat
+  inl : Lrc.Inl
+  tab : Lrc.DeclTab
+  preFns0 : List WFn
+  heapFns : List WFn
+  stringFns : List WFn
+  dispatchFns : List WFn := []
+  nativeOk : Bool
+  lowData : List Int
+  ground : List GroundPool
+  kept : List Nat
+  sinkTable : Bool
+  ioTable : Bool
+  ioHandles : Bool := false
+
+structure LrcModulePlanResult where
+  fn : Nat
+  plan : Option LrcModulePlan
+
+def lrcScopedDecls (lay : Layers) (decls : List Lrc.Decl) (n : Nat) : List Lrc.Decl :=
+  if lay.scopedAlloc then Lrc.scopedPlace decls (some n) else decls
+
+def lrcScopeFns (hasScope addr64 wideTable : Bool) : List WFn :=
+  if !hasScope then [] else
+    [Lrc.scopeEnterFn addr64 (if wideTable then Lrc.hpTableBytesA else Lrc.hpTableBytes),
+     Lrc.scopeAllocFn addr64, Lrc.scopeLeaveFn addr64]
+
+def lrcModulePlan (rtFns : List WFn) (lay : Layers) (n : Nat)
+    (pubs : List Int) (decls : List Lrc.Decl)
+    (native : Option (List Int × List WFn))
+    (callerLimit : Option Nat) (hasScope : Bool := false) (once : Bool := false)
+    (signedFuel : Bool := true) (constBlock : Bool := false) (guardsGone : Bool := true)
+    (compactFns : Bool := false) (callQbe : Bool := true) (hostIo : Bool := false)
+    (tailCalls : Bool := false) (internTys : List Nat := []) (hashFieldTys : List Nat := [])
+    (strEqLane : Bool := false) : LrcModulePlanResult :=
+  -- `guardsGone`: no guard of an expansion is written in a function that meets the step's precondition, and a
+  -- loop's mark is decided again without them (lib/lrc/GuardElim.rsd "No guard where the fuel is read as a signed
+  -- number"). What lets a guard go is this plan's signed test, so the step runs here and under `signedFuel`: a
+  -- module that tests at exactly 0 keeps every guard, whatever its caller asks.
+  let decls := if signedFuel && guardsGone then (Lrc.guardsGone n decls).decls else decls
+  let rts := List.range (runtimeCountWithLayers lay)
+  let rtBase := rts.length
+  let clRefs := Lrc.clRefsDecls decls Lrc.vsEmpty
+  let emitDecls := Lrc.clTrimTailV (n + Lrc.nHelpers) clRefs decls
+  -- `compactFns`: a declaration that nothing can run gets no function (lib/lrc/Emit.rsd "Declarations without a
+  -- function"). `fnp` says which have one and where; it is empty where the step is off, where it leaves nothing
+  -- out and where its result fails its check, and then every declaration has a function at its own number.
+  -- `nFns` functions of declarations follow the public ones, and everything after them is laid out from that
+  -- count; the emitter turns a declaration's number into its function's place with the same `fnp`, in `inl`.
+  let fnp : Lrc.FnPlaces :=
+    if compactFns then Lrc.fnPlacesRun (n + Lrc.nHelpers) (Lrc.fnRootsOf pubs) emitDecls else {}
+  let nFns := if fnp.places.isEmpty then emitDecls.length else fnp.count
+  -- under the alloc layer the stage's own heap (lib/lrc/Emit.rsd, "The stage's heap"): its three
+  -- functions follow the internal ones, one for each declaration that has a function
+  let heap := if lay.alloc then rtBase + n + nFns else 0
+  -- the bytes of an object field: 4 under the layer `narrow`, which is a layout of the stage's own heap
+  -- (docs/OBJECT-ABI.md "Narrow fields"); such a module has one more function, exported as `fw`, that says so
+  let fw := if lay.narrow && lay.alloc then 4 else 8
+  -- under the facts bit, which the stage does not use otherwise: internal functions return their
+  -- results and a refusal is thrown to the entry (lib/lrc/Emit.rsd "How a function ends")
+  let conv := if lay.facts then 1 else 0
+  -- string literals as persistent objects in the module's data (lib/lrc/Emit.rsd)
+  let lits := Lrc.litPool emitDecls
+  let cg := Lrc.clGroundRefs n fw lits clRefs decls
+  if !cg.ok then { fn := cg.fn, plan := none }
+  else if let some (badFn, _, _) := (if !internTys.isEmpty then Lrc.checkInternNoWriteHit internTys emitDecls else none) then
+    { fn := badFn, plan := none }
+  else
+  let lowData := Lrc.litData lits
+  -- `once`: the route keeps the value of a declaration without parameters for the length of an entry
+  -- (lib/lrc/Emit.rsd "Constants evaluated once"). The slots follow the static data, which then end after them.
+  let inl0 := Lrc.inlOf conv n emitDecls callerLimit
+  let op : Lrc.OncePlan := if once then Lrc.oncePlan n conv inl0 cg.addrs cg.pool.next.toNat emitDecls else {}
+  let qp : Lrc.QbePlan := if callQbe then Lrc.qbePlanOf n conv heap fw inl0 cg.addrs (if op.count == 0 then cg.pool.next.toNat else op.next) emitDecls else {}
+  let poolEnd : Nat := if qp.count != 0 then qp.next else op.next
+  let pool : GroundPool := if op.count == 0 && qp.count == 0 then cg.pool
+    else { cg.pool with next := (poolEnd : Int), chunks := [] :: cg.pool.chunks }
+  let ground := if pool.chunks.isEmpty then [] else [pool]
+  let staticEnd := if pool.chunks.isEmpty then profile.heapAt else pool.next
+  let io := hostIo || Lrc.declsUsePrimRange n Lrc.primIOHost Lrc.primIOHost emitDecls
+  if io && (heap == 0 || fw != 8) then { fn := 0, plan := none }
+  else
+  let useArr := heap != 0 && (io || Lrc.declsUseArr n emitDecls)
+  let hasA := heap != 0 && (io || Lrc.declsUseA n emitDecls)
+  let strings := heap != 0 && Lrc.declsUseStringRuntime n emitDecls
+  let sink := hasA && Lrc.declsUsePrimRange n Lrc.primArrSink Lrc.primArrSink emitDecls
+  let interned := heap != 0 && !internTys.isEmpty
+  let heapFns := if heap == 0 then [] else Lrc.heapFnsFor useArr heap fw lay.addr64 hasA strings sink 0 interned
+  let internFnIdx := if interned then heap + heapFns.length - 1 else 0
+  let regionBase := if hasScope then heap + heapFns.length else 0
+  let heapFns := heapFns ++ lrcScopeFns hasScope lay.addr64 (useArr || strings)
+  let (stringEntries, stringFns) := native.getD ([], [])
+  -- the function that empties the slots at an entry's end stands after the String functions: every sum over the
+  -- tail functions below counts it, and so does whoever writes the module from this plan
+  let onceRel := if op.count == 0 then 0 else rtBase + n + nFns + heapFns.length + stringFns.length
+  let onceFns := [Lrc.onceRelFn lay.addr64 heap (op.head : Int)]
+  let stringFns := if op.count == 0 then stringFns
+    else stringFns ++ (if constBlock && conv != 0 then Lrc.bcFns profile.blockAt onceFns else onceFns)
+  -- Call-level QBE runtime helpers (`qbeInternFn`, `qbeRelFn`), emitted only when `qp.count > 0`.
+  let qbeBaseIdx := rtBase + n + nFns + heapFns.length + stringFns.length
+  let qbeInternIdx := if qp.count == 0 || !qp.hasObj then 0 else qbeBaseIdx
+  let qbeRelIdx := if qp.count == 0 then 0 else qbeBaseIdx + (if qp.hasObj then 1 else 0)
+  let qbeFnsRaw := if qp.count == 0 then []
+    else (if qp.hasObj then [Lrc.qbeInternFn lay.addr64 qbeInternIdx (qp.ctrl : Int) (qp.ptrTab : Int) (qp.contentTab : Int) (qp.pool : Int) interned] else [])
+      ++ [Lrc.qbeRelFn lay.addr64 heap (qp.ctrl : Int) qp.hasObj]
+  let stringFns := if qp.count == 0 then stringFns
+    else stringFns ++ (if constBlock && conv != 0 then Lrc.bcFns profile.blockAt qbeFnsRaw else qbeFnsRaw)
+  -- a refusal is a call of the module's refusing function, which follows the stage's own tail functions
+  -- (lib/lrc/Emit.rsd "How a function ends": the emitter gets the convention that names it)
+  -- `constBlock`: the heap's functions read the block's address as a constant too (the slots' release above); the
+  -- String functions a route links are not the emitter's and stay as they are
+  let heapFns := if constBlock && conv != 0 then Lrc.bcFns profile.blockAt heapFns else heapFns
+  let convEm := if conv == 0 then 0
+    else Lrc.convOf (rtBase + n + nFns + heapFns.length + stringFns.length)
+  -- `signedFuel`: a function that takes fuel refuses at 0 and below (lib/lrc/Emit.rsd "Fuel as a signed number");
+  -- every route's pipeline marks functions, so it is on unless the caller says otherwise
+  let inl := { inl0 with regionFns := regionBase, once := op.slots, onceHead := op.head, onceRel := onceRel,
+                         qbe := qp.slots, qbeExact := qp.exact, qbeCtrl := qp.ctrl,
+                         qbeIntern := qbeInternIdx, qbeRel := qbeRelIdx,
+                         fuelSigned := signedFuel,
+                         -- `tailCalls`: a call whose results its function returns at once is `return_call`
+                         -- (lib/lrc/Emit.rsd "Tail calls"); off unless the route asks
+                         tailCalls := tailCalls,
+                         -- `constBlock`: the route's hosts put the block at `profile.blockAt` (lib/lrc/Emit.rsd "The
+                         -- block's address as a constant")
+                         baseAt := (if constBlock && conv != 0 then profile.blockAt else -1),
+                         fnAt := fnp.places, fnCount := nFns,
+                         internTys := (if interned then internTys else []),
+                         hashFieldTys := (if interned then hashFieldTys else []),
+                         internFn := internFnIdx,
+                         -- `strEqLane`: lane walk of string equality, from bit `Lrc.strEqLaneBit` of the option word
+                         strEqLane := strEqLane }
+  let tab := if conv == 0 then Lrc.dtOfList (Lrc.inlKeepBodies Lrc.imEmpty emitDecls) else inl.tab
+  let pubMap := Lrc.pubMapOf pubs Lrc.it0
+  -- The indirect-call types follow the types of the module's own functions: the tail's functions, the marker of
+  -- the block's address among them (`lrcModuleFinish`; run of 2026-12-04 ran without
+  -- that term: every indirect call's type was the one before its own).
+  let dispatchBase := rtBase + n + nFns + heapFns.length + stringFns.length
+    + (Lrc.refuseFns lay.addr64 convEm).length + (if io then 1 else 0)
+    + (if constBlock && conv != 0 then 1 else 0)
+    + (if fw == 4 then 1 else 0) + (if lay.addr64 then 1 else 0)
+  let dispatch := Lrc.planClosureDispatch emitDecls (rtBase + n) dispatchBase fnp.places (tailCalls && conv != 0)
+  let indTys := if io then Lrc.cindIns 2 (Lrc.cindIns 3 dispatch.indirect) else dispatch.indirect
+  let indBase := dispatchBase + dispatch.fns.length
+  -- Handle.mk (slot 8) and Process.spawn (slot 24) both return host handles.
+  let ioHandles := io &&
+    (Lrc.declsUsePrimRange n Lrc.primIOHost Lrc.primIOHost emitDecls (some 8) ||
+     Lrc.declsUsePrimRange n Lrc.primIOHost Lrc.primIOHost emitDecls (some 24))
+  let heapFns := if ioHandles then
+    let ty := (Lrc.emIndTyGo indTys indBase 2).toNat
+    let hashSlowIdx := if interned then heap + (if hasA then 17 else 9) else 0
+    let release := Lrc.heapReleaseOf lay.addr64 true fw hasA strings 0 (some ty) interned (hashSlowFn := hashSlowIdx)
+    let release := if constBlock && conv != 0 then
+      { release with code := Lrc.bcCode profile.blockAt release.code } else release
+    heapFns.set 1 release
+    else heapFns
+  -- the table's words are places of functions: of the parts that have one, and of the declarations with a slot,
+  -- which all have one (`cloTable` counts the declarations it is given)
+  let parts := if fnp.places.isEmpty then shiftFns (rtBase + n) (Lrc.keptFns emitDecls)
+    else shiftFns (rtBase + n) ((Lrc.keptFns emitDecls).filterMap fun f =>
+      if Lrc.fnHas fnp.places f then some (Lrc.fnPlace fnp.places f) else none)
+  let kept := if dispatch.indirect.isEmpty then parts
+    else cloTable (if fnp.places.isEmpty then emitDecls else emitDecls.filter fun d => Lrc.fnHas fnp.places d.f)
+      (rtBase + n) [] ++ parts
+  let plan : LrcModulePlan :=
+    { lay := lay, n := n, rtBase := rtBase, heap := heap, fw := fw,
+      conv := convEm, lits := lits, addrs := cg.addrs, staticEnd := staticEnd,
+      pubMap := pubMap, emitDecls := emitDecls, stringEntries := stringEntries,
+      indBase := indBase, indTys := indTys,
+      inl := { inl with closureDispatch := dispatch.direct }, tab := tab,
+      preFns0 := rtFnsFrom rtFns rts, heapFns := heapFns, stringFns := stringFns,
+      dispatchFns := dispatch.fns,
+      nativeOk := native.isSome, lowData := lowData, ground := ground, kept := kept,
+      sinkTable := sink, ioTable := io, ioHandles := ioHandles }
+  { fn := 0, plan := some plan }
+
+def lrcHostByteExps (enabled : Bool) (heap : Nat) : List WEx :=
+  if !enabled then [] else
+    [{ name := [114,115,100,95,97,114,114,95,110,101,119], idx := Lrc.arrFnNewW heap },
+     { name := [114,115,100,95,100,114,111,112,95,99,111,108,100], idx := heap + 1 }]
+
+-- the runtime's dup and drop, where the emitter still calls them (`compileFrom` does the same): `postWFns` on
+-- functions of the plan's module. A map over the functions: the native driver's parallel compile runs it on runs
+-- of them (reports/rsx-lrc/W11Par.lean `postWFns_eq`).
+def lrcPostFns (plan : LrcModulePlan) (fns : List WFn) : List WFn :=
+    let emptyFn : WFn := { params := [], results := [], locals := [], code := [] }
+    let dup := if plan.lay.rc then plan.preFns0.getD 6 emptyFn else emptyFn
+    let drop := if plan.lay.rc then plan.preFns0.getD 7 emptyFn else emptyFn
+    postWFns plan.lay.rc plan.lay.reg dup drop fns []
+
+-- `lrcPostFns`, each function packed as soon as it is done (`postWFnsPack`).
+def lrcPostPackFns (plan : LrcModulePlan) (fns : List WFn) : List WFnP :=
+    let emptyFn : WFn := { params := [], results := [], locals := [], code := [] }
+    let dup := if plan.lay.rc then plan.preFns0.getD 6 emptyFn else emptyFn
+    let drop := if plan.lay.rc then plan.preFns0.getD 7 emptyFn else emptyFn
+    postWFnsPack plan.lay.rc plan.lay.reg dup drop fns []
+
+-- What a plan's module has around the image's own functions: the functions before them, the functions after them
+-- (`lrcPostFns` done on these), and the exports.
+structure LrcModuleFrame where
+  preFns : List WFn
+  tailFns : List WFn
+  exps : List WEx
+
+-- `image`: the number of the image's functions, the public ones and the internal ones.
+def lrcModuleFrame (plan : LrcModulePlan) (image : Nat) (ioEntry : Option Nat) : LrcModuleFrame :=
+    let preFns := if plan.lay.reg then rgFns plan.preFns0 else plan.preFns0
+    let tailFns := plan.heapFns ++ plan.stringFns
+      ++ Lrc.refuseFns plan.lay.addr64 plan.conv
+      ++ (if plan.ioTable then [Lrc.heapHostCtor plan.lay.addr64 plan.heap plan.ioHandles] else [])
+      -- the block's address, where the module's code has it as a constant (lib/lrc/Emit.rsd `blockFn`)
+      ++ (if plan.inl.baseAt >= 0 then [Lrc.blockFn plan.inl.baseAt] else [])
+      ++ (if plan.fw == 4 then [Lrc.narrowFn] else [])
+      ++ (if plan.lay.addr64 then [Lrc.addr64Fn] else [])
+    let tail1 := lrcPostFns plan tailFns
+    -- Width markers stand at the end of this tail, before the closure dispatchers.
+    let last := preFns.length + image + tail1.length - 1
+    let narrowEx : WEx := { name := Lrc.narrowName, idx := last }
+    let addr64Ex : WEx := { name := Lrc.addr64Name, idx := last }
+    -- before the markers of the widths: the marker of the block's address, and before it the host's allocation
+    let blockIdx := last - (if plan.fw == 4 then 1 else 0) - (if plan.lay.addr64 then 1 else 0)
+    let blockEx : WEx := { name := Lrc.blockName, idx := blockIdx }
+    let ioAlloc := blockIdx - (if plan.inl.baseAt >= 0 then 1 else 0)
+    let ioEx : WEx := { name := [114,115,100,95,97,108,108,111,99], idx := ioAlloc }
+    let entryExps := ioEntry.toList.map fun slot =>
+      { name := [114,115,100,95,105,111,95,101,110,116,114,121], idx := plan.rtBase + slot : WEx }
+    let exps := shiftExps plan.rtBase (expsFor plan.n)
+      ++ (if plan.fw == 4 then [narrowEx] else [])
+      ++ (if plan.lay.addr64 then [addr64Ex] else [])
+      ++ (if plan.inl.baseAt >= 0 then [blockEx] else [])
+      ++ lrcHostByteExps (plan.sinkTable || plan.ioTable) plan.heap
+      ++ (if plan.ioTable then [ioEx] else []) ++ entryExps
+    { preFns := preFns, tailFns := tail1 ++ plan.dispatchFns, exps := exps }
+
+-- The module of a plan from its emitted functions after `lrcPostFns`, the public ones and the internal ones.
+def lrcModuleFinishPosted (plan : LrcModulePlan) (pubs1 ints1 : List WFn) (ioEntry : Option Nat := none) : Out :=
+    let fr := lrcModuleFrame plan (pubs1.length + ints1.length) ioEntry
+    outOk (encode { fns := fr.preFns ++ (pubs1 ++ (ints1 ++ fr.tailFns)), exps := fr.exps, ground := plan.ground,
+                    tags := (if plan.conv == 0 then 0 else 1),
+                    lowData := plan.lowData, addr64 := plan.lay.addr64,
+                    kept := plan.kept, indTys := plan.indTys, sinkTable := plan.sinkTable, ioTable := plan.ioTable })
+
+-- The same module from the image's functions after `lrcPostPackFns`: `encodePacked` of it gives the bytes that
+-- `lrcModuleFinishPosted` gives (in words, lib/RscBase.rsd).
+def lrcModulePacked (plan : LrcModulePlan) (pubsP intsP : List WFnP) (ioEntry : Option Nat) : WModP :=
+    let fr := lrcModuleFrame plan (pubsP.length + intsP.length) ioEntry
+    let emptyFn : WFn := { params := [], results := [], locals := [], code := [] }
+    let preP := postWFnsPack false false emptyFn emptyFn fr.preFns []
+    let tailP := postWFnsPack false false emptyFn emptyFn fr.tailFns []
+    { fns := preP ++ (pubsP ++ (intsP ++ tailP)), exps := fr.exps, ground := plan.ground,
+      tags := (if plan.conv == 0 then 0 else 1),
+      lowData := plan.lowData, addr64 := plan.lay.addr64,
+      kept := plan.kept, indTys := plan.indTys, sinkTable := plan.sinkTable, ioTable := plan.ioTable }
+
+def lrcModuleFinish (plan : LrcModulePlan) (em : Lrc.EmitR) (ioEntry : Option Nat := none) : Out :=
+    lrcModuleFinishPosted plan (lrcPostFns plan em.publics) (lrcPostFns plan em.internals) ioEntry
+
+def lrcStringNative (lay : Layers) (rtBase heap stringNew : Nat)
+    (strings withStringRuntime : Bool) : Option (List Int × List WFn) :=
+  if strings && withStringRuntime then
+    match okWFns (lrcStringStage lay.addr64 rtBase heap stringNew) with
+    | none => none
+    | some fns => some (lrcStringEntries (stringNew + 3), fns)
+  else if strings then none else some ([], [])
+
+-- NAT-0: the plan of a module that links the number runtime after the String runtime. The
+-- self-hosted W11 image plans with `lrcModulePlan` and links no number runtime (reports/rsx-lrc/
+-- W11NumberGate.part.rsd), so the number stage keeps its own plan and result. `layerBad`: the
+-- program reaches a number primitive without the stage heap or with narrow fields.
+structure LrcNumberPlanResult where
+  fn : Nat
+  plan : Option LrcModulePlan
+  layerBad : Bool := false
+
+def lrcRuntimeEntries (strings numbers : List Int) : List Int :=
+  if numbers.isEmpty then strings
+  else (if strings.isEmpty then [-1, -1, -1, -1] else strings) ++ numbers
+
+-- `lrcScopeFns` with the number flag: the scope entry may be the first to install the stage's class
+-- table, so it takes the same size as the heap's refill (lib/lrc/Emit.rsd `heapFnsFor`); the number
+-- slots follow the array table when the module links the number runtime.
+def lrcScopeFnsSized (hasScope addr64 wideTable numbers : Bool) : List WFn :=
+  if !hasScope then [] else
+    [Lrc.scopeEnterFn addr64
+       (if numbers then Lrc.hpTableBytesNumber else if wideTable then Lrc.hpTableBytesA else Lrc.hpTableBytes),
+     Lrc.scopeAllocFn addr64, Lrc.scopeLeaveFn addr64]
+
+def lrcModulePlanWithNumbers (rtFns : List WFn) (lay : Layers) (n : Nat)
+    (pubs : List Int) (decls : List Lrc.Decl)
+    (native : Option (List Int × List WFn))
+    (callerLimit : Option Nat) (hasScope : Bool := false)
+    (numeric : Option (List Int × List WFn) := none)
+    (callQbe : Bool := true) (internTys : List Nat := []) (hashFieldTys : List Nat := []) : LrcNumberPlanResult :=
+  let rts := List.range (runtimeCountWithLayers lay)
+  let rtBase := rts.length
+  let clRefs := Lrc.clRefsDecls decls Lrc.vsEmpty
+  let emitDecls := Lrc.clTrimTailV (n + Lrc.nHelpers) clRefs decls
+  let numberPrims := Lrc.numberPrimsUsed emitDecls
+  let numbers := !Lrc.vsIsEmpty numberPrims
+  if numbers && (lay.narrow || !lay.alloc) then { fn := 0, plan := none, layerBad := true }
+  else if numbers && numeric.isNone then { fn := 0, plan := none }
+  else
+  -- under the alloc layer the stage's own heap (lib/lrc/Emit.rsd, "The stage's heap"): its three
+  -- functions follow the internal ones, one for each declaration
+  let heap := if lay.alloc then rtBase + n + emitDecls.length else 0
+  -- the bytes of an object field: 4 under the layer `narrow`, which is a layout of the stage's own heap
+  -- (docs/OBJECT-ABI.md "Narrow fields"); such a module has one more function, exported as `fw`, that says so
+  let fw := if lay.narrow && lay.alloc then 4 else 8
+  -- under the facts bit, which the stage does not use otherwise: internal functions return their
+  -- results and a refusal is thrown to the entry (lib/lrc/Emit.rsd "How a function ends")
+  let conv := if lay.facts then 1 else 0
+  -- string literals as persistent objects in the module's data (lib/lrc/Emit.rsd)
+  let lits := Lrc.litPool emitDecls
+  let cg := Lrc.clGroundRefs n fw lits clRefs decls
+  if !cg.ok then { fn := cg.fn, plan := none }
+  else if let some (badFn, _, _) := (if !internTys.isEmpty then Lrc.checkInternNoWriteHit internTys emitDecls else none) then
+    { fn := badFn, plan := none }
+  else
+  let lowData := Lrc.litData lits
+  let np : Lrc.NumPool := if numbers then Lrc.numPoolOf cg.pool emitDecls else { ground := cg.pool }
+  if !np.ok then { fn := 0, plan := none }
+  else
+  let lits := lits ++ Lrc.lpCatRev np.keys []
+  let inl0 := Lrc.inlOf conv n emitDecls callerLimit
+  let qp : Lrc.QbePlan := if callQbe then Lrc.qbePlanOf n conv heap fw inl0 cg.addrs np.ground.next.toNat emitDecls else {}
+  let groundPool : GroundPool := if qp.count == 0 then np.ground
+    else { np.ground with next := (qp.next : Int), chunks := [] :: np.ground.chunks }
+  let ground := if groundPool.chunks.isEmpty then [] else [groundPool]
+  let staticEnd := groundPool.next
+  let io := Lrc.declsUsePrimRange n Lrc.primIOHost Lrc.primIOHost emitDecls
+  if io && (heap == 0 || fw != 8) then { fn := 0, plan := none, layerBad := true }
+  else
+  let useArr := heap != 0 && (io || Lrc.declsUseArr n emitDecls)
+  let hasA := heap != 0 && (io || Lrc.declsUseA n emitDecls)
+  let strings := heap != 0 && Lrc.declsUseStringRuntime n emitDecls
+  let sink := hasA && Lrc.declsUsePrimRange n Lrc.primArrSink Lrc.primArrSink emitDecls
+  let interned := heap != 0 && !internTys.isEmpty
+  let baseHeap := if heap == 0 then [] else Lrc.heapFnsFor useArr heap fw lay.addr64 hasA strings sink 0 interned
+  let internFnIdx := if interned then heap + baseHeap.length - 1 else 0
+  let regionBase := if hasScope then heap + baseHeap.length else 0
+  let (numberEntries, numberFns) := numeric.getD ([], [])
+  let scopeFns := lrcScopeFnsSized hasScope lay.addr64 (useArr || strings) (!numberFns.isEmpty)
+  -- heap functions, scope functions, String runtime, number runtime, QBE runtime
+  let stringNew := heap + baseHeap.length + scopeFns.length
+  let (stringEntries, stringFns) := native.getD ([], [])
+  let numberStart := stringNew + stringFns.length
+  let heapFns := (if numberFns.isEmpty then baseHeap
+    else Lrc.heapFnsFor useArr heap fw lay.addr64 hasA strings sink (numberStart + 1) interned) ++ scopeFns
+  let runtimeEntries := lrcRuntimeEntries stringEntries numberEntries
+  let qbeBaseIdx := rtBase + n + emitDecls.length + heapFns.length + stringFns.length + numberFns.length
+  let qbeInternIdx := if qp.count == 0 || !qp.hasObj then 0 else qbeBaseIdx
+  let qbeRelIdx := if qp.count == 0 then 0 else qbeBaseIdx + (if qp.hasObj then 1 else 0)
+  let qbeFnsRaw := if qp.count == 0 then []
+    else (if qp.hasObj then [Lrc.qbeInternFn lay.addr64 qbeInternIdx (qp.ctrl : Int) (qp.ptrTab : Int) (qp.contentTab : Int) (qp.pool : Int) interned] else [])
+      ++ [Lrc.qbeRelFn lay.addr64 heap (qp.ctrl : Int) qp.hasObj]
+  let tailStrNumFns := stringFns ++ numberFns ++ qbeFnsRaw
+  -- a refusal is a call of the module's refusing function, which follows the stage's own tail functions, the
+  -- number runtime among them (lib/lrc/Emit.rsd "How a function ends"; `lrcModulePlan` does the same)
+  let convEm := if conv == 0 then 0
+    else Lrc.convOf (rtBase + n + emitDecls.length + heapFns.length + tailStrNumFns.length)
+  let inl := { inl0 with regionFns := regionBase,
+                         qbe := qp.slots, qbeExact := qp.exact, qbeCtrl := qp.ctrl,
+                         qbeIntern := qbeInternIdx, qbeRel := qbeRelIdx,
+                         internTys := (if interned then internTys else []),
+                         hashFieldTys := (if interned then hashFieldTys else []),
+                         internFn := internFnIdx }
+  let tab := if conv == 0 then Lrc.dtOfList (Lrc.inlKeepBodies Lrc.imEmpty emitDecls) else inl.tab
+  let pubMap := Lrc.pubMapOf pubs Lrc.it0
+  -- The indirect-call types follow the types of the module's own functions.
+  let dispatchBase := rtBase + n + emitDecls.length + heapFns.length + tailStrNumFns.length
+    + (Lrc.refuseFns lay.addr64 convEm).length + (if io then 1 else 0)
+    + (if fw == 4 then 1 else 0) + (if lay.addr64 then 1 else 0)
+  let dispatch := Lrc.planClosureDispatch emitDecls (rtBase + n) dispatchBase
+  let indTys := if io then Lrc.cindIns 2 (Lrc.cindIns 3 dispatch.indirect) else dispatch.indirect
+  let parts := shiftFns (rtBase + n) (Lrc.keptFns emitDecls)
+  let kept := if dispatch.indirect.isEmpty then parts else cloTable emitDecls (rtBase + n) [] ++ parts
+  let plan : LrcModulePlan :=
+    { lay := lay, n := n, rtBase := rtBase, heap := heap, fw := fw,
+      conv := convEm, lits := lits, addrs := cg.addrs, staticEnd := staticEnd,
+      pubMap := pubMap, emitDecls := emitDecls, stringEntries := runtimeEntries,
+      indBase := dispatchBase + dispatch.fns.length, indTys := indTys,
+      inl := { inl with closureDispatch := dispatch.direct }, tab := tab,
+      preFns0 := rtFnsFrom rtFns rts, heapFns := heapFns, stringFns := tailStrNumFns,
+      dispatchFns := dispatch.fns,
+      nativeOk := native.isSome, lowData := lowData, ground := ground, kept := kept, sinkTable := sink, ioTable := io }
+  { fn := 0, plan := some plan }
+
+def lrcModulePlanByMode (rtFns : List WFn) (lay : Layers) (n : Nat)
+    (pubs : List Int) (decls : List Lrc.Decl) (withStringRuntime : Bool)
+    (callerLimit : Option Nat) (internTys : List Nat := []) (hashFieldTys : List Nat := []) : LrcNumberPlanResult :=
+  -- A guest refusal is caught at the public entry and unwinds live regions. An engine trap
+  -- terminates the instance; every host that runs this route must discard it after one trap.
+  let placed := lrcScopedDecls lay decls n
+  let hasScope := lay.scopedAlloc && placed.length > decls.length
+  let rtBase := runtimeCountWithLayers lay
+  let clRefs := Lrc.clRefsDecls placed Lrc.vsEmpty
+  let emitDecls := Lrc.clTrimTailV (n + Lrc.nHelpers) clRefs placed
+  let heap := if lay.alloc then rtBase + n + emitDecls.length else 0
+  let fw := if lay.narrow && lay.alloc then 4 else 8
+  let io := Lrc.declsUsePrimRange n Lrc.primIOHost Lrc.primIOHost emitDecls
+  let useArr := heap != 0 && (io || Lrc.declsUseArr n emitDecls)
+  let hasA := heap != 0 && (io || Lrc.declsUseA n emitDecls)
+  let strings := heap != 0 && Lrc.declsUseStringRuntime n emitDecls
+  let sink := hasA && Lrc.declsUsePrimRange n Lrc.primArrSink Lrc.primArrSink emitDecls
+  let interned := heap != 0 && !internTys.isEmpty
+  let heapFns := if heap == 0 then [] else Lrc.heapFnsFor useArr heap fw lay.addr64 hasA strings sink 0 interned
+  let stringNew := heap + heapFns.length + (if hasScope then 3 else 0)
+  let lits := Lrc.litPool emitDecls
+  let cg := Lrc.clGroundRefs n fw lits clRefs placed
+  let native := if !cg.ok then some ([], [])
+    else lrcStringNative lay rtBase heap stringNew strings withStringRuntime
+  let seen := Lrc.numberPrimsUsed emitDecls
+  let (_, stringFns) := native.getD ([], [])
+  let numberStart := stringNew + stringFns.length
+  let numeric : Option (List Int × List WFn) :=
+    if Lrc.vsIsEmpty seen || !cg.ok || lay.narrow || heap == 0 then none
+    else
+      match lrcNumberStage lay.addr64 rtBase heap numberStart (lrcNumberOpsUsed seen) with
+      | Except.ok result => some result
+      | Except.error _ => none
+  lrcModulePlanWithNumbers rtFns lay n pubs placed native callerLimit hasScope numeric true internTys hashFieldTys
+
+def lrcPipelineOptions (lay : Layers) : Nat :=
+  (if lay.cte then 1 else if lay.fuse then 0 else Lrc.pipelineDefault) +
+  (if lay.qbe then 4 else 0) + (if lay.tail then 8 else 0) +
+  (if lay.static then 16 else 0) +
+  (if lay.dropSpec then 0 else 256) + (if lay.narrow && lay.alloc then 2048 else 0) + Lrc.pipelineCells
+
+def lrcModuleEmit (plan : LrcModulePlan) (g : Dg) (sigs : List (List Int)) : Lrc.EmitR :=
+  Lrc.emitFnsStreamG plan.inl plan.tab g sigs plan.rtBase plan.n plan.heap plan.conv
+    plan.lits plan.addrs plan.staticEnd plan.pubMap plan.fw plan.lay.addr64
+    plan.emitDecls plan.stringEntries plan.indBase plan.indTys
+
+def lrcModuleFromPlan (plan : LrcModulePlan) (g : Dg) (sigs : List (List Int)) : Out :=
+  let em := lrcModuleEmit plan g sigs
+  if !em.ok then outFail (lrcRefused (Lrc.Residue.nodeNotWritten em.fn))
+  else if !plan.nativeOk then outFail (lrcRefused (Lrc.Residue.nodeNotWritten 0))
+  else lrcModuleFinish plan em
+
+def lrcModuleWithRt (rtFns : List WFn) (lay : Layers) (g : Dg) (sigs : List (List Int)) (n : Nat) (pubs : List Int) (decls : List Lrc.Decl) : Out :=
+  let planned := lrcModulePlanByMode rtFns lay n pubs decls true none
+  match planned.plan with
+  | none => if planned.layerBad then outFail profile.cLayerBits else outFail (lrcRefused (Lrc.Residue.nodeNotWritten planned.fn))
+  | some plan => lrcModuleFromPlan plan g sigs
+
+def lrcModule (lay : Layers) (g : Dg) (sigs : List (List Int)) (n : Nat) (pubs : List Int) (decls : List Lrc.Decl) : Out :=
+  lrcModuleWithRt (rtFnListForLayers lay) lay g sigs n pubs decls

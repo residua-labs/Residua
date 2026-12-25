@@ -1,0 +1,222 @@
+-- Persistent vector for ELAB-2, family 3.
+--
+-- 32-way tree with a tail of at most 32 elements. Path copy on update,
+-- so get and set are O(log n) and push is O(1) amortized. This is Bagwell,
+-- "Ideal Hash Trees" (2001), with the tail of Hickey's PersistentVector;
+-- the layout is that design, the source of either is not copied.
+-- A `Trans` is the same tree. Freezing it publishes the vector. An
+-- unescaped transient is what Lean's borrow would update in place; rsc
+-- may later lower one. Pure evaluation still path-copies, which is enough
+-- for the O(log n) bound (a copied array is quadratic).
+-- Child lists and the tail stay at most 32 long, so extending one is O(1).
+namespace Lib.Vec
+
+def width : Nat := 32
+
+def pow2 : Nat → Nat
+  | 0 => 1
+  | k + 1 => pow2 k * 2
+
+inductive Node where
+  | leaf : List Nat → Node
+  | branch : List Node → Node
+
+structure Vec where
+  cnt : Nat
+  shift : Nat
+  root : Node
+  tail : List Nat
+
+def empty : Vec := { cnt := 0, shift := 5, root := Node.branch [], tail := [] }
+
+def llen {α : Type} : List α → Nat
+  | [] => 0
+  | _ :: xs => llen xs + 1
+
+def nthOpt {α : Type} : List α → Nat → Option α
+  | [], _ => none
+  | x :: _, 0 => some x
+  | _ :: xs, k + 1 => nthOpt xs k
+
+def put {α : Type} : List α → Nat → α → List α
+  | [], _, v => [v]
+  | _ :: xs, 0, v => v :: xs
+  | x :: xs, k + 1, v => x :: put xs k v
+
+def takeL {α : Type} : Nat → List α → List α
+  | 0, _ => []
+  | _, [] => []
+  | k + 1, x :: xs => x :: takeL k xs
+
+def dropLast {α : Type} : List α → List α
+  | [] => []
+  | [_] => []
+  | x :: xs => x :: dropLast xs
+
+def setNth : List Nat → Nat → Nat → List Nat
+  | [], _, _ => []
+  | _ :: xs, 0, v => v :: xs
+  | x :: xs, k + 1, v => x :: setNth xs k v
+
+def nth : List Nat → Nat → Nat
+  | [], _ => 0
+  | x :: _, 0 => x
+  | _ :: xs, k + 1 => nth xs k
+
+def snoc : List Nat → Nat → List Nat
+  | [], v => [v]
+  | x :: xs, v => x :: snoc xs v
+
+def revGo {α : Type} : List α → List α → List α
+  | [], acc => acc
+  | x :: xs, acc => revGo xs (x :: acc)
+
+def rev {α : Type} (xs : List α) : List α := revGo xs []
+
+/-- Start index of the tail. A count below 32 keeps every element there. -/
+def tailOff (cnt : Nat) : Nat :=
+  if cnt < width then 0 else ((cnt - 1) / width) * width
+
+def slot (i level : Nat) : Nat :=
+  (i / pow2 level) % width
+
+/-- The leaf holding index `i`. `level` is the root's shift. -/
+def leafAt : Nat → Nat → Node → Nat → List Nat
+  | 0, _, _, _ => []
+  | _ + 1, _, Node.leaf xs, _ => xs
+  | fuel + 1, level, Node.branch kids, i =>
+    match nthOpt kids (slot i level) with
+    | none => []
+    | some child => leafAt fuel (level - 5) child i
+
+def setIn : Nat → Nat → Node → Nat → Nat → Node
+  | 0, _, n, _, _ => n
+  | _ + 1, _, Node.leaf xs, i, v => Node.leaf (setNth xs (i % width) v)
+  | fuel + 1, level, Node.branch kids, i, v =>
+    let idx := slot i level
+    match nthOpt kids idx with
+    | none => Node.branch kids
+    | some child =>
+      let child :=
+        if level <= 5 then
+          match child with
+          | Node.leaf xs => Node.leaf (setNth xs (i % width) v)
+          | other => other
+        else setIn fuel (level - 5) child i v
+      Node.branch (put kids idx child)
+
+def newPath : Nat → Nat → Node → Node
+  | 0, _, n => n
+  | _ + 1, 0, n => n
+  | fuel + 1, level, n => Node.branch [newPath fuel (level - 5) n]
+
+def pushTail (fuel level : Nat) (parent tailnode : Node) (cnt : Nat) : Node :=
+  match fuel, parent with
+  | 0, n => n
+  | _ + 1, Node.leaf xs => Node.leaf xs
+  | fuel + 1, Node.branch kids =>
+    let idx := slot (cnt - 1) level
+    if level <= 5 then Node.branch (put kids idx tailnode)
+    else
+      let child :=
+        match nthOpt kids idx with
+        | some c => pushTail fuel (level - 5) c tailnode cnt
+        | none => newPath fuel (level - 5) tailnode
+      Node.branch (put kids idx child)
+
+def get (v : Vec) (i : Nat) : Nat :=
+  if i >= v.cnt then 0
+  else if i >= tailOff v.cnt then nth v.tail (i % width)
+  else nth (leafAt 8 v.shift v.root i) (i % width)
+
+def set (v : Vec) (i x : Nat) : Vec :=
+  if i >= v.cnt then v
+  else if i >= tailOff v.cnt then { v with tail := setNth v.tail (i % width) x }
+  else { v with root := setIn 8 v.shift v.root i x }
+
+def push (v : Vec) (x : Nat) : Vec :=
+  if llen v.tail < width then { v with cnt := v.cnt + 1, tail := snoc v.tail x }
+  else
+    let tailnode := Node.leaf v.tail
+    -- Root overflow: more than 2^shift leaves are already in the tree.
+    if v.cnt / width > pow2 v.shift then
+      { cnt := v.cnt + 1
+        shift := v.shift + 5
+        root := Node.branch [v.root, newPath 8 v.shift tailnode]
+        tail := [x] }
+    else
+      { cnt := v.cnt + 1
+        shift := v.shift
+        root := pushTail 8 v.shift v.root tailnode v.cnt
+        tail := [x] }
+
+/-- Drop the last in-tree leaf. `none` means the tree is now empty. -/
+def popTail : Nat → Nat → Node → Nat → Option Node
+  | 0, _, _, _ => none
+  | _ + 1, _, Node.leaf _, _ => none
+  | fuel + 1, level, Node.branch kids, cnt =>
+    let idx := slot (cnt - 2) level
+    if level <= 5 then
+      if idx == 0 then none else some (Node.branch (takeL idx kids))
+    else
+      match nthOpt kids idx with
+      | none => none
+      | some child =>
+        match popTail fuel (level - 5) child cnt with
+        | some child => some (Node.branch (put kids idx child))
+        | none => if idx == 0 then none else some (Node.branch (takeL idx kids))
+
+def pop (v : Vec) : Vec :=
+  if v.cnt == 0 then v
+  else if v.cnt == 1 then empty
+  else if llen v.tail > 1 then { v with cnt := v.cnt - 1, tail := dropLast v.tail }
+  else
+    let newTail := leafAt 8 v.shift v.root (v.cnt - 2)
+    match popTail 8 v.shift v.root v.cnt with
+    | none => { cnt := v.cnt - 1, shift := 5, root := Node.branch [], tail := newTail }
+    | some r =>
+      match r, v.shift with
+      | Node.branch [only], s =>
+        if s > 5 then { cnt := v.cnt - 1, shift := s - 5, root := only, tail := newTail }
+        else { cnt := v.cnt - 1, shift := s, root := r, tail := newTail }
+      | _, s => { cnt := v.cnt - 1, shift := s, root := r, tail := newTail }
+
+def pushGo : Nat → Vec → Nat → Vec
+  | 0, v, _ => v
+  | k + 1, v, x => pushGo k (push v x) x
+
+def replicate (n x : Nat) : Vec := pushGo n empty x
+
+def fromGo : List Nat → Vec → Vec
+  | [], v => v
+  | x :: xs, v => fromGo xs (push v x)
+
+def fromList (xs : List Nat) : Vec := fromGo xs empty
+
+def toGo : Nat → Vec → Nat → List Nat → List Nat
+  | 0, _, _, acc => rev acc
+  | k + 1, v, i, acc =>
+    if i >= v.cnt then rev acc else toGo k v (i + 1) (get v i :: acc)
+
+def toList (v : Vec) : List Nat := toGo (v.cnt + 1) v 0 []
+
+def appendGo : Nat → Vec → Vec → Nat → Vec
+  | 0, _, acc, _ => acc
+  | k + 1, src, acc, i =>
+    if i >= src.cnt then acc else appendGo k src (push acc (get src i)) (i + 1)
+
+def append (a b : Vec) : Vec := appendGo (b.cnt + 1) b a 0
+
+/-- Local builder. `freeze` publishes it. -/
+structure Trans where
+  vec : Vec
+
+def thaw (v : Vec) : Trans := { vec := v }
+
+def tpush (t : Trans) (x : Nat) : Trans := { vec := push t.vec x }
+
+def tset (t : Trans) (i x : Nat) : Trans := { vec := set t.vec i x }
+
+def freeze (t : Trans) : Vec := t.vec
+
+end Lib.Vec

@@ -18,7 +18,7 @@ change in later versions.
 ```
 
 - argv 1 names the compiler role (`rsdc`, `rsc`).
-- argv 2 is the module's public entry export (`f896` for rsdc, `f2615`
+- argv 2 is the module's public entry export (`f933` for rsdc, `f3395`
   for rsc; the recipe reads both from `stage-14274/CUT.tsv`).
 - argv 3 is the seed module — after the recipe's
   `wasm-opt --translate-to-exnref` recoding (`stage-14274/README.md`).

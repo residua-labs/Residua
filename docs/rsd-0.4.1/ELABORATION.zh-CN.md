@@ -1830,13 +1830,13 @@ P102  pair.0
 
 `elabOrdinary`
 
-声明 q  `sha256:bcaad59ee7917632bb9f156ad4b45e53feffa6b83413e1e2cb64592995a06133`
+声明 q  `sha256:1bde4905a40d2c5176873cd107184ea1711ddbb47cfae4a6c56c35e514149540`
 
 ### E002
 
 `elabOrdinaryProc`
 
-声明 q  `sha256:d68032af412a3e87cbafbc6a92c3d5eafe806340ed8fe6f4ad5bc54491bd8156`
+声明 q  `sha256:2d1f383f6a4d6ee0e678d524cb6e16658fbcacf81666bdc54e44c39c730e5def`
 
 ### E003
 
@@ -1854,13 +1854,13 @@ P102  pair.0
 
 `elabShort`
 
-声明 q  `sha256:4c9bd85c21fefbe6b92c9990e689bff1753f6a86ff2c204d34aae53f8096fa14`
+声明 q  `sha256:6f62fb281daec2e9f1e38f058fae5d26532a952cd35dce2cef6aae65ab338dda`
 
 ### E006
 
 `elabShortProc`
 
-声明 q  `sha256:1f9225dc78c046cef1fa00edd2bbedc7bc5b6da493a328a4ef76ac3ff20d61e0`
+声明 q  `sha256:b6505ce880b03e77bafd105afc6f668699b57ff391fac0a6d8de8a23b22dd86f`
 
 ### E007
 
@@ -2028,7 +2028,7 @@ P102  pair.0
 
 `installBody`
 
-声明 q  `sha256:6bb9412dffddae20510d8c1afa3c24a3cb487472c8c9e0ff8f05603a5a465225`
+声明 q  `sha256:9bb9aa3b4d3e7a8bf10847ae40d73284b657e5d7a7bc5fa8dcb6767f7982e01a`
 
 ### E035
 
@@ -2114,43 +2114,43 @@ P102  pair.0
 
 `Registry.judgment`
 
-声明 q  `sha256:fe3b94ac569e86a16258f9740f6c1eedeb2c37cb1cf0019df1a130000d93ef36`
+声明 q  `sha256:c458a499240ff8bf18fd63e8d237b5ba9fe21bb7e38e08e7d97a512eb7155590`
 
 ### E049
 
 `Registry.term`
 
-声明 q  `sha256:871fcdda572e988f9fbad3d08788018cad2e8cd14a0a1719eaf2e6f4d8ecd50f`
+声明 q  `sha256:7d580db32abcdbed4b4ff67d6596e5033542968a4ec722c9abf3897ba5155647`
 
 ### E050
 
 `Registry.demand`
 
-声明 q  `sha256:2238e47cbebd7e91b0b2f17efe6570eeb5ba896875e1fc9ffc0b22d1649039e8`
+声明 q  `sha256:225369b4ba58b885fd7b29f806ef4373c866202fbe1f13cca27991f178bf02c3`
 
 ### E051
 
 `Registry.coverage`
 
-声明 q  `sha256:0f4895678647d13db971e36017bfb9a13a2b1edc67740b7ae2718717cd2bf7e9`
+声明 q  `sha256:82dfd3ccd67d8a21a0005c184b29a07743e674fc0927bca9353772b7a2f68e6b`
 
 ### E052
 
 `Registry.descriptor`
 
-声明 q  `sha256:a8983fc69671d0752894fd0e5130be3ef8afc487c913721d24ae091b98a47726`
+声明 q  `sha256:850e24f1df4fc2a2e14c4b1f82de2ccda53d49e7cfb9ea2d444d8a6013043c4e`
 
 ### E053
 
 `Registry.build`
 
-声明 q  `sha256:e827c73a79f0e615cbde4f4ad654764fa7ef10ced1e84be4e09bb5b10a41cbb6`
+声明 q  `sha256:34a1ff151b23bb9b47a151333fab97162a16784d9125cac878770309fc586720`
 
 ### E054
 
 `Registry.closure`
 
-声明 q  `sha256:9c58f2ce6a2eda2a8dca3d79d09cb228c576cf71b8a023bb691f4dce482aa7b9`
+声明 q  `sha256:2c47a9b9bf43f538046c6a701e45ecf737e63e3c76adcfdf61e5f64c4ad17992`
 
 ### E055
 
@@ -2180,7 +2180,7 @@ P102  pair.0
 
 `recordProgram`
 
-声明 q  `sha256:2f5976c3fa90ceb01b753eedf8e38cd497076be83bfc936064e9237723256eba`
+声明 q  `sha256:df1f65d6874b6c507c6d1baeabfff31904a5e2559bda437048ba013e9833d4f9`
 
 ### E060
 
@@ -2204,19 +2204,19 @@ P102  pair.0
 
 `Registry.select`
 
-声明 q  `sha256:d9a56f53a3e3682a9b4e001a253470f9f201ed033c2828adce9e638a54a21adb`
+声明 q  `sha256:ea7727022e76399573559a5cf686b00f74043847ff98f44a7ae00dc7477594a9`
 
 ### E064
 
 `Registry.checkBuild`
 
-声明 q  `sha256:155d848ff3d464c27f9062d6f6b364d19c7fa8093fac7b437aab7ee078b7cd1c`
+声明 q  `sha256:2a34593a398eb4408d4b311616d5dc8181dd277db619035dfa1ee177a02ca801`
 
 ### E065
 
 `Registry.recordPlans`
 
-声明 q  `sha256:6ca91443ac3747ed499764019fdf2e58788018e9cc257c4abec2de87b77aab05`
+声明 q  `sha256:28c08412aa05a1a48f6b2c0e4ddeb3fcf759b43c52b086a84f5888b6c5d0376f`
 
 ### E066
 
@@ -2260,7 +2260,7 @@ P102  pair.0
 
 `Registry.create`
 
-声明 q  `sha256:36e5a5cd6035a118f4446a725aeb68d559fee1afee299e49f52c2f55dc5f356a`
+声明 q  `sha256:48a29367844becf7be863240576a773272a0d32ccc41ebf6d572db3db5ab4d17`
 
 ### E073
 
@@ -2502,7 +2502,7 @@ P102  pair.0
 
 声明 q  `sha256:3cb55846f7e790f8193058ccc58780b6eb9761e75a328ad4a1431e777a513fb5`
 
-递归实现体 q  `sha256:3c0d3964e84ac1a109fba91c66102fc06fc26b1029f1a5e2f9b79216b56ccad8`
+递归实现体 q  `sha256:5e53c291284c7e0635cc9a32891afa544185f15d283e4fe469dc2e579cb52df5`
 
 ### E111
 

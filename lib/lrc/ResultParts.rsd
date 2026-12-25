@@ -1,0 +1,1645 @@
+-- provenance: ours (searched: lib/lrc, rsc, rsdc and semantics/Rsx for a pass that hands a constructed result to its caller in parts: lib/lrc/JoinOnce.rsd `unboxCounters` is the worker of the worker/wrapper split for a parameter that is a counted number, lib/lrc/Loops.rsd returns a loop's state as words; none takes a constructor apart)
+-- LRC: a constructed result as its parts (PERF-PLAN P6, flattening of small structures). closure_claim = 0.
+-- The file's second part, `Lrc.WordForms` below, is the same split for a number of the word layout: its word
+-- across a call (tasks/LRC-WASM0-REPR-0.md, "scalars unboxed end to end"; searched for it: lib/lrc/JoinOnce.rsd
+-- `unboxCounters` takes a counted small number as a word in a function that calls itself, lib/lrc/Boxing.rsd
+-- casts where a declared type is a scalar, and the lowering declares none for these numbers; nothing hands the
+-- word of the layout's reader and writer across a call).
+import Std.Data.HashMap
+import Lib.Lrc.KnownApply
+
+namespace Lrc.ResultParts
+
+/-! ## A constructed result as its parts
+
+A function that answers with an option, a pair or a result builds a cell for it, and the caller that asked takes
+the cell apart at once and releases it: an allocation, the stores of the fields, their loads, the counts and a
+release for every call, to hand over a tag and a few words. Such a function gets a second form that returns the
+constructor's number as a word and the fields as further results (a call of this IR binds several results:
+lib/lrc/Ir.rsd `mkVDecls`), and a call whose result is only taken apart calls that form.
+
+This is the constructed product result analysis with its worker/wrapper split (Baker-Finch, Glynn and Peyton
+Jones, Constructed product result analysis for Haskell, JFP 14(2), 2004; GHC's CprAnal and WorkWrap), here for a
+type of several constructors too: its parts are the number and as many words as its largest constructor has
+fields, the fields a smaller constructor lacks being the box of 0 (an unboxed sum).
+
+Three definitions carry the pass.
+
+* A function RETURNS CONSTRUCTIONS of a type when each of its results is a constructor of that type written in
+  the function, the result of a call of such a function, or a join point's parameter that every jump gives one
+  of these (`returns`, the least solution over the calls: a recursion with a base case that constructs is one).
+* A variable is HELD AS PARTS when every value it can have is a construction or parts, and every use of it takes
+  it apart or hands it on as parts: it is the result of a call of a function with the second form or a join
+  point's parameter whose jumps all bring constructions or parts, and it is only the subject of a `case`, read
+  by `proj`, passed to such a parameter, or (in a second form) returned (`virtuals`, the greatest solution: a
+  variable with any other use stays a cell, and so does what it was given).
+* A function HAS THE SECOND FORM when it returns constructions and, with the calls it returns held as parts,
+  every result is still a construction or parts (`refineGo`).
+
+The function itself stays as it is, for the callers that need the cell (a closure of it, an entry, a caller that
+stores the result): it keeps the cells it reuses, which the second form would not hand over. A function that no
+caller needs any more is emptied by the simplifier's own pruning. A second form is written only for a function
+that some call takes apart.
+
+Nothing here changes a value: `case` on a constructor written in sight is the constructor's alternative, `proj`
+of it is the field, and the second form is the function with those two equations applied where it returns. The
+fuel a run needs is the same, call by call; a run can only stop less often (for a cell it no longer asks for).
+The pass checks its own output (`clean`): if a rewritten body still names a variable that was to be parts, or a
+jump and its join point disagree on the number of parameters, the declarations are returned as they were given
+and `Result.ok` is false. -/
+
+-- the most fields of a constructor that is handed over in parts
+def maxSlots : Nat := 8
+
+-- A constructor that can be handed over in parts: an ordinary one (lean.h's tags up to 244; closures, arrays and
+-- numbers of limbs have the tags above), of a type of the program (the lowering numbers them from 16,
+-- semantics/Rsx/LowerLrc.rsd `CtorLayout.info`; the stage's own types are below), with object fields only.
+def plainInfo (i : CtorInfo) : Bool :=
+  i.tid >= 16 && i.tid != cloLowTid && i.cidx <= 244 && i.ssize == 0 && i.size <= maxSlots
+
+def construction (e : N) : Bool :=
+  e.op == opCtor && plainInfo (infoOf e) && ctorUsize e == 0 && e.ys.length == (infoOf e).size && e.ys.all (· >= 0)
+
+/-! ### What a body does with its variables -/
+
+-- how a variable gets its value
+private inductive Def where
+  | ctor (info : CtorInfo) (ys : List Int)
+  -- a direct call that binds one result
+  | call (f : Nat)
+  | proj (i : Nat) (x : Nat)
+  -- parameter `pos` of join point `j`, of an object type
+  | param (j : Nat) (pos : Nat)
+  | other
+
+-- one use of a variable
+private inductive Use where
+  -- the subject of a `case` on plain constructors of the type (`none`: the case has a default only)
+  | scrut (tid : Option Nat)
+  | proj (i : Nat)
+  -- the one result of a `ret`
+  | ret
+  -- argument `pos` of a jump to `j`
+  | jump (j : Nat) (pos : Nat)
+  | other
+
+private structure Info where
+  defs : Std.HashMap Nat Def := {}
+  uses : Std.HashMap Nat (List Use) := {}
+  -- a join point's parameters, and the arguments of each jump to it
+  joins : Std.HashMap Nat (List Param) := {}
+  jumps : Std.HashMap Nat (List (List Int)) := {}
+  rets : List (List Int) := []
+  -- the body has a form this pass does not know: nothing of it is changed and it gets no second form
+  bad : Bool := false
+
+private def Info.use (s : Info) (x : Int) (u : Use) : Info :=
+  if x < 0 then s else { s with uses := s.uses.insert x.toNat (u :: s.uses.getD x.toNat []) }
+
+private def Info.useAll (s : Info) (xs : List Int) (u : Use) : Info :=
+  xs.foldl (fun (s : Info) x => s.use x u) s
+
+private def knownExpr (op : Nat) : Bool :=
+  op == opCtor || op == opReset || op == opReuse || op == opProj || op == opSProj || op == opFap || op == opPrim
+    || op == opLit || op == opLitStr || op == opIsShared || op == opPap || op == opAp || op == opBox
+    || op == opUnbox || op == opUProj || op == opCInd
+
+private def knownIns (op : Nat) : Bool :=
+  op == opSet || op == opSetTag || op == opSSet || op == opUSet || op == opInc || op == opDec || op == opDel
+
+-- The type a `case` names: `none` where an alternative is not a plain constructor or two types are named,
+-- `some none` where there is a default only.
+private def caseTid (alts : List N) : Option (Option Nat) :=
+  alts.foldl (fun acc alt =>
+    match acc with
+    | none => none
+    | some t =>
+      if alt.op == opAltDefault then some t
+      else if alt.op != opAltCtor then none
+      else
+        let i := infoOf alt
+        if !plainInfo i || altUsize alt != 0 then none
+        else match t with
+          | none => some (some i.tid)
+          | some u => if u == i.tid then some t else none) (some none)
+
+private partial def collect (n : N) (s : Info) : Info :=
+  if n.op == opVDecl then
+    let e := vdeclExpr n
+    let x := vdeclVar n
+    let single := (vdeclExtra n).isEmpty
+    let d : Def :=
+      if !single then .other
+      else if construction e then .ctor (infoOf e) e.ys
+      -- (-1: at the caller's own fuel, of a form of lib/lrc/ResultArity.rsd; the second form is called at that fuel)
+      else if e.op == opFap && e.b >= -1 && e.d == 0 then .call (fapFn e)
+      else if e.op == opProj && intAt 0 e.ys >= 0 then .proj (projIdx e) (projVar e)
+      else .other
+    let s := { s with defs := s.defs.insert x d, bad := s.bad || !knownExpr e.op }
+    let s := (bindVars (vdeclExtra n)).foldl (fun (s : Info) y => { s with defs := s.defs.insert y .other }) s
+    let s := if e.op == opProj && single then s.use (intAt 0 e.ys) (.proj (projIdx e))
+      else s.useAll ((if e.op == opAp then [e.a] else []) ++ exprArgs e) .other
+    if e.op == opPrim && primOp e == primFail then s
+    else collect (bodyOf n) s
+  else if n.op == opJDecl then
+    let j := jdeclId n
+    let ps := jdeclParams n
+    let s := { s with joins := s.joins.insert j ps }
+    let s := (enumL ps).foldl (fun (s : Info) (pos, p) =>
+      { s with defs := s.defs.insert p.x (if tyIsObj p.ty then Def.param j pos else Def.other) }) s
+    collect (bodyOf n) (collect (jdeclBody n) s)
+  else if n.op == opCase then
+    let s := match caseTid (caseAlts n) with
+      | some t => if tyIsObj (caseTy n) then s.use n.a (.scrut t) else s.use n.a .other
+      | none => s.use n.a .other
+    (caseAlts n).foldl (fun (s : Info) alt => collect (altBody alt) s) s
+  else if n.op == opRet then
+    let s := { s with rets := n.ys :: s.rets }
+    match n.ys with
+    | [y] => s.use y .ret
+    | ys => s.useAll ys .other
+  else if n.op == opJmp then
+    let j := jmpId n
+    let s := { s with jumps := s.jumps.insert j (n.ys :: s.jumps.getD j []) }
+    (enumL n.ys).foldl (fun (s : Info) (pos, y) => s.use y (.jump j pos)) s
+  else if n.op == opUnreachable then s
+  else if n.op == opMData then collect (bodyOf n) s
+  else
+    let s := { s with bad := s.bad || !knownIns n.op }
+    collect (bodyOf n) (s.useAll (insUses n) .other)
+
+-- every plain constructor of an expression or an alternative: the most fields of each type
+private def noteInfo (m : Std.HashMap Nat Nat) (i : CtorInfo) : Std.HashMap Nat Nat :=
+  if plainInfo i then m.insert i.tid (max (m.getD i.tid 0) i.size) else m
+
+private partial def types (n : N) (m : Std.HashMap Nat Nat) : Std.HashMap Nat Nat :=
+  if n.op == opVDecl then
+    let e := vdeclExpr n
+    types (bodyOf n) (if construction e then noteInfo m (infoOf e) else m)
+  else if n.op == opJDecl then types (bodyOf n) (types (jdeclBody n) m)
+  else if n.op == opCase then
+    (caseAlts n).foldl (fun m alt =>
+      types (altBody alt) (if alt.op == opAltCtor && altUsize alt == 0 then noteInfo m (infoOf alt) else m)) m
+  else if isTerminal n then m
+  else types (bodyOf n) m
+
+/-! ### The variables held as parts -/
+
+-- Two answers to "of which type": `none` is "of none", `some none` is "not known yet".
+private def meet : Option (Option Nat) → Option (Option Nat) → Option (Option Nat)
+  | none, _ => none
+  | _, none => none
+  | some none, some t => some t
+  | some t, some none => some t
+  | some (some t), some (some u) => if t == u then some (some t) else none
+
+-- Sink.skUsedFieldIn keeps the cell when a field can change or the cell escapes. Use the same
+-- rule on a constructor's saved tag and fields. A jump can pass them on if its parameter
+-- is itself held in parts, as in useOk. The fixed point checks the parameter's uses.
+private def ctorIntact (s : Info) (held : Nat → Bool) (x : Nat) : Bool :=
+  (s.uses.getD x []).all fun u => match u with
+    | .scrut _ | .proj _ | .ret => true
+    | .jump j pos => match (s.joins.getD j [])[pos]? with
+      | some p => held p.x
+      | none => false
+    | _ => false
+
+-- the type of what a jump or a `ret` hands on: a construction's, or that of a variable held as parts
+private def sourceTid (s : Info) (v : Std.HashMap Nat (Option Nat)) (y : Int) : Option (Option Nat) :=
+  if y < 0 then none
+  else match v[y.toNat]? with
+    | some t => some t
+    | none => match s.defs.getD y.toNat .other with
+      | .ctor i _ => if ctorIntact s v.contains y.toNat then some (some i.tid) else none
+      | _ => none
+
+-- what the jumps give parameter `pos` of join point `j`
+private def paramTid (s : Info) (v : Std.HashMap Nat (Option Nat)) (j pos : Nat) : Option (Option Nat) :=
+  match s.jumps.getD j [] with
+  | [] => none
+  | args => args.foldl (fun acc ys => match ys[pos]? with
+      | some y => meet acc (sourceTid s v y)
+      | none => none) (some none)
+
+private def useOk (s : Info) (v : Std.HashMap Nat (Option Nat)) (slots : Nat → Option Nat) (parts : Bool)
+    (t : Option Nat) : Use → Bool
+  | .scrut u => match t, u with
+    | some t, some u => t == u
+    | _, _ => true
+  | .proj i => match t with
+    | some t => match slots t with
+      | some k => i < k
+      | none => false
+    | none => true
+  | .ret => parts
+  | .jump j pos => match (s.joins.getD j [])[pos]? with
+    | some p => v.contains p.x
+    | none => false
+  | .other => false
+
+-- one round: a parameter takes its type from its jumps; a variable with a use that needs the cell, with a jump
+-- that brings a cell, or of a type without parts, leaves
+private def refine (s : Info) (slots : Nat → Option Nat) (parts : Bool) (v : Std.HashMap Nat (Option Nat)) :
+    Std.HashMap Nat (Option Nat) × Bool :=
+  v.fold (fun (acc : Std.HashMap Nat (Option Nat) × Bool) x t =>
+    let (cur, changed) := acc
+    let t' : Option (Option Nat) := match s.defs.getD x .other with
+      | .param j pos => meet (some t) (paramTid s cur j pos)
+      | _ => some t
+    match t' with
+    | none => (cur.erase x, true)
+    | some t' =>
+      let typed := match t' with
+        | some u => (slots u).isSome
+        | none => true
+      if !typed || !(s.uses.getD x []).all (useOk s cur slots parts t') then (cur.erase x, true)
+      else if t' != t then (cur.insert x t', true)
+      else (cur, changed)) (v, false)
+
+private partial def settle (s : Info) (slots : Nat → Option Nat) (parts : Bool) (v : Std.HashMap Nat (Option Nat)) :
+    Std.HashMap Nat (Option Nat) :=
+  let (v', changed) := refine s slots parts v
+  if changed then settle s slots parts v' else v'
+
+-- settled, and no parameter left whose jumps name no type (a ring of join points that only jump to each other)
+private partial def settleTyped (s : Info) (slots : Nat → Option Nat) (parts : Bool)
+    (v : Std.HashMap Nat (Option Nat)) : Std.HashMap Nat Nat :=
+  let v := settle s slots parts v
+  let untyped := v.fold (fun acc x t => if t.isNone then x :: acc else acc) ([] : List Nat)
+  if untyped.isEmpty then
+    v.fold (fun m x t => match t with
+      | some t => m.insert x t
+      | none => m) {}
+  else settleTyped s slots parts (untyped.foldl (fun v x => v.erase x) v)
+
+-- The variables of a body that are held as parts, each with its type. `callTid f`: the type whose constructions
+-- function f returns, where f has the second form. `parts`: the body is a second form's, a `ret` hands on parts.
+private def virtuals (s : Info) (slots : Nat → Option Nat) (callTid : Nat → Option Nat) (parts : Bool) :
+    Std.HashMap Nat Nat :=
+  let v0 : Std.HashMap Nat (Option Nat) := s.defs.fold (fun v x d => match d with
+    | .call f => match callTid f with
+      | some t => v.insert x (some t)
+      | none => v
+    | .param _ _ => v.insert x none
+    | _ => v) {}
+  settleTyped s slots parts v0
+
+-- the type of the constructions a second form's body returns under `v`; `none`: some result is a cell
+private def returned (s : Info) (v : Std.HashMap Nat Nat) : Option Nat :=
+  match s.rets with
+  | [] => none
+  | rets =>
+    let t := rets.foldl (fun acc ys => match ys with
+      | [y] =>
+        if y < 0 then none
+        else meet acc (match v[y.toNat]? with
+          | some t => some (some t)
+          | none => match s.defs.getD y.toNat .other with
+            | .ctor info _ => if ctorIntact s v.contains y.toNat then some (some info.tid) else none
+            | _ => none)
+      | _ => none) (some none)
+    match t with
+    | some (some t) => some t
+    | _ => none
+
+/-! ### The functions that return constructions -/
+
+private inductive Res where
+  | unknown
+  | tid (t : Nat)
+  | any
+  deriving BEq, Inhabited
+
+private def Res.join : Res → Res → Res
+  | .unknown, r => r
+  | r, .unknown => r
+  | .tid t, .tid u => if t == u then .tid t else .any
+  | _, _ => .any
+
+-- what variable y is where it is returned; `seen`: the parameters on the way (a ring of join points adds nothing)
+private partial def flows (s : Info) (res : Nat → Res) (seen : List Nat) (y : Int) : Res :=
+  if y < 0 then .any
+  else match s.defs.getD y.toNat .other with
+    | .ctor i _ => .tid i.tid
+    | .call f => res f
+    | .param j pos =>
+      if seen.contains y.toNat then .unknown
+      else match s.jumps.getD j [] with
+        | [] => .unknown
+        | args => args.foldl (fun r ys => match ys[pos]? with
+            | some a => r.join (flows s res (y.toNat :: seen) a)
+            | none => .any) .unknown
+    | _ => .any
+
+private def returns (s : Info) (res : Nat → Res) : Res :=
+  s.rets.foldl (fun r ys => match ys with
+    | [y] => r.join (flows s res [] y)
+    | _ => .any) .unknown
+
+private structure Program where
+  infos : Std.HashMap Nat Info
+  slots : Std.HashMap Nat Nat
+  -- the functions that may get a second form
+  formable : Std.HashMap Nat Unit
+  -- the functions among `infos` that call a function
+  callers : Std.HashMap Nat (List Nat)
+
+-- the least solution: a function's answer only rises (unknown, a type, any), and its callers are looked at again
+private partial def resGo (p : Program) (res : Std.HashMap Nat Res) : List Nat → Std.HashMap Nat Res
+  | [] => res
+  | f :: work =>
+    match p.infos[f]? with
+    | none => resGo p res work
+    | some s =>
+      let old := res.getD f .unknown
+      let now := if p.formable.contains f then
+          returns s (fun g => if p.formable.contains g then res.getD g .unknown else .any)
+        else .any
+      if now == old then resGo p res work
+      else resGo p (res.insert f now) (p.callers.getD f [] ++ work)
+
+-- A function keeps its second form while, with the calls it returns held as parts, every result is a
+-- construction or parts of its type; one that loses it sends its callers back to be looked at.
+private partial def refineGo (p : Program) (cands : Std.HashMap Nat Nat) : List Nat → Std.HashMap Nat Nat
+  | [] => cands
+  | f :: work =>
+    match cands[f]?, p.infos[f]? with
+    | some t, some s =>
+      let v := virtuals s (fun u => p.slots[u]?) (fun g => cands[g]?) true
+      if returned s v == some t then refineGo p cands work
+      else refineGo p (cands.erase f) ((p.callers.getD f []).filter (fun g => cands.contains g) ++ work)
+    | _, _ => refineGo p cands work
+
+-- the functions whose second form the calls held as parts name
+private def calledForms (s : Info) (v : Std.HashMap Nat Nat) (acc : List Nat) : List Nat :=
+  v.fold (fun acc x _ => match s.defs.getD x .other with
+    | .call g => g :: acc
+    | _ => acc) acc
+
+-- the second forms that are called, each with the variables its body holds as parts
+private partial def formsGo (p : Program) (cands : Std.HashMap Nat Nat)
+    (made : Std.HashMap Nat (Std.HashMap Nat Nat)) : List Nat → Std.HashMap Nat (Std.HashMap Nat Nat)
+  | [] => made
+  | g :: work =>
+    if made.contains g then formsGo p cands made work
+    else match p.infos[g]? with
+      | none => formsGo p cands made work
+      | some s =>
+        let v := virtuals s (fun u => p.slots[u]?) (fun h => cands[h]?) true
+        formsGo p cands (made.insert g v) (calledForms s v work)
+
+/-! ### Writing a body with its parts -/
+
+-- the variables that stand for a variable held as parts
+private structure Parts where
+  tid : Nat
+  tag : Nat
+  slots : List Nat
+
+private structure Cx where
+  s : Info
+  pv : Std.HashMap Nat Parts
+  -- the variable of a field read of parts: the slot it reads
+  sub : Std.HashMap Nat Nat
+  -- a function's second form
+  forms : Std.HashMap Nat Nat
+  slots : Std.HashMap Nat Nat
+  -- the type the body returns as parts: a second form's body; `none`: the function's own
+  out : Option Nat
+
+private def ren (cx : Cx) (y : Int) : Int :=
+  if y < 0 then y
+  else match cx.sub[y.toNat]? with
+    | some z => (z : Int)
+    | none => y
+
+private def renExprP (cx : Cx) (e : N) : N :=
+  if e.op == opLit || e.op == opLitStr then e
+  else if e.op == opReuse then { e with ys := ren cx (intAt 0 e.ys) :: intAt 1 e.ys :: (e.ys.drop 2).map (ren cx) }
+  else if e.op == opAp then { e with a := ren cx e.a, ys := e.ys.map (ren cx) }
+  else { e with ys := e.ys.map (ren cx) }
+
+private def renInsP (cx : Cx) (n : N) : N :=
+  if n.op == opMData then n else { n with a := ren cx n.a, ys := n.ys.map (ren cx) }
+
+-- The parts of y where it is handed on as a value of type `t`: its own variables where it is held as parts; of a
+-- construction the literal of its number, its fields, and the box of 0 for the fields it lacks, with their
+-- bindings (the rest cut off, in order) and the next free variable.
+private def partsOf (cx : Cx) (t : Nat) (y : Int) (next : Nat) : List Int × List N × Nat :=
+  if y < 0 then ([], [], next)
+  else match cx.pv[y.toNat]? with
+    | some p => ((p.tag : Int) :: p.slots.map Int.ofNat, [], next)
+    | none => match cx.s.defs.getD y.toNat .other with
+      | .ctor i ys =>
+        let pads := (List.range (cx.slots.getD t 0 - i.size)).map (· + next + 1)
+        ((next : Int) :: ys.map (ren cx) ++ pads.map Int.ofNat,
+          mkVDecl next tyI64 (mkLit (i.cidx : Int)) mkUnreachable
+            :: pads.map (fun z => mkVDecl z tyTObj (mkCtor (lwScalar 0) []) mkUnreachable),
+          next + 1 + pads.length)
+      | _ => ([], [], next)
+
+mutual
+-- `rev`: the instructions written so far, the last one first, each with its rest cut off
+private partial def rw (cx : Cx) (n : N) (next : Nat) (rev : List N) : N × Nat :=
+  if n.op == opVDecl then
+    let e := vdeclExpr n
+    let x := vdeclVar n
+    match cx.pv[x]? with
+    | some p =>
+      -- a call whose result is held as parts: the function's second form, binding the number and the fields
+      let e' := { e with a := ((cx.forms.getD (fapFn e) (fapFn e) : Nat) : Int), ys := e.ys.map (ren cx) }
+      let extra := p.slots.foldr (fun (z : Nat) (acc : List Int) => Int.ofNat z :: tyTObj :: acc) []
+      rw cx (bodyOf n) next (mkVDecls p.tag tyI64 extra e' mkUnreachable :: rev)
+    | none =>
+      -- a field read of parts is the slot: every use of its variable names the slot
+      if cx.sub.contains x then rw cx (bodyOf n) next rev
+      else if e.op == opPrim && primOp e == primFail then
+        let k := bodyOf n
+        let keepJmp := k.op == opJmp && !(cx.s.joins.getD (jmpId k) []).any (fun p => cx.pv.contains p.x)
+        if keepJmp then rw cx k next ({ n with kids := [renExprP cx e, mkUnreachable] } :: rev)
+        else (reshapeRev ({ n with kids := [renExprP cx e, mkUnreachable] } :: rev) mkUnreachable, next)
+      else rw cx (bodyOf n) next ({ n with kids := [renExprP cx e, mkUnreachable] } :: rev)
+  else if n.op == opJDecl then
+    let ps := (jdeclParams n).foldr (fun p acc => match cx.pv[p.x]? with
+      | some parts =>
+        ({ x := parts.tag, borrow := false, ty := tyI64 } : Param)
+          :: parts.slots.map (fun z => ({ x := z, borrow := false, ty := tyTObj } : Param)) ++ acc
+      | none => p :: acc) []
+    let (v, next) := rw cx (jdeclBody n) next []
+    rw cx (bodyOf n) next ({ n with ys := paramsTo ps, kids := [v, mkUnreachable] } :: rev)
+  else if n.op == opCase then
+    let (alts, next) := rwAlts cx (caseAlts n) next
+    match cx.pv[caseVar n]? with
+    | some p =>
+      -- the case on the number: a word, its alternatives name constructors without fields
+      (reshapeRev rev (mkCase p.tag tyI64 (alts.map fun alt =>
+        if alt.op == opAltCtor then { alt with b := 0, c := 0, d := 0, ys := [] } else alt)), next)
+    | none => (reshapeRev rev { n with a := ren cx n.a, kids := alts }, next)
+  else if n.op == opRet then
+    match cx.out, n.ys with
+    | some t, [y] =>
+      let (parts, binds, next) := partsOf cx t y next
+      (reshapeRev (binds.reverse ++ rev) (mkRet parts), next)
+    | _, _ => (reshapeRev rev { n with ys := n.ys.map (ren cx) }, next)
+  else if n.op == opJmp then
+    let ps := cx.s.joins.getD (jmpId n) []
+    let (args, binds, next) := (ps.zip n.ys).foldl (fun (acc : List Int × List N × Nat) (p, y) =>
+      let (args, binds, next) := acc
+      match cx.pv[p.x]? with
+      | some parts =>
+        let (ys, bs, next) := partsOf cx parts.tid y next
+        (args ++ ys, binds ++ bs, next)
+      | none => (args ++ [ren cx y], binds, next)) ([], [], next)
+    (reshapeRev (binds.reverse ++ rev) { n with ys := args }, next)
+  else if isTerminal n then (reshapeRev rev n, next)
+  else rw cx (bodyOf n) next (setBody (renInsP cx n) mkUnreachable :: rev)
+private partial def rwAlts (cx : Cx) : List N → Nat → List N × Nat
+  | [], next => ([], next)
+  | alt :: alts, next =>
+    let (b, next) := rw cx (altBody alt) next []
+    let (rest, next) := rwAlts cx alts next
+    (altSetBody alt b :: rest, next)
+end
+
+-- a construction that nothing reads any more (its parts went on in its place) is not written
+private partial def dropGo (used : Std.HashMap Nat (List Use)) (n : N) (rev : List N) : N :=
+  if n.op == opVDecl then
+    if (vdeclExtra n).isEmpty && construction (vdeclExpr n) && !used.contains (vdeclVar n) then
+      dropGo used (bodyOf n) rev
+    else dropGo used (bodyOf n) (setBody n mkUnreachable :: rev)
+  else if n.op == opJDecl then
+    dropGo used (bodyOf n) ({ n with kids := [dropGo used (jdeclBody n) [], mkUnreachable] } :: rev)
+  else if n.op == opCase then
+    reshapeRev rev { n with kids := (caseAlts n).map fun alt => altSetBody alt (dropGo used (altBody alt) []) }
+  else if isTerminal n then reshapeRev rev n
+  else dropGo used (bodyOf n) (setBody n mkUnreachable :: rev)
+
+-- The pass's check of a body it wrote: no variable that was to be parts, and no variable of a field read of
+-- parts, is named any more; every jump has as many arguments as its join point has parameters; a second form's
+-- `ret` has the number and every slot.
+private def clean (cx : Cx) (body : N) : Bool :=
+  let s := collect body {}
+  !s.bad
+    && cx.pv.fold (fun ok x _ => ok && !s.uses.contains x && !s.defs.contains x) true
+    && cx.sub.fold (fun ok y _ => ok && !s.uses.contains y && !s.defs.contains y) true
+    && s.jumps.fold (fun ok j args => ok && args.all (fun ys => ys.length == (s.joins.getD j []).length)) true
+    && (match cx.out with
+        | some t => s.rets.all (fun ys => ys.length == 1 + cx.slots.getD t 0)
+        | none => true)
+
+-- the body of `d` with the variables of `v` as parts; false: the check failed
+private def rewrite (d : Decl) (s : Info) (v : Std.HashMap Nat Nat) (slots forms : Std.HashMap Nat Nat)
+    (out : Option Nat) : N × Bool :=
+  -- the variables of the parts, in the order of the variables they stand for
+  let vars := v.toList.mergeSort (fun a b => a.1 <= b.1)
+  let (pv, next) := vars.foldl (fun (acc : Std.HashMap Nat Parts × Nat) (x, t) =>
+    let (pv, next) := acc
+    let k := slots.getD t 0
+    (pv.insert x { tid := t, tag := next, slots := (List.range k).map (· + next + 1) }, next + 1 + k))
+    ({}, declMaxIndex d + 1)
+  let sub : Std.HashMap Nat Nat := s.defs.fold (fun sub y dv => match dv with
+    | .proj i x => match pv[x]? with
+      | some p => match p.slots[i]? with
+        | some z => sub.insert y z
+        | none => sub
+      | none => sub
+    | _ => sub) {}
+  let cx : Cx := { s, pv, sub, forms, slots, out }
+  let (body, _) := rw cx d.body next []
+  let body := dropGo (collect body {}).uses body []
+  (body, clean cx body)
+
+/-! ### The pass -/
+
+private def rpRenExpr (m : IMap) (e : N) : N :=
+  if e.op == opReuse then { e with ys := renIdx m (intAt 0 e.ys) :: intAt 1 e.ys :: renArgs m (e.ys.drop 2) }
+  else if e.op == opAp then { e with a := renIdx m e.a, ys := renArgs m e.ys }
+  else if e.ys.isEmpty || e.op == opLit || e.op == opLitStr then e
+  else { e with ys := renArgs m e.ys }
+
+mutual
+private partial def rpNormGoRev (n : N) (vm jm : IMap) (next : Nat) (rev : List N) : NormR :=
+  if n.op == opVDecl then
+    let e := rpRenExpr vm (vdeclExpr n)
+    if (vdeclExtra n).isEmpty then
+      let ins := { n with a := (next : Int), kids := [e, mkUnreachable] }
+      rpNormGoRev (bodyOf n) { m := itPut vm.m n.a (next : Int) } jm (next + 1) (ins :: rev)
+    else
+      let bnd := normBinds (vdeclBinds n) next vm
+      let ins := { n with a := intAt 0 bnd.binds, ys := bnd.binds.drop 2, kids := [e, mkUnreachable] }
+      rpNormGoRev (bodyOf n) bnd.m jm bnd.next (ins :: rev)
+  else if n.op == opJDecl then
+    let ps := normParams (jdeclParams n) next vm
+    let v := rpNormGoRev (jdeclBody n) ps.m jm ps.next []
+    let j : Nat := v.next
+    let ins := { n with a := (j : Int), ys := paramsTo ps.xs, kids := [v.node, mkUnreachable] }
+    rpNormGoRev (bodyOf n) vm { m := itPut jm.m n.a (j : Int) } (j + 1) (ins :: rev)
+  else if n.op == opCase then
+    let r := rpNormAlts (caseAlts n) vm jm next
+    { next := r.next, node := reshapeRev rev { n with a := renIdx vm n.a, kids := r.alts } }
+  else if n.op == opJmp || n.op == opRet || n.op == opUnreachable then
+    let term := if n.op == opJmp then { n with a := renIdx jm n.a, ys := renArgs vm n.ys }
+      else if n.op == opRet then { n with ys := renArgs vm n.ys }
+      else n
+    { next := next, node := reshapeRev rev term }
+  else
+    let ins := setBody (renIns vm n) mkUnreachable
+    rpNormGoRev (bodyOf n) vm jm next (ins :: rev)
+private partial def rpNormAlts : List N → IMap → IMap → Nat → AltsR
+  | [], _, _, next => { next := next, alts := [] }
+  | alt :: alts, vm, jm, next =>
+    let b := rpNormGoRev (altBody alt) vm jm next []
+    let r := rpNormAlts alts vm jm b.next
+    { next := r.next, alts := altSetBody alt b.node :: r.alts }
+end
+
+private def rpNormDecl (d : Decl) : Decl :=
+  if d.ext then d
+  else
+    let ps := normParams d.xs 1 imEmpty
+    { d with xs := ps.xs, body := (rpNormGoRev d.body ps.m imEmpty ps.next []).node }
+
+-- NormIds.rsd's uniqId/uniqIds, over the same two join-point bodies as collect.
+-- The ordinary declUniqueIds checks the parameters and continuation of a join point.
+private partial def uniqueInBodies : List N → UniqR → Bool
+  | [], r => r.ok
+  | n :: rest, r =>
+    if !r.ok then false
+    else if n.op == opVDecl then
+      let r := if (vdeclExtra n).isEmpty then uniqId (vdeclVar n) r else uniqIds (bindVars (vdeclBinds n)) r
+      uniqueInBodies (bodyOf n :: rest) r
+    else if n.op == opJDecl then
+      let r := uniqIds (paramVars (jdeclParams n)) (uniqId (jdeclId n) r)
+      uniqueInBodies (jdeclBody n :: bodyOf n :: rest) r
+    else if n.op == opCase then uniqueInBodies ((caseAlts n).map altBody ++ rest) r
+    else if isTerminal n then uniqueInBodies rest r
+    else uniqueInBodies (bodyOf n :: rest) r
+
+-- The declaration with every variable and join point bound once. The pass keeps what it knows of a variable by
+-- its index, and the simplifier before it keeps an index unique along a path only (lib/lrc/KnownApply.rsd, its
+-- header): alternatives or a join point's body and continuation may bind the same one. `rpNormDecl` renumbers
+-- closure targets of `ap` as well as ordinary expression operands.
+private def unique (d : Decl) : Option Decl :=
+  if uniqueInBodies [d.body] (uniqIds (paramVars d.xs) { ok := true, seen := vsEmpty }) then some d
+  else some (rpNormDecl d)
+
+structure Result where
+  decls : List Decl
+  -- the second forms written, the calls that name one, the join point parameters held as parts
+  forms : Nat := 0
+  calls : Nat := 0
+  params : Nat := 0
+  -- false: a body the pass wrote failed its check, and `decls` are the declarations as they were given
+  ok : Bool := true
+  deriving Inhabited
+
+-- a function whose body the pass may change: of the program, not the stage's own
+private def included (region : KnownApply.Region) (d : Decl) : Bool :=
+  !d.ext && d.f >= region.first && d.f != region.applyFn && d.body.op != opUnreachable
+    && !(region.imageFns > 0 && isOwnFn region.imageFns d.f)
+
+private def countDefs (s : Info) (v : Std.HashMap Nat Nat) : Nat × Nat :=
+  v.fold (fun (acc : Nat × Nat) x _ => match s.defs.getD x .other with
+    | .call _ => (acc.1 + 1, acc.2)
+    | .param _ _ => (acc.1, acc.2 + 1)
+    | _ => acc) (0, 0)
+
+def run (region : KnownApply.Region) (decls : List Decl) : Result := Id.run do
+  let mut infos : Std.HashMap Nat Info := {}
+  let mut slots : Std.HashMap Nat Nat := {}
+  let mut formable : Std.HashMap Nat Unit := {}
+  let mut byFn : Std.HashMap Nat Decl := {}
+  let mut top := 0
+  for d in decls do
+    top := max top d.f
+    if !d.ext then slots := types d.body slots
+    if included region d then
+      match unique d with
+      | none => pure ()
+      | some u =>
+        let s := collect u.body {}
+        infos := infos.insert d.f s
+        byFn := byFn.insert d.f u
+        -- a second form: of a function with parameters (one without is evaluated once and its value kept:
+        -- lib/lrc/Emit.rsd "Constants evaluated once") that returns one object
+        if !s.bad && d.rets.length == 1 && tyIsObj (d.rets.headD tyI64) && !d.xs.isEmpty then
+          formable := formable.insert d.f ()
+  let mut callers : Std.HashMap Nat (List Nat) := {}
+  for (f, s) in infos.toList do
+    for (_, dv) in s.defs.toList do
+      match dv with
+      | .call g =>
+        if infos.contains g && (callers.getD g []).head? != some f then
+          callers := callers.insert g (f :: callers.getD g [])
+      | _ => pure ()
+  let p : Program := { infos, slots, formable, callers }
+  let fns := infos.toList.map (·.1)
+  let res := resGo p {} fns
+  let cands0 : Std.HashMap Nat Nat := res.fold (fun m f r => match r with
+    | .tid t => if slots.contains t then m.insert f t else m
+    | _ => m) {}
+  let cands := refineGo p cands0 (cands0.toList.map (·.1))
+  -- the variables held as parts in each function as it is, and the second forms their calls name
+  let mut plain : Std.HashMap Nat (Std.HashMap Nat Nat) := {}
+  let mut need : List Nat := []
+  for (f, s) in infos.toList do
+    if !s.bad then
+      let v := virtuals s (fun u => slots[u]?) (fun g => cands[g]?) false
+      if !v.isEmpty then
+        plain := plain.insert f v
+        need := calledForms s v need
+  let made := formsGo p cands {} need
+  if plain.isEmpty then return { decls }
+  let order := (made.toList.map (·.1)).mergeSort (fun a b => a <= b)
+  let forms : Std.HashMap Nat Nat := (enumL order).foldl (fun m (i, g) => m.insert g (top + 1 + i)) {}
+  let mut ok := true
+  let mut calls := 0
+  let mut params := 0
+  let mut out : List Decl := []
+  for d in decls do
+    match plain[d.f]?, infos[d.f]?, byFn[d.f]? with
+    | some v, some s, some u =>
+      let (body, good) := rewrite u s v slots forms none
+      let (c, q) := countDefs s v
+      ok := ok && good
+      calls := calls + c
+      params := params + q
+      out := { u with body } :: out
+    | _, _, _ => out := d :: out
+  let mut added : List Decl := []
+  for g in order do
+    match byFn[g]?, infos[g]?, made[g]?, cands[g]?, forms[g]? with
+    | some d, some s, some v, some t, some f =>
+      let (body, good) := rewrite d s v slots forms (some t)
+      let (c, q) := countDefs s v
+      ok := ok && good
+      calls := calls + c
+      params := params + q
+      added := { d with f, rets := tyI64 :: List.replicate (slots.getD t 0) tyTObj, body, cloSlot := none } :: added
+    | _, _, _, _, _ => ok := false
+  if !ok then return { decls, ok := false }
+  return { decls := KnownApply.prune region (out.reverse ++ added.reverse), forms := order.length, calls, params }
+
+end Lrc.ResultParts
+
+namespace Lrc.WordForms
+
+/-! ## A number as its word across a call
+
+Under the word layout (semantics/Rsx/LowerLrc.rsd `Layout.words`) a fixed-width number is an object: the box of
+its word, or a cell that holds the word. A function that computes with such numbers reads each one through the
+layout's reader and answers through its writer, and the simplifier cancels the reader of a writer's box inside
+one body (lib/lrc/KnownApply.rsd `Region.boxUnboxPairs`). Across a call nothing did: the caller writes the box
+(a cell, for a word with its top bit set), the callee reads it back, the callee writes its answer, the caller
+reads that back, and the cells are counted and released.
+
+A function gets a second form that takes the word itself at the places where a call has it in sight, and
+returns the word at each result position where every result it returns there is a box it wrote (a function may
+return several results: lib/lrc/ResultParts.rsd above; the worker/wrapper split: Peyton Jones and
+Launchbury, Unboxed values as first class citizens, FPCA 1991; GHC's WorkWrap with its constructed product
+result analysis; Lean's `ExplicitBoxing` reaches the same code from its typed IR, src/Lean/Compiler/IR/Boxing.lean,
+where the function is the worker and its `_boxed` version the wrapper). The function itself stays as it is, for
+every caller that has only the object: a closure of it, an entry, a caller that read the number from a field.
+
+Four definitions carry the pass.
+
+* A parameter's place is A WORD PLACE of its function when every use of the parameter is word-like: it is the
+  argument of the reader, an argument at a word place of a direct call, or a result of a `ret`
+  (`wordPlaces`, the greatest solution over the calls). A place NEEDS A BOX when the parameter can be returned
+  (`reach`): the second form then stands for the function only on an object that is a box somebody wrote.
+* A value IS A BOX IN SIGHT when it is the writer's result, a parameter of a second form at a place that needs a
+  box, a result of a second form at a position where it returns a word, or the result of a function without parameters whose
+  every result is a box in sight (a closed constant: lib/lrc/ClosedCalls.rsd). The WORD of a value is in sight
+  when it is such a box, or the reader ran on it on the way.
+* A function RETURNS BOXES AT A RESULT POSITION, for a set of places, when with those parameters as words every
+  `ret` has a box in sight at that position (`demote`, `settle`: every function is assumed to at each position
+  that is an object, and one that fails at a position loses the assumption there, with whoever relied on it
+  looked at again, until nothing changes).
+* A call names THE SECOND FORM of its function for the places whose words it has in sight (and whose boxes, where
+  the place needs one) when that form returns a word at some position, or takes a word at a place that needs no
+  box (`choose`).
+  One second form is written for each function and set of places that some call names.
+
+Nothing here rests on what type a value has. A word goes where its box was written in sight, or where the reader
+had already run on the same object; the reader is never run on an object earlier than the program ran it, except
+on a box in sight. So the second form on the words is the function on the boxes, for every argument a call can
+give it.
+
+Fuel. A call of a second form stands where the call of the function stood, at the same depth, and counts the
+same. The calls this pass writes (the writer on a word that a second form returned or took, where the object is
+needed; the reader on a constant) run at the caller's own fuel (lib/lrc/Ir.rsd `mkFapSame`): a function that
+takes fuel was entered with some, so such a call never refuses. A reader or a writer of the program that is not
+called any more leaves the guard of its depth where it stood (lib/lrc/Ir.rsd `mkGuard`, as an expansion does:
+lib/lrc/Inline.rsd): the worker calls nothing, so the guard refuses exactly where the call did. The program
+after the pass stops and returns exactly where the program before it does, at every fuel.
+
+The pass checks its own output (`accepts`), with a walk that shares no code with the rewriting: the two bodies
+instruction by instruction, each variable of the output with its meaning over the input's variables, under two
+laws: the reader of a writer's box is the word, and a second form on the words is its function on the boxes.
+Where the check refuses, the declarations are returned as they were given and `Result.ok` is false. -/
+
+-- the layout's two workers (semantics/Rsx/LowerLrc.rsd `wordBoxDecl`, `wordOfDecl`): `box w` is the value of the
+-- word w, `unbox x` the word of the value x
+structure Fns where
+  box : Nat
+  unbox : Nat
+  -- false: the two are functions of the stage's own, which take no fuel (lib/lrc/Ir.rsd `isOwnFn`)
+  counted : Bool := true
+  deriving Inhabited, BEq
+
+-- What stands where a call of a worker stood that is not made any more: the guard of the call's depth (the
+-- callee was entered at the fuel less 1 and less that depth, and refused at 0). A call at the caller's own
+-- fuel, and any call of a worker that takes no fuel, never refused: nothing stands there.
+def guardOf (fns : Fns) (e : N) : Option N :=
+  if !fns.counted || e.b < 0 then none else some (mkGuard (fapDepth e + 1) mkUnreachable)
+
+-- parameter places as bits; a place from 60 on is never a word place
+def placeBit (i : Nat) : Nat := if i < 60 then 1 <<< i else 0
+def hasPlace (m i : Nat) : Bool := i < 60 && (m >>> i) % 2 == 1
+
+-- a call as it is written or marked cold (lib/lrc/Ir.rsd `fapCold`: the mark changes no meaning; the calls in a
+-- constant's body carry it, lib/lrc/ClosedCalls.rsd), not a call apart and not a reference to static data
+def plainOrCold (e : N) : Bool := e.d == 0 || e.d == 1
+
+-- the writer's call on a word, binding one result
+def isBox (fns : Fns) (n : N) : Bool :=
+  let e := vdeclExpr n
+  n.op == opVDecl && (vdeclExtra n).isEmpty && e.op == opFap && fapFn e == fns.box && plainOrCold e
+    && e.ys.length == 1 && intAt 0 e.ys >= 0
+
+-- the reader's call on a value, binding one result
+def isUnbox (fns : Fns) (n : N) : Bool :=
+  let e := vdeclExpr n
+  n.op == opVDecl && (vdeclExtra n).isEmpty && e.op == opFap && fapFn e == fns.unbox && plainOrCold e
+    && e.ys.length == 1 && intAt 0 e.ys >= 0
+
+-- a direct call that counts as written and is not marked (it binds every result of its function)
+def isPlainCall (n : N) : Bool :=
+  let e := vdeclExpr n
+  n.op == opVDecl && e.op == opFap && e.b >= -1 && e.d == 0
+
+-- result positions as bits, like the places: a position from 60 on never returns a word
+def allPlaces : Nat := (1 <<< 60) - 1
+
+-- the pairs x, ty of a binding's results
+def bindPairs : List Int → List (Nat × Int)
+  | x :: ty :: rest => (x.toNat, ty) :: bindPairs rest
+  | _ => []
+
+-- the positions of a list of results whose variable satisfies p
+def retPlaces (ys : List Int) (p : Nat → Bool) : Nat :=
+  (enumL ys).foldl (fun m (j, y) => if y >= 0 && p y.toNat then m ||| placeBit j else m) 0
+
+-- the call of a function without parameters, binding one result: as the lowering writes it, or the call of a
+-- constant (lib/lrc/ClosedCalls.rsd `constCall`, marked cold); not a reference to static data (`fapClosed`)
+def isConstCall (n : N) : Bool :=
+  let e := vdeclExpr n
+  n.op == opVDecl && (vdeclExtra n).isEmpty && e.op == opFap && e.ys.isEmpty && plainOrCold e
+
+def isFail (n : N) : Bool :=
+  n.op == opVDecl && (vdeclExpr n).op == opPrim && primOp (vdeclExpr n) == primFail
+
+/-! ### What a body does with its parameters -/
+
+private structure ParamUse where
+  -- a use that needs the object
+  cell : Bool := false
+  -- the reader runs on it
+  reads : Nat := 0
+  -- it is a result of a `ret`
+  rets : Nat := 0
+  -- the direct calls that take it: the callee and the place
+  passes : List (Nat × Nat) := []
+  deriving Inhabited
+
+private structure Info where
+  -- an object parameter's variable: its place
+  place : Std.HashMap Nat Nat := {}
+  -- by place
+  uses : Std.HashMap Nat ParamUse := {}
+  -- the variables bound to the writer's result or to a call's
+  made : VSet := vsEmpty
+  -- the result positions at which every `ret` has a parameter or one of `made`: the function returns no box at
+  -- any other
+  rets : Nat := allPlaces
+  -- the body has a form this pass does not know: the function gets no second form and its body stays
+  bad : Bool := false
+  deriving Inhabited
+
+private def Info.upd (s : Info) (y : Int) (f : ParamUse → ParamUse) : Info :=
+  if y < 0 then s
+  else match s.place[y.toNat]? with
+    | some i => { s with uses := s.uses.insert i (f (s.uses.getD i {})) }
+    | none => s
+
+private def Info.cells (s : Info) (ys : List Int) : Info :=
+  ys.foldl (fun (s : Info) y => s.upd y (fun u => { u with cell := true })) s
+
+private def knownExpr (op : Nat) : Bool :=
+  op == opCtor || op == opReset || op == opReuse || op == opProj || op == opSProj || op == opFap || op == opPrim
+    || op == opLit || op == opLitStr || op == opIsShared || op == opPap || op == opAp || op == opBox
+    || op == opUnbox || op == opUProj || op == opCInd
+
+private def knownIns (op : Nat) : Bool :=
+  op == opSet || op == opSetTag || op == opSSet || op == opUSet || op == opInc || op == opDec || op == opDel
+
+-- every variable an expression names
+private def exprVars (e : N) : List Int := (if e.op == opAp then [e.a] else []) ++ exprArgs e
+
+private partial def scan (fns : Fns) (callable : Nat → Bool) (n : N) (s : Info) : Info :=
+  if n.op == opVDecl then
+    let e := vdeclExpr n
+    let s := { s with bad := s.bad || !knownExpr e.op }
+    let s :=
+      if isUnbox fns n then s.upd (intAt 0 e.ys) (fun u => { u with reads := u.reads + 1 })
+      else if isBox fns n then { s with made := vsInsert s.made (vdeclVar n) }
+      else if (isPlainCall n || isConstCall n) && callable (fapFn e) then
+        (enumL e.ys).foldl (fun (s : Info) (j, y) =>
+          s.upd y (fun u => { u with passes := (fapFn e, j) :: u.passes }))
+          { s with made := (bindVars (vdeclBinds n)).foldl vsInsert s.made }
+      else s.cells (exprVars e)
+    if isFail n then s else scan fns callable (bodyOf n) s
+  else if n.op == opJDecl then scan fns callable (bodyOf n) (scan fns callable (jdeclBody n) s)
+  else if n.op == opCase then
+    (caseAlts n).foldl (fun (s : Info) alt => scan fns callable (altBody alt) s) (s.cells [n.a])
+  else if n.op == opRet then
+    let s := n.ys.foldl (fun (s : Info) y => s.upd y (fun u => { u with rets := u.rets + 1 })) s
+    { s with rets := s.rets &&& retPlaces n.ys (fun y => vsContains s.made y || s.place.contains y) }
+  else if n.op == opJmp then s.cells n.ys
+  else if n.op == opUnreachable then s
+  else if n.op == opMData then scan fns callable (bodyOf n) s
+  else scan fns callable (bodyOf n) ({ s with bad := s.bad || !knownIns n.op }.cells (insUses n))
+
+/-! ### The places -/
+
+-- the word places a function starts with: an object parameter with a use, and no use that needs the object
+private def startPlaces (d : Decl) (s : Info) : Nat :=
+  (enumL d.xs).foldl (fun m (i, p) =>
+    let u := s.uses.getD i {}
+    if tyIsObj p.ty && !u.cell && u.reads + u.rets + u.passes.length > 0 then m ||| placeBit i else m) 0
+
+-- the greatest solution: a place leaves when a call hands its parameter on at a place that is no word place
+private partial def wordPlaces (infos : Std.HashMap Nat Info) (word : Std.HashMap Nat Nat) : Std.HashMap Nat Nat :=
+  let (word', changed) := word.fold (fun (acc : Std.HashMap Nat Nat × Bool) f m =>
+    if m == 0 then acc
+    else
+      let s := infos.getD f {}
+      let m' := s.uses.fold (fun m' i u =>
+        if hasPlace m i && !(u.passes.all fun (h, j) => hasPlace (word.getD h 0) j) then m' ^^^ placeBit i else m') m
+      if m' == m then acc else (acc.1.insert f m', true)) (word, false)
+  if changed then wordPlaces infos word' else word'
+
+-- the least solution of "a word place whose parameter can be returned": a `ret` of it, or it is handed on to
+-- such a place
+private partial def reach (infos : Std.HashMap Nat Info) (word : Std.HashMap Nat Nat) (cur : Std.HashMap Nat Nat) :
+    Std.HashMap Nat Nat :=
+  let (cur', changed) := word.fold (fun (acc : Std.HashMap Nat Nat × Bool) f m =>
+    if m == 0 then acc
+    else
+      let s := infos.getD f {}
+      let old := cur.getD f 0
+      let now := s.uses.fold (fun now i u =>
+        if hasPlace m i && (u.rets > 0 || u.passes.any fun (h, j) => hasPlace (cur.getD h 0) j) then now ||| placeBit i
+        else now) old
+      if now == old then acc else (acc.1.insert f now, true)) (cur, false)
+  if changed then reach infos word cur' else cur'
+
+/-! ### The functions that return boxes -/
+
+-- a function and the places it takes as words
+abbrev Key := Nat × Nat
+
+private structure Facts where
+  fns : Fns
+  infos : Std.HashMap Nat Info
+  arity : Std.HashMap Nat Nat
+  -- by function: the result positions that are objects and at which every `ret` could return a box
+  objRets : Std.HashMap Nat Nat
+  -- by function: the word places, and those of them that need a box
+  word : Std.HashMap Nat Nat
+  box : Std.HashMap Nat Nat
+  -- the result positions at which the function at these places is still assumed to return boxes (absent: at
+  -- all of `objRets`)
+  boxy : Std.HashMap Key Nat
+
+-- the result positions at which the function at these places returns boxes
+private def Facts.retBoxes (fx : Facts) (k : Key) : Nat :=
+  fx.objRets.getD k.1 0 &&& fx.boxy.getD k allPlaces
+
+-- What a call of g with the words of the places `mask` in sight becomes: whether it names the second form, and
+-- the result positions at which that form returns a word.
+private def Facts.choose (fx : Facts) (g mask : Nat) : Bool × Nat :=
+  let r := fx.retBoxes (g, mask)
+  let use := r != 0 || (mask ^^^ (mask &&& fx.box.getD g 0)) != 0
+  (use, r)
+
+-- the places of a call's arguments that go as words: a word place whose argument has its word in sight (`hasWord`)
+-- or is a box in sight (`isBoxed`), and is a box in sight where the place needs one
+private def Facts.maskOf (fx : Facts) (g : Nat) (ys : List Int) (hasWord isBoxed : Nat → Bool) : Nat :=
+  let word := fx.word.getD g 0
+  let needs := fx.box.getD g 0
+  if word == 0 then 0
+  else (enumL ys).foldl (fun m (i, y) =>
+    if y >= 0 && hasPlace word i && (hasWord y.toNat || isBoxed y.toNat) && (!hasPlace needs i || isBoxed y.toNat)
+    then m ||| placeBit i else m) 0
+
+-- a call that may name a second form: of a function with parameters that the pass knows
+private def Facts.formCall (fx : Facts) (n : N) : Bool :=
+  isPlainCall n && fx.infos.contains (fapFn (vdeclExpr n)) && fx.arity.getD (fapFn (vdeclExpr n)) 0 > 0
+
+-- the call of a function without parameters that the pass knows
+private def Facts.constCall (fx : Facts) (n : N) : Bool :=
+  isConstCall n && fx.infos.contains (fapFn (vdeclExpr n)) && fx.arity.getD (fapFn (vdeclExpr n)) 1 == 0
+
+private structure Abs where
+  -- the result positions at which every `ret` so far returns a box in sight
+  rets : Nat := allPlaces
+  -- the second forms the calls name
+  reqs : List Key := []
+  -- the functions whose returning boxes the walk used
+  relied : List Key := []
+
+-- `words`: the objects whose word is in sight; `boxed`: the boxes in sight
+private partial def absGo (fx : Facts) (words boxed : VSet) (n : N) (acc : Abs) : Abs :=
+  if n.op == opVDecl then
+    let e := vdeclExpr n
+    let x := vdeclVar n
+    if isFail n then acc
+    else if isBox fx.fns n then absGo fx (vsInsert words x) (vsInsert boxed x) (bodyOf n) acc
+    else if isUnbox fx.fns n then absGo fx (vsInsert words (intAt 0 e.ys).toNat) boxed (bodyOf n) acc
+    else if fx.constCall n then
+      if fx.retBoxes (fapFn e, 0) != 0 then
+        absGo fx words (vsInsert boxed x) (bodyOf n) { acc with relied := (fapFn e, 0) :: acc.relied }
+      else absGo fx words boxed (bodyOf n) acc
+    else if fx.formCall n then
+      let g := fapFn e
+      let mask := fx.maskOf g e.ys (vsContains words) (vsContains boxed)
+      let (use, rm) := fx.choose g mask
+      let acc := if use then { acc with reqs := (g, mask) :: acc.reqs } else acc
+      if rm != 0 then
+        -- the results at the positions where the second form returns a word are boxes in sight
+        let got := fun (s : VSet) => (enumL (bindVars (vdeclBinds n))).foldl
+          (fun (s : VSet) (j, y) => if hasPlace rm j then vsInsert s y else s) s
+        absGo fx (got words) (got boxed) (bodyOf n) { acc with relied := (g, mask) :: acc.relied }
+      else absGo fx words boxed (bodyOf n) acc
+    else absGo fx words boxed (bodyOf n) acc
+  else if n.op == opJDecl then absGo fx words boxed (bodyOf n) (absGo fx words boxed (jdeclBody n) acc)
+  else if n.op == opCase then (caseAlts n).foldl (fun acc alt => absGo fx words boxed (altBody alt) acc) acc
+  else if n.op == opRet then { acc with rets := acc.rets &&& retPlaces n.ys (vsContains boxed) }
+  else if isTerminal n then acc
+  else absGo fx words boxed (bodyOf n) acc
+
+-- the body of a function at the places `mask`: its parameters there have their words in sight, and are boxes in
+-- sight where the place needs one
+private def absDecl (fx : Facts) (d : Decl) (mask : Nat) : Abs :=
+  let needs := fx.box.getD d.f 0
+  let (words, boxed) := (enumL d.xs).foldl (fun (acc : VSet × VSet) (i, p) =>
+    if hasPlace mask i then (vsInsert acc.1 p.x, if hasPlace needs i then vsInsert acc.2 p.x else acc.2) else acc)
+    (vsEmpty, vsEmpty)
+  absGo fx words boxed d.body {}
+
+-- The positions at which functions do not return boxes, by a list of work: a function at its places is looked
+-- at once, and again when one it relied on (itself too) was found not to return boxes at a position.
+private partial def demote (byFn : Std.HashMap Nat Decl) (fx : Facts) (work : List Key)
+    (deps : Std.HashMap Key (List Key)) (done : Std.HashMap Key Unit) : Facts :=
+  match work with
+  | [] => fx
+  | k :: work =>
+    if done.contains k then demote byFn fx work deps done
+    else match byFn[k.1]? with
+      | none => demote byFn fx work deps (done.insert k ())
+      | some d =>
+        let a := absDecl fx d k.2
+        let deps := a.relied.foldl (fun (m : Std.HashMap Key (List Key)) c => m.insert c (k :: m.getD c [])) deps
+        let cur := fx.retBoxes k
+        let now := cur &&& a.rets
+        if now != cur then
+          let again := deps.getD k []
+          let done := again.foldl (fun (m : Std.HashMap Key Unit) k' => m.erase k') (done.insert k ())
+          demote byFn { fx with boxy := fx.boxy.insert k now } (again ++ a.reqs ++ work) deps done
+        else demote byFn fx (a.reqs ++ work) deps (done.insert k ())
+
+-- every second form that the calls reached from `work` name (`named`), the functions whose own body names one
+-- (`naming`), and the functions found not to return boxes at a position they were assumed to, each with the
+-- positions left
+private partial def explore (fx : Facts) (byFn : Std.HashMap Nat Decl) (work : List Key)
+    (seen named : Std.HashMap Key Unit) (naming : VSet) (lost : List (Key × Nat)) :
+    Std.HashMap Key Unit × VSet × List (Key × Nat) :=
+  match work with
+  | [] => (named, naming, lost)
+  | k :: work =>
+    if seen.contains k then explore fx byFn work seen named naming lost
+    else match byFn[k.1]? with
+      | none => explore fx byFn work (seen.insert k ()) named naming lost
+      | some d =>
+        let a := absDecl fx d k.2
+        let cur := fx.retBoxes k
+        let lost := if (cur &&& a.rets) != cur then (k, cur &&& a.rets) :: lost else lost
+        let named := a.reqs.foldl (fun (m : Std.HashMap Key Unit) r => m.insert r ()) named
+        let naming := if k.2 == 0 && !a.reqs.isEmpty then vsInsert naming k.1 else naming
+        explore fx byFn (a.reqs ++ work) (seen.insert k ()) named naming lost
+
+-- Rounds until no function loses the assumption (after `demote`, one). Each round looks at every function as it
+-- is (the places 0: what its own body's calls name, and whether it returns boxes, which a function without
+-- parameters is asked) and at every second form named.
+private partial def settle (fx : Facts) (byFn : Std.HashMap Nat Decl) (order : List Nat) :
+    Facts × Std.HashMap Key Unit × VSet :=
+  let (named, naming, lost) := explore fx byFn (order.map fun f => (f, 0)) {} {} vsEmpty []
+  if lost.isEmpty then (fx, named, naming)
+  else settle { fx with boxy := lost.foldl (fun m (k, now) => m.insert k now) fx.boxy } byFn order
+
+/-! ### Writing a body -/
+
+private structure Cx where
+  fx : Facts
+  -- a second form's number
+  forms : Std.HashMap Key Nat
+  -- the body is a second form's
+  form : Bool
+  -- the result positions at which the body returns the word (a second form's; 0 in a function's own body)
+  out : Nat
+
+private structure St where
+  next : Nat
+  -- false: a `ret` of a body that returns a word had no box in sight, or a call named a second form that is
+  -- not written
+  ok : Bool := true
+  -- the calls that name a second form
+  calls : Nat := 0
+
+private def renE (m : IMap) (e : N) : N :=
+  if e.op == opReuse then { e with ys := renIdx m (intAt 0 e.ys) :: intAt 1 e.ys :: renArgs m (e.ys.drop 2) }
+  else if e.op == opAp then { e with a := renIdx m e.a, ys := renArgs m e.ys }
+  else if e.ys.isEmpty || e.op == opLit || e.op == opLitStr then e
+  else { e with ys := renArgs m e.ys }
+
+-- the word of the object y, reading it where only the box is in sight: the word's variable, the reader's binding
+-- if one is written, and the next free variable
+private def wordVar (fns : Fns) (words : IMap) (y : Nat) (next : Nat) : Nat × List N × Nat :=
+  let w := imFind words y
+  if w >= 0 then (w.toNat, [], next)
+  else (next, [mkVDecl next tyI64 (mkFapSame fns.unbox [(y : Int)]) mkUnreachable], next + 1)
+
+mutual
+-- `words`: an object's variable and the variable of its word; `boxed`: the boxes in sight; `sub`: the variables
+-- that are written as another one (a reader's result as the word, a word parameter's object as its box);
+-- `rev`: the instructions written so far, the last one first, each with its rest cut off.
+-- (The maps are trees: an alternative's entries leave no trace in the next one's, and nothing is copied.)
+private partial def rw (cx : Cx) (words : IMap) (boxed : VSet) (sub : IMap) (n : N) (st : St)
+    (rev : List N) : N × St :=
+  if n.op == opVDecl then
+    let k := bodyOf n
+    let e := renE sub (vdeclExpr n)
+    rwBind cx words boxed sub { n with kids := [e, mkUnreachable] } e (vdeclVar n) k st rev
+  else if n.op == opJDecl then
+    let (v, st) := rw cx words boxed sub (jdeclBody n) st []
+    rw cx words boxed sub (bodyOf n) st ({ n with kids := [v, mkUnreachable] } :: rev)
+  else if n.op == opCase then
+    let (alts, st) := rwAlts cx words boxed sub (caseAlts n) st
+    (reshapeRev rev { n with a := renIdx sub n.a, kids := alts }, st)
+  else if n.op == opRet then
+    if cx.out == 0 then (reshapeRev rev { n with ys := renArgs sub n.ys }, st)
+    else
+      -- the word at each position of the mask, read from the box where only the box is in sight
+      let (ys, binds, _, next, ok) := (enumL n.ys).foldl
+        (fun (acc : List Int × List N × IMap × Nat × Bool) (j, y) =>
+          let (ys, binds, words, next, ok) := acc
+          let y := renIdx sub y
+          if !hasPlace cx.out j then (y :: ys, binds, words, next, ok)
+          else if y >= 0 && vsContains boxed y.toNat then
+            let (w, bs, next) := wordVar cx.fx.fns words y.toNat next
+            ((w : Int) :: ys, bs ++ binds, (if bs.isEmpty then words else imInsert words y.toNat w), next, ok)
+          else (y :: ys, binds, words, next, false))
+        ([], [], words, st.next, cx.out >>> n.ys.length == 0)
+      if ok then (reshapeRev (binds ++ rev) (mkRet ys.reverse), { st with next })
+      else (reshapeRev rev mkUnreachable, { st with ok := false })
+  else if n.op == opJmp then (reshapeRev rev { n with ys := renArgs sub n.ys }, st)
+  else if isTerminal n then (reshapeRev rev n, st)
+  else if n.op == opMData then rw cx words boxed sub (bodyOf n) st (setBody n mkUnreachable :: rev)
+  else rw cx words boxed sub (bodyOf n) st (setBody (renIns sub n) mkUnreachable :: rev)
+private partial def rwAlts (cx : Cx) (words : IMap) (boxed : VSet) (sub : IMap) :
+    List N → St → List N × St
+  | [], st => ([], st)
+  | alt :: alts, st =>
+    let (b, st) := rw cx words boxed sub (altBody alt) st []
+    let (rest, st) := rwAlts cx words boxed sub alts st
+    (altSetBody alt b :: rest, st)
+-- the binding `n` of x to e (its variables already written as they stand, its rest cut off), before the rest k
+private partial def rwBind (cx : Cx) (words : IMap) (boxed : VSet) (sub : IMap) (n e : N) (x : Nat)
+    (k : N) (st : St) (rev : List N) : N × St :=
+  let fx := cx.fx
+  if isFail n then
+    -- nothing runs after it: a second form ends here (its rest would name the function's results and
+    -- parameters), the function keeps its rest with the names it has now
+    if cx.form then (reshapeRev (n :: rev) mkUnreachable, st)
+    else (reshapeRev (n :: rev) (mapVarsGo sub k), st)
+  else if isBox fx.fns n then
+    rw cx (imInsert words x (intAt 0 e.ys).toNat) (vsInsert boxed x) sub k st (n :: rev)
+  else if isUnbox fx.fns n then
+    let y := (intAt 0 e.ys).toNat
+    let w := imFind words y
+    -- the reader of an object whose word is in sight is that word
+    if w >= 0 then rw cx words boxed (imInsert sub x w.toNat) k st ((guardOf fx.fns e).toList ++ rev)
+    else rw cx (imInsert words y x) boxed sub k st (n :: rev)
+  else if fx.constCall n then
+    rw cx words (if fx.retBoxes (fapFn e, 0) != 0 then vsInsert boxed x else boxed) sub k st (n :: rev)
+  else if fx.formCall n then
+    let g := fapFn e
+    let mask := fx.maskOf g e.ys (fun y => imFind words y >= 0) (vsContains boxed)
+    let (use, rm) := fx.choose g mask
+    match use, cx.forms[(g, mask)]? with
+    | true, some f =>
+      -- the arguments: the word at a place of the mask, read from the box where only the box is in sight
+      let (ys, binds, words, next) := (enumL e.ys).foldl
+        (fun (acc : List Int × List N × IMap × Nat) (i, y) =>
+          let (ys, binds, words, next) := acc
+          if hasPlace mask i then
+            let (w, bs, next) := wordVar fx.fns words y.toNat next
+            (((w : Int) :: ys), bs ++ binds, (if bs.isEmpty then words else imInsert words y.toNat w), next)
+          else (y :: ys, binds, words, next)) ([], [], words, st.next)
+      let call := { e with a := (f : Int), ys := ys.reverse }
+      let st := { st with next, calls := st.calls + 1 }
+      if rm != 0 then
+        -- the second form's words, and the box of each for what needs the object (dropped where nothing does)
+        let (flat, boxes, words, boxed, next) := (enumL (bindPairs (vdeclBinds n))).foldl
+          (fun (acc : List Int × List N × IMap × VSet × Nat) (j, (y, ty)) =>
+            let (flat, boxes, words, boxed, next) := acc
+            if hasPlace rm j then
+              (tyI64 :: (next : Int) :: flat,
+                mkVDecl y ty (mkFapSame fx.fns.box [(next : Int)]) mkUnreachable :: boxes,
+                imInsert words y next, vsInsert boxed y, next + 1)
+            else (ty :: (y : Int) :: flat, boxes, words, boxed, next))
+          ([], [], words, boxed, st.next)
+        match flat.reverse with
+        | w :: ty :: extra =>
+          rw cx words boxed sub k { st with next }
+            (boxes ++ mkVDecls w.toNat ty extra call mkUnreachable :: binds ++ rev)
+        | _ => (reshapeRev (n :: rev) mkUnreachable, { st with ok := false })
+      else rw cx words boxed sub k st ({ n with kids := [call, mkUnreachable] } :: binds ++ rev)
+    | true, none => (reshapeRev (n :: rev) mkUnreachable, { st with ok := false })
+    | false, _ => rw cx words boxed sub k st (n :: rev)
+  else rw cx words boxed sub k st (n :: rev)
+end
+
+-- every variable a body names (not the ones it only binds)
+private partial def usedGo (n : N) (s : VSet) : VSet :=
+  let add := fun (s : VSet) (ys : List Int) => ys.foldl (fun (s : VSet) y => if y < 0 then s else vsInsert s y.toNat) s
+  if n.op == opVDecl then usedGo (bodyOf n) (add s (exprVars (vdeclExpr n)))
+  else if n.op == opJDecl then usedGo (bodyOf n) (usedGo (jdeclBody n) s)
+  else if n.op == opCase then (caseAlts n).foldl (fun s alt => usedGo (altBody alt) s) (add s [n.a])
+  else if n.op == opRet || n.op == opJmp then add s n.ys
+  else if n.op == opUnreachable then s
+  else if n.op == opMData then usedGo (bodyOf n) s
+  else usedGo (bodyOf n) (add s (insUses n))
+
+-- a box that nothing reads is not written (the simplifier's rule for the writer: lib/lrc/KnownApply.rsd
+-- `reshapeCtorRev`); the guard of its call stands in its place
+private partial def dropGo (fns : Fns) (used : VSet) (n : N) (rev : List N) : N :=
+  if n.op == opVDecl then
+    if isBox fns n && !vsContains used (vdeclVar n) then
+      dropGo fns used (bodyOf n) ((guardOf fns (vdeclExpr n)).toList ++ rev)
+    else dropGo fns used (bodyOf n) (setBody n mkUnreachable :: rev)
+  else if n.op == opJDecl then
+    dropGo fns used (bodyOf n) ({ n with kids := [dropGo fns used (jdeclBody n) [], mkUnreachable] } :: rev)
+  else if n.op == opCase then
+    reshapeRev rev { n with kids := (caseAlts n).map fun alt => altSetBody alt (dropGo fns used (altBody alt) []) }
+  else if isTerminal n then reshapeRev rev n
+  else dropGo fns used (bodyOf n) (setBody n mkUnreachable :: rev)
+
+private def dropDead (fns : Fns) (body : N) : N := dropGo fns (usedGo body vsEmpty) body []
+
+-- The body of d at the places `mask`. A parameter of the mask keeps its variable for the word; its object is a
+-- new variable, bound at the head of the body to the writer's box of the word where the place needs a box (at a
+-- place that needs none nothing names the object).
+private def rewrite (cx : Cx) (d : Decl) (mask : Nat) : N × St :=
+  let needs := cx.fx.box.getD d.f 0
+  let (words, boxed, sub, head, next) := (enumL d.xs).foldl
+    (fun (acc : IMap × VSet × IMap × List N × Nat) (i, p) =>
+      let (words, boxed, sub, head, next) := acc
+      if !hasPlace mask i then acc
+      else if hasPlace needs i then
+        (imInsert words next p.x, vsInsert boxed next, imInsert sub p.x next,
+          mkVDecl next p.ty (mkFapSame cx.fx.fns.box [(p.x : Int)]) mkUnreachable :: head, next + 1)
+      else (imInsert words next p.x, boxed, imInsert sub p.x next, head, next + 1))
+    (imEmpty, vsEmpty, imEmpty, [], declMaxIndex d + 1)
+  let (body, st) := rw cx words boxed sub d.body { next } head
+  (dropDead cx.fx.fns body, st)
+
+/-! ### The check
+
+The two bodies instruction by instruction. A term (`tVar`, `tRead`): what a variable of the output stands for
+over the input's variables. The checker is given the pass's table (each second form's function, places and the
+result positions it returns as words; the places that need a box; the functions without parameters that return
+boxes) and reads the two bodies;
+it does not look for anything. -/
+
+-- a term as a number: the input's variable x, or the reader's word of the input's object x
+def tVar (x : Nat) : Nat := 2 * x
+def tRead (x : Nat) : Nat := 2 * x + 1
+
+structure Form where
+  fn : Nat
+  mask : Nat
+  -- the result positions it returns as words
+  rets : Nat
+  deriving Inhabited
+
+structure Table where
+  fns : Fns
+  -- a second form's number: what it is
+  forms : Std.HashMap Nat Form := {}
+  -- by function: the places that need a box
+  box : Std.HashMap Nat Nat := {}
+  -- the functions without parameters whose every result is a box in sight
+  consts : Std.HashMap Nat Unit := {}
+  deriving Inhabited
+
+-- (the maps are trees, as in the rewriting: an alternative's entries cost nothing in the next one)
+private structure Chk where
+  -- the output's variables: the term each stands for
+  out : IMap := imEmpty
+  -- the input's variables that are a reader's result: what they are
+  word : IMap := imEmpty
+  -- the input's boxes: the word in each
+  boxOf : IMap := imEmpty
+  -- the input's objects that are boxes in sight
+  boxed : VSet := vsEmpty
+
+-- an input variable as a term: a reader's result is what it reads
+private def Chk.inp (c : Chk) (x : Nat) : Nat :=
+  let t := imFind c.word x
+  if t >= 0 then t.toNat else tVar x
+
+-- the reader's word of the input's object y: the word of the box where y is one
+private def Chk.readOf (c : Chk) (y : Nat) : Nat :=
+  let t := imFind c.boxOf y
+  if t >= 0 then t.toNat else tRead y
+
+-- the term of the output's variable o is t
+private def Chk.outIs (c : Chk) (o : Int) (t : Nat) : Bool :=
+  o >= 0 && imFind c.out o.toNat == (t : Int)
+
+private def Chk.sameArg (c : Chk) (o i : Int) : Bool :=
+  if o < 0 || i < 0 then o == i else c.outIs o (c.inp i.toNat)
+
+private def sameArgsGo (c : Chk) : List Int → List Int → Bool
+  | [], [] => true
+  | o :: os, i :: is => c.sameArg o i && sameArgsGo c os is
+  | _, _ => false
+
+private def Chk.sameArgs (c : Chk) (os is : List Int) : Bool := sameArgsGo c os is
+
+private def Chk.bind (c : Chk) (xs : List Nat) : Chk :=
+  { c with out := xs.foldl (fun m x => imInsert m x (tVar x)) c.out }
+
+-- an expression's fields apart from its variables
+private def sameHead (o i : N) : Bool :=
+  o.op == i.op && o.b == i.b && o.c == i.c && o.d == i.d && o.s == i.s
+    && (o.op == opAp || o.a == i.a) && o.kids.length == i.kids.length
+
+private partial def sameTree (o i : N) : Bool :=
+  o.op == i.op && o.a == i.a && o.b == i.b && o.c == i.c && o.d == i.d && o.s == i.s && o.ys == i.ys
+    && o.kids.length == i.kids.length && (o.kids.zip i.kids).all fun (x, y) => sameTree x y
+
+private def sameFields (o i : N) : Bool :=
+  o.op == i.op && o.a == i.a && o.b == i.b && o.c == i.c && o.d == i.d && o.s == i.s && o.ys == i.ys
+
+-- The two bodies are the same body. Along a body's instructions this is a loop (a body is as deep as it is long:
+-- the largest of the compiler's own have some hundred thousand instructions); an expression, a join point's body
+-- and an alternative are looked at on their own.
+private partial def sameBody (o i : N) : Bool :=
+  if !sameFields o i then false
+  else if i.op == opVDecl then sameTree (vdeclExpr o) (vdeclExpr i) && sameBody (bodyOf o) (bodyOf i)
+  else if i.op == opJDecl then sameBody (jdeclBody o) (jdeclBody i) && sameBody (bodyOf o) (bodyOf i)
+  else if i.op == opCase then
+    o.kids.length == i.kids.length
+      && (o.kids.zip i.kids).all fun (x, y) => sameFields x y && sameBody (altBody x) (altBody y)
+  else if isTerminal i then true
+  else sameBody (bodyOf o) (bodyOf i)
+
+-- the two expressions name the same things
+private def Chk.sameExpr (c : Chk) (o i : N) : Bool :=
+  if !sameHead o i then false
+  else if o.op == opLit || o.op == opLitStr then sameTree o i
+  else if o.op == opReuse then
+    c.sameArg (intAt 0 o.ys) (intAt 0 i.ys) && intAt 1 o.ys == intAt 1 i.ys && c.sameArgs (o.ys.drop 2) (i.ys.drop 2)
+  else (o.op != opAp || c.sameArg o.a i.a) && c.sameArgs o.ys i.ys
+
+mutual
+-- `imax`: the input's largest variable (a variable above it is one the pass wrote); `word`: the result positions
+-- at which the output returns the reader's word of what the input returns; `claim`: the one result of the input
+-- is to be a box in sight
+private partial def chk (t : Table) (imax : Nat) (word : Nat) (claim : Bool) (c : Chk) (o i : N) : Bool :=
+  -- a writer or a reader that the pass wrote: its variable is above the input's, and it runs at the caller's fuel
+  if isBox t.fns o && vdeclVar o > imax then
+    -- the box of the reader's word of a box in sight is that box
+    let tm := imFind c.out (intAt 0 (vdeclExpr o).ys).toNat
+    let y := tm.toNat / 2
+    tm >= 0 && tm.toNat % 2 == 1 && vsContains c.boxed y && (vdeclExpr o).b < 0
+      && chk t imax word claim { c with out := imInsert c.out (vdeclVar o) (tVar y) } (bodyOf o) i
+  else if isUnbox t.fns o && vdeclVar o > imax then
+    -- the reader on a box in sight
+    let tm := imFind c.out (intAt 0 (vdeclExpr o).ys).toNat
+    let y := tm.toNat / 2
+    tm >= 0 && tm.toNat % 2 == 0 && vsContains c.boxed y && (vdeclExpr o).b < 0
+      && chk t imax word claim { c with out := imInsert c.out (vdeclVar o) (c.readOf y) } (bodyOf o) i
+  else if isBox t.fns i then
+    let x := vdeclVar i
+    let w := c.inp (intAt 0 (vdeclExpr i).ys).toNat
+    let c := { c with boxOf := imInsert c.boxOf x w, boxed := vsInsert c.boxed x }
+    -- the same binding in the output, or the box is not written there and its call's guard stands in its place
+    if isBox t.fns o && vdeclVar o == x then
+      c.outIs (intAt 0 (vdeclExpr o).ys) w && sameHead (vdeclExpr o) (vdeclExpr i)
+        && vdeclTy o == vdeclTy i && chk t imax word claim (c.bind [x]) (bodyOf o) (bodyOf i)
+    else chkGone t imax word claim c o i
+  else if isUnbox t.fns i then
+    let u := vdeclVar i
+    let r := c.readOf (intAt 0 (vdeclExpr i).ys).toNat
+    let c := { c with word := imInsert c.word u r }
+    -- the same binding in the output, or the word is named there in its place and the call's guard stands here
+    if isUnbox t.fns o && vdeclVar o == u then
+      c.sameArg (intAt 0 (vdeclExpr o).ys) (intAt 0 (vdeclExpr i).ys) && sameHead (vdeclExpr o) (vdeclExpr i)
+        && vdeclTy o == vdeclTy i && chk t imax word claim { c with out := imInsert c.out u r } (bodyOf o) (bodyOf i)
+    else chkGone t imax word claim c o i
+  else if i.op == opVDecl then
+    if o.op != opVDecl then false
+    else
+      let eo := vdeclExpr o
+      let ei := vdeclExpr i
+      match (if eo.op == opFap && ei.op == opFap && eo.a != ei.a then t.forms[fapFn eo]? else none) with
+      | some form =>
+        -- a call of a second form: its function on the boxes
+        let needs := t.box.getD form.fn 0
+        let args := (enumL (eo.ys.zip ei.ys)).all fun (k, (yo, yi)) =>
+          if hasPlace form.mask k then
+            yi >= 0 && c.outIs yo (c.readOf yi.toNat)
+              && (!hasPlace needs k || vsContains c.boxed yi.toNat)
+          else c.sameArg yo yi
+        let bo := bindPairs (vdeclBinds o)
+        let bi := bindPairs (vdeclBinds i)
+        -- each result: at a position where the form returns a word, a variable the pass wrote (each above the
+        -- one before), of the word's type, which stands for the reader's word of the input's result, and that
+        -- result is a box in sight; at any other position the input's own binding
+        let (good, c', ws, _) := (enumL (bo.zip bi)).foldl
+          (fun (acc : Bool × Chk × List (Nat × Nat × Int) × Nat) (j, ((w, tw), (x, tx))) =>
+            let (good, c', ws, last) := acc
+            if hasPlace form.rets j then
+              (good && w > last && tw == tyI64,
+                { c' with out := imInsert c'.out w (tRead x), boxed := vsInsert c'.boxed x }, (w, x, tx) :: ws, w)
+            else (good && w == x && tw == tx, c'.bind [x], ws, last))
+          (true, c, [], imax)
+        form.fn == fapFn ei && isPlainCall i && bo.length == bi.length && eo.ys.length == ei.ys.length && args
+          && eo.b == ei.b && eo.d == ei.d && eo.c == ei.c && eo.s == ei.s
+          && form.rets >>> bi.length == 0 && good
+          && chkBoxes t imax word claim c' ws.reverse (bodyOf o) (bodyOf i)
+      | none =>
+        let c' := c.bind (bindVars (vdeclBinds i))
+        let c' := if isConstCall i && t.consts.contains (fapFn ei) then { c' with boxed := vsInsert c'.boxed (vdeclVar i) }
+          else c'
+        vdeclBinds o == vdeclBinds i && c.sameExpr eo ei
+          -- nothing runs after a failure: a second form ends there
+          && ((isFail i && (bodyOf o).op == opUnreachable) || chk t imax word claim c' (bodyOf o) (bodyOf i))
+  else if i.op == opJDecl then
+    o.op == opJDecl && o.a == i.a && o.ys == i.ys
+      && chk t imax word claim (c.bind (paramVars (jdeclParams i))) (jdeclBody o) (jdeclBody i)
+      && chk t imax word claim c (bodyOf o) (bodyOf i)
+  else if i.op == opCase then
+    o.op == opCase && c.sameArg o.a i.a && o.b == i.b && chkAlts t imax word claim c (caseAlts o) (caseAlts i)
+  else if i.op == opRet then
+    -- at a position of `word` the input's result is a box in sight and the output returns its reader's word; at
+    -- any other the same result (with `claim`: a box in sight)
+    o.op == opRet && o.ys.length == i.ys.length && word >>> i.ys.length == 0 && (!claim || i.ys.length == 1)
+      && (enumL (o.ys.zip i.ys)).all (fun (j, (yo, y)) =>
+        (!(hasPlace word j || claim) || (y >= 0 && vsContains c.boxed y.toNat))
+          && (if hasPlace word j then y >= 0 && c.outIs yo (c.readOf y.toNat) else c.sameArg yo y))
+  else if i.op == opJmp then o.op == opJmp && o.a == i.a && c.sameArgs o.ys i.ys
+  else if i.op == opUnreachable then o.op == opUnreachable
+  else if i.op == opMData then
+    o.op == opMData && o.a == i.a && o.b == i.b && o.c == i.c && o.d == i.d && o.ys == i.ys
+      && chk t imax word claim c (bodyOf o) (bodyOf i)
+  else
+    o.op == i.op && o.b == i.b && o.c == i.c && o.d == i.d && o.s == i.s && c.sameArg o.a i.a && c.sameArgs o.ys i.ys
+      && chk t imax word claim c (bodyOf o) (bodyOf i)
+-- the boxes of a second form's words under the input's variables (`ws`: the word, the input's variable, its
+-- type, in the order of the results), where the output still needs the objects: each stands there, written at
+-- the caller's own fuel, or is left out
+private partial def chkBoxes (t : Table) (imax : Nat) (word : Nat) (claim : Bool) (c : Chk)
+    (ws : List (Nat × Nat × Int)) (o i : N) : Bool :=
+  match ws with
+  | [] => chk t imax word claim c o i
+  | (w, x, ty) :: ws =>
+    if isBox t.fns o && vdeclVar o == x && intAt 0 (vdeclExpr o).ys == (w : Int) && vdeclTy o == ty
+        && (vdeclExpr o).b < 0 then
+      chkBoxes t imax word claim (c.bind [x]) ws (bodyOf o) i
+    else chkBoxes t imax word claim c ws o i
+-- the input's call `i` of a worker is not made in the output: the guard of the call stands there, where it has one
+private partial def chkGone (t : Table) (imax : Nat) (word : Nat) (claim : Bool) (c : Chk) (o i : N) : Bool :=
+  match guardOf t.fns (vdeclExpr i) with
+  | none => chk t imax word claim c o (bodyOf i)
+  | some g =>
+    o.op == opMData && o.a == g.a && o.b == g.b && o.c == g.c && o.d == g.d && o.ys == g.ys
+      && chk t imax word claim c (bodyOf o) (bodyOf i)
+private partial def chkAlts (t : Table) (imax : Nat) (word : Nat) (claim : Bool) (c : Chk) : List N → List N → Bool
+  | [], [] => true
+  | o :: os, i :: is =>
+    o.op == i.op && o.a == i.a && o.b == i.b && o.c == i.c && o.d == i.d && o.ys == i.ys && o.s == i.s
+      && chk t imax word claim c (altBody o) (altBody i) && chkAlts t imax word claim c os is
+  | _, _ => false
+end
+
+-- The output against the input: every declaration of the input stands at its number, as it was or with its body
+-- checked against the one it had; every further declaration is a second form of the table, its parameters and
+-- result as the table says and its body checked against its function's; every function the table names as one
+-- that returns boxes does.
+def accepts (t : Table) (inp out : List Decl) : Bool :=
+  let byFn : Std.HashMap Nat Decl := inp.foldl (fun m d => m.insert d.f d) {}
+  let params := fun (d : Decl) => (paramVars d.xs).foldl (fun (m : IMap) x => imInsert m x (tVar x)) imEmpty
+  let first := (out.take inp.length).zip inp
+  first.length == inp.length
+    && first.all (fun (o, i) =>
+      o.f == i.f && o.xs == i.xs && o.rets == i.rets && o.ext == i.ext && o.fuelFree == i.fuelFree
+        && o.cloSlot == i.cloSlot
+        && (i.ext || sameBody o.body i.body || chk t (declMaxIndex i) 0 false { out := params i } o.body i.body))
+    && (out.drop inp.length).all (fun o =>
+      match t.forms[o.f]? with
+      | none => false
+      | some form => match byFn[form.fn]? with
+        | none => false
+        | some i =>
+          let needs := t.box.getD i.f 0
+          let xs := (enumL i.xs).map fun (k, p) =>
+            if hasPlace form.mask k then ({ x := p.x, borrow := false, ty := tyI64 } : Param) else p
+          let c : Chk := (enumL i.xs).foldl (fun (c : Chk) (k, p) =>
+            if hasPlace form.mask k then
+              { c with out := imInsert c.out p.x (tRead p.x),
+                       boxed := if hasPlace needs k then vsInsert c.boxed p.x else c.boxed }
+            else c) { out := params i }
+          !i.ext && !o.ext && o.xs == xs
+            && o.rets == ((enumL i.rets).map fun (j, ty) => if hasPlace form.rets j then tyI64 else ty)
+            && o.fuelFree == i.fuelFree && o.cloSlot.isNone
+            && form.rets >>> i.rets.length == 0
+            && (enumL i.rets).all (fun (j, ty) => !hasPlace form.rets j || tyIsObj ty)
+            && (enumL i.xs).all (fun (k, p) => !hasPlace form.mask k || tyIsObj p.ty)
+            && chk t (declMaxIndex i) form.rets false c o.body i.body)
+    && t.consts.fold (fun ok f _ => ok && match byFn[f]? with
+      | some i => !i.ext && i.xs.isEmpty && chk t (declMaxIndex i) 0 true {} i.body i.body
+      | none => false) true
+
+/-! ### The pass -/
+
+structure Result where
+  decls : List Decl
+  -- the second forms written and the calls that name one
+  forms : Nat := 0
+  calls : Nat := 0
+  -- false: the output failed the check, and `decls` are the declarations as they were given
+  ok : Bool := true
+  -- the table the check ran with
+  table : Table := { fns := { box := 0, unbox := 0 } }
+  deriving Inhabited
+
+-- a function whose body the pass may change: of the program, not the stage's own, not one of the two workers
+private def included (region : KnownApply.Region) (fns : Fns) (d : Decl) : Bool :=
+  !d.ext && d.f >= region.first && d.f != region.applyFn && d.body.op != opUnreachable
+    && !(region.imageFns > 0 && isOwnFn region.imageFns d.f) && d.f != fns.box && d.f != fns.unbox
+
+-- the output and its table, before the check
+def rewriteAll (region : KnownApply.Region) (fns : Fns) (decls : List Decl) : Result := Id.run do
+  let mut byFn : Std.HashMap Nat Decl := {}
+  let mut top := 0
+  let mut rev : List Nat := []
+  for d in decls do
+    top := max top d.f
+    if included region fns d then
+      byFn := byFn.insert d.f d
+      rev := d.f :: rev
+  let mine := rev.reverse
+  let callable := fun f => byFn.contains f
+  let mut scanned : Std.HashMap Nat Info := {}
+  let mut arity : Std.HashMap Nat Nat := {}
+  for f in mine do
+    match byFn[f]? with
+    | none => pure ()
+    | some d =>
+      let place : Std.HashMap Nat Nat := (enumL d.xs).foldl (fun m (i, p) =>
+        if tyIsObj p.ty then m.insert p.x i else m) {}
+      let s := scan fns callable d.body { place }
+      if !s.bad then
+        scanned := scanned.insert f s
+        arity := arity.insert f d.xs.length
+  -- a body with a form the pass does not know is no callee of a second form: a parameter handed to it needs
+  -- the object
+  let known := scanned
+  let infos := known.fold (fun (m : Std.HashMap Nat Info) f s =>
+    m.insert f { s with uses := s.uses.fold (fun (us : Std.HashMap Nat ParamUse) i u =>
+      let (keep, lost) := u.passes.partition fun (h, _) => known.contains h
+      us.insert i { u with passes := keep, cell := u.cell || !lost.isEmpty }) {} }) known
+  let order := mine.filter infos.contains
+  let mut start : Std.HashMap Nat Nat := {}
+  let mut objRets : Std.HashMap Nat Nat := {}
+  for f in order do
+    match byFn[f]?, infos[f]? with
+    | some d, some s =>
+      start := start.insert f (startPlaces d s)
+      -- (a function without parameters is asked only as a constant, which has one result)
+      let objs := (enumL d.rets).foldl (fun m (j, ty) => if tyIsObj ty then m ||| placeBit j else m) 0
+      let m := if d.xs.isEmpty && d.rets.length != 1 then 0 else objs &&& s.rets
+      if m != 0 then objRets := objRets.insert f m
+    | _, _ => pure ()
+  let word := wordPlaces infos start
+  let fx0 : Facts := { fns, infos, arity, objRets, word, box := reach infos word {}, boxy := {} }
+  let roots := order.map fun f => ((f, 0) : Key)
+  let (fx, named, naming) := settle (demote byFn fx0 roots {} {}) byFn order
+  -- the second forms: every function and places that a call names, in the order of their numbers
+  let keys := (named.toList.map (·.1)).mergeSort (fun a b => a.1 < b.1 || (a.1 == b.1 && a.2 <= b.2))
+  if keys.isEmpty then return { decls }
+  let forms : Std.HashMap Key Nat := (enumL keys).foldl (fun m (i, k) => m.insert k (top + 1 + i)) {}
+  let mut ok := true
+  let mut calls := 0
+  let mut out : List Decl := []
+  for d in decls do
+    -- a function whose body names no second form stays the declaration it is
+    if vsContains naming d.f then
+      let (body, st) := rewrite { fx, forms, form := false, out := 0 } d 0
+      ok := ok && st.ok
+      calls := calls + st.calls
+      out := (if st.calls == 0 then d else { d with body }) :: out
+    else out := d :: out
+  let mut added : List Decl := []
+  let mut tforms : Std.HashMap Nat Form := {}
+  for k in keys do
+    match byFn[k.1]?, forms[k]? with
+    | some d, some f =>
+      let rm := (fx.choose k.1 k.2).2
+      let (body, st) := rewrite { fx, forms, form := true, out := rm } d k.2
+      ok := ok && st.ok
+      calls := calls + st.calls
+      let xs := (enumL d.xs).map fun (i, p) =>
+        if hasPlace k.2 i then ({ x := p.x, borrow := false, ty := tyI64 } : Param) else p
+      let rets := (enumL d.rets).map fun (j, ty) => if hasPlace rm j then tyI64 else ty
+      added := { d with f, xs, rets, body, cloSlot := none } :: added
+      tforms := tforms.insert f { fn := k.1, mask := k.2, rets := rm }
+    | _, _ => ok := false
+  let consts : Std.HashMap Nat Unit := order.foldl (fun m f =>
+    if fx.arity.getD f 1 == 0 && fx.retBoxes (f, 0) != 0 then m.insert f () else m) {}
+  return { decls := out.reverse ++ added.reverse, forms := keys.length, calls, ok,
+           table := { fns, forms := tforms, box := fx.box, consts } }
+
+def runWith (region : KnownApply.Region) (fns : Fns) (decls : List Decl) : Result :=
+  let r := rewriteAll region fns decls
+  if r.forms == 0 then { decls }
+  else if !r.ok || !accepts r.table decls r.decls then { decls, ok := false, table := r.table }
+  else { r with decls := KnownApply.prune region r.decls }
+
+-- the pass under the region's pair of workers (`Region.boxUnboxPairs`: the writer, the reader); a region without
+-- one, or with the switch `wordForms` off, keeps every declaration
+def run (region : KnownApply.Region) (decls : List Decl) : Result :=
+  match region.boxUnboxPairs with
+  | (box, unbox) :: _ =>
+    -- a worker of the stage's own takes no fuel; the two are of one kind or the pass leaves the program
+    let own := fun f => region.imageFns > 0 && isOwnFn region.imageFns f
+    if !region.wordForms || own box != own unbox then { decls }
+    else runWith region { box, unbox, counted := !own box } decls
+  | [] => { decls }
+
+end Lrc.WordForms

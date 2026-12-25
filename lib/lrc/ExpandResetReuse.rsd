@@ -31,9 +31,24 @@ structure ErProj where
 def erPmInsert (e : ErProj) (pm : LTree) : LTree :=
   ltPut pm (e.y : Int) [(e.op : Int), (e.a : Int), (e.b : Int), (e.x : Int)]
 
+-- The map behind an update in place. The updated cell goes on under the old cell's name (`erReuseToSet`), and the map
+-- was collected before: the entry of a read of the old cell says which slot held the variable then. The update may
+-- have stored another value there, so a store of that variable is no store back any more. `erPmWritten` marks the cell,
+-- under the key `-1 - x` beside the variables' own, and the reads of a marked cell are not found. (A read of the
+-- updated cell stands in the map under that cell's first name, which no store names.)
+-- ExpandResetReuse.lean:237 has no such mark: its `removeSelfSet` runs over the whole rest at every reset with the one
+-- map of mkProjMap, and a field that a first update changes and a second one on the same path puts back keeps the
+-- changed value (instruments/lrc-host/RowExpandReset.rsd, rows Z to Z5).
+def erPmWritten (pm : LTree) (x : Nat) : LTree := ltPut pm (-1 - (x : Int)) [1]
+
+def erPmIsWritten (pm : LTree) (x : Nat) : Bool := !(ltFind pm (-1 - (x : Int))).isEmpty
+
+-- the read that binds `y`, if its cell has not been written since
 def erPmFind (y : Nat) (pm : LTree) : Option ErProj :=
   match ltFind pm (y : Int) with
-  | [op, a, b, x] => some { y := y, op := op.toNat, a := a.toNat, b := b.toNat, x := x.toNat }
+  | [op, a, b, x] =>
+    if erPmIsWritten pm x.toNat then none
+    else some { y := y, op := op.toNat, a := a.toNat, b := b.toNat, x := x.toNat }
   | _ => none
 
 mutual
@@ -84,6 +99,11 @@ def erMaskSet : List Int → Nat → Int → List Int
   | _ :: zs, 0, z => z :: zs
   | z :: zs, i + 1, v => z :: erMaskSet zs i v
 
+def erMaskAt : List Int → Nat → Int
+  | [], _ => -1
+  | z :: _, 0 => z
+  | _ :: zs, i + 1 => erMaskAt zs i
+
 structure ErBsMask where
   bs : List N     -- the instructions that stay, in order
   mask : List Int
@@ -92,30 +112,38 @@ structure ErBsMask where
 -- ExpandResetReuse:54 eraseProjIncForAux. `bsRev` holds the instructions before the reset, the
 -- last one first; `keep` the kept ones, the earliest at the front. An `inc z n` over `z := proj[i] y`
 -- is erased, the projection kept, and with it an `inc z n-1` when n > 1
--- (ExpandResetReuse.lean:74); the kept instructions land in the order Lean's `bs ++ keep.reverse`
--- gives, the reduced `inc` in front of its projection.
-partial def erEraseAux (y : Nat) (bsRev : List N) (mask : List Int) (keep : List N) : ErBsMask :=
-  match bsRev with
-  | h :: h2 :: rest =>
+-- (ExpandResetReuse.lean:74), behind the projection. Not Lean's order: its `bs ++ keep.reverse` puts the
+-- reduced `inc` in front of the projection (the projection is pushed first), a count of a variable that is
+-- not read yet (instruments/lrc-host/RowExpandReset.rsd, row J).
+def erEraseAux (y : Nat) : List N → List Int → List N → ErBsMask
+  | [], mask, keep => { bs := keep, mask := mask }
+  | [h], mask, keep => { bs := h :: keep, mask := mask }
+  | h :: h2 :: rest, mask, keep =>
     let done : ErBsMask := { bs := (h :: h2 :: rest).reverse ++ keep, mask := mask }
     if h.op == opVDecl then
       let v := vdeclExpr h
       if v.op == opSProj then erEraseAux y (h2 :: rest) mask (h :: keep)
       else done
-    else if h.op == opInc && rcN h != 0 then
+    -- Counted execution treats a negative raw operand as erased, even when rcVar is zero.
+    else if h.op == opInc && rcN h != 0 && h.a >= 0 then
       if h2.op == opVDecl then
         let v2 := vdeclExpr h2
         -- A field past the mask's end stops the scan and keeps its count. ExpandResetReuse.lean:72 erases the
         -- `inc` first and `mask.set!` is then no assignment for such an index; Lean's IR has none (the reset's n is
         -- the constructor's field count), an image may (an object whose alternative understates its cell).
-        if v2.op == opProj && vdeclVar h2 == rcVar h && y == projVar v2 && projIdx v2 < mask.length then
-          let keep2 := h2 :: keep
-          let keep3 := if rcN h == 1 then keep2 else mkInc (rcVar h) (rcN h - 1) (rcCheck h) (rcPersistent h) mkUnreachable :: keep2
+        -- A second counted read of a field stops the scan too and keeps its count: the mask has one entry a
+        -- field, and ExpandResetReuse.lean:72 erases this `inc` as well and overwrites the entry, so that one
+        -- count is given back where two were taken. Lean's IR has one read of a field on a path (LCNF/CSE.lean),
+        -- and so has the pipeline's (lib/lrc/Cse.rsd in front of the counting, lib/lrc/SinkInc.rsd `siPairs`
+        -- pairs a field once); an image may not (instruments/lrc-host/RowExpandReset.rsd, row Y).
+        if v2.op == opProj && vdeclVar h2 == rcVar h && y == projVar v2 && projIdx v2 < mask.length
+            && erMaskAt mask (projIdx v2) < 0 then
+          let keep3 := if rcN h == 1 then h2 :: keep
+            else h2 :: mkInc (rcVar h) (rcN h - 1) (rcCheck h) (rcPersistent h) mkUnreachable :: keep
           erEraseAux y rest (erMaskSet mask (projIdx v2) (rcVar h)) keep3
         else done
       else done
     else done
-  | bs => { bs := bs.reverse ++ keep, mask := mask }
 
 -- ExpandResetReuse:87 eraseProjIncFor
 def erEraseProjInc (n : Nat) (y : Nat) (bsRev : List N) : ErBsMask :=
@@ -195,45 +223,92 @@ def erIsSelfSSet (pm : LTree) (x n i y : Nat) : Bool :=
 
 mutual
 -- ExpandResetReuse:169 removeSelfSet: drop a `set`/`sset` that writes a field the value it reads
--- was projected from
-partial def erRemoveSelfSet (pm : LTree) (b : N) : N :=
-  if b.op == opSet then
-    if erIsSelfSet pm (setVar b) (setIdx b) (setArg b) then erRemoveSelfSet pm (bodyOf b)
-    else setBody b (erRemoveSelfSet pm (bodyOf b))
-  else if b.op == opSSet then
-    if erIsSelfSSet pm (ssetVar b) (ssetN b) (ssetOff b) (ssetArg b) then erRemoveSelfSet pm (bodyOf b)
-    else setBody b (erRemoveSelfSet pm (bodyOf b))
-  else if b.op == opCase then { b with kids := erRemoveSelfSetAlts pm (caseAlts b) }
-  else if isTerminal b then b
-  else setBody b (erRemoveSelfSet pm (bodyOf b))
-partial def erRemoveSelfSetAlts (pm : LTree) : List N → List N
+-- was projected from. Recurse on actual children; a missing child is already terminal.
+def erRemoveSelfSet (pm : LTree) : N → N
+  | ⟨op, a, b, c, d, ys, s, kids⟩ =>
+    let n : N := { op := op, a := a, b := b, c := c, d := d, ys := ys, s := s, kids := kids }
+    if op == opSet then
+      let tail := match kids with
+        | k :: _ => erRemoveSelfSet pm k
+        | [] => mkUnreachable
+      if erIsSelfSet pm (setVar n) (setIdx n) (setArg n) then tail else setBody n tail
+    else if op == opSSet then
+      let tail := match kids with
+        | k :: _ => erRemoveSelfSet pm k
+        | [] => mkUnreachable
+      if erIsSelfSSet pm (ssetVar n) (ssetN n) (ssetOff n) (ssetArg n) then tail else setBody n tail
+    else if op == opCase then { n with kids := erRemoveSelfSetAlts pm kids }
+    else if isTerminal n then n
+    else
+      let tail :=
+        if op == opVDecl || op == opJDecl then
+          match kids with
+          | _ :: k :: _ => erRemoveSelfSet pm k
+          | _ => mkUnreachable
+        else
+          match kids with
+          | k :: _ => erRemoveSelfSet pm k
+          | [] => mkUnreachable
+      setBody n tail
+def erRemoveSelfSetAlts (pm : LTree) : List N → List N
   | [] => []
-  | alt :: alts => altSetBody alt (erRemoveSelfSet pm (altBody alt)) :: erRemoveSelfSetAlts pm alts
+  | ⟨op, a, b, c, d, ys, s, kids⟩ :: alts =>
+    let alt : N := { op := op, a := a, b := b, c := c, d := d, ys := ys, s := s, kids := kids }
+    let tail := match kids with
+      | k :: _ => erRemoveSelfSet pm k
+      | [] => mkUnreachable
+    altSetBody alt tail :: erRemoveSelfSetAlts pm alts
 end
 
 mutual
 -- ExpandResetReuse:189 reuseToSet: `z := reuse x c ...; F` becomes the `set`s of x and F with z
 -- renamed to x, the `dec x` becomes `del y`, and a self-set is dropped
-partial def erReuseToSet (pm : LTree) (x y : Nat) (b : N) : N :=
-  if b.op == opDec then
-    if rcVar b == x then mkDel y (bodyOf b)
-    else setBody b (erReuseToSet pm x y (bodyOf b))
-  else if b.op == opVDecl then
-    let v := vdeclExpr b
-    if v.op == opReuse && reuseVar v == x then
-      let b2 := erSetFields y (reuseArgs v) (replaceVar (vdeclVar b) y (bodyOf b))
-      let b3 := if reuseUpdt v then mkSetTag y (infoOf v).cidx b2 else b2
-      erRemoveSelfSet pm b3
-    else { b with kids := [v, erReuseToSet pm x y (bodyOf b)] }
-  else if b.op == opCase then { b with kids := erReuseToSetAlts pm x y (caseAlts b) }
-  else if isTerminal b then b
-  else setBody b (erReuseToSet pm x y (bodyOf b))
-partial def erReuseToSetAlts (pm : LTree) (x y : Nat) : List N → List N
+def erReuseToSet (pm : LTree) (x y : Nat) : N → N
+  | ⟨op, a, b, c, d, ys, s, kids⟩ =>
+    let n : N := { op := op, a := a, b := b, c := c, d := d, ys := ys, s := s, kids := kids }
+    if op == opDec then
+      if rcVar n == x then mkDel y (bodyOf n)
+      else
+        let tail := match kids with
+          | k :: _ => erReuseToSet pm x y k
+          | [] => mkUnreachable
+        setBody n tail
+    else if op == opVDecl then
+      let v := vdeclExpr n
+      if v.op == opReuse && reuseVar v == x then
+        let b2 := erSetFields y (reuseArgs v) (replaceVar (vdeclVar n) y (bodyOf n))
+        let b3 := if reuseUpdt v then mkSetTag y (infoOf v).cidx b2 else b2
+        erRemoveSelfSet pm b3
+      else
+        let tail := match kids with
+          | _ :: k :: _ => erReuseToSet pm x y k
+          | _ => mkUnreachable
+        { n with kids := [v, tail] }
+    else if op == opCase then { n with kids := erReuseToSetAlts pm x y kids }
+    else if isTerminal n then n
+    else
+      let tail :=
+        if op == opJDecl then
+          match kids with
+          | _ :: k :: _ => erReuseToSet pm x y k
+          | _ => mkUnreachable
+        else
+          match kids with
+          | k :: _ => erReuseToSet pm x y k
+          | [] => mkUnreachable
+      setBody n tail
+def erReuseToSetAlts (pm : LTree) (x y : Nat) : List N → List N
   | [] => []
-  | alt :: alts => altSetBody alt (erReuseToSet pm x y (altBody alt)) :: erReuseToSetAlts pm x y alts
+  | ⟨op, a, b, c, d, ys, s, kids⟩ :: alts =>
+    let alt : N := { op := op, a := a, b := b, c := c, d := d, ys := ys, s := s, kids := kids }
+    let tail := match kids with
+      | k :: _ => erReuseToSet pm x y k
+      | [] => mkUnreachable
+    altSetBody alt tail :: erReuseToSetAlts pm x y alts
 end
 
--- ExpandResetReuse:231 mkFastPath
+-- ExpandResetReuse:231 mkFastPath. A reset over which the code holds a field of the cell (a mask entry) does not
+-- come here: `erExpandHeld`, the section "The unique path of a cell whose fields the code holds".
 def erMkFastPath (pm : LTree) (x y : Nat) (mask : List Int) (b : N) (next : Nat) : ErR :=
   erReleaseGo y mask 0 (erReuseToSet pm x y b) next
 
@@ -323,6 +398,11 @@ end
 def erShares (lim : Nat) (consumed self : Bool) (b : N) : Bool :=
   lim != 0 && (lim == 1 || (consumed && !self && erSize b >= lim))
 
+-- The complete static gate for the one-copy form. A moved projection retain or a live
+-- pre-reset projection both require the duplicated slow/fast form instead.
+def erUseShared (lim : Nat) (consumed self moved liveRead : Bool) (b : N) : Bool :=
+  erShares lim consumed self b && !moved && !liveRead
+
 mutual
 -- every `dec x` of the token x, in join points' bodies too: when x is a cell it is freed as it stands (a token
 -- is counted down by one, ExpandResetReuse.lean:94: "n must be 1 since `x := reset ...`")
@@ -389,54 +469,419 @@ def erShared (bsRev : List N) (x n y : Nat) (body : N) (next : Nat) : ErR :=
     body := reshape sp.stay (mkJDecl j [{ x := x, borrow := false, ty := tyObj }] body
               (mkVDecl c tyU8 (mkIsShared y) (mkIf c slow fast.body))) }
 
+/-! ## The unique path of a cell whose fields the code holds
+
+Where the `inc` over the read of a field was erased (`erEraseProjInc`), the code after the reset holds the
+reference the cell held to that field. Lean's fast path leaves the reference in the cell's slot until a store
+replaces it or the cell is freed as it stands. Two checks judge what is written for such a reset, and they read
+different halves of it.
+
+The translation validator of this pass (instruments/lrc-host/ValidateWave1.rsd `declExpandResetReusePure`, sound
+by lean/nf-rec/NfRec/W17ExpandPeel.lean) reads the shared path: it peels the test, keeps the path of a shared cell
+and compares it with the input up to the names of what is bound. So the shared path is ExpandResetReuse:125's
+code over the input's instructions, in their order and under their names. Two things differ from Lean's, and the
+validator strips both. The reads at the end of the instructions stand behind the test where the unique path wants
+none in front of it (`erTail`). And the count-up of a held field goes on the name the code uses for it:
+lib/lrc/SinkInc.rsd writes `z2 := proj[i] y; inc z2` in front of the reset for a field the code read as z further
+up, and the count is z's (`erCountName`; the ownership check credits a count to the variable it names).
+
+The chain's counted ownership check (semantics/NF/WaistLrc.lean `OW`) reads both paths. On the unique path it
+follows a held field in three forms, and the unique path is written in one of them:
+
+  * In place, one field in flight (`moveBeforeCall` with `replacesField`, row `alongBothPaths`; `takeField?`
+    where the store follows the read at once, row `takeOnce`): the unique path reads the field as its first
+    instruction behind the cell's scalars, and nothing touches the cell until the store that replaces the field,
+    on every path. This is Lean's fast path for the code that uses one field of the cell: a list of limbs rebuilt
+    behind a recursive call, a node of which one branch changes. A field that is only stored back where it was
+    read is not read on this path.
+  * In place, the used fields taken (`takeField?` with `afterTake`, semantics/NF/W11TakeClear.lean rows `takeTwo`
+    and `twoTakesMoveReferences`): each field the code holds and uses, and each it does not hold, is read and its
+    slot cleared by the next instruction. The cell stays exclusive through a take that clears, so the takes follow
+    one another. Then the fields the code does not hold are released and ExpandResetReuse:201's code runs, with
+    the store of a taken field never left out. This is Lean's fast path for the code that uses more than one
+    field of the cell: one store more for each taken field, and no cell freed or built.
+  * Apart (`prepareDelMoves`, rows `shallowFreeMovesRead`, `joinShallowFreeMovesRead`; what lib/lrc/DropSpec.rsd
+    makes of a `dec`): the unique path reads every field of the mask, frees the shell as it stands, releases the
+    fields the code does not hold, and the code allocates. No count of a held field is touched: the shared path's
+    `inc` of each and their release with the cell cancel. This is the form beside an older read of the cell that
+    stays, where a take is refused, and in a join point's body.
+
+The unique path has reads and names of its own, which the validator does not see. Where no read of the cell
+stays in front of the test and none stands on the path above, its reads are the held reads themselves, and an
+older read of a held field among the reads behind the test is renamed to them (the two are one value where the
+cell is not written between them: `erTail` takes the older reads behind the last write of the cell on the path,
+and of those the ones that no count-up names). Where an older read of the cell stays, the check refuses a field in
+flight beside it (row `borrowedSibling`): the cell is taken apart with a fresh read of every field, and the code
+is renamed to those; with a count that stays over a held read in front of the test, the unique path stays the
+shared path's code.
+
+Both forms take the mask for the cell's whole layout: the fields past it would stay with a shell that is freed
+as it stands (semantics/NF/W11MovedField.lean `oldSiblingLeak`). The mask is the layout where the reset stands
+in an alternative of a case on its cell whose constructor names as many fields (`erWhole`; lib/lrc/ResetReuse.rsd
+puts a reset nowhere else, and never into an alternative that does not size its cell, lib/lrc/Ir.rsd
+`CtorInfo.sizeOpen`). Where the path shows no such alternative the unique path stays the shared path's code,
+which releases the cell with every field it has: cut 38251942406b had made that the unique path of every reset
+over held fields.
+
+In a join point's body the cell is never reused in place with a field in flight or taken. The reads of the cell
+above the declaration are not carried into the body (a jump reaches it from anywhere below the declaration, so a
+write of the cell between the two cannot be ruled out here), and the check refuses a field in flight beside one
+of them that the body still uses.
+
+The code after such a reset is written twice, for long code too: the validator knows the one copy of
+`erExpandShared` and no other. -/
+
+-- The search's marks among the instructions of the path (`erSearch`'s `up`): the alternative of a case that the
+-- path entered, as that case with the one alternative and no body; the start of a join point's body, as a jump to
+-- it. Neither is an instruction that `erSearch` carries otherwise.
+def erAltMark (c alt : N) : N := { c with kids := [altSetBody alt mkUnreachable] }
+def erJoinMark (j : Nat) : N := mkJmp j []
+
+-- the constructor of the nearest alternative of a case on y that the path entered
+def erAltOf (y : Nat) : List N → Option CtorInfo
+  | [] => none
+  | h :: rest =>
+    if h.op == opCase && caseVar h == y then
+      match caseAlts h with
+      | [alt] => if alt.op == opAltCtor then some (infoOf alt) else none
+      | _ => none
+    else erAltOf y rest
+
+-- the mask of `reset[n] y` is the whole layout of the cell
+def erWhole (y n : Nat) (up : List N) : Bool :=
+  match erAltOf y up with
+  | some i => !i.isScalar && !i.sizeOpen && i.size == n
+  | none => false
+
+-- the variables that hold a field of the cell: the mask's entries
+def erHeld : List Int → List Nat
+  | [] => []
+  | z :: zs => if z < 0 then erHeld zs else z.toNat :: erHeld zs
+
+-- does an instruction write the cell y
+def erWrites (y : Nat) (h : N) : Bool :=
+  (h.op == opSet || h.op == opSSet || h.op == opUSet || h.op == opSetTag) && h.a == (y : Int)
+
+-- the older reads of the held fields among the instructions: the read's variable, the held read's
+def erAliasGo (y : Nat) (mask : List Int) : List N → List (Nat × Nat)
+  | [] => []
+  | h :: rest =>
+    let r := erAliasGo y mask rest
+    if h.op == opVDecl && h.ys.isEmpty && (vdeclExpr h).op == opProj && projVar (vdeclExpr h) == y then
+      let z := erMaskAt mask (projIdx (vdeclExpr h))
+      if z >= 0 && z.toNat != vdeclVar h then (vdeclVar h, z.toNat) :: r else r
+    else r
+
+-- a read of a field of y, a read of a scalar of y
+def erIsCellRead (y : Nat) (h : N) : Bool :=
+  h.op == opVDecl && (vdeclExpr h).op == opProj && projVar (vdeclExpr h) == y
+
+def erIsCellScalar (y : Nat) (h : N) : Bool :=
+  h.op == opVDecl && (vdeclExpr h).op == opSProj && sprojVar (vdeclExpr h) == y
+
+-- is a field of y read among the instructions
+def erReadsCell (y : Nat) : List N → Bool
+  | [] => false
+  | h :: rest => erIsCellRead y h || erReadsCell y rest
+
+-- an instruction of the end of reads in front of a reset: a projection or a scalar read with one binder, or a
+-- count that stays over a held read (ExpandResetReuse.lean:74)
+def erIsEndRead (held : List Nat) (h : N) : Bool :=
+  (h.op == opVDecl && h.ys.isEmpty && ((vdeclExpr h).op == opProj || (vdeclExpr h).op == opSProj))
+    || (h.op == opInc && held.contains (rcVar h))
+
+structure ErTail where
+  front : List N          -- what stands in front of the test, in order
+  tail : List N           -- the end of reads that stands behind the test, in order; none: every instruction stays in front
+  al : List (Nat × Nat)   -- the older reads of the held fields that are the held reads' values and have no count
+                          -- of their own: the read's variable, the held read's
+
+-- The instructions in front of the reset (`erEraseProjInc`'s, in order), split. `up`: the instructions of the
+-- path above them (`erSearch`). An older read of a held field is the held read's value where the cell is not
+-- written between the two: the older reads are looked for behind the last write of the cell on the path. One
+-- that a count-up on the path names has a reference of its own and keeps its name everywhere. The longest end of
+-- reads goes behind the test where no read of the cell then stays in front of the test or stands above, and
+-- every read of the cell in that end is a held read or such an older read: the shared path keeps the end as it
+-- is, so the instructions of a shared cell are the input's in their order.
+def erTail (y : Nat) (mask : List Int) (bs up : List N) : ErTail :=
+  let held := erHeld mask
+  let path := bs.reverse ++ up
+  let al := (erAliasGo y mask (path.takeWhile (fun h => !erWrites y h))).filter
+    (fun a => !path.any (fun h => h.op == opInc && rcVar h == a.1))
+  let rev := bs.reverse
+  let tailRev := rev.takeWhile (erIsEndRead held)
+  let front := (rev.drop tailRev.length).reverse
+  let tail := tailRev.reverse
+  let behind := !erReadsCell y front && !erReadsCell y up
+    && (tail.filter (erIsCellRead y)).all (fun h => held.contains (vdeclVar h) || al.any (fun a => a.1 == vdeclVar h))
+  if behind then { front := front, tail := tail, al := al } else { front := bs, tail := [], al := al }
+
+-- The variable that takes the count-up of a held field on the shared path: the held read's where the code `fv`
+-- uses it, else the one older read of that field that the code uses.
+def erCountName (fv : VSet) (al : List (Nat × Nat)) (z : Nat) : Nat :=
+  if vsContains fv z then z
+  else
+    match al.filter (fun a => a.2 == z && vsContains fv a.1) with
+    | [a] => a.1
+    | _ => z
+
+def erCountNames (fv : VSet) (al : List (Nat × Nat)) : List Int → List Int
+  | [] => []
+  | z :: zs => (if z < 0 then z else (erCountName fv al z.toNat : Int)) :: erCountNames fv al zs
+
+-- a count that stays, on that name
+def erCountOn (fv : VSet) (al : List (Nat × Nat)) (h : N) : N :=
+  if h.op == opInc then { h with a := (erCountName fv al (rcVar h) : Int) } else h
+
+-- The instructions of an end of reads that the code needs, in order: a count stays, a read stays where the code
+-- or a later one of them reads its variable. `rev`: the instructions, the last one first; `fv`: what the code reads.
+def erLiveRev : List N → VSet → List N → List N
+  | [], _, acc => acc
+  | h :: rest, fv, acc =>
+    if h.op == opInc then erLiveRev rest (vsInsert fv (rcVar h)) (h :: acc)
+    else if vsContains fv (vdeclVar h) then erLiveRev rest (vsInsertArgs fv (exprArgs (vdeclExpr h))) (h :: acc)
+    else erLiveRev rest fv acc
+
+def erLive (hs : List N) (fv : VSet) : List N := erLiveRev hs.reverse fv []
+
+mutual
+-- semantics/NF/WaistLrc.lean `replacesField`, instruction for instruction: every path stores into field i of y
+-- before anything else touches y
+partial def erReplaces (y i : Nat) (n : N) : Bool :=
+  if n.op == opSet then setVar n == y && !setIsAt n && setIdx n == i && setArg n != (y : Int)
+  else if n.op == opCase then caseVar n != y && !(caseAlts n).isEmpty && erReplacesAlts y i (caseAlts n)
+  else if n.op == opVDecl then
+    let e := vdeclExpr n
+    (e.op == opFap || e.op == opLit || e.op == opPrim || e.op == opCtor || e.op == opProj || e.op == opSProj)
+      && !hasIdxArgs y (exprArgs e) && erReplaces y i (bodyOf n)
+  else (n.op == opInc || n.op == opDec) && rcVar n != y && erReplaces y i (bodyOf n)
+partial def erReplacesAlts (y i : Nat) : List N → Bool
+  | [] => true
+  | alt :: alts => erReplaces y i (altBody alt) && erReplacesAlts y i alts
+end
+
+-- The check's window at the test holds no read (`afterBranch` then gives the unique path the fact that
+-- `moveBeforeCall` asks for, and a scalar read of the cell keeps it): the last instruction in front of the test,
+-- declarations of join points aside, is neither a read of a field nor a count-up. `rev`: the instructions, the
+-- last one first.
+def erFrontClear : List N → Bool
+  | [] => true
+  | h :: rest =>
+    if h.op == opJDecl then erFrontClear rest
+    else !(h.op == opInc) && !(h.op == opVDecl && (vdeclExpr h).op == opProj)
+
+structure ErDrops where
+  next : Nat
+  reads : List N    -- a fresh read of each field the code does not hold (the mask's -1 entries), in field order
+  vars : List Nat
+  deriving Inhabited
+
+def erDropsGo (y : Nat) : List Int → Nat → Nat → ErDrops
+  | [], _, next => { next := next, reads := [], vars := [] }
+  | z :: zs, i, next =>
+    if z >= 0 then erDropsGo y zs (i + 1) next
+    else
+      let r := erDropsGo y zs (i + 1) (next + 1)
+      { r with reads := mkVDecl next tyObj (mkProj i y) mkUnreachable :: r.reads, vars := next :: r.vars }
+
+def erDecs : List Nat → N → N
+  | [], b => b
+  | f :: fs, b => mkDec f 1 true false (erDecs fs b)
+
+-- the projection map without the entries of the variables `zs`: no store of one of them counts as a store back
+def erPmForget (pm : LTree) : List Nat → LTree
+  | [] => pm
+  | z :: zs => erPmForget (erPmInsert { y := z, op := 0, a := 0, b := 0, x := 0 } pm) zs
+
+-- a read and the store that clears its slot, for each of the reads
+def erTakes (y : Nat) : List N → List N
+  | [] => []
+  | h :: hs => h :: mkSet y (projIdx (vdeclExpr h)) argIrr mkUnreachable :: erTakes y hs
+
+-- The unique path that takes the cell apart, in front of `rest`: `reads` (the reads of the held fields, behind
+-- the cell's scalars), a fresh read of each field the code does not hold, the shell freed as it stands, the
+-- release of those fields.
+def erApart (y : Nat) (reads : List N) (mask : List Int) (rest : N) (next : Nat) : ErR :=
+  let d := erDropsGo y mask 0 next
+  { next := d.next, body := reshape (reads ++ d.reads) (mkDel y (erDecs d.vars rest)) }
+
+structure ErFresh where
+  next : Nat
+  reads : List N     -- a fresh read of every field of the mask, in field order
+  drops : List Nat   -- the ones of the fields the code does not hold
+  ren : IMap         -- the held read's variable and its older reads' to the fresh read of their field
+
+-- Fresh reads of every field, for the unique path beside an older read of the cell that stays.
+def erFreshGo (y : Nat) (al : List (Nat × Nat)) : List Int → Nat → Nat → IMap → ErFresh
+  | [], _, next, m => { next := next, reads := [], drops := [], ren := m }
+  | z :: zs, i, next, m =>
+    let read := mkVDecl next tyObj (mkProj i y) mkUnreachable
+    if z < 0 then
+      let r := erFreshGo y al zs (i + 1) (next + 1) m
+      { r with reads := read :: r.reads, drops := next :: r.drops }
+    else
+      let m1 := (al.filter (fun a => a.2 == z.toNat)).foldl (fun acc a => imInsert acc a.1 next) (imInsert m z.toNat next)
+      let r := erFreshGo y al zs (i + 1) (next + 1) m1
+      { r with reads := read :: r.reads }
+
 /-! ## The search -/
+
+-- Does an object projection of `y` before the reset remain live in the code after it?
+-- Such a read cannot be represented by the one-copy token discipline: a jump may reach the
+-- shared body either after the shell's shallow free or after a sibling projection's increment.
+def erLivePreResetProj (y : Nat) (used : VSet) : List N → Bool
+  | [] => false
+  | h :: rest =>
+    (h.op == opVDecl && (vdeclExpr h).op == opProj && projVar (vdeclExpr h) == y &&
+      vsContains used (vdeclVar h)) || erLivePreResetProj y used rest
 
 mutual
 -- ExpandResetReuse:237 expand: the slow path takes the shared cell (dec y after the reuses have
 -- become constructors), the fast path reuses it, and only the fast path is expanded further
--- (ExpandResetReuse.lean:245); a fresh `c := isShared y` chooses between them (Basic.lean:606 mkIf)
-partial def erExpand (lim : Nat) (pm : LTree) (bsRev : List N) (x n y : Nat) (b : N) (next : Nat) : ErR :=
+-- (ExpandResetReuse.lean:245), as the path of a cell that has been written (`erPmWritten`); a fresh
+-- `c := isShared y` chooses between them (Basic.lean:606 mkIf)
+partial def erExpand (lim : Nat) (pm : LTree) (bsRev up : List N) (x n y : Nat) (b : N) (next : Nat) : ErR :=
   let r := erEraseProjInc n y bsRev
   let bSlow := erMkSlowPath x y r.mask b
   let bFast := erMkFastPath pm x y r.mask b next
-  let rf := erSearch lim pm bFast.body [] bFast.next
+  let rf := erSearch lim (erPmWritten pm y) bFast.body [] (bsRev ++ up) bFast.next
   { next := rf.next + 1, body := reshape r.bs (mkVDecl rf.next tyU8 (mkIsShared y) (mkIf rf.next bSlow rf.body)) }
 
+-- A reset over which the code holds fields of the cell ("The unique path of a cell whose fields the code holds").
+-- `em`: the instructions in front of the reset and the mask (`erEraseProjInc`); `whole`: the mask is the cell's
+-- layout (`erWhole`). Only the unique path is searched on (ExpandResetReuse.lean:245), as the path of a cell that has
+-- been written (`erPmWritten`).
+partial def erExpandHeld (lim : Nat) (pm : LTree) (whole : Bool) (em : ErBsMask) (up : List N) (x y : Nat) (b : N)
+    (next : Nat) : ErR :=
+  let held := erHeld em.mask
+  let t := erTail y em.mask em.bs up
+  let bc := erReuseToCtor x b
+  let fvc := freeIndices bc
+  -- the shared path: the end of reads as it is, the counts on the names the code uses, ExpandResetReuse:125
+  let shared := reshape (t.tail.map (erCountOn fvc t.al))
+    (erIncs (erCountNames fvc t.al em.mask) (mkDec y 1 true false bc))
+  -- a count that stays over a held read in front of the test goes on that name as well
+  let front := t.front.map (erCountOn fvc t.al)
+  let above := front.reverse ++ up
+  let expand := fun (fast : N) (fresh : Nat) =>
+    let rf := erSearch lim (erPmWritten pm y) fast [] above fresh
+    ({ next := rf.next,
+       body := reshape front (mkVDecl next tyU8 (mkIsShared y) (mkIf next shared rf.body)) } : ErR)
+  -- the shared path's code for every cell
+  let deep := fun (_ : Unit) =>
+    let rs := erSearch lim pm shared [] above next
+    ({ next := rs.next, body := reshape front rs.body } : ErR)
+  -- the mask is not known to be the cell's layout: the shared path's code for every cell
+  if !whole then deep ()
+  else if t.tail.isEmpty then
+    -- an older read of the cell stays in front of the test or above: apart, on fresh reads of every field. A count
+    -- that stays over a held read stands in front of the test with it and counts the held read's variable: such
+    -- a reset keeps the shared path's code.
+    if em.bs.any (fun h => h.op == opInc && held.contains (rcVar h)) then deep ()
+    else
+      let f := erFreshGo y t.al em.mask 0 (next + 1) imEmpty
+      expand (reshape f.reads (mkDel y (erDecs f.drops (mapVarsGo f.ren bc)))) f.next
+  else
+    -- the unique path's own code: the older reads of a held field behind the test are the held read
+    let ren := t.al.foldl (fun m a => imInsert m a.1 a.2) imEmpty
+    let reads := t.tail.filter (fun h => erIsCellRead y h && held.contains (vdeclVar h))
+    let others := (t.tail.filter (fun h => !erIsCellRead y h)).map (mapVarsGo ren)
+    let inPlace : Option N :=
+      if !em.mask.all (fun z => z >= 0) then none
+      else
+        let fb := erReuseToSet pm x y (mapVarsGo ren b)
+        let live := erLive others (freeIndices fb)
+        let fvu := freeIndices (reshape live fb)
+        let cs := live.filter (erIsCellScalar y)
+        let os := live.filter (fun h => !erIsCellScalar y h)
+        match reads.filter (fun h => vsContains fvu (vdeclVar h)) with
+        | [] => some (reshape live fb)
+        | [h] =>
+          if erFrontClear t.front.reverse && !up.any (fun m => m.op == opJmp)
+              && erReplaces y (projIdx (vdeclExpr h)) (reshape os fb) then
+            some (reshape (cs ++ h :: os) fb)
+          else none
+        | _ => none
+    -- In place with every used field taken out of the cell: each field the code holds and uses, and each it does
+    -- not hold, is read and its slot cleared at once (semantics/NF/WaistLrc.lean `takeField?`, `afterTake`: the
+    -- cell stays exclusive through a take that clears); then the release of the fields the code does not hold,
+    -- the cell's scalars, the other instructions, and ExpandResetReuse:201's code in which the store of a taken
+    -- field is never left out. A held field that is only stored back stays where it is. Not in a join point's
+    -- body: a read of the cell above the declaration may be outstanding there.
+    let taken : Option ErR :=
+      if inPlace.isSome || up.any (fun m => m.op == opJmp) then none
+      else
+        let bu := mapVarsGo ren b
+        let fb0 := erReuseToSet pm x y bu
+        let fv0 := freeIndices (reshape (erLive others (freeIndices fb0)) fb0)
+        let used := reads.filter (fun h => vsContains fv0 (vdeclVar h))
+        let d := erDropsGo y em.mask 0 (next + 1)
+        let fb := erReuseToSet (erPmForget pm (used.map vdeclVar)) x y bu
+        let live := erLive others (freeIndices fb)
+        let cs := live.filter (erIsCellScalar y)
+        let os := live.filter (fun h => !erIsCellScalar y h)
+        some { next := d.next,
+               body := reshape (erTakes y (used ++ d.reads)) (erDecs d.vars (reshape (cs ++ os) fb)) }
+    match inPlace, taken with
+    | some fast, _ => expand fast (next + 1)
+    -- The takes clear slots too: with the cell not marked as written, the expansion of a reset nested in this one
+    -- dropped the store of a taken field into its cleared slot (2026-12-14: an Std.DTreeMap node
+    -- rebuilt with its own key lost the key; row Z).
+    | none, some r => expand r.body r.next
+    | none, none =>
+      let bcu := mapVarsGo ren bc
+      let live := erLive others (freeIndices bcu)
+      let cs := live.filter (erIsCellScalar y)
+      let os := live.filter (fun h => !erIsCellScalar y h)
+      -- a scalar read of the cell in front of its reads ends the check's window unless the window is the cell's alone
+      if !cs.isEmpty && !erFrontClear t.front.reverse then deep ()
+      else
+        let fast := erApart y (cs ++ reads) em.mask (reshape os bcu) (next + 1)
+        expand fast.body fast.next
+
 -- the one copy (the section above): the token's releases rewritten, the code searched on, the two paths in front
-partial def erExpandShared (lim : Nat) (pm : LTree) (bsRev : List N) (x n y : Nat) (b : N) (next : Nat) : ErR :=
+partial def erExpandShared (lim : Nat) (pm : LTree) (bsRev up : List N) (x n y : Nat) (b : N) (next : Nat) : ErR :=
   let bd := erTokenDec x b next
-  let rb := erSearch lim pm bd.body [] bd.next
+  let rb := erSearch lim pm bd.body [] (bsRev ++ up) bd.next
   erShared bsRev x n y rb.body rb.next
 
 -- ExpandResetReuse:250 searchAndExpand. `bsRev` holds the instructions before b, the last one
 -- first; a join point is expanded alone and carried in front of the rest
 -- (ExpandResetReuse.lean:256), and each alternative of a case starts over
--- (ExpandResetReuse.lean:261)
-partial def erSearch (lim : Nat) (pm : LTree) (b : N) (bsRev : List N) (next : Nat) : ErR :=
+-- (ExpandResetReuse.lean:261). `up`: the instructions of the path above those of `bsRev`, the last one first,
+-- with a mark for each alternative the path entered (`erAltMark`): where an older read of a cell stands, and
+-- which constructor a cell has. A join point's body starts with the alternatives alone behind its own mark
+-- (`erJoinMark`): jumps reach it from anywhere below its declaration.
+partial def erSearch (lim : Nat) (pm : LTree) (b : N) (bsRev up : List N) (next : Nat) : ErR :=
   if b.op == opVDecl then
     let v := vdeclExpr b
     if v.op == opReset then
       let consumed := erConsumed (vdeclVar b) (bodyOf b)
-      if erShares lim consumed (erHasSelf pm (vdeclVar b) (resetVar v) (bodyOf b)) (bodyOf b) then
-        erExpandShared lim pm bsRev (vdeclVar b) (resetN v) (resetVar v) (bodyOf b) next
+      let em := erEraseProjInc (resetN v) (resetVar v) bsRev
+      let moved := em.mask.any (fun z => z >= 0)
+      let liveRead := erLivePreResetProj (resetVar v) (freeIndices (bodyOf b)) bsRev
+      if erUseShared lim consumed (erHasSelf pm (vdeclVar b) (resetVar v) (bodyOf b)) moved liveRead (bodyOf b) then
+        erExpandShared lim pm bsRev up (vdeclVar b) (resetN v) (resetVar v) (bodyOf b) next
       -- ExpandResetReuse.lean:252: a reset whose variable is consumed in its body is expanded
       else if consumed then
-        erExpand lim pm bsRev (vdeclVar b) (resetN v) (resetVar v) (bodyOf b) next
-      else erSearch lim pm (bodyOf b) (b :: bsRev) next
-    else erSearch lim pm (bodyOf b) (b :: bsRev) next
+        if moved then
+          erExpandHeld lim pm (erWhole (resetVar v) (resetN v) up) em up (vdeclVar b) (resetVar v) (bodyOf b) next
+        else erExpand lim pm bsRev up (vdeclVar b) (resetN v) (resetVar v) (bodyOf b) next
+      else erSearch lim pm (bodyOf b) (b :: bsRev) up next
+    else erSearch lim pm (bodyOf b) (b :: bsRev) up next
   else if b.op == opJDecl then
-    let rv := erSearch lim pm (jdeclBody b) [] next
-    erSearch lim pm (bodyOf b) (mkJDecl (jdeclId b) (jdeclParams b) rv.body mkUnreachable :: bsRev) rv.next
+    let rv := erSearch lim pm (jdeclBody b) [] (erJoinMark (jdeclId b) :: (bsRev ++ up).filter (fun m => m.op == opCase)) next
+    erSearch lim pm (bodyOf b) (mkJDecl (jdeclId b) (jdeclParams b) rv.body mkUnreachable :: bsRev) up rv.next
   else if b.op == opCase then
-    let r := erSearchAlts lim pm (caseAlts b) next
+    let r := erSearchAlts lim pm b (bsRev ++ up) (caseAlts b) next
     { next := r.next, body := reshape (bsRev.reverse) ({ b with kids := r.alts }) }
   else if isTerminal b then { next := next, body := reshape (bsRev.reverse) b }
-  else erSearch lim pm (bodyOf b) (b :: bsRev) next
-partial def erSearchAlts (lim : Nat) (pm : LTree) : List N → Nat → ErA
+  else erSearch lim pm (bodyOf b) (b :: bsRev) up next
+partial def erSearchAlts (lim : Nat) (pm : LTree) (c : N) (up : List N) : List N → Nat → ErA
   | [], next => { next := next, alts := [] }
   | alt :: alts, next =>
-    let r := erSearch lim pm (altBody alt) [] next
-    let rest := erSearchAlts lim pm alts r.next
+    let r := erSearch lim pm (altBody alt) [] (erAltMark c alt :: up) next
+    let rest := erSearchAlts lim pm c up alts r.next
     { next := rest.next, alts := altSetBody alt r.body :: rest.alts }
 end
 
@@ -446,7 +891,7 @@ def erMainWith (lim : Nat) (d : Decl) : Decl :=
   if d.ext then d
   else
     let pm := erCollect d.body lt0
-    let r := erSearch lim pm d.body [] (declMaxIndex d + 1)
+    let r := erSearch lim pm d.body [] [] (declMaxIndex d + 1)
     { d with body := r.body }
 
 def erMain (d : Decl) : Decl := erMainWith 0 d

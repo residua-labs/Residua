@@ -1,0 +1,684 @@
+-- provenance: ours (searched: lib/lrc/Closed.rsd lifts closed constructor terms only, as static data; lib/lrc/KnownApply.rsd evaluates a call only by expanding it under its caller's budget; lib/lrc/Emit.rsd "Constants evaluated once" keeps a constant's value and takes nothing out of a body. The method is Lean 4.14's closed term extraction, src/Lean/Compiler/ClosedTermCache.lean: every closed term, a call included, becomes a constant evaluated when its module is initialised)
+-- LRC: a call whose arguments are all closed becomes a constant evaluated once (PERF-PLAN P2 "closed terms as
+-- data", P6 "evaluation of closed calls"). closure_claim = 0.
+import Std.Data.HashMap
+import Lib.Lrc.KnownApply
+
+namespace Lrc.ClosedCalls
+
+/-! ## Closed calls as constants
+
+A call whose arguments are literals, or built from literals by constructors and by other such calls, returns the
+same value every time it runs, and it ran every time its place was reached: the numeral `1` of the compiler's
+own source arrives as two calls and a cell (an instance built from a boxed literal, and the projection of its
+second field), an instance's method as three calls, a cell and a closure. The simplifier evaluates such a call
+where it can expand it into its caller (lib/lrc/KnownApply.rsd), which a caller above the budget does not allow:
+in the compiler's own image 9,741 such expressions stood in functions after it, 1,076 of them different
+(run of 2026-12-05).
+
+Lean takes every closed term out of its function into a constant that is evaluated once (the closed term cache,
+src/Lean/Compiler/ClosedTermCache.lean); lib/lrc/Closed.rsd is that step for the terms that are constructors
+alone, which become static data. This pass is the rest of it: a closed expression with a call in it becomes a
+declaration without parameters, one for each different expression of the program, and where it stood there is a
+call of that declaration. Such a declaration is evaluated once in an entry (lib/lrc/Emit.rsd "Constants evaluated
+once"), so the pass does nothing where a route does not ask for that (`Region.onceConsts`).
+
+Three definitions carry the pass.
+
+* A variable is CLOSED when its expression is a literal, the box of a literal's word, a constructor that is all
+  fields or all number, a closure, a reference to static data, or a direct call of a function of the program, and every
+  argument of it is closed (`closedHead`, `Tree`), up to a bound on the expression's size (`closedSize`).
+* A closed expression IS TAKEN OUT where it has a call in it, its value is an object, and no function it calls
+  is in the body's own component of the call graph (`apart`). The largest such expression goes: the closed
+  expressions that only it read go with it and leave the body. One that the rest of the body does not read is
+  taken out as well, and stays evaluated where it was as the call of its declaration (`finish`).
+* Two expressions are the SAME CONSTANT when they are the same tree of expressions and types, and every call
+  stands as far below the expression's shallowest call in the one as in the other (`Tree.same`, `Tree.low`,
+  `Pool`). One declaration is written for each constant that stands at a call, and one for each expression inside
+  them that the bodies of two declarations would hold: those bodies call it (`shareOf`).
+
+Nothing here changes a value: a declaration's body is the expression, and a pure expression's value does not
+depend on when it runs. The cell it returns is shared (the slot holds it), so nothing writes into it; a body
+that stores into anything but the scalar area of a constructor it has just built is left as it is (a store could
+reach a cell this pass shares: `run1`), and so is one with an instruction the pass does not know.
+
+Fuel. A call stands some calls below its place (lib/lrc/Ir.rsd `fapDepth`: what an expansion leaves, under the
+guard of that depth, lib/lrc/Inline.rsd `ilGoRev`), and its callee runs at the fuel less one and less that depth.
+Let m be the least depth of the expression's calls. Its declaration is called m calls below the expression's
+place (at the caller's own fuel for m = 0, lib/lrc/Ir.rsd `fapSame`; else an ordinary call at depth m - 1:
+`constCall`), and in its body every call stands at its own depth less m (a call at its caller's own fuel, of a form
+of lib/lrc/ResultArity.rsd, makes m 0 and stays one: `callLow`, `lessLow`); a declaration that another one's body
+calls stands below that body in the same way. So each function the expression calls is entered with the fuel it
+had, and where a declaration's own test of its fuel refuses, the shallowest call's callee refused before. The
+program after the pass, with every declaration's body run at each call of it, stops and returns exactly where
+the program before it does, at every fuel: the per-hop differential of gates/irsem holds with equality. And the
+same expression at two depths is one constant.
+What a route then does with a declaration without parameters is that route's: kept after its first evaluation, a
+later call of it returns the value where the body would have stopped for fuel (lib/lrc/Emit.rsd "Constants
+evaluated once"). A function of the body's own component is not taken out with its call: the declaration would
+stand on that cycle of calls. Nothing that was evaluated is dropped: a closed binding leaves the body only with
+an expression of its own run that read it and was taken out, and that expression's declaration evaluates it.
+
+Every call this pass writes is marked cold (`fapCold`): the stage never writes a function at such a call. So a
+declaration stays a function with a slot (lib/lrc/Inline.rsd `ilGo`, lib/lrc/Emit.rsd "A function with one
+caller"), and no function is written into its body, which runs once. -/
+
+/-! ### Closed expressions -/
+
+-- A closed expression: the expression of its binding (the variables of its arguments are not read), the
+-- binding's type, the closed expressions of its arguments (`none`: an argument that is no variable), a hash of
+-- all of it, whether a call with arguments is in it, the number of its expressions, and the least depth of its
+-- calls (`noDepth` where it has none).
+inductive Tree where
+  | node (e : N) (ty : Int) (args : List (Option Tree)) (h : UInt64) (call : Bool) (size : Nat) (low : Int)
+  deriving Inhabited
+
+def noDepth : Int := 1000000000000
+
+def Tree.h : Tree → UInt64
+  | .node _ _ _ h _ _ _ => h
+
+def Tree.call : Tree → Bool
+  | .node _ _ _ _ c _ _ => c
+
+def Tree.size : Tree → Nat
+  | .node _ _ _ _ _ n _ => n
+
+def Tree.ty : Tree → Int
+  | .node _ t _ _ _ _ _ => t
+
+def Tree.low : Tree → Int
+  | .node _ _ _ _ _ _ m => m
+
+-- the arguments of an expression that are no variables, as they are written
+private def fixedArgs (e : N) : List Int := e.ys.filter (· < 0)
+
+-- a call that stands at a depth: a direct call, not a reference to static data
+private def deepCall (e : N) : Bool := e.op == opFap && !fapClosed e
+
+-- the depth a call gives to the least one of its expression: a call at the caller's own fuel (-1) leaves the
+-- declaration's body no other place than that fuel
+private def callLow (e : N) : Int := if e.b < 0 then 0 else e.b
+
+-- the call's depth in the body of a declaration that is called `m` calls below the expression's place
+private def lessLow (e : N) (m : Int) : Int := if e.b < 0 then e.b else e.b - m
+
+-- What an expression is apart from its arguments. Of a call the depth is left out: `ma` and `mb` are the least
+-- depths of the two expressions the calls stand in, and the calls agree when they stand as far below them.
+private def headEq (ma : Int) (a : N) (mb : Int) (b : N) : Bool :=
+  a.op == b.op && a.a == b.a && a.c == b.c && a.d == b.d && a.s == b.s && fixedArgs a == fixedArgs b
+    && (if deepCall a then lessLow a ma == lessLow b mb else a.b == b.b)
+
+private def headHash (e : N) (ty : Int) : UInt64 :=
+  let h := mixHash (hash e.op) (mixHash (hash e.a) (mixHash (hash e.c) (mixHash (hash e.d)
+    (mixHash (hash e.s) (mixHash (hash ty) (hash (fixedArgs e)))))))
+  if deepCall e then h else mixHash h (hash e.b)
+
+private def mkTree (e : N) (ty : Int) (args : List (Option Tree)) : Tree :=
+  let h := args.foldl (fun (h : UInt64) (a : Option Tree) => mixHash h (match a with
+    | some t => t.h
+    | none => 7)) (headHash e ty)
+  let call := (deepCall e && !args.isEmpty) || args.any fun (a : Option Tree) => match a with
+    | some t => t.call
+    | none => false
+  let size := args.foldl (fun (n : Nat) (a : Option Tree) => n + (match a with
+    | some t => t.size
+    | none => 0)) 1
+  let low := args.foldl (fun (m : Int) (a : Option Tree) => match a with
+    | some t => if t.low < m then t.low else m
+    | none => m) (if deepCall e then callLow e else noDepth)
+  .node e ty args h call size low
+
+-- `ma`, `mb`: the least depths of the expressions the two trees are, or are parts of
+partial def Tree.same (ma : Int) (x : Tree) (mb : Int) (y : Tree) : Bool :=
+  match x, y with
+  | .node e t as h _ n _, .node e' t' as' h' _ n' _ =>
+    h == h' && n == n' && t == t' && headEq ma e mb e' && as.length == as'.length
+      && (as.zip as').all fun ((u, v) : Option Tree × Option Tree) => match u, v with
+        | some a, some b => Tree.same ma a mb b
+        | none, none => true
+        | _, _ => false
+
+private structure Cx where
+  -- the functions a closed call may name: the declarations with a body, the apply function left out
+  callable : Std.HashMap Nat Unit
+  -- the component of the call graph a function is in
+  comp : Std.HashMap Nat Nat
+  -- the function whose body is read
+  host : Nat
+
+-- An expression that is closed when its arguments are. A constructor that is all fields has no scalar area for a
+-- later instruction to fill, and one that is all number is a word; a closure's cell and an array's are neither
+-- (the tags above 244). A closure as the program writes it, a function over its captured arguments, is one.
+private def closedHead (cx : Cx) (e : N) : Bool :=
+  e.op == opLit || e.op == opLitStr || e.op == opPap
+    || (e.op == opPrim && primOp e == primBox)
+    || (e.op == opCtor && ctorUsize e == 0
+        && ((infoOf e).isScalar || ((infoOf e).ssize == 0 && (infoOf e).cidx <= 244)))
+    || fapClosed e
+    || (e.op == opFap && e.d == 0 && e.b >= -1 && cx.callable.contains (fapFn e))
+
+-- no function the expression calls is in the component of the body it stands in
+private partial def apart (cx : Cx) : Tree → Bool
+  | .node e _ args _ _ _ _ =>
+    (!deepCall e || cx.comp[fapFn e]? != cx.comp[cx.host]?)
+      && args.all fun (a : Option Tree) => match a with
+        | some t => apart cx t
+        | none => true
+
+/-! ### Taking the closed expressions out of a body -/
+
+-- what the walk knows of a variable in scope
+private inductive Known where
+  | closed (t : Tree)
+  -- a constructor with a scalar area, which the instructions after it fill
+  | written
+
+private abbrev Env := Std.HashMap Nat Known
+private abbrev Used := Std.HashMap Nat Unit
+
+-- Expressions, each with its number, the first one 0. Two are the same when they are the same constant: the same
+-- tree, every call as far below the expression's shallowest one (`Tree.same` from their own least depths).
+private structure Pool where
+  byHash : Std.HashMap UInt64 (List (Tree × Nat)) := {}
+  trees : Array Tree := #[]
+
+private def Pool.find (p : Pool) (t : Tree) : Option Nat :=
+  ((p.byHash.getD t.h []).find? fun ((u, _) : Tree × Nat) => Tree.same u.low u t.low t).map (·.2)
+
+private def Pool.add (p : Pool) (t : Tree) : Pool :=
+  match p.find t with
+  | some _ => p
+  | none => { byHash := p.byHash.insert t.h ((t, p.trees.size) :: p.byHash.getD t.h []), trees := p.trees.push t }
+
+private structure St where
+  -- the expressions that stand at a call so far: expression i is the declaration `base + i`
+  pool : Pool := {}
+  base : Nat
+  -- the calls written so far that name a constant
+  sites : Nat := 0
+
+-- The call of a declaration of this pass, `r` calls below its place: as far as its expression's shallowest call
+-- stood (at the caller's own fuel for 0: lib/lrc/Ir.rsd `fapSame`, `fapDepth`), and never written at its place
+-- (`fapCold`).
+private def constCall (c : Nat) (r : Int) : N :=
+  { (if r <= 0 then mkFapSame c [] else mkFapAt (r.toNat - 1) c []) with d := 1 }
+
+-- An instruction of a straight run with its rest cut off: of a binding of one variable, its closed expression
+-- where it has one; of a join point, the variables its body reads from outside.
+private structure Item where
+  n : N
+  tree : Option Tree := none
+  reads : List Nat := []
+
+private def useAll (u : Used) (ys : List Int) : Used :=
+  ys.foldl (fun (u : Used) (y : Int) => if y < 0 then u else u.insert y.toNat ()) u
+
+-- the variables an expression reads (lib/lrc/FreeVars.rsd `exprArgs` leaves out the closure an `ap` applies)
+private def operands (e : N) : List Int :=
+  (if e.op == opAp then [e.a] else []) ++ exprArgs e
+
+-- the expressions this pass knows the variables of
+private def knownExpr (op : Nat) : Bool :=
+  op == opCtor || op == opProj || op == opSProj || op == opUProj || op == opFap || op == opPrim || op == opLit
+    || op == opLitStr || op == opPap || op == opAp || op == opBox || op == opUnbox
+
+-- the declaration of an expression that stands at a call
+private def constant (t : Tree) (st : St) : Nat × St :=
+  match st.pool.find t with
+  | some i => (st.base + i, st)
+  | none => (st.base + st.pool.trees.size, { st with pool := st.pool.add t })
+
+-- The run rebuilt from its end. `tail`: what follows the instructions of `rev`; `used`: the variables it reads;
+-- `moved`: the variables that an expression taken out of this run read. A closed binding with a call in it
+-- becomes the call of its constant, unless only expressions taken out of this run read it: then it is left out
+-- with them. So one that the rest of the body does not read stays evaluated where it was, as the call of its
+-- constant: its readers went out of other runs than its own (the alternatives after it), or it had none, and on a
+-- path without them the body stops where it stopped.
+private def finish (cx : Cx) : List Item → N → Used → Used → St → N × Used × St
+  | [], tail, used, _, st => (tail, used, st)
+  | it :: rev, tail, used, moved, st =>
+    let n := it.n
+    if n.op == opVDecl then
+      let e := vdeclExpr n
+      let x := vdeclVar n
+      if !(vdeclExtra n).isEmpty then
+        let bound := bindVars (vdeclBinds n)
+        let used := bound.foldl (fun (u : Used) (y : Nat) => u.erase y) used
+        let moved := bound.foldl (fun (u : Used) (y : Nat) => u.erase y) moved
+        finish cx rev (setBody n tail) (useAll used (operands e)) moved st
+      else
+        -- its closed expression, where that is taken out here: not where a larger one of this run takes it along
+        let out : Option Tree :=
+          if used.contains x || !moved.contains x then
+            it.tree.filter (fun (t : Tree) => t.call && tyIsObj (vdeclTy n) && apart cx t)
+          else none
+        match out with
+        | some t =>
+          let (c, st) := constant t st
+          finish cx rev (mkVDecl x (vdeclTy n) (constCall c t.low) tail) (used.erase x) (useAll (moved.erase x) e.ys)
+            { st with sites := st.sites + 1 }
+        | none =>
+          if it.tree.isSome && !used.contains x && moved.contains x then
+            finish cx rev tail used (useAll (moved.erase x) e.ys) st
+          else finish cx rev (setBody n tail) (useAll (used.erase x) (operands e)) (moved.erase x) st
+    else if n.op == opJDecl then
+      finish cx rev (setBody n tail) (it.reads.foldl (fun (u : Used) (y : Nat) => u.insert y ()) used) moved st
+    else finish cx rev (setBody n tail) (useAll used (insUses n)) moved st
+
+-- The bound of a closed expression: the number of its expressions, each counted once for every path to it
+-- (`Tree.size`). The pass walks an expression as a tree (`apart`, `Tree.same`, `parts`), so an expression that
+-- reads one variable twice, which reads another twice, costs twice as much at every step. The compile of the
+-- fixture of reports/rsx-lrc/w11-checked-int.recipe did not end on main eeee0cb6f3b: after 150 s its samples
+-- stood in `apart` (run of 2026-12-06). An expression above the bound is not taken as
+-- closed. It stays in the body, as do the expressions that read it; the expressions inside it that are within
+-- the bound are closed as before, and the largest of them is the constant the body then reads. The bound is far
+-- above what a written table comes to (the compiler's own image holds closed expressions of more than 1024
+-- expressions counted this way: with that bound its image changed) and far below what doubling reaches.
+def closedSize : Nat := 65536
+
+-- the closed expressions of the arguments, where every argument that is a variable is closed
+private def argTrees (env : Env) (ys : List Int) : Option (List (Option Tree)) :=
+  ys.foldr (fun (y : Int) (acc : Option (List (Option Tree))) => match acc with
+    | none => none
+    | some ts =>
+      if y < 0 then some (none :: ts)
+      else match env[y.toNat]? with
+        | some (.closed t) => some (some t :: ts)
+        | _ => none) (some [])
+
+mutual
+-- `rev`: the instructions of the run so far, the last one first. `none`: the body has an instruction this pass
+-- does not take, and the function is left as it is.
+private partial def run1 (cx : Cx) (env : Env) (n : N) (rev : List Item) (st : St) : Option (N × Used × St) :=
+  if n.op == opVDecl then
+    let e := vdeclExpr n
+    let x := vdeclVar n
+    if !knownExpr e.op then none
+    else
+      let cut := setBody n mkUnreachable
+      if !(vdeclExtra n).isEmpty then
+        let env := (bindVars (vdeclBinds n)).foldl (fun (env : Env) (y : Nat) => env.erase y) env
+        run1 cx env (bodyOf n) ({ n := cut } :: rev) st
+      else
+        let tree : Option Tree := if closedHead cx e then
+            ((argTrees env e.ys).map (mkTree e (vdeclTy n))).filter fun (t : Tree) => t.size <= closedSize
+          else none
+        let env := match tree with
+          | some t => env.insert x (.closed t)
+          | none =>
+            if e.op == opCtor && ((infoOf e).ssize > 0 || ctorUsize e > 0) then env.insert x .written
+            else env.erase x
+        run1 cx env (bodyOf n) ({ n := cut, tree } :: rev) st
+  else if n.op == opJDecl then
+    let ps := jdeclParams n
+    let inner := ps.foldl (fun (env : Env) (p : Param) => env.erase p.x) env
+    match run1 cx inner (jdeclBody n) [] st with
+    | none => none
+    | some (v, usedV, st) =>
+      let outer := ps.foldl (fun (u : Used) (p : Param) => u.erase p.x) usedV
+      run1 cx env (bodyOf n) ({ n := { n with kids := [v, mkUnreachable] }, reads := outer.toList.map (·.1) } :: rev) st
+  else if n.op == opCase then
+    match runAlts cx env (caseAlts n) st with
+    | none => none
+    | some (alts, used, st) => some (finish cx rev { n with kids := alts } (useAll used [n.a]) {} st)
+  else if n.op == opRet || n.op == opJmp then some (finish cx rev n (useAll {} n.ys) {} st)
+  else if n.op == opUnreachable then some (finish cx rev n {} {} st)
+  else if n.op == opMData then run1 cx env (bodyOf n) ({ n := setBody n mkUnreachable } :: rev) st
+  else if n.op == opSSet || n.op == opUSet then
+    -- the scalar area of a constructor built in this run is being filled; a store into anything else could be a
+    -- store into a cell that a constant now shares
+    match (if n.a < 0 then none else env[n.a.toNat]?) with
+    | some .written => run1 cx env (bodyOf n) ({ n := setBody n mkUnreachable } :: rev) st
+    | _ => none  -- a store into another cell
+  else none  -- a store into a field, a tag or a count: a body the pass does not take
+private partial def runAlts (cx : Cx) (env : Env) : List N → St → Option (List N × Used × St)
+  | [], st => some ([], {}, st)
+  | alt :: alts, st =>
+    match run1 cx env (altBody alt) [] st with
+    | none => none
+    | some (b, used, st) =>
+      match runAlts cx env alts st with
+      | none => none
+      | some (rest, used2, st) =>
+        some (altSetBody alt b :: rest, used2.fold (fun (u : Used) (y : Nat) _ => u.insert y ()) used, st)
+end
+
+/-! ### The constants
+
+The expressions that stand at a call each have a declaration. An expression inside one of them has its own
+where the bodies of two declarations would hold it: each of them calls it, and its code is in the module once
+(the numeral of the compiler's own source stands inside hundreds of larger closed expressions). One that a single
+body holds stays in that body: a declaration of its own would be a slot and a test for nothing. -/
+
+-- an expression that can have a declaration of its own: a call is in it and its value is an object
+private def Tree.own (t : Tree) : Bool := t.call && tyIsObj t.ty
+
+-- the largest such expressions inside `t`, below its root
+private partial def parts (t : Tree) (acc : List Tree) : List Tree :=
+  match t with
+  | .node _ _ args _ _ _ _ => args.foldl (fun (acc : List Tree) (a : Option Tree) => match a with
+    | some u => if u.own then u :: acc else parts u acc
+    | none => acc) acc
+
+-- the pool with every such expression inside `t`
+private partial def collect (t : Tree) (p : Pool) : Pool :=
+  (parts t []).foldl (fun (p : Pool) (u : Tree) => if (p.find u).isSome then p else collect u (p.add u)) p
+
+-- Which expressions of the pool get a declaration: the first `tops` (they stand at a call), and one that the
+-- bodies of two declarations would hold. The larger are decided first: what holds an expression is larger than it,
+-- and an expression without a declaration is held by the bodies that hold the one around it.
+private def shareOf (pool : Pool) (tops : Nat) : Array Bool := Id.run do
+  let n := pool.trees.size
+  let order := (List.range n).mergeSort fun a b =>
+    let sa := (pool.trees[a]!).size
+    let sb := (pool.trees[b]!).size
+    sa > sb || (sa == sb && a <= b)
+  let mut bodies : Array (List Nat) := arrFill n []
+  let mut shared : Array Bool := arrFill n false
+  for i in order do
+    let own := i < tops || (bodies[i]!).length >= 2
+    shared := shared.set! i own
+    let into : List Nat := if own then [i] else bodies[i]!
+    for u in parts pool.trees[i]! [] do
+      match pool.find u with
+      | some j =>
+        bodies := bodies.set! j (into.foldl (fun (bs : List Nat) (b : Nat) => if bs.contains b then bs else b :: bs) bodies[j]!)
+      | none => pure ()
+  return shared
+
+-- the bindings of a declaration's body so far, the last one first; an expression that occurs twice is bound once
+private structure Build where
+  next : Nat := 1
+  seen : Std.HashMap UInt64 (List (Tree × Nat)) := {}
+  rev : List N := []
+  deriving Inhabited
+
+-- The body of the declaration of an expression whose least depth is `m`; `root`: `t` is that expression. A call
+-- stands `m` higher than it stood. An expression inside that has a declaration of its own (`fnOf`, by its number
+-- in the pool) is the call of it. Every call of the body is marked cold: the body runs once, and a function
+-- written into it would be code for one run.
+private partial def build (pool : Pool) (fnOf : Array (Option Nat)) (m : Int) (root : Bool) (t : Tree) (b : Build) :
+    Nat × Build :=
+  match (b.seen.getD t.h []).find? (fun ((u, _) : Tree × Nat) => Tree.same m u m t) with
+  | some (_, x) => (x, b)
+  | none =>
+    let own : Option Nat := if root || !t.own then none else (pool.find t).bind fun (i : Nat) => fnOf[i]!
+    match own, t with
+    | some c, _ =>
+      let x := b.next
+      (x, { next := x + 1, seen := b.seen.insert t.h ((t, x) :: b.seen.getD t.h []),
+            rev := mkVDecl x t.ty (constCall c (t.low - m)) mkUnreachable :: b.rev })
+    | none, .node e ty args _ _ _ _ =>
+      let (ys, b) := (e.ys.zip args).foldl (fun (acc : List Int × Build) ((y, a) : Int × Option Tree) =>
+        match a with
+        | some u =>
+          let (z, b) := build pool fnOf m false u acc.2
+          (acc.1 ++ [(z : Int)], b)
+        | none => (acc.1 ++ [y], acc.2)) ([], b)
+      let x := b.next
+      let e' : N := if deepCall e then { e with b := lessLow e m, d := 1, ys := ys } else { e with ys := ys }
+      (x, { next := x + 1, seen := b.seen.insert t.h ((t, x) :: b.seen.getD t.h []),
+            rev := mkVDecl x ty e' mkUnreachable :: b.rev })
+
+private def declOf (pool : Pool) (fnOf : Array (Option Nat)) (f : Nat) (t : Tree) : Decl :=
+  let (x, b) := build pool fnOf t.low true t {}
+  { f := f, xs := [], rets := [t.ty], body := reshapeRev b.rev (mkRet [(x : Int)]), ext := false }
+
+/-! ### The pass -/
+
+structure Result where
+  decls : List Decl
+  -- the declarations written, how many of them only other such declarations call, and the calls in the
+  -- functions' bodies that name one
+  consts : Nat := 0
+  inner : Nat := 0
+  sites : Nat := 0
+  deriving Inhabited
+
+-- A function whose body the pass reads: of the program, not the stage's own, and with a parameter (a declaration
+-- without one runs once as it is).
+private def hosts (region : KnownApply.Region) (d : Decl) : Bool :=
+  !d.ext && d.f >= region.first && d.f != region.applyFn && d.body.op != opUnreachable && !d.xs.isEmpty
+    && !(region.imageFns > 0 && isOwnFn region.imageFns d.f)
+
+def run (region : KnownApply.Region) (decls : List Decl) : Result :=
+  if !region.closedCalls || !region.onceConsts || !declsDense 0 decls then { decls }
+  else Id.run do
+    let scc := callScc decls
+    let mut comp : Std.HashMap Nat Nat := {}
+    for (i, g) in enumL scc.groups do
+      for f in g do
+        comp := comp.insert f.toNat i
+    let mut callable : Std.HashMap Nat Unit := {}
+    for d in decls do
+      if !d.ext && d.f != region.applyFn && d.body.op != opUnreachable then callable := callable.insert d.f ()
+    let mut st : St := { base := decls.length }
+    let mut out : List Decl := []
+    for d in decls do
+      if hosts region d then
+        match run1 { callable, comp, host := d.f } {} d.body [] st with
+        | some (body, _, st') =>
+          -- a body nothing was taken out of stays the body it was
+          if st'.sites == st.sites then out := d :: out
+          else
+            st := st'
+            out := { d with body } :: out
+        | none => out := d :: out
+      else out := d :: out
+    if st.sites == 0 then return { decls }
+    let tops := st.pool.trees.size
+    let pool := st.pool.trees.toList.foldl (fun (p : Pool) (t : Tree) => collect t p) st.pool
+    let shared := shareOf pool tops
+    -- the declarations in the pool's order: the expressions at the calls keep the numbers their calls name
+    let mut fnOf : Array (Option Nat) := arrFill pool.trees.size none
+    let mut next := decls.length
+    for i in List.range pool.trees.size do
+      if shared[i]! then
+        fnOf := fnOf.set! i (some next)
+        next := next + 1
+    let consts := (List.range pool.trees.size).filterMap fun (i : Nat) =>
+      (fnOf[i]!).map fun (f : Nat) => declOf pool fnOf f pool.trees[i]!
+    return { decls := out.reverse ++ consts, consts := consts.length, inner := consts.length - tops, sites := st.sites }
+
+/-! ## A closed call where its value is read (`sink`)
+
+A closed call's value that is read much later stands across every call in between. In a function of a program's
+own text that is rare. In a constant that is a long list it is the rule: the elements are evaluated first, in
+their order, and the cells are built from the last one back, so the first element's value stands across the call
+of every other element. A Lean 4.36 wire brings every string literal as such a list (the kernel's form
+`String.ofList [Char.ofNat n, ...]`, semantics/Rsx/Transport/source/rcic/RcicImportProj.rsd
+`stringUnfoldChecked`): con-leche's built-in prelude text is one literal of 15,698 characters, and its constant
+was one function of 1,745,635 bytes with 15,701 locals in which 15,698 values stood across up to 15,698 calls.
+The host's compiler took 440 to 459 s and 10.3 GB for the checker's module; with that one function's body taken
+out, 76 s and 1.0 GB (run of 2026-12-16, run of 2026-12-16,
+run of 2026-12-17).
+
+`sink` reads the line of bindings and guards at the front of a body and moves a closed call to just before the
+first instruction of the line that reads its value, where more than `sinkSpan` calls stand between the two. A
+closed call that only such a call reads moves with it. Nothing else moves, and a body without such a line stays
+the body it was.
+
+The value of the body is the one it had: the moved instruction is a direct call whose arguments are closed, so
+its value does not depend on where in the line it runs; every variable it reads is bound once in the line and
+above it, by a binding that stays; its own variable is bound once and read only below. The runs that end are the
+same ones with the same values (a call that does not return ends the run wherever it stands). `sinkOk` checks
+every line the step writes: the instructions are the ones the line had, and each reads only variables that are
+bound above it or not in the line at all; a line that fails is not used. -/
+
+-- across how many calls a closed call's value may stand before the call is moved to where the value is read
+def sinkSpan : Nat := 256
+
+-- the variables an expression reads (lib/lrc/FreeVars.rsd `exprArgs`, and the closure an `ap` applies)
+private def sinkReads (e : N) : List Int :=
+  if e.op == opAp then e.a :: exprArgs e else exprArgs e
+
+-- a call the step may move: a direct call in the ordinary form (`closedHead`'s)
+private def sinkMovable (e : N) : Bool := e.op == opFap && e.d == 0 && e.b >= -1
+
+-- an expression that runs a function
+private def sinkRuns (e : N) : Bool := (e.op == opFap && !fapClosed e) || e.op == opAp || e.op == opCInd
+
+-- an expression whose value is closed when its arguments are: `closedHead`'s forms, and a closure
+private def sinkHead (e : N) : Bool :=
+  e.op == opLit || e.op == opLitStr
+    || (e.op == opPrim && primOp e == primBox)
+    || (e.op == opCtor && ctorUsize e == 0
+        && ((infoOf e).isScalar || ((infoOf e).ssize == 0 && (infoOf e).cidx <= 244)))
+    || fapClosed e || sinkMovable e || e.op == opPap
+
+-- an instruction of the line: a binding of one variable, or a guard
+private def sinkItem (n : N) : Bool := n.op == opMData || (n.op == opVDecl && (vdeclExtra n).isEmpty)
+
+-- A line the step wrote: as many instructions as the line had, and each binding reads only variables that an
+-- instruction above it binds or that the line does not bind.
+private def sinkOk (bound : Std.HashMap Nat Nat) (count : Nat) (line : List N) : Bool := Id.run do
+  let mut seen : Std.HashMap Nat Unit := {}
+  let mut left := count
+  let mut ok := true
+  for n in line do
+    if left == 0 then ok := false
+    else left := left - 1
+    if n.op == opVDecl then
+      for y in sinkReads (vdeclExpr n) do
+        if y >= 0 && bound.contains y.toNat && !seen.contains y.toNat then ok := false
+      seen := seen.insert (vdeclVar n) ()
+  return ok && left == 0
+
+private def sinkBody (body : N) : Option N := Id.run do
+  let flat := flatten body
+  -- the line: the bindings and guards at the front of the body
+  let mut n := 0
+  let mut front := true
+  let mut runs := 0
+  for i in flat.bs do
+    if front && sinkItem i then
+      n := n + 1
+      if i.op == opVDecl && sinkRuns (vdeclExpr i) then runs := runs + 1
+    else front := false
+  if runs <= sinkSpan then return none
+  let items := (flat.bs.take n).toArray
+  -- how often the line binds a variable; the variables read so far; the variables whose value is closed; for a
+  -- movable call's variable the places that read it; the movable calls, the last one first; the calls before
+  -- each place
+  let mut bound : Std.HashMap Nat Nat := {}
+  let mut read : Std.HashMap Nat Unit := {}
+  let mut closed : Std.HashMap Nat Unit := {}
+  let mut users : Std.HashMap Nat (List Nat) := {}
+  let mut cands : List (Nat × Nat) := []
+  let mut before : Array Nat := Array.mkEmpty (n + 1)
+  let mut calls := 0
+  for i in List.range n do
+    let item := items[i]!
+    before := before.push calls
+    if item.op == opVDecl then
+      let e := vdeclExpr item
+      let x := vdeclVar item
+      let args := sinkReads e
+      for y in args do
+        if y >= 0 then
+          read := read.insert y.toNat ()
+          match users[y.toNat]? with
+          | some js => users := users.insert y.toNat (i :: js)
+          | none => pure ()
+      let argsClosed := args.all fun (y : Int) => y < 0 || closed.contains y.toNat
+      let fresh := !bound.contains x && !read.contains x
+      bound := bound.insert x (bound.getD x 0 + 1)
+      if fresh && sinkHead e && argsClosed then
+        closed := closed.insert x ()
+        if sinkMovable e then
+          users := users.insert x []
+          cands := (i, x) :: cands
+      else closed := closed.erase x
+      if sinkRuns e then calls := calls + 1
+  before := before.push calls
+  -- Where each instruction goes: its own place, or the place of the instruction it is put before. The calls are
+  -- read from the last one back: the places that read a call are below it, so where they go is settled.
+  let mut anchor : Array Nat := Array.mkEmpty n
+  for i in List.range n do anchor := anchor.push i
+  let mut moved := 0
+  for (i, x) in cands do
+    let e := vdeclExpr items[i]!
+    let once := bound.getD x 0 == 1 && (sinkReads e).all fun (y : Int) => y < 0 || bound.getD y.toNat 0 == 1
+    let js := users.getD x []
+    if once && !js.isEmpty then
+      let a := js.foldl (fun (m : Nat) (j : Nat) => let aj := anchor.getD j j; if aj < m then aj else m) n
+      if a > i && a < n && before.getD a 0 >= before.getD (i + 1) 0 + sinkSpan then
+        anchor := anchor.set! i a
+        moved := moved + 1
+  if moved == 0 then return none
+  -- the moved calls of each place, in the order they had
+  let mut slots : Array (List N) := arrFill (n + 1) []
+  for k in List.range n do
+    let i := n - 1 - k
+    let a := anchor.getD i i
+    if a != i then slots := slots.set! a (items[i]! :: slots.getD a [])
+  let mut rev : List N := []
+  for i in List.range n do
+    for m in slots.getD i [] do rev := m :: rev
+    if anchor.getD i i == i then rev := items[i]! :: rev
+  if !sinkOk bound n rev.reverse then return none
+  for i in flat.bs.drop n do rev := i :: rev
+  return some (reshapeRev rev flat.term)
+
+-- The step on the program's functions: of the program, not the stage's own (`hosts`' functions, and the
+-- declarations without a parameter as well: a constant's body is where the long lines are).
+def sink (region : KnownApply.Region) (decls : List Decl) : List Decl :=
+  if !region.closedCalls then decls
+  else decls.map fun (d : Decl) =>
+    if d.ext || d.f < region.first || d.f == region.applyFn || d.body.op == opUnreachable
+        || (region.imageFns > 0 && isOwnFn region.imageFns d.f) then d
+    else match sinkBody d.body with
+      | some body => { d with body := body }
+      | none => d
+
+/-! ## A constant that computes stays a constant (`keep`)
+
+A declaration without parameters runs once as it is (`hosts`): the route keeps its value after the first
+evaluation in an entry. That holds while its calls are calls. The simplifier leaves the call of one that computes
+(lib/lrc/KnownApply.rsd `constComputes`, `Region.keepConsts`); the passes after this one would still write its
+body where it is called: the pipeline's inliner takes a small function or one with a single call to its callers
+(lib/lrc/Inline.rsd `ilRun`), and the emitter writes a function with one caller at that call, with no slot
+(lib/lrc/Emit.rsd "A function with one caller", `onceIs`). So `keep` marks every call of such a declaration cold,
+as this pass marks the calls of the constants it writes (`constCall`): the stage never writes a function at a
+cold call, and a cold call does not count as a caller.
+
+The mark changes no meaning (lib/lrc/Ir.rsd `fapCold`): semantics/Lrc/Sem.rsd reads of a call its function, its
+depth and its arguments, and semantics/NF/LrcColdCalls.lean proves that a program marked this way runs as the
+program it was (`runEntry_keep`; built by reports/rsx-lrc/w11-repr-proofs.recipe). It runs after `sink`, which moves a call only in its ordinary form (`sinkMovable`), and after
+`run`, for which such a call is a closed expression (`closedHead`).
+
+Found on con-leche's checker image (run of 2026-12-20, good/init-prelude): `bvarPool`, a
+table of 4096 nodes that Lean builds once, was built at each of the reads of one node of it; the node constructor
+it calls was 20.7 percent of the instructions, and the release of the tables the largest share of the release
+function's 23.7 percent. With the rule and this step the file ran in 151,202 instruction samples where it had
+run in 324,337 (run of 2026-12-20 against run of 2026-12-19: one bound
+pair, main d4783ef2d328, the same probe). -/
+
+mutual
+-- The tree with the cold mark on every call without arguments of a function that `c` names, where the call
+-- stands in its ordinary form (field d is 0). Nothing else of a node changes.
+def coldGo (c : Nat → Bool) : N → N
+  | ⟨op, a, b, cc, d, ys, s, kids⟩ =>
+    { op := op, a := a, b := b, c := cc,
+      d := if op == opFap && d == 0 && ys.isEmpty && a >= 0 && c a.toNat then 1 else d,
+      ys := ys, s := s, kids := coldKids c kids }
+def coldKids (c : Nat → Bool) : List N → List N
+  | [] => []
+  | k :: ks => coldGo c k :: coldKids c ks
+end
+
+def coldDecl (c : Nat → Bool) (d : Decl) : Decl := { d with body := coldGo c d.body }
+
+-- the constants of a program that compute, as a set of their numbers
+def keptConsts (region : KnownApply.Region) (decls : List Decl) : Std.HashMap Nat Unit :=
+  decls.foldl (fun (m : Std.HashMap Nat Unit) (d : Decl) =>
+    if KnownApply.constComputes region d then m.insert d.f () else m) {}
+
+-- The step on every declaration. Without the region's switches (`keepConsts`, and `onceConsts`, by which a
+-- constant's value is kept), or in a program without such a constant, the declarations it was given.
+def keep (region : KnownApply.Region) (decls : List Decl) : List Decl :=
+  if !region.keepConsts || !region.onceConsts || (keptConsts region decls).isEmpty then decls
+  else decls.map (coldDecl (keptConsts region decls).contains)
+
+end Lrc.ClosedCalls

@@ -1,0 +1,412 @@
+-- Arrays, byte arrays, and UTF-8 strings for ELAB-2, family 3.
+-- One vector (Lib.Vec) for every collection. Byte and code-point walks sit
+-- on top of it; the tree walk is not copied.
+-- UTF-8 is RFC 3629: shortest form, no surrogates, code points below
+-- U+110000. Lean's String.Pos is a byte offset. A position that is not a
+-- character boundary reads as the default character (U+0041).
+-- String.hash is MurmurHash64A (Austin Appleby, public domain), seed 11,
+-- over the bytes, little-endian blocks.
+-- `lean_mk_cases_on`, `lean_mk_no_confusion`, `lean_mk_no_confusion_type`,
+-- `lean_mk_projections`, and `lean_mk_thunk` are not defined here: the first
+-- four need the inductive environment, and a thunk needs a suspension.
+namespace Lib.Coll
+
+def uOf (n : Nat) : Lib.Limb.U64 :=
+  { lo := n % Lib.Limb.base, hi := (n / Lib.Limb.base) % Lib.Limb.base }
+
+/-- Index from a machine word. A high limb above 2^30 is out of range. -/
+def idxOf (u : Lib.Limb.U64) : Nat :=
+  if u.hi == 0 then u.lo
+  else if u.hi <= 1073741823 then u.lo + u.hi * Lib.Limb.base
+  else 4611686018427387903
+
+namespace Array
+
+def mk (xs : List Nat) : Lib.Vec.Vec := Lib.Vec.fromList xs
+def mkArray (n x : Nat) : Lib.Vec.Vec := Lib.Vec.replicate n x
+def mkEmpty (_cap : Nat) : Lib.Vec.Vec := Lib.Vec.empty
+def push (a : Lib.Vec.Vec) (x : Nat) : Lib.Vec.Vec := Lib.Vec.push a x
+def pop (a : Lib.Vec.Vec) : Lib.Vec.Vec := Lib.Vec.pop a
+/-- Out of bounds is 0. `get!` panics in Lean; that panic is not a row. -/
+def get (a : Lib.Vec.Vec) (i : Nat) : Nat := Lib.Vec.get a i
+def get! (a : Lib.Vec.Vec) (i : Nat) : Nat := Lib.Vec.get a i
+def set (a : Lib.Vec.Vec) (i x : Nat) : Lib.Vec.Vec := Lib.Vec.set a i x
+def set! (a : Lib.Vec.Vec) (i x : Nat) : Lib.Vec.Vec := Lib.Vec.set a i x
+def size (a : Lib.Vec.Vec) : Nat := a.cnt
+
+def swap (a : Lib.Vec.Vec) (i j : Nat) : Lib.Vec.Vec :=
+  if i >= a.cnt || j >= a.cnt then a
+  else
+    let x := Lib.Vec.get a i
+    let y := Lib.Vec.get a j
+    Lib.Vec.set (Lib.Vec.set a i y) j x
+
+def swap! (a : Lib.Vec.Vec) (i j : Nat) : Lib.Vec.Vec := swap a i j
+def toList (a : Lib.Vec.Vec) : List Nat := Lib.Vec.toList a
+def uget (a : Lib.Vec.Vec) (i : Lib.Limb.U64) : Nat := get a (idxOf i)
+def uset (a : Lib.Vec.Vec) (i : Lib.Limb.U64) (x : Nat) : Lib.Vec.Vec := set a (idxOf i) x
+def usize (a : Lib.Vec.Vec) : Lib.Limb.U64 := uOf a.cnt
+
+end Array
+
+namespace ByteArray
+
+def byte (n : Nat) : Nat := n % 256
+
+def maskGo : List Nat → List Nat
+  | [] => []
+  | x :: xs => byte x :: maskGo xs
+
+def mk (xs : List Nat) : Lib.Vec.Vec := Lib.Vec.fromList (maskGo xs)
+def mkEmpty (_cap : Nat) : Lib.Vec.Vec := Lib.Vec.empty
+def push (a : Lib.Vec.Vec) (x : Nat) : Lib.Vec.Vec := Lib.Vec.push a (byte x)
+def size (a : Lib.Vec.Vec) : Nat := a.cnt
+def get (a : Lib.Vec.Vec) (i : Nat) : Nat := Lib.Vec.get a i
+def get! (a : Lib.Vec.Vec) (i : Nat) : Nat := Lib.Vec.get a i
+def uget (a : Lib.Vec.Vec) (i : Lib.Limb.U64) : Nat := get a (idxOf i)
+def usize (a : Lib.Vec.Vec) : Lib.Limb.U64 := uOf a.cnt
+
+def copyGo (fuel : Nat) (src : Lib.Vec.Vec) (i stop : Nat) (acc : Lib.Vec.Vec) : Lib.Vec.Vec :=
+  match fuel with
+  | 0 => acc
+  | k + 1 =>
+    if i >= src.cnt || i >= stop then acc
+    else copyGo k src (i + 1) stop (Lib.Vec.push acc (Lib.Vec.get src i))
+
+/-- `exact` is capacity policy in the runtime. The bytes do not depend on it. -/
+def copySlice (src : Lib.Vec.Vec) (srcOff : Nat) (dest : Lib.Vec.Vec) (destOff len : Nat) (_exact : Bool) : Lib.Vec.Vec :=
+  let avail := if srcOff >= src.cnt then 0 else src.cnt - srcOff
+  let copied := if len < avail then len else avail
+  let acc := copyGo (destOff + 1) dest 0 destOff Lib.Vec.empty
+  let acc := copyGo (len + 1) src srcOff (srcOff + len) acc
+  copyGo (dest.cnt + 1) dest (destOff + copied) dest.cnt acc
+
+end ByteArray
+
+namespace String
+
+def scalar (c : Nat) : Nat :=
+  if c <= 1114111 && not (c >= 55296 && c <= 57343) then c else 0
+
+def utf8Size (c : Nat) : Nat :=
+  if c <= 127 then 1
+  else if c <= 2047 then 2
+  else if c <= 65535 then 3
+  else 4
+
+def encode (c : Nat) : List Nat :=
+  let c := scalar c
+  if c <= 127 then [c]
+  else if c <= 2047 then [192 + c / 64, 128 + c % 64]
+  else if c <= 65535 then
+    [224 + c / 4096, 128 + (c / 64) % 64, 128 + c % 64]
+  else
+    [240 + c / 262144, 128 + (c / 4096) % 64, 128 + (c / 64) % 64, 128 + c % 64]
+
+structure Str where
+  bytes : Lib.Vec.Vec
+
+def empty : Str := { bytes := Lib.Vec.empty }
+
+def pushBytes : List Nat → Lib.Vec.Vec → Lib.Vec.Vec
+  | [], v => v
+  | b :: bs, v => pushBytes bs (Lib.Vec.push v b)
+
+/-- One code point at `i`, or `none` when the bytes there are not UTF-8. -/
+def decode (v : Lib.Vec.Vec) (i : Nat) : Option (Nat × Nat) :=
+  if i >= v.cnt then none
+  else
+    let c := Lib.Vec.get v i
+    if c < 128 then some (c, i + 1)
+    else if c >= 192 && c < 224 then
+      if i + 1 >= v.cnt then none
+      else
+        let c1 := Lib.Vec.get v (i + 1)
+        if c1 < 128 || c1 >= 192 then none
+        else
+          let r := (c % 32) * 64 + c1 % 64
+          if r < 128 then none else some (r, i + 2)
+    else if c >= 224 && c < 240 then
+      if i + 2 >= v.cnt then none
+      else
+        let c1 := Lib.Vec.get v (i + 1)
+        let c2 := Lib.Vec.get v (i + 2)
+        if c1 < 128 || c1 >= 192 || c2 < 128 || c2 >= 192 then none
+        else
+          let r := (c % 16) * 4096 + (c1 % 64) * 64 + c2 % 64
+          let ok := r >= 2048 && (r < 55296 || r > 57343) && r < 1114112
+          if ok then some (r, i + 3) else none
+    else if c >= 240 && c < 248 then
+      if i + 3 >= v.cnt then none
+      else
+        let c1 := Lib.Vec.get v (i + 1)
+        let c2 := Lib.Vec.get v (i + 2)
+        let c3 := Lib.Vec.get v (i + 3)
+        if c1 < 128 || c1 >= 192 || c2 < 128 || c2 >= 192 || c3 < 128 || c3 >= 192 then none
+        else
+          let r := (c % 8) * 262144 + (c1 % 64) * 4096 + (c2 % 64) * 64 + c3 % 64
+          if r >= 65536 && r < 1114112 then some (r, i + 4) else none
+    else none
+
+def validGo : Nat → Lib.Vec.Vec → Nat → Bool
+  | 0, _, _ => false
+  | k + 1, v, i =>
+    if i >= v.cnt then true
+    else
+      match decode v i with
+      | none => false
+      | some (_, j) => validGo k v j
+
+def validateUTF8 (a : Lib.Vec.Vec) : Bool :=
+  validGo (a.cnt + 1) a 0
+
+def lengthGo : Nat → Lib.Vec.Vec → Nat → Nat → Nat
+  | 0, _, _, n => n
+  | k + 1, v, i, n =>
+    if i >= v.cnt then n
+    else
+      match decode v i with
+      | none => n
+      | some (_, j) => lengthGo k v j (n + 1)
+
+def length (s : Str) : Nat := lengthGo (s.bytes.cnt + 1) s.bytes 0 0
+
+def utf8ByteSize (s : Str) : Nat := s.bytes.cnt
+
+def getGo : Nat → Lib.Vec.Vec → Nat → Nat → Nat
+  | 0, _, _, _ => 65
+  | k + 1, v, i, p =>
+    if i >= v.cnt || i > p then 65
+    else
+      match decode v i with
+      | none => 65
+      | some (c, j) => if i == p then c else getGo k v j p
+
+/-- Not on a boundary, or past the end: default character U+0041. -/
+def get (s : Str) (p : Nat) : Nat := getGo (s.bytes.cnt + 1) s.bytes 0 p
+
+def get' (s : Str) (p : Nat) : Nat := get s p
+
+def atEnd (s : Str) (p : Nat) : Bool := p >= s.bytes.cnt
+
+def next (s : Str) (p : Nat) : Nat := p + utf8Size (get s p)
+
+def next' (s : Str) (p : Nat) : Nat := next s p
+
+def prevGo : Nat → Lib.Vec.Vec → Nat → Nat → Nat
+  | 0, _, _, _ => 0
+  | k + 1, v, i, p =>
+    if i >= v.cnt then 0
+    else
+      match decode v i with
+      | none => 0
+      | some (_, j) => if j == p then i else if j > p then 0 else prevGo k v j p
+
+def prev (s : Str) (p : Nat) : Nat :=
+  if p == 0 then 0 else prevGo (s.bytes.cnt + 1) s.bytes 0 p
+
+def push (s : Str) (c : Nat) : Str :=
+  { bytes := pushBytes (encode c) s.bytes }
+
+def mkGo : List Nat → Str → Str
+  | [], s => s
+  | c :: cs, s => mkGo cs (push s c)
+
+def mk (cs : List Nat) : Str := mkGo cs empty
+
+def append (a b : Str) : Str :=
+  { bytes := Lib.Vec.append a.bytes b.bytes }
+
+def dataGo : Nat → Lib.Vec.Vec → Nat → List Nat → List Nat
+  | 0, _, _, acc => Lib.Vec.rev acc
+  | k + 1, v, i, acc =>
+    if i >= v.cnt then Lib.Vec.rev acc
+    else
+      match decode v i with
+      | none => Lib.Vec.rev acc
+      | some (c, j) => dataGo k v j (c :: acc)
+
+def data (s : Str) : List Nat := dataGo (s.bytes.cnt + 1) s.bytes 0 []
+
+def byteAt (s : Str) (i : Nat) : Nat := Lib.Vec.get s.bytes i
+
+def getUtf8Byte (s : Str) (i : Nat) : Nat := byteAt s i
+
+def toUTF8 (s : Str) : Lib.Vec.Vec := s.bytes
+
+def fromUTF8 (a : Lib.Vec.Vec) : Str := { bytes := a }
+
+def eqGo : Nat → Str → Str → Nat → Bool
+  | 0, _, _, _ => true
+  | k + 1, a, b, i =>
+    if i >= a.bytes.cnt then true
+    else Lib.Vec.get a.bytes i == Lib.Vec.get b.bytes i && eqGo k a b (i + 1)
+
+def decEq (a b : Str) : Bool :=
+  a.bytes.cnt == b.bytes.cnt && eqGo (a.bytes.cnt + 1) a b 0
+
+def ltGo : Nat → Str → Str → Nat → Bool
+  | 0, _, _, _ => false
+  | k + 1, a, b, i =>
+    if i >= a.bytes.cnt && i >= b.bytes.cnt then false
+    else if i >= a.bytes.cnt then true
+    else if i >= b.bytes.cnt then false
+    else
+      let x := Lib.Vec.get a.bytes i
+      let y := Lib.Vec.get b.bytes i
+      if x < y then true else if y < x then false else ltGo k a b (i + 1)
+
+def decLt (a b : Str) : Bool := ltGo (a.bytes.cnt + b.bytes.cnt + 1) a b 0
+
+def splice (v : Lib.Vec.Vec) (b e : Nat) (mid : List Nat) : Lib.Vec.Vec :=
+  let acc := ByteArray.copyGo (b + 1) v 0 b Lib.Vec.empty
+  let acc := pushBytes mid acc
+  ByteArray.copyGo (v.cnt + 1) v e v.cnt acc
+
+def set (s : Str) (p c : Nat) : Str :=
+  let rec find : Nat → Nat → Option Nat
+    | 0, _ => none
+    | k + 1, i =>
+      if i >= s.bytes.cnt || i > p then none
+      else
+        match decode s.bytes i with
+        | none => none
+        | some (_, j) => if i == p then some j else find k j
+  match find (s.bytes.cnt + 1) 0 with
+  | none => s
+  | some j => { bytes := splice s.bytes p j (encode c) }
+
+def extract (s : Str) (b e : Nat) : Str :=
+  if b >= e then empty
+  else
+    let rec find : Nat → Nat → Option Nat
+      | 0, _ => none
+      | k + 1, i =>
+        if i >= s.bytes.cnt || i > b then none
+        else
+          match decode s.bytes i with
+          | none => none
+          | some (_, j) => if i == b then some i else find k j
+    let rec take : Nat → Nat → Lib.Vec.Vec → Lib.Vec.Vec
+      | 0, _, acc => acc
+      | k + 1, i, acc =>
+        if i >= s.bytes.cnt || i == e then acc
+        else
+          match decode s.bytes i with
+          | none => acc
+          | some (_, j) => take k j (ByteArray.copyGo (j + 1) s.bytes i j acc)
+    match find (s.bytes.cnt + 1) 0 with
+    | none => empty
+    | some i => { bytes := take (s.bytes.cnt + 1) i Lib.Vec.empty }
+
+/-- MurmurHash64A, seed 11. `m` is the public-domain constant. -/
+def mixM : Lib.Limb.U64 := { lo := 0x5bd1e995, hi := 0xc6a4a793 }
+
+def xorShr (h : Lib.Limb.U64) : Lib.Limb.U64 :=
+  Lib.Limb.zip64 2 h (Lib.Limb.shr64 h 47)
+
+def mixBlock (h k : Lib.Limb.U64) : Lib.Limb.U64 :=
+  let k := Lib.Limb.mul64 k mixM
+  let k := Lib.Limb.zip64 2 k (Lib.Limb.shr64 k 47)
+  let k := Lib.Limb.mul64 k mixM
+  Lib.Limb.mul64 (Lib.Limb.zip64 2 h k) mixM
+
+def load8 (v : Lib.Vec.Vec) (i : Nat) : Lib.Limb.U64 :=
+  let b0 := Lib.Vec.get v i
+  let b1 := Lib.Vec.get v (i + 1)
+  let b2 := Lib.Vec.get v (i + 2)
+  let b3 := Lib.Vec.get v (i + 3)
+  let b4 := Lib.Vec.get v (i + 4)
+  let b5 := Lib.Vec.get v (i + 5)
+  let b6 := Lib.Vec.get v (i + 6)
+  let b7 := Lib.Vec.get v (i + 7)
+  { lo := b0 + b1 * 256 + b2 * 65536 + b3 * 16777216
+    hi := b4 + b5 * 256 + b6 * 65536 + b7 * 16777216 }
+
+def blocks : Nat → Lib.Limb.U64 → Lib.Vec.Vec → Nat → Lib.Limb.U64
+  | 0, h, _, _ => h
+  | k + 1, h, v, i => blocks k (mixBlock h (load8 v i)) v (i + 8)
+
+def xorByte (h : Lib.Limb.U64) (v : Lib.Vec.Vec) (i s : Nat) : Lib.Limb.U64 :=
+  Lib.Limb.zip64 2 h (Lib.Limb.shl64 (uOf (Lib.Vec.get v i)) s)
+
+def tail : Nat → Lib.Limb.U64 → Lib.Vec.Vec → Nat → Lib.Limb.U64
+  | 0, h, _, _ => h
+  | k + 1, h, v, i => tail k (xorByte h v (i + k) (8 * k)) v i
+
+def fmix (h : Lib.Limb.U64) : Lib.Limb.U64 :=
+  xorShr (Lib.Limb.mul64 (xorShr h) mixM)
+
+def hash (s : Str) : Lib.Limb.U64 :=
+  let len := s.bytes.cnt
+  let h := Lib.Limb.zip64 2 (uOf 11) (Lib.Limb.mul64 (uOf len) mixM)
+  let h := blocks (len / 8) h s.bytes 0
+  let i := (len / 8) * 8
+  let rem := len % 8
+  let h := tail rem h s.bytes i
+  let h := if rem == 0 then h else Lib.Limb.mul64 h mixM
+  fmix h
+
+/-- Native 64-bit form of `hash` (MurmurHash64A, seed 11) on `UInt64`; the two-limb `hash` above stays as its oracle. -/
+def mixMW : UInt64 := 14313749767032793493
+
+def xorShrW (h : UInt64) : UInt64 := h ^^^ (h >>> 47)
+
+def mixBlockW (h k : UInt64) : UInt64 :=
+  let k := k * mixMW
+  let k := k ^^^ (k >>> 47)
+  let k := k * mixMW
+  (h ^^^ k) * mixMW
+
+def byteW (v : Lib.Vec.Vec) (i : Nat) : UInt64 := (Lib.Vec.get v i).toUInt64
+
+def load8W (v : Lib.Vec.Vec) (i : Nat) : UInt64 :=
+  byteW v i ||| (byteW v (i + 1) <<< 8) ||| (byteW v (i + 2) <<< 16) ||| (byteW v (i + 3) <<< 24) |||
+  (byteW v (i + 4) <<< 32) ||| (byteW v (i + 5) <<< 40) ||| (byteW v (i + 6) <<< 48) ||| (byteW v (i + 7) <<< 56)
+
+def blocksW : Nat → UInt64 → Lib.Vec.Vec → Nat → UInt64
+  | 0, h, _, _ => h
+  | k + 1, h, v, i => blocksW k (mixBlockW h (load8W v i)) v (i + 8)
+
+def tailW : Nat → UInt64 → Lib.Vec.Vec → Nat → UInt64
+  | 0, h, _, _ => h
+  | k + 1, h, v, i => tailW k (h ^^^ (byteW v (i + k) <<< (8 * k).toUInt64)) v i
+
+def hashW (s : Str) : UInt64 :=
+  let len := s.bytes.cnt
+  let h := (11 : UInt64) ^^^ (len.toUInt64 * mixMW)
+  let h := blocksW (len / 8) h s.bytes 0
+  let i := (len / 8) * 8
+  let rem := len % 8
+  let h := tailW rem h s.bytes i
+  let h := if rem == 0 then h else h * mixMW
+  xorShrW ((xorShrW h) * mixMW)
+
+/-- The limbs of a `UInt64`, for comparing `hashW` with `hash`. -/
+def limbsOfW (w : UInt64) : Lib.Limb.U64 :=
+  { lo := (w &&& 4294967295).toNat, hi := (w >>> 32).toNat }
+
+end String
+
+namespace USize
+
+/-- Decimal digits of a 64-bit word. `2^32 % 10 = 6`, so the remainder stays exact. -/
+def digs : Nat → Nat → Nat → List Nat → List Nat
+  | 0, _, _, acc => acc
+  | k + 1, hi, lo, acc =>
+    if hi == 0 && lo == 0 then acc
+    else
+      let big := (hi % 10) * 4294967296 + lo
+      digs k (hi / 10) (big / 10) (big % 10 :: acc)
+
+def pushDigs : List Nat → String.Str → String.Str
+  | [], s => s
+  | d :: ds, s => pushDigs ds (String.push s (48 + d))
+
+def repr (u : Lib.Limb.U64) : String.Str :=
+  if u.hi == 0 && u.lo == 0 then String.push String.empty 48
+  else pushDigs (digs 24 u.hi u.lo []) String.empty
+
+end USize
+
+end Lib.Coll

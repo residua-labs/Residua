@@ -354,4 +354,198 @@ partial def ltPut (t : LTree) (k : Int) (xs : List Int) : LTree :=
       if r1.tag == r.tag then { t with right := [r1] }
       else ltBal (ltKid t.left) t.key t.extra r1
 
+/-! ## Compact 32-bit word-packed `UInt32` balanced set & map (`BTree`, `BSet`, `utFind`, `utPut`)
+
+In RSX Wasm (`semantics/Rsx/LowerLrcScalars.rsd`), `UInt32` (`width < 64`) unboxes via a single
+shift (`primUnbox`), boxes without branching or heap allocation (`primBox`), and compares/shifts/masks
+with single `i64` instructions (`primEq`, `primWLt`, `primWAnd`, `primWOr`, `primWShl`, `primWShr`).
+Each `BTree` node packs 32 variable/function indices (`chunk = u >>> 5`, `mask = 1 <<< (u &&& 31)`),
+so indices `0..31` hit at depth 1 and `bsUnion` merges 32 bits per word. -/
+
+inductive BTree where
+  | leaf
+  | node (h : UInt32) (key : UInt32) (val : UInt32) (l : BTree) (r : BTree)
+  deriving Inhabited
+
+def bt0 : BTree := .leaf
+
+def btH : BTree → UInt32
+  | .leaf => 0
+  | .node h _ _ _ _ => h
+
+def btMk (l : BTree) (key val : UInt32) (r : BTree) : BTree :=
+  .node ((if btH l > btH r then btH l else btH r) + 1) key val l r
+
+def btBal (l : BTree) (key val : UInt32) (r : BTree) : BTree :=
+  let hl := btH l
+  let hr := btH r
+  if hl > hr + 2 then
+    match l with
+    | .node _ lk lv ll lr =>
+      if btH ll >= btH lr then btMk ll lk lv (btMk lr key val r)
+      else
+        match lr with
+        | .node _ lrk lrv lrl lrr => btMk (btMk ll lk lv lrl) lrk lrv (btMk lrr key val r)
+        | .leaf => btMk ll lk lv (btMk lr key val r)
+    | .leaf => btMk l key val r
+  else if hr > hl + 2 then
+    match r with
+    | .node _ rk rv rl rr =>
+      if btH rr >= btH rl then btMk (btMk l key val rl) rk rv rr
+      else
+        match rl with
+        | .node _ rlk rlv rll rlr => btMk (btMk l key val rll) rlk rlv (btMk rlr rk rv rr)
+        | .leaf => btMk (btMk l key val rl) rk rv rr
+    | .leaf => btMk l key val r
+  else btMk l key val r
+
+def btHasBit : BTree → UInt32 → UInt32 → Bool
+  | .leaf, _, _ => false
+  | .node _ key val l r, c, m =>
+    if c == key then (val &&& m) != 0
+    else if c < key then btHasBit l c m
+    else btHasBit r c m
+
+def btOrWord : BTree → UInt32 → UInt32 → BTree
+  | .leaf, c, m => .node 1 c m .leaf .leaf
+  | .node h key val l r, c, m =>
+    if c == key then
+      let v1 := val ||| m
+      if v1 == val then .node h key val l r else .node h key v1 l r
+    else if c < key then
+      let l1 := btOrWord l c m
+      if btH l1 == btH l then .node h key val l1 r else btBal l1 key val r
+    else
+      let r1 := btOrWord r c m
+      if btH r1 == btH r then .node h key val l r1 else btBal l key val r1
+
+def btMinKey : BTree → UInt32
+  | .leaf => 0
+  | .node _ key _ .leaf _ => key
+  | .node _ _ _ l _ => btMinKey l
+
+def btMinVal : BTree → UInt32
+  | .leaf => 0
+  | .node _ _ val .leaf _ => val
+  | .node _ _ _ l _ => btMinVal l
+
+def btDelMin : BTree → BTree
+  | .leaf => .leaf
+  | .node _ _ _ .leaf r => r
+  | .node h key val l r =>
+    let l1 := btDelMin l
+    if btH l1 == btH l then .node h key val l1 r else btBal l1 key val r
+
+def btClearBit : BTree → UInt32 → UInt32 → BTree
+  | .leaf, _, _ => .leaf
+  | .node h key val l r, c, m =>
+    if c == key then
+      let v1 := val &&& (~~~ m)
+      if v1 == val then .node h key val l r
+      else if v1 != 0 then .node h key v1 l r
+      else if btH l == 0 then r
+      else if btH r == 0 then l
+      else btBal l (btMinKey r) (btMinVal r) (btDelMin r)
+    else if c < key then
+      let l1 := btClearBit l c m
+      if btH l1 == btH l then .node h key val l1 r else btBal l1 key val r
+    else
+      let r1 := btClearBit r c m
+      if btH r1 == btH r then .node h key val l r1 else btBal l key val r1
+
+def btWordBitsRev : Nat → Nat → UInt32 → List Nat → List Nat
+  | 0, _, _, acc => acc
+  | k + 1, idx, w, acc =>
+    if w == 0 then acc
+    else
+      let bit : UInt32 := UInt32.ofNat 1 <<< UInt32.ofNat k
+      let acc1 := if (w &&& bit) != 0 then (idx + k) :: acc else acc
+      btWordBitsRev k idx (w &&& (~~~ bit)) acc1
+
+def btToList : BTree → List Nat → List Nat
+  | .leaf, acc => acc
+  | .node _ key val l r, acc =>
+    btToList l (btWordBitsRev 32 (key.toNat * 32) val (btToList r acc))
+
+def btUnionInto : BTree → BTree → BTree
+  | .leaf, dst => dst
+  | .node _ key val l r, dst => btUnionInto r (btOrWord (btUnionInto l dst) key val)
+
+structure BSet where
+  m : BTree
+  deriving Inhabited
+
+def bsEmpty : BSet := { m := bt0 }
+
+def bsIsEmpty (s : BSet) : Bool := match s.m with
+  | .leaf => true
+  | .node _ _ _ _ _ => false
+
+def bsContainsU (s : BSet) (u : UInt32) : Bool :=
+  btHasBit s.m (u >>> 5) (UInt32.ofNat 1 <<< (u &&& 31))
+
+def bsInsertU (s : BSet) (u : UInt32) : BSet :=
+  let c := u >>> 5
+  let m := UInt32.ofNat 1 <<< (u &&& 31)
+  if btHasBit s.m c m then s else { m := btOrWord s.m c m }
+
+def bsEraseU (s : BSet) (u : UInt32) : BSet :=
+  let c := u >>> 5
+  let m := UInt32.ofNat 1 <<< (u &&& 31)
+  if !btHasBit s.m c m then s else { m := btClearBit s.m c m }
+
+def bsContains (s : BSet) (x : Nat) : Bool := bsContainsU s (UInt32.ofNat x)
+
+def bsContainsI (s : BSet) (k : Int) : Bool :=
+  if k < 0 then false else bsContainsU s (UInt32.ofNat k.toNat)
+
+def bsInsert (s : BSet) (x : Nat) : BSet := bsInsertU s (UInt32.ofNat x)
+
+def bsInsertI (s : BSet) (k : Int) : BSet :=
+  if k < 0 then s else bsInsertU s (UInt32.ofNat k.toNat)
+
+def bsErase (s : BSet) (x : Nat) : BSet := bsEraseU s (UInt32.ofNat x)
+
+def bsToList (s : BSet) : List Nat := btToList s.m []
+
+def bsInsertAll : BSet → List Nat → BSet
+  | s, [] => s
+  | s, x :: xs => bsInsertAll (bsInsert s x) xs
+
+def bsEraseAll : BSet → List Nat → BSet
+  | s, [] => s
+  | s, x :: xs => bsEraseAll (bsErase s x) xs
+
+def bsUnion (a b : BSet) : BSet :=
+  if btH a.m == 0 then b
+  else if btH b.m == 0 then a
+  else if btH a.m <= btH b.m then { m := btUnionInto a.m b.m }
+  else { m := btUnionInto b.m a.m }
+
+def bsOfList (xs : List Nat) : BSet := bsInsertAll bsEmpty xs
+
+def bsInsertArgs : BSet → List Int → BSet
+  | s, [] => s
+  | s, y :: ys => bsInsertArgs (if y >= 0 then bsInsertU s (UInt32.ofNat y.toNat) else s) ys
+
+/-! ### Direct `UInt32 -> UInt32` map on `BTree` (`0` = absent) -/
+
+def utFind : BTree → UInt32 → UInt32
+  | .leaf, _ => 0
+  | .node _ key val l r, k =>
+    if k == key then val
+    else if k < key then utFind l k
+    else utFind r k
+
+def utPut : BTree → UInt32 → UInt32 → BTree
+  | .leaf, k, v => .node 1 k v .leaf .leaf
+  | .node h key val l r, k, v =>
+    if k == key then (if v == val then .node h key val l r else .node h key v l r)
+    else if k < key then
+      let l1 := utPut l k v
+      if btH l1 == btH l then .node h key val l1 r else btBal l1 key val r
+    else
+      let r1 := utPut r k v
+      if btH r1 == btH r then .node h key val l r1 else btBal l key val r1
+
 end Lrc

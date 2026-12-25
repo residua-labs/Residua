@@ -2,7 +2,7 @@
 -- Lean/Compiler/IR/EmitC.lean:686-738).
 -- closure_claim = 0.
 --
--- Every closed constructor term (lists and inductive/structure constructors whose object fields are
+-- Every closed constructor term (lists, inductive/structure constructors and closures whose object fields are
 -- closed values and whose scalar stores are literals, with no later write to the cell) is lifted
 -- bottom-up into a deduplicated 0-parameter declaration keyed by canonical content `q`, and replaced
 -- at its binding by `mkFapClosed`. Intermediate dead bindings are erased immediately while keeping
@@ -11,6 +11,9 @@
 -- At emission (lib/lrc/Emit.rsd), each lifted closed constructor declaration becomes a static
 -- immortal object (`m_rc = 0`) in the module's data segment (`GroundPool`, `65536 .. __heap_base`),
 -- and `mkFapClosed` emits a constant load of its static address.
+--
+-- With `arrays` a field of such a term may also be a flat array of literals (`clArray`), and a call of a declaration
+-- without parameters whose value is such a cell is that cell (`clConsts`).
 import Lib.Lrc.FreeVars
 import Lib.Lrc.ElimDead
 
@@ -174,10 +177,19 @@ partial def cktPut (t : ClKeyTree) (k : List Int) (v : Int) : ClKeyTree :=
         if r1.tag == r.tag then { t with right := [r1] }
         else cktBal (cktKid t.left) t.key t.val r1
 
+-- the array that a primitive updates counts as written (a push of a run of literals writes the array in front of it)
+def clArrWrite (e : N) (t : ITree) : ITree :=
+  let p := primOp e
+  if e.op == opPrim && (p == primArrPush || p == primArrPushW || p == primArrSet || p == primArrSetW ||
+      p == primArrSetWUniq || p == primArrSwapUniq || p == primArrPop) && intAt 0 e.ys >= 0 then
+    let prev := itFind t (intAt 0 e.ys)
+    itPut t (intAt 0 e.ys) ((if prev < 0 then 0 else prev) + 1)
+  else t
+
 mutual
--- O(B) per-declaration write count on each variable (`set`, `sset`, `setTag`)
+-- O(B) per-declaration write count on each variable (`set`, `sset`, `setTag`, and the updates of an array)
 partial def clWriteCounts (n : N) (t : ITree) : ITree :=
-  if n.op == opVDecl then clWriteCounts (bodyOf n) t
+  if n.op == opVDecl then clWriteCounts (bodyOf n) (clArrWrite (vdeclExpr n) t)
   else if n.op == opJDecl then clWriteCounts (bodyOf n) (clWriteCounts (jdeclBody n) t)
   else if n.op == opCase then clWriteCountsAlts (caseAlts n) t
   else if isTerminal n then t
@@ -231,6 +243,23 @@ def clObjArgs (env : LTree) : List Int → ClArgsR
       let k := intAt 0 d
       if k >= 2 && k <= 7 then { ok := true, vals := d :: r.vals }
       else { ok := false, vals := [] }
+
+/-! ### Flat arrays of literals
+
+A flat array that starts empty and takes literals one after the other (`primArrEmpty`, then `primArrPushW` of the same
+width: the bytes of a String literal, reports/rsx-lrc/LowerLrcStringLinks.rsd `textLiteral`) is a value that the compiler
+knows. Its descriptor is `[8, width, capacity, elements .. the last first]`; each push shares the elements in front of it.
+As a field of a closed cell it is a persistent array of its own, held in the pool as a cell with the array's tag, its
+width in the place of the scalar area's size and its elements in the place of the scalar stores. One that was made with
+room for more elements than it has is about to grow, and one that an instruction updates is built for that instruction:
+both stay as they are written. -/
+
+def clArrTag : Nat := 248
+
+-- the most elements a persistent array may have
+def clArrMax : Nat := 4096
+
+def clIsArray (info : CtorInfo) : Bool := info.cidx == clArrTag
 
 def clEncodeArgs : List (List Int) → List Int
   | [] => []
@@ -357,6 +386,50 @@ def clIntern (info : CtorInfo) (args : List (List Int)) (img fields : List Int) 
                        extracted := p.extracted + 1,
                        sigma := cid + 1 } }
 
+def clInternArray (width : Int) (els : List Int) (p : ClPool) : ClInternR :=
+  let q : List Int := (-3 : Int) :: width :: ((els.length : Nat) : Int) :: els
+  let hit := cktFind p.cache q
+  if hit >= 0 then { fn := hit.toNat, pool := p }
+  else
+    let cid := p.sigma
+    let tag := clTmpBase + cid
+    let cell : ClCell := { cid := cid, info := { cidx := clArrTag, size := 0, ssize := width.toNat, tid := 0 }, args := [], fields := els }
+    { fn := tag,
+      pool := { p with cache := cktPut p.cache q (tag : Int),
+                       cellsRev := cell :: p.cellsRev,
+                       cellMap := ltPut p.cellMap (cid : Int) (clPackCell cell),
+                       sigma := cid + 1 } }
+
+structure ClArraysR where
+  env : LTree
+  pool : ClPool
+  deriving Inhabited
+
+-- The flat arrays of literals among a constructor's fields, each a cell of the pool. The descriptors that this gives are
+-- for that constructor alone: to every other reader the variable is the array (`primArrToList` of a closed list is the
+-- list, and of an array it is not).
+def clArray (writes : ITree) : List Int → LTree → ClPool → ClArraysR
+  | [], env, p => { env := env, pool := p }
+  | y :: ys, env, p =>
+    if y < 0 then clArray writes ys env p
+    else
+      match ltFind env y with
+      | 8 :: width :: cap :: rev =>
+        if rev.length > clArrMax || cap > ((rev.length : Nat) : Int) || clTotalWrites writes y != 0 then clArray writes ys env p
+        else
+          let it := clInternArray width rev.reverse p
+          clArray writes ys (ltPut env y [7, (it.fn : Int)]) it.pool
+      | _ => clArray writes ys env p
+
+-- What a walk reads of the module. `consts`: the declarations without parameters whose value is a closed cell, each
+-- `[cell, guard]` (`clConsts`).
+structure ClCx where
+  narrow : Bool
+  clos : Bool
+  arrays : Bool := false
+  nImg : Nat := 0
+  consts : LTree := lt0
+
 structure ClWalkR where
   node : N
   pool : ClPool
@@ -377,38 +450,38 @@ def clBoxSFits (narrow : Bool) (v : Int) : Bool :=
   else v >= -4611686018427387904 && v < 4611686018427387904
 
 mutual
-partial def clWalk (narrow : Bool) (writes : ITree) (env : LTree) (n : N) (p0 : ClPool) : ClWalkR :=
+partial def clWalk (cx : ClCx) (writes : ITree) (env : LTree) (n : N) (p0 : ClPool) : ClWalkR :=
   if n.op == opVDecl then
     let e := vdeclExpr n
     let p := { p0 with raw := p0.raw + 1 }
     if !n.ys.isEmpty then
       let p1 := if e.op == opFap then { p with rhoHasCall := p.rhoHasCall + 1 } else { p with rhoOpenVar := p.rhoOpenVar + 1 }
-      let r := clWalk narrow writes env (bodyOf n) p1
+      let r := clWalk cx writes env (bodyOf n) p1
       { node := { n with kids := [e, r.node] }, pool := r.pool, changed := r.changed }
     else if e.op == opLit then
-      let r := clWalk narrow writes (ltPut env n.a [1, e.a]) (bodyOf n) { p with rhoAlreadyStatic := p.rhoAlreadyStatic + 1 }
+      let r := clWalk cx writes (ltPut env n.a [1, e.a]) (bodyOf n) { p with rhoAlreadyStatic := p.rhoAlreadyStatic + 1 }
       { node := { n with kids := [e, r.node] }, pool := r.pool, changed := r.changed }
     else if e.op == opCtor && (infoOf e).isScalar then
       let info := infoOf e
       let cidx := info.cidx
-      let env2 := if !narrow || 2 * cidx + 1 < 4294967296 then ltPut env n.a [2, (cidx : Int), (info.tid : Int)] else env
-      let r := clWalk narrow writes env2 (bodyOf n) { p with rhoAlreadyStatic := p.rhoAlreadyStatic + 1 }
+      let env2 := if !cx.narrow || 2 * cidx + 1 < 4294967296 then ltPut env n.a [2, (cidx : Int), (info.tid : Int)] else env
+      let r := clWalk cx writes env2 (bodyOf n) { p with rhoAlreadyStatic := p.rhoAlreadyStatic + 1 }
       { node := { n with kids := [e, r.node] }, pool := r.pool, changed := r.changed }
     else if e.op == opPrim && primOp e == primBox then
       let u := ltFind env (intAt 0 e.ys)
       let v := intAt 1 u
-      let ok := intAt 0 u == 1 && clBoxFits narrow v
+      let ok := intAt 0 u == 1 && clBoxFits cx.narrow v
       let env2 := if ok then ltPut env n.a [3, v] else env
       let p1 := if ok then { p with rhoAlreadyStatic := p.rhoAlreadyStatic + 1 } else { p with rhoOpenVar := p.rhoOpenVar + 1 }
-      let r := clWalk narrow writes env2 (bodyOf n) p1
+      let r := clWalk cx writes env2 (bodyOf n) p1
       { node := { n with kids := [e, r.node] }, pool := r.pool, changed := r.changed }
     else if e.op == opPrim && primOp e == primBoxS then
       let u := ltFind env (intAt 0 e.ys)
       let v := intAt 1 u
-      let ok := intAt 0 u == 1 && clBoxSFits narrow v
+      let ok := intAt 0 u == 1 && clBoxSFits cx.narrow v
       let env2 := if ok then ltPut env n.a [4, v] else env
       let p1 := if ok then { p with rhoAlreadyStatic := p.rhoAlreadyStatic + 1 } else { p with rhoOpenVar := p.rhoOpenVar + 1 }
-      let r := clWalk narrow writes env2 (bodyOf n) p1
+      let r := clWalk cx writes env2 (bodyOf n) p1
       { node := { n with kids := [e, r.node] }, pool := r.pool, changed := r.changed }
     else if e.op == opLitStr && !isLitObj e then
       let bs := litBytes e
@@ -416,66 +489,85 @@ partial def clWalk (narrow : Bool) (writes : ITree) (env : LTree) (n : N) (p0 : 
         if bs.isEmpty && e.s == "" then ltPut env n.a [5]
         else if !bs.isEmpty && bs.length <= litMax then ltPut env n.a (6 :: bs)
         else env
-      let r := clWalk narrow writes env2 (bodyOf n) { p with rhoAlreadyStatic := p.rhoAlreadyStatic + 1 }
+      let r := clWalk cx writes env2 (bodyOf n) { p with rhoAlreadyStatic := p.rhoAlreadyStatic + 1 }
       { node := { n with kids := [e, r.node] }, pool := r.pool, changed := r.changed }
     else if e.op == opPrim && primOp e == primArrToList then
       let u := ltFind env (intAt 0 e.ys)
       let uk := intAt 0 u
       if uk == 2 || uk == 7 then
         let rep := if uk == 2 then mkCtor { cidx := (intAt 1 u).toNat, size := 0, ssize := 0, tid := (intAt 2 u).toNat } [] else mkFapClosed (intAt 1 u).toNat
-        let r := clWalk narrow writes (ltPut env n.a u) (bodyOf n) { p with rhoAlreadyStatic := p.rhoAlreadyStatic + 1 }
+        let r := clWalk cx writes (ltPut env n.a u) (bodyOf n) { p with rhoAlreadyStatic := p.rhoAlreadyStatic + 1 }
         { node := { n with kids := [rep, r.node] }, pool := r.pool, changed := true }
       else
-        let r := clWalk narrow writes env (bodyOf n) { p with rhoHasPrim := p.rhoHasPrim + 1 }
+        let r := clWalk cx writes env (bodyOf n) { p with rhoHasPrim := p.rhoHasPrim + 1 }
         { node := { n with kids := [e, r.node] }, pool := r.pool, changed := r.changed }
-    -- An apply worker can observe the reference count of a fresh closure.
-    -- Interning it as a persistent cell changes that count even with no captures.
-    else if e.op == opCtor && (infoOf e).isRef && !(infoOf e).sizeOpen then
+    -- a closure over closed values is closed itself, where no code of the program asks who holds it (`clBlind`)
+    else if e.op == opCtor && (infoOf e).isRef && (cx.clos || !(infoOf e).sizeOpen) then
       let info := infoOf e
-      let ar := clObjArgs env e.ys
+      let fl := if cx.arrays then clArray writes e.ys env p else { env := env, pool := p }
+      let p := fl.pool
+      let ar := clObjArgs fl.env e.ys
       let sr := clEnvRun n.a env (bodyOf n)
       if !ar.ok || !sr.ok then
-        let r := clWalk narrow writes env (bodyOf n) { p with rhoOpenVar := p.rhoOpenVar + 1 }
+        let r := clWalk cx writes env (bodyOf n) { p with rhoOpenVar := p.rhoOpenVar + 1 }
         { node := { n with kids := [e, r.node] }, pool := r.pool, changed := r.changed }
       else if clTotalWrites writes n.a != sr.cnt then
-        let r := clWalk narrow writes env (bodyOf n) { p with rhoMutated := p.rhoMutated + 1 }
+        let r := clWalk cx writes env (bodyOf n) { p with rhoMutated := p.rhoMutated + 1 }
         { node := { n with kids := [e, r.node] }, pool := r.pool, changed := r.changed }
       else if 8 + 8 * info.size + info.ssize > clCellMax || e.ys.length != info.size then
-        let r := clWalk narrow writes env (bodyOf n) { p with rhoOversize := p.rhoOversize + 1 }
+        let r := clWalk cx writes env (bodyOf n) { p with rhoOversize := p.rhoOversize + 1 }
         { node := { n with kids := [e, r.node] }, pool := r.pool, changed := r.changed }
       else
         let img := clImage (List.replicate info.ssize 0) sr.fields
         let it := clIntern info ar.vals img sr.fields p
-        let r := clWalk narrow writes (ltPut env n.a [7, (it.fn : Int)]) sr.rest it.pool
+        let r := clWalk cx writes (ltPut env n.a [7, (it.fn : Int)]) sr.rest it.pool
         { node := { n with kids := [mkFapClosed it.fn, r.node] }, pool := r.pool, changed := true }
+    -- a declaration without parameters whose value is a closed cell: the cell, behind the test that entering it was
+    else if e.op == opFap && e.ys.isEmpty && !fapClosed e && !(ltFind cx.consts e.a).isEmpty then
+      let c := ltFind cx.consts e.a
+      let r := clWalk cx writes (ltPut env n.a [7, intAt 0 c]) (bodyOf n) { p with rhoAlreadyStatic := p.rhoAlreadyStatic + 1 }
+      let need := (if isOwnFn cx.nImg (fapFn e) || fapSame e then 0 else fapDepth e + 1) + (intAt 1 c).toNat
+      let node := { n with kids := [mkFapClosed (intAt 0 c).toNat, r.node] }
+      { node := if need == 0 then node else mkGuard need node, pool := r.pool, changed := true }
     else if e.op == opFap then
       let env2 := if fapClosed e then ltPut env n.a [7, e.a] else env
       let p1 := if fapClosed e then { p with rhoAlreadyStatic := p.rhoAlreadyStatic + 1 } else { p with rhoHasCall := p.rhoHasCall + 1 }
-      let r := clWalk narrow writes env2 (bodyOf n) p1
+      let r := clWalk cx writes env2 (bodyOf n) p1
       { node := { n with kids := [e, r.node] }, pool := r.pool, changed := r.changed }
     else if e.op == opPrim then
-      let r := clWalk narrow writes env (bodyOf n) { p with rhoHasPrim := p.rhoHasPrim + 1 }
+      -- the start of a flat array, and a literal put behind one that is known
+      let u := ltFind env (intAt 0 e.ys)
+      let env2 :=
+        if !cx.arrays then env
+        else if primOp e == primArrEmpty && e.b >= 1 && intAt 0 u == 1 then ltPut env n.a [8, e.b, intAt 1 u]
+        else if primOp e == primArrPushW && intAt 0 (ltFind env (intAt 1 e.ys)) == 1 then
+          match u with
+          | 8 :: width :: cap :: rev =>
+            if width == e.b then ltPut env n.a (8 :: width :: cap :: intAt 1 (ltFind env (intAt 1 e.ys)) :: rev) else env
+          | _ => env
+        else env
+      let r := clWalk cx writes env2 (bodyOf n) { p with rhoHasPrim := p.rhoHasPrim + 1 }
       { node := { n with kids := [e, r.node] }, pool := r.pool, changed := r.changed }
     else
-      let r := clWalk narrow writes env (bodyOf n) { p with rhoOpenVar := p.rhoOpenVar + 1 }
+      let r := clWalk cx writes env (bodyOf n) { p with rhoOpenVar := p.rhoOpenVar + 1 }
       { node := { n with kids := [e, r.node] }, pool := r.pool, changed := r.changed }
   else if n.op == opJDecl then
-    let rj := clWalk narrow writes env (jdeclBody n) p0
-    let rb := clWalk narrow writes env (bodyOf n) rj.pool
+    let rj := clWalk cx writes env (jdeclBody n) p0
+    let rb := clWalk cx writes env (bodyOf n) rj.pool
     { node := { n with kids := [rj.node, rb.node] }, pool := rb.pool, changed := rj.changed || rb.changed }
   else if n.op == opCase then
-    let ra := clWalkAlts narrow writes env (caseAlts n) p0
+    let ra := clWalkAlts cx writes env (caseAlts n) p0
     { node := { n with kids := ra.alts }, pool := ra.pool, changed := ra.changed }
   else if isTerminal n then { node := n, pool := p0, changed := false }
   else
-    let rb := clWalk narrow writes env (bodyOf n) p0
+    let rb := clWalk cx writes env (bodyOf n) p0
     { node := setBody n rb.node, pool := rb.pool, changed := rb.changed }
 
-partial def clWalkAlts (narrow : Bool) (writes : ITree) (env : LTree) : List N → ClPool → ClAltsR
+partial def clWalkAlts (cx : ClCx) (writes : ITree) (env : LTree) : List N → ClPool → ClAltsR
   | [], p => { alts := [], pool := p, changed := false }
   | alt :: alts, p =>
-    let r1 := clWalk narrow writes env (altBody alt) p
-    let r2 := clWalkAlts narrow writes env alts r1.pool
+    let r1 := clWalk cx writes env (altBody alt) p
+    let r2 := clWalkAlts cx writes env alts r1.pool
     { alts := altSetBody alt r1.node :: r2.alts, pool := r2.pool, changed := r1.changed || r2.changed }
 end
 
@@ -580,13 +672,27 @@ def clEmitSSets (c size : Nat) : List Int → Nat → List N → ClEmitR
     clEmitSSets c size rest (u + 1) (s2 :: s1 :: stmtsRev)
   | _, next, stmtsRev => { next := next, var := c, stmtsRev := stmtsRev }
 
+-- the pushes of a flat array's elements onto the array in variable `a`
+def clEmitPushes (width : Int) (a : Nat) : List Int → Nat → List N → ClEmitR
+  | [], next, stmtsRev => { next := next, var := a, stmtsRev := stmtsRev }
+  | v :: vs, next, stmtsRev =>
+    let s1 := mkVDecl next tyI64 (mkLit v) mkUnreachable
+    let s2 := mkVDecl (next + 1) tyObj (mkPrim primArrPushW width 0 [(a : Int), (next : Int)]) mkUnreachable
+    clEmitPushes width (next + 1) vs (next + 2) (s2 :: s1 :: stmtsRev)
+
 mutual
 partial def clEmitCell (inlined : VSet) (cellMap : LTree) (declFn : IMap) (cid next : Nat) (stmtsRev : List N) : ClEmitR :=
   let cell := clUnpackCell cid (ltFind cellMap (cid : Int))
-  let ar := clEmitArgs inlined cellMap declFn cell.args next [] stmtsRev
-  let c := ar.next
-  let sCtor := mkVDecl c tyObj (mkCtor cell.info ar.varsRev.reverse) mkUnreachable
-  clEmitSSets c cell.info.size cell.fields (c + 1) (sCtor :: ar.stmtsRev)
+  if clIsArray cell.info then
+    let width : Int := ((cell.info.ssize : Nat) : Int)
+    let s1 := mkVDecl next tyI64 (mkLit ((cell.fields.length : Nat) : Int)) mkUnreachable
+    let s2 := mkVDecl (next + 1) tyObj (mkPrim primArrEmpty width 0 [(next : Int)]) mkUnreachable
+    clEmitPushes width (next + 1) cell.fields (next + 2) (s2 :: s1 :: stmtsRev)
+  else
+    let ar := clEmitArgs inlined cellMap declFn cell.args next [] stmtsRev
+    let c := ar.next
+    let sCtor := mkVDecl c tyObj (mkCtor cell.info ar.varsRev.reverse) mkUnreachable
+    clEmitSSets c cell.info.size cell.fields (c + 1) (sCtor :: ar.stmtsRev)
 
 partial def clEmitArgs (inlined : VSet) (cellMap : LTree) (declFn : IMap) :
     List (List Int) → Nat → List Int → List N → ClEmitArgsR
@@ -688,24 +794,93 @@ def clFinalize (realDecls : List Decl) (p : ClPool) : ClRes :=
       let real2 := clRemapDeclsGo em.declFn realDecls []
       { decls := real2 ++ em.addedRev.reverse, pool := { p with sigma := reach.cells.length } }
 
-def clDeclsGo (narrow : Bool) (nImg : Nat) : List Decl → ClPool → List Decl → ClRes
+def clDeclsGo (cx : ClCx) : List Decl → ClPool → List Decl → ClRes
   | [], p, acc => clFinalize acc.reverse p
   | d :: ds, p, acc =>
-    if d.ext || (nImg > 0 && isOwnFn nImg d.f) then
-      clDeclsGo narrow nImg ds p (d :: acc)
+    if d.ext || (cx.nImg > 0 && isOwnFn cx.nImg d.f) then
+      clDeclsGo cx ds p (d :: acc)
     else
       let writes := clWriteCounts d.body it0
-      let r := clWalk narrow writes lt0 d.body p
+      let r := clWalk cx writes lt0 d.body p
       let d2 := if r.changed then { d with body := elimDeadBody true r.node } else d
-      clDeclsGo narrow nImg ds r.pool (d2 :: acc)
+      clDeclsGo cx ds r.pool (d2 :: acc)
 
-def closedCellsRun (narrow : Bool) (nImg : Nat) (decls : List Decl) : ClRes :=
+/-! ### Constants whose value is a closed cell
+
+A declaration without parameters may be one closed term, as a String literal of the program is
+(semantics/Rsx/LowerLrc.rsd `textConstants`). Its call is the cell: no call, no count, and a term that has it as a field
+is closed as well. The guard that the call was stays in front of it, as where the call is expanded (lib/lrc/Inline.rsd
+`ilGoRev`). -/
+
+-- a straight line of bindings, scalar stores and guards that ends in the return of one variable
+def clStraight : Nat → N → Bool
+  | 0, _ => false
+  | left + 1, n =>
+    if n.op == opVDecl || n.op == opSSet || (n.op == opMData && n.a == 1) then clStraight left (bodyOf n)
+    else n.op == opRet && n.ys.length == 1
+
+-- the cell that is all a body returns, and the largest guard in front of it
+def clCellOf : Nat → N → Int → List Int
+  | 0, _, _ => []
+  | left + 1, n, need =>
+    if n.op == opMData && n.a == 1 then clCellOf left (bodyOf n) (if n.b > need then n.b else need)
+    else if n.op == opVDecl && n.ys.isEmpty && fapClosed (vdeclExpr n) && (bodyOf n).op == opRet && (bodyOf n).ys == [n.a] then
+      [(vdeclExpr n).a, need]
+    else []
+
+structure ClConstsR where
+  consts : LTree
+  pool : ClPool
+  left : List Decl
+  found : Bool
+  deriving Inhabited
+
+-- one round over the candidates that are left
+def clConstsRound (cx : ClCx) : List Decl → ClConstsR → ClConstsR
+  | [], r => r
+  | d :: ds, r =>
+    let w := clWalk { cx with consts := r.consts } (clWriteCounts d.body it0) lt0 d.body r.pool
+    let c := if w.changed then clCellOf 64 (elimDeadBody true w.node) 0 else []
+    clConstsRound cx ds
+      (if c.isEmpty then { r with left := d :: r.left }
+       else { r with consts := ltPut r.consts ((d.f : Nat) : Int) c, pool := w.pool, found := true })
+
+-- a constant that reads another is a cell in the round after that one
+def clConsts (cx : ClCx) : Nat → List Decl → LTree → ClPool → ClConstsR
+  | 0, ds, consts, p => { consts := consts, pool := p, left := ds, found := false }
+  | rounds + 1, ds, consts, p =>
+    let r := clConstsRound cx ds { consts := consts, pool := p, left := [], found := false }
+    if !r.found || r.left.isEmpty then r else clConsts cx rounds r.left.reverse r.consts r.pool
+
+def clConstCand (nImg : Nat) (d : Decl) : Bool :=
+  !d.ext && d.xs.isEmpty && d.rets.length == 1 && tyIsObj (intAt 0 d.rets) && !isOwnFn nImg d.f && !declIsClosed d
+    && clStraight (2 * clArrMax + 64) d.body
+
+mutual
+/-- No instruction asks who holds an object. A cell that was made for one use has one holder, and the same cell made
+once for all of its uses never has: a program that asks can tell them apart, and any other cannot. The workers that
+apply a closure do ask (lib/lrc/Closures.rsd `lwArmN`), and both of their ways give the same value; the pipeline shows
+this pass their signatures alone (`lwWorkerSignatures`). -/
+def clBlind : N → Bool
+  | ⟨op, _, _, _, _, _, _, kids⟩ => op != opIsShared && clBlindAll kids
+def clBlindAll : List N → Bool
+  | [] => true
+  | k :: ks => clBlind k && clBlindAll ks
+end
+
+def closedCellsRun (narrow : Bool) (nImg : Nat) (decls : List Decl) (arrays : Bool := false) : ClRes :=
   let p0 : ClPool := { cache := ckt0, cellsRev := [], cellMap := lt0 }
   if !declsDense 0 decls then { decls := decls, pool := p0 }
-  else clDeclsGo narrow nImg decls p0 []
+  else
+    let cx : ClCx := { narrow := narrow, clos := decls.all fun d => d.ext || clBlind d.body, arrays := arrays, nImg := nImg }
+    if !arrays then clDeclsGo cx decls p0 []
+    else
+      let r := clConsts cx 8 (decls.filter (clConstCand nImg)) lt0 p0
+      clDeclsGo { cx with consts := r.consts } decls r.pool []
 
-def closedCellsWith (narrow : Bool) (nImg : Nat) (decls : List Decl) : List Decl :=
-  (closedCellsRun narrow nImg decls).decls
+-- `arrays`: flat arrays of literals are cells too, and a constant that is a cell is read in place
+def closedCellsWith (narrow : Bool) (nImg : Nat) (decls : List Decl) (arrays : Bool := false) : List Decl :=
+  (closedCellsRun narrow nImg decls arrays).decls
 
 def closedCells (decls : List Decl) : List Decl :=
   closedCellsWith false 0 decls

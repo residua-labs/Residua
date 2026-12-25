@@ -14,6 +14,13 @@ import Lib.Lrc.AlphaEqv
 
 namespace Lrc
 
+def rrNatMem (a : Nat) : List Nat → Bool
+  | [] => false
+  | x :: xs => x == a || rrNatMem a xs
+
+def rrInterned (ci : CtorInfo) (internTys : List Nat) : Bool :=
+  !internTys.isEmpty && rrNatMem ci.tid internTys
+
 -- ResetReuse:32 mayReuse. The name prefix Lean compares (the test in mayReuse's last line) is the
 -- type identity `tid` (CtorInfo, lib/lrc/Ir.rsd); the usize area is always empty in this IR.
 def rrMayReuse (c1 c2 : CtorInfo) (relaxed : Bool) : Bool :=
@@ -22,25 +29,26 @@ def rrMayReuse (c1 c2 : CtorInfo) (relaxed : Bool) : Bool :=
 mutual
 -- ResetReuse:44 S: replace a `ctor` compatible with c by a `reuse` of w in b. The first such
 -- replacement ends the walk (ResetReuse.lean:50): the rest below it is left as it is.
-partial def rrS (w : Nat) (c : CtorInfo) (relaxed : Bool) (b : N) : N :=
+partial def rrS (w : Nat) (c : CtorInfo) (relaxed : Bool) (b : N) (internTys : List Nat := []) : N :=
   if b.op == opVDecl then
     let v := vdeclExpr b
     let ci := infoOf v
-    if v.op == opCtor && rrMayReuse c ci relaxed then
+    if v.op == opCtor && !rrInterned ci internTys && rrMayReuse c ci relaxed then
       { b with kids := [mkReuse w ci (c.cidx != ci.cidx) (ctorArgs v), bodyOf b] }
-    else { b with kids := [v, rrS w c relaxed (bodyOf b)] }
+    else { b with kids := [v, rrS w c relaxed (bodyOf b) internTys] }
   else if b.op == opJDecl then
-    let v' := rrS w c relaxed (jdeclBody b)
+    let v' := rrS w c relaxed (jdeclBody b) internTys
     -- ResetReuse.lean:57: the rest is walked only when the join point's body did not change
     if bodyEq (jdeclBody b) v' then
-      { b with kids := [jdeclBody b, rrS w c relaxed (bodyOf b)] }
+      { b with kids := [jdeclBody b, rrS w c relaxed (bodyOf b) internTys] }
     else { b with kids := [v', bodyOf b] }
-  else if b.op == opCase then { b with kids := rrSAlts w c relaxed (caseAlts b) }
+  else if b.op == opCase then { b with kids := rrSAlts w c relaxed (caseAlts b) internTys }
   else if isTerminal b then b
-  else setBody b (rrS w c relaxed (bodyOf b))
-partial def rrSAlts (w : Nat) (c : CtorInfo) (relaxed : Bool) : List N → List N
+  else setBody b (rrS w c relaxed (bodyOf b) internTys)
+partial def rrSAlts (w : Nat) (c : CtorInfo) (relaxed : Bool) (alts : List N) (internTys : List Nat := []) : List N :=
+  match alts with
   | [] => []
-  | alt :: alts => altSetBody alt (rrS w c relaxed (altBody alt)) :: rrSAlts w c relaxed alts
+  | alt :: alts => altSetBody alt (rrS w c relaxed (altBody alt) internTys) :: rrSAlts w c relaxed alts internTys
 end
 
 -- The number of reads bounds the parent walk even when variable IDs repeat.
@@ -58,6 +66,7 @@ structure RrCtx where
   alreadyFound : VSet
   relaxed : Bool
   projs : RrProjs
+  internTys : List Nat := []
   deriving Inhabited
 
 -- a function's result: the body and the fresh-variable counter (ResetReuse.lean:100 mkFresh)
@@ -82,7 +91,7 @@ structure RrA where
 -- The fresh w is the counter's value; Lean's structural equality of bodies is bodyEq here, which
 -- sees every change S makes (a `ctor` becomes a `reuse`, a different node).
 def rrTryS (x : Nat) (c : CtorInfo) (ctx : RrCtx) (b : N) (next : Nat) : RrB :=
-  let b' := rrS next c ctx.relaxed b
+  let b' := rrS next c ctx.relaxed b ctx.internTys
   if bodyEq b b' then { next := next + 1, body := b }
   else { next := next + 1, body := mkVDecl next tyObj (mkReset c.size x) b' }
 
@@ -210,7 +219,7 @@ partial def rrRAlts (ctx : RrCtx) (x : Nat) (alreadyFound : Bool) : List N → N
       -- ResetReuse.lean:193: a scalar constructor or an already-reset variable is left alone; and so is an object
       -- whose alternative does not say how many fields its cell has (lib/lrc/Ir.rsd `CtorInfo.sizeOpen`): a reset
       -- of n fields on a larger cell would hand that cell on under a header of n
-      if !ci.isScalar && !ci.sizeOpen && !alreadyFound then
+      if !ci.isScalar && !ci.sizeOpen && !alreadyFound && !rrInterned ci ctx.internTys then
         let rd := rrD x ci ctx r.body r.next
         let rest := rrRAlts ctx x alreadyFound alts rd.next
         { next := rest.next, alts := altSetBody alt rd.body :: rest.alts }
@@ -238,21 +247,419 @@ end
 
 -- ResetReuse:222 insertResetReuseCore: on the relaxed run the resets of the strict run's output
 -- are already found, so no cell is reset twice
-def declInsertResetReuseCore (d : Decl) (relaxed : Bool) (fields : Bool) : Decl :=
+def declInsertResetReuseCore (d : Decl) (relaxed : Bool) (fields : Bool) (internTys : List Nat := []) : Decl :=
   if d.ext then d
   else
     let alreadyFound := if relaxed then rrCollectResets d.body vsEmpty else vsEmpty
-    let r := rrR { lctx := [], alreadyFound := alreadyFound, relaxed := relaxed, projs := if fields then rrProjs d.body rrNoProjs else rrNoProjs }
+    let r := rrR { lctx := [], alreadyFound := alreadyFound, relaxed := relaxed,
+                   projs := if fields then rrProjs d.body rrNoProjs else rrNoProjs,
+                   internTys := internTys }
                d.body (declMaxIndex d + 1)
     { d with body := r.body }
 
 -- ResetReuse:232 insertResetReuse runs the strict pass over the input, then the relaxed pass
 -- over its output (Lean's issue #4089)
-def declInsertResetReuse (d : Decl) : Decl :=
-  declInsertResetReuseCore (declInsertResetReuseCore d false false) true false
+def declInsertResetReuse (d : Decl) (internTys : List Nat := []) : Decl :=
+  declInsertResetReuseCore (declInsertResetReuseCore d false false internTys) true false internTys
 
 -- the stage's: a field of an object that the constructor stores gives no cell
-def declInsertResetReuseFields (d : Decl) : Decl :=
-  declInsertResetReuseCore (declInsertResetReuseCore d false true) true true
+def declInsertResetReuseFields (d : Decl) (internTys : List Nat := []) : Decl :=
+  declInsertResetReuseCore (declInsertResetReuseCore d false true internTys) true true internTys
+
+/-! ## STORE-0 final-declaration check: no reset, reuse, write, del or isShared on a chosen family
+
+Checks final declarations when `internTys` is non-empty:
+- refuses `reset` or `reuse` of a chosen `tid` (or of a variable holding a chosen-family cell);
+- refuses `set`, `sset` (except contiguous construction stores directly behind `ctor` of the same variable,
+  matching `Emit.rsd` `emPeelCtorSSets`), `uset`, `setTag`, `del` and `isShared` on a variable bound by
+  `ctor`/`reuse` of a chosen `tid`, matched under a `case` of a chosen `tid`, or propagated into a direct
+  `fap` or join-point parameter from one;
+- refuses an open `argIrr` hole in a `ctor` of a chosen `tid`.
+Refusal format: `intern:write_of_interned_family decl=<f> node=<op> var=<x>`. -/
+
+private def iwClearBinds : List Int → IMap → IMap
+  | x :: _ :: rest, env => iwClearBinds rest (if x >= 0 then imInsert env x.toNat 0 else env)
+  | _, env => env
+
+private def iwBindParams (marks : VSet) : Nat → List Param → IMap → IMap
+  | _, [], env => env
+  | idx, p :: ps, env =>
+    iwBindParams marks (idx + 1) ps (imInsert env p.x (if vsContains marks idx then 1 else 0))
+
+private def iwAnyInternAlt (internTys : List Nat) : List N → Bool
+  | [] => false
+  | alt :: alts =>
+    (alt.op == opAltCtor && !(infoOf alt).isScalar && rrInterned (infoOf alt) internTys) || iwAnyInternAlt internTys alts
+
+private def iwHasNegArg : List Int → Bool
+  | [] => false
+  | y :: ys => y < 0 || iwHasNegArg ys
+
+private def iwMarkArgs (env : IMap) : Nat → List Int → VSet → Bool → VSet × Bool
+  | _, [], s, ch => (s, ch)
+  | idx, y :: ys, s, ch =>
+    if y >= 0 && imFind env y.toNat == 1 && !vsContains s idx then
+      iwMarkArgs env (idx + 1) ys (vsInsert s idx) true
+    else
+      iwMarkArgs env (idx + 1) ys s ch
+
+private def iwMarkArgsLimit (env : IMap) (limit : Nat) : Nat → List Int → VSet → Bool → VSet × Bool
+  | _, [], s, ch => (s, ch)
+  | idx, y :: ys, s, ch =>
+    if idx >= limit then (s, ch)
+    else if y >= 0 && imFind env y.toNat == 1 && !vsContains s idx then
+      iwMarkArgsLimit env limit (idx + 1) ys (vsInsert s idx) true
+    else
+      iwMarkArgsLimit env limit (idx + 1) ys s ch
+
+private def iwJpLookup (j : Nat) : List (Nat × VSet) → VSet
+  | [] => vsEmpty
+  | (k, s) :: rest => if k == j then s else iwJpLookup j rest
+
+private def iwJpUpdate (j : Nat) (s : VSet) : List (Nat × VSet) → List (Nat × VSet)
+  | [] => [(j, s)]
+  | (k, old) :: rest => if k == j then (k, s) :: rest else (k, old) :: iwJpUpdate j s rest
+
+mutual
+private partial def iwBodyHasSeed (internTys : List Nat) (n : N) : Bool :=
+  if n.op == opVDecl then
+    let e := vdeclExpr n
+    ((e.op == opCtor || e.op == opReuse) && !(infoOf e).isScalar && rrInterned (infoOf e) internTys)
+      || iwBodyHasSeed internTys (bodyOf n)
+  else if n.op == opJDecl then
+    iwBodyHasSeed internTys (bodyOf n) || iwBodyHasSeed internTys (jdeclBody n)
+  else if n.op == opCase then
+    iwAnyInternAlt internTys (caseAlts n) || iwAltsHasSeed internTys (caseAlts n)
+  else if isTerminal n then false
+  else iwBodyHasSeed internTys (bodyOf n)
+
+private partial def iwAltsHasSeed (internTys : List Nat) : List N → Bool
+  | [] => false
+  | alt :: rest => iwBodyHasSeed internTys (altBody alt) || iwAltsHasSeed internTys rest
+end
+
+mutual
+private partial def iwBodyNeedsCheck (internTys : List Nat) (n : N) : Bool :=
+  if n.op == opVDecl then
+    let e := vdeclExpr n
+    (((e.op == opReset || e.op == opReuse) && rrInterned (infoOf e) internTys)
+      || (e.op == opCtor && !(infoOf e).isScalar && rrInterned (infoOf e) internTys))
+      || iwBodyNeedsCheck internTys (bodyOf n)
+  else if n.op == opJDecl then
+    iwBodyNeedsCheck internTys (bodyOf n) || iwBodyNeedsCheck internTys (jdeclBody n)
+  else if n.op == opCase then
+    iwAnyInternAlt internTys (caseAlts n) || iwAltsNeedsCheck internTys (caseAlts n)
+  else if isTerminal n then false
+  else iwBodyNeedsCheck internTys (bodyOf n)
+
+private partial def iwAltsNeedsCheck (internTys : List Nat) : List N → Bool
+  | [] => false
+  | alt :: rest => iwBodyNeedsCheck internTys (altBody alt) || iwAltsNeedsCheck internTys rest
+end
+
+mutual
+private partial def iwHasJDecl (n : N) : Bool :=
+  if n.op == opJDecl then true
+  else if n.op == opCase then iwAltsHasJDecl (caseAlts n)
+  else if isTerminal n then false
+  else iwHasJDecl (bodyOf n)
+
+private partial def iwAltsHasJDecl : List N → Bool
+  | [] => false
+  | alt :: rest => iwHasJDecl (altBody alt) || iwAltsHasJDecl rest
+end
+
+private structure IwFlowOut where
+  jp : List (Nat × VSet)
+  jpChanged : Bool
+  queue : List Nat
+  inQ : VSet
+
+mutual
+-- Pass `fap` linearly outside `IwFlowOut` so every `fap.setD` mutates in place (O(1)).
+private partial def iwFlowBody (internTys : List Nat) (tab : DeclTab) (env : IMap) (n : N)
+    (fap : Array VSet) (st : IwFlowOut) : Array VSet × IwFlowOut :=
+  if n.op == opVDecl then
+    let e := vdeclExpr n
+    let x := vdeclVar n
+    let (fap1, st1) :=
+      if e.op == opFap then
+        let callee := fapFn e
+        if callee < fap.size then
+          match dtFind tab callee with
+          | some cd =>
+            if cd.ext then (fap, st)
+            else
+              let cur := fap.getD callee vsEmpty
+              let (nxt, ch) := iwMarkArgsLimit env cd.xs.length 0 e.ys cur false
+              if ch then
+                let fap' := fap.setD callee nxt
+                if vsContains st.inQ callee then (fap', st)
+                else (fap', { st with queue := callee :: st.queue, inQ := vsInsert st.inQ callee })
+              else (fap, st)
+          | none => (fap, st)
+        else (fap, st)
+      else (fap, st)
+    let env1 :=
+      if (e.op == opCtor || e.op == opReuse) && !(infoOf e).isScalar && rrInterned (infoOf e) internTys then
+        imInsert (iwClearBinds (vdeclBinds n) env) x 1
+      else
+        iwClearBinds (vdeclBinds n) env
+    iwFlowBody internTys tab env1 (bodyOf n) fap1 st1
+  else if n.op == opJDecl then
+    let (fap1, st1) := iwFlowBody internTys tab env (bodyOf n) fap st
+    let jMarks := iwJpLookup (jdeclId n) st1.jp
+    let envJ := iwBindParams jMarks 0 (jdeclParams n) env
+    iwFlowBody internTys tab envJ (jdeclBody n) fap1 st1
+  else if n.op == opJmp then
+    let j := jmpId n
+    let cur := iwJpLookup j st.jp
+    let (nxt, ch) := iwMarkArgs env 0 (jmpArgs n) cur false
+    if ch then (fap, { st with jp := iwJpUpdate j nxt st.jp, jpChanged := true }) else (fap, st)
+  else if n.op == opCase then
+    let allIntern := iwAnyInternAlt internTys (caseAlts n)
+    iwFlowAlts internTys tab env (caseVar n) allIntern (caseAlts n) fap st
+  else if isTerminal n then (fap, st)
+  else iwFlowBody internTys tab env (bodyOf n) fap st
+
+private partial def iwFlowAlts (internTys : List Nat) (tab : DeclTab) (env : IMap) (x : Nat) (allIntern : Bool)
+    (alts : List N) (fap : Array VSet) (st : IwFlowOut) : Array VSet × IwFlowOut :=
+  match alts with
+  | [] => (fap, st)
+  | alt :: rest =>
+    let env1 := if allIntern || (alt.op == opAltCtor && !(infoOf alt).isScalar && rrInterned (infoOf alt) internTys) then imInsert env x 1 else env
+    let (fap1, st1) := iwFlowBody internTys tab env1 (altBody alt) fap st
+    iwFlowAlts internTys tab env x allIntern rest fap1 st1
+end
+
+private def iwMaxFn : List Decl → Nat → Nat
+  | [], m => m
+  | d :: ds, m => iwMaxFn ds (if d.f > m then d.f else m)
+
+private def iwTotalParams : List Decl → Nat → Nat
+  | [], acc => acc
+  | d :: ds, acc => iwTotalParams ds (if d.ext then acc else acc + d.xs.length + 1)
+
+private def iwSeedDecls (internTys : List Nat) : List Decl → List Nat → VSet → List Nat × VSet
+  | [], q, inQ => (q, inQ)
+  | d :: ds, q, inQ =>
+    if d.ext || vsContains inQ d.f || !iwBodyHasSeed internTys d.body then
+      iwSeedDecls internTys ds q inQ
+    else
+      iwSeedDecls internTys ds (d.f :: q) (vsInsert inQ d.f)
+
+private def iwFlowDeclWork (internTys : List Nat) (tab : DeclTab) (d : Decl) :
+    Nat → List (Nat × VSet) → Array VSet → List Nat → VSet → Array VSet × List Nat × VSet
+  | 0, _, fap, q, inQ => (fap, q, inQ)
+  | fuel + 1, jp, fap, q, inQ =>
+    let env0 := iwBindParams (fap.getD d.f vsEmpty) 0 d.xs imEmpty
+    let (fap1, st1) := iwFlowBody internTys tab env0 d.body fap
+      { jp := jp, jpChanged := false, queue := q, inQ := inQ }
+    if !st1.jpChanged then (fap1, st1.queue, st1.inQ)
+    else iwFlowDeclWork internTys tab d fuel st1.jp fap1 st1.queue st1.inQ
+
+private def iwWorklist (internTys : List Nat) (tab : DeclTab) :
+    Nat → Array VSet → List Nat → VSet → Array VSet
+  | 0, fap, _, _ => fap
+  | _, fap, [], _ => fap
+  | fuel + 1, fap, f :: rest, inQ =>
+    let inQ1 := vsErase inQ f
+    match dtFind tab f with
+    | none => iwWorklist internTys tab fuel fap rest inQ1
+    | some d =>
+      if d.ext then iwWorklist internTys tab fuel fap rest inQ1
+      else
+        let (fap1, q1, inQ2) := iwFlowDeclWork internTys tab d 4 [] fap rest inQ1
+        iwWorklist internTys tab fuel fap1 q1 inQ2
+
+mutual
+private partial def iwLocalJpBody (internTys : List Nat) (env : IMap) (n : N)
+    (jp : List (Nat × VSet)) (ch : Bool) : List (Nat × VSet) × Bool :=
+  if n.op == opVDecl then
+    let e := vdeclExpr n
+    let x := vdeclVar n
+    let env1 :=
+      if (e.op == opCtor || e.op == opReuse) && !(infoOf e).isScalar && rrInterned (infoOf e) internTys then
+        imInsert (iwClearBinds (vdeclBinds n) env) x 1
+      else
+        iwClearBinds (vdeclBinds n) env
+    iwLocalJpBody internTys env1 (bodyOf n) jp ch
+  else if n.op == opJDecl then
+    let (jp1, ch1) := iwLocalJpBody internTys env (bodyOf n) jp ch
+    let jMarks := iwJpLookup (jdeclId n) jp1
+    let envJ := iwBindParams jMarks 0 (jdeclParams n) env
+    iwLocalJpBody internTys envJ (jdeclBody n) jp1 ch1
+  else if n.op == opJmp then
+    let j := jmpId n
+    let cur := iwJpLookup j jp
+    let (nxt, jCh) := iwMarkArgs env 0 (jmpArgs n) cur false
+    if jCh then (iwJpUpdate j nxt jp, true) else (jp, ch)
+  else if n.op == opCase then
+    let allIntern := iwAnyInternAlt internTys (caseAlts n)
+    iwLocalJpAlts internTys env (caseVar n) allIntern (caseAlts n) jp ch
+  else if isTerminal n then (jp, ch)
+  else iwLocalJpBody internTys env (bodyOf n) jp ch
+
+private partial def iwLocalJpAlts (internTys : List Nat) (env : IMap) (x : Nat) (allIntern : Bool)
+    (alts : List N) (jp : List (Nat × VSet)) (ch : Bool) : List (Nat × VSet) × Bool :=
+  match alts with
+  | [] => (jp, ch)
+  | alt :: rest =>
+    let env1 := if allIntern || (alt.op == opAltCtor && !(infoOf alt).isScalar && rrInterned (infoOf alt) internTys) then imInsert env x 1 else env
+    let (jp1, ch1) := iwLocalJpBody internTys env1 (altBody alt) jp ch
+    iwLocalJpAlts internTys env x allIntern rest jp1 ch1
+end
+
+private def iwLocalJpFix (internTys : List Nat) (env0 : IMap) (body : N) :
+    Nat → List (Nat × VSet) → List (Nat × VSet)
+  | 0, jp => jp
+  | fuel + 1, jp =>
+    let (jp1, ch) := iwLocalJpBody internTys env0 body jp false
+    if !ch then jp1 else iwLocalJpFix internTys env0 body fuel jp1
+
+mutual
+private partial def iwCheckBody (f : Nat) (internTys : List Nat) (jp : List (Nat × VSet))
+    (env : IMap) (freshCtor : Option Nat) (n : N) : Option (Nat × String × Nat) :=
+  if n.op == opVDecl then
+    let e := vdeclExpr n
+    let x := vdeclVar n
+    if e.op == opReset then
+      if rrInterned (infoOf e) internTys || imFind env (resetVar e) == 1 then
+        some (f, "reset", resetVar e)
+      else
+        iwCheckBody f internTys jp (iwClearBinds (vdeclBinds n) env) none (bodyOf n)
+    else if e.op == opReuse then
+      if rrInterned (infoOf e) internTys then
+        some (f, "reuse", x)
+      else if imFind env (reuseVar e) == 1 then
+        some (f, "reuse", reuseVar e)
+      else
+        iwCheckBody f internTys jp (iwClearBinds (vdeclBinds n) env) none (bodyOf n)
+    else if e.op == opIsShared then
+      if imFind env (isSharedVar e) == 1 then
+        some (f, "isShared", isSharedVar e)
+      else
+        iwCheckBody f internTys jp (iwClearBinds (vdeclBinds n) env) none (bodyOf n)
+    else if e.op == opCtor && !(infoOf e).isScalar && rrInterned (infoOf e) internTys then
+      let env1 := imInsert (iwClearBinds (vdeclBinds n) env) x 1
+      iwCheckBody f internTys jp env1 (some x) (bodyOf n)
+    else
+      let keepFresh :=
+        match freshCtor with
+        | some z =>
+          if n.ys.isEmpty && x != z && e.op == opLit && (bodyOf n).op == opSSet && ssetVar (bodyOf n) == z then
+            some z
+          else none
+        | none => none
+      iwCheckBody f internTys jp (iwClearBinds (vdeclBinds n) env) keepFresh (bodyOf n)
+  else if n.op == opSSet then
+    let x := ssetVar n
+    let isInit := match freshCtor with | some z => z == x | none => false
+    if imFind env x == 1 && !isInit then
+      some (f, "sset", x)
+    else
+      iwCheckBody f internTys jp env (if isInit then freshCtor else none) (bodyOf n)
+  else if n.op == opSet then
+    let x := setVar n
+    if imFind env x == 1 then some (f, "set", x)
+    else iwCheckBody f internTys jp env none (bodyOf n)
+  else if n.op == opUSet then
+    let x := usetVar n
+    if imFind env x == 1 then some (f, "uset", x)
+    else iwCheckBody f internTys jp env none (bodyOf n)
+  else if n.op == opSetTag then
+    if n.a >= 0 && imFind env n.a.toNat == 1 then some (f, "setTag", n.a.toNat)
+    else iwCheckBody f internTys jp env none (bodyOf n)
+  else if n.op == opDel then
+    if n.a >= 0 && imFind env n.a.toNat == 1 then some (f, "del", n.a.toNat)
+    else iwCheckBody f internTys jp env none (bodyOf n)
+  else if n.op == opCase then
+    let allIntern := iwAnyInternAlt internTys (caseAlts n)
+    iwCheckAlts f internTys jp env (caseVar n) allIntern (caseAlts n)
+  else if n.op == opJDecl then
+    match iwCheckBody f internTys jp env none (bodyOf n) with
+    | some hit => some hit
+    | none =>
+      let envJ := iwBindParams (iwJpLookup (jdeclId n) jp) 0 (jdeclParams n) env
+      iwCheckBody f internTys jp envJ none (jdeclBody n)
+  else if isTerminal n then none
+  else iwCheckBody f internTys jp env none (bodyOf n)
+
+private partial def iwCheckAlts (f : Nat) (internTys : List Nat) (jp : List (Nat × VSet))
+    (env : IMap) (x : Nat) (allIntern : Bool) (alts : List N) : Option (Nat × String × Nat) :=
+  match alts with
+  | [] => none
+  | alt :: rest =>
+    let env1 := if allIntern || (alt.op == opAltCtor && !(infoOf alt).isScalar && rrInterned (infoOf alt) internTys) then imInsert env x 1 else env
+    match iwCheckBody f internTys jp env1 none (altBody alt) with
+    | some hit => some hit
+    | none => iwCheckAlts f internTys jp env x allIntern rest
+end
+
+mutual
+private partial def iwCheckHoleBody (f : Nat) (internTys : List Nat) (n : N) : Option (Nat × String × Nat) :=
+  if n.op == opVDecl then
+    let e := vdeclExpr n
+    if e.op == opCtor && !(infoOf e).isScalar && rrInterned (infoOf e) internTys && iwHasNegArg (ctorArgs e) then
+      some (f, "ctor", vdeclVar n)
+    else iwCheckHoleBody f internTys (bodyOf n)
+  else if n.op == opJDecl then
+    match iwCheckHoleBody f internTys (jdeclBody n) with
+    | some hit => some hit
+    | none => iwCheckHoleBody f internTys (bodyOf n)
+  else if n.op == opCase then iwCheckHoleAlts f internTys (caseAlts n)
+  else if isTerminal n then none
+  else iwCheckHoleBody f internTys (bodyOf n)
+
+private partial def iwCheckHoleAlts (f : Nat) (internTys : List Nat) (alts : List N) : Option (Nat × String × Nat) :=
+  match alts with
+  | [] => none
+  | alt :: rest =>
+    match iwCheckHoleBody f internTys (altBody alt) with
+    | some hit => some hit
+    | none => iwCheckHoleAlts f internTys rest
+end
+
+private def iwCheckDecls (internTys : List Nat) (fapMarks : Array VSet) : List Decl → Option (Nat × String × Nat)
+  | [] => none
+  | d :: ds =>
+    if d.ext then iwCheckDecls internTys fapMarks ds
+    else
+      let dMarks := fapMarks.getD d.f vsEmpty
+      if vsIsEmpty dMarks && !iwBodyNeedsCheck internTys d.body then
+        iwCheckDecls internTys fapMarks ds
+      else
+        let env0 := iwBindParams dMarks 0 d.xs imEmpty
+        let jp := if iwHasJDecl d.body then iwLocalJpFix internTys env0 d.body 4 [] else []
+        match iwCheckBody d.f internTys jp env0 none d.body with
+        | some hit => some hit
+        | none => iwCheckDecls internTys fapMarks ds
+
+private def iwCheckHoleDecls (internTys : List Nat) : List Decl → Option (Nat × String × Nat)
+  | [] => none
+  | d :: ds =>
+    if d.ext then iwCheckHoleDecls internTys ds
+    else
+      match iwCheckHoleBody d.f internTys d.body with
+      | some hit => some hit
+      | none => iwCheckHoleDecls internTys ds
+
+def checkInternNoWriteHit (internTys : List Nat) (ds : List Decl) : Option (Nat × String × Nat) :=
+  if internTys.isEmpty then none
+  else
+    let maxF := iwMaxFn ds 0
+    let tab := dtOfList ds
+    let (seedQ, seedInQ) := iwSeedDecls internTys ds [] vsEmpty
+    let fap0 := Array.mkArray (maxF + 1) vsEmpty
+    let fuel := seedQ.length + iwTotalParams ds 0 + 1
+    let fap := iwWorklist internTys tab fuel fap0 seedQ seedInQ
+    match iwCheckDecls internTys fap ds with
+    | some hit => some hit
+    | none => iwCheckHoleDecls internTys ds
+
+def checkInternNoWrite (internTys : List Nat) (ds : List Decl) : Option String :=
+  match checkInternNoWriteHit internTys ds with
+  | none => none
+  | some (f, op, x) => some s!"intern:write_of_interned_family decl={f} node={op} var={x}"
 
 end Lrc

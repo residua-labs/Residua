@@ -75,8 +75,7 @@ private theorem blockWordsAux_size_of_length_ge
   | succ n ih =>
       cases bytes with
       | nil =>
-          simp at hlen
-          omega
+          simp at hlen <;> omega
       | cons b0 bytes =>
           cases bytes with
           | nil =>
@@ -286,10 +285,10 @@ private theorem chunk64Aux_acc (xs : List UInt8) (acc : List (List UInt8)) :
       rw [chunk64_cons]
       have ht : (x :: xs).take 64 = block := by
         rw [← hxs, ← hlen]
-        exact List.take_left block rest
+        exact List.take_left ..
       have hd : (x :: xs).drop 64 = rest := by
         rw [← hxs, ← hlen]
-        exact List.drop_left block rest
+        exact List.drop_left ..
       rw [ht, hd]
 
 theorem flatten_chunk64 (xs : List UInt8) :

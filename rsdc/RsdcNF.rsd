@@ -1,0 +1,925 @@
+-- rsdc as an NF per declaration (RSC-NF-1, CHAIN-CLOSE-0 S2). Host glue,
+-- named: `main` below reads files and prints rows; the decisions are
+-- lib/FnNF.rsd and Compile.rsd's own functions.
+--
+-- Unit = one source `def`: its text, its signature, the resolved callees'
+-- signatures and wire indices, the declaration bytes read by the compiler
+-- (including inlined values), its Proc continuation seed if present, and the
+-- canonical type context. The unit's run is
+-- Compile.rsd's ckOne then lowDef. emitNF is emitParsed with the per-def
+-- check and lowering replaced by the memo fold, in placed (call-graph) order.
+-- Parsing, the two environment walks and placement stay whole-file: they
+-- produce the keys.
+--
+-- Build (repository root):
+--   mkdir -p out/nf && { cat lib/Word32.rsd lib/Word64.rsd lib/Sha256.rsd \
+--     lib/rsd/store.rsd lib/fnnf/Memo.rsd lib/FnNF.rsd lib/Tarjan.rsd rsdc/Compile.rsd \
+--     rsdc/RscmWriter.rsd rsdc/RsdcNF.rsd; } > out/nf/RsdcNF.lean
+--   lean -c out/nf/RsdcNF.c out/nf/RsdcNF.lean
+--   LEAN_CC=/usr/bin/clang leanc -O3 -DNDEBUG out/nf/RsdcNF.c -o out/nf/rsdcnf
+-- Run: out/nf/rsdcnf rows <name> <file.rsd> | emit <file.rsd> <out.rscm>
+-- closure_claim = 0.
+namespace RsdcNF
+
+open Lib.FnNF
+
+-- Cache identity for the compiler semantics. Traversal resource counters
+-- are absent from ckOne and lowDef after the fuel migration.
+def semanticsRevision : Nat := 3
+
+-- The structure table as bytes: each head's name and counts, each field's
+-- name and type code, plus any inductive ctor table. Positions do not enter.
+def canonPk (st : St) (e : Env) : List (List Int) :=
+  let heads := (List.range (cellLen e.heads / 4)).map fun i =>
+    let j := 4 * i
+    cellAt e.heads (j + 2) :: cellAt e.heads (j + 3) ::
+      spanBytes 0 st (cellAt e.heads j) (cellAt e.heads (j + 1))
+  let fields := (List.range (cellLen e.fields / 3)).map fun i =>
+    let j := 3 * i
+    cellAt e.fields (j + 2) :: spanBytes 0 st (cellAt e.fields j) (cellAt e.fields (j + 1))
+  let base := [[-1]] ++ heads ++ [[-2]] ++ fields
+  if cellLen e.icts == 0 then base
+  else
+    let icts := (List.range (cellLen e.icts / 5)).map fun i =>
+      let j := 5 * i
+      cellAt e.icts (j + 2) :: cellAt e.icts (j + 3) :: cellAt e.icts (j + 4) ::
+        spanBytes 0 st (cellAt e.icts j) (cellAt e.icts (j + 1))
+    base ++ [[-3]] ++ icts ++ [[-4], cellSlice e.iargs 0 (cellLen e.iargs)]
+
+def canonAliases (st : St) (heads : CellTable) : List Int → List (List Int)
+  | a :: b :: ty :: rest =>
+    (decTy st heads (-1) (-1) (-1) ty :: spanBytes 0 st a b) :: canonAliases st heads rest
+  | _ => []
+
+def contextQ (st : St) (e : Env) (nPre : Int) (recs : List Int) : List Int :=
+  qOf "nf-ctx-v3" (encLL ([nPre] :: recs :: canonAliases st e.heads e.abs ++ canonPk st e))
+
+def posOf (x : Int) : List Int → Nat → Int
+  | [], _ => -1
+  | y :: ys, i => if x == y then Int.ofNat i else posOf x ys (i + 1)
+
+def dedup : List Int → List Int → List Int
+  | [], acc => acc.reverse
+  | x :: xs, acc => if acc.contains x then dedup xs acc else dedup xs (x :: acc)
+
+def lineStart (src : Array Int) : Nat → Nat
+  | 0 => 0
+  | p + 1 => if src.getD p 0 == 10 then p + 1 else lineStart src p
+
+def nextStart (starts : List Int) (a : Int) (lim : Int) : Int :=
+  starts.foldl (fun best s => if s > a && s < best then s else best) lim
+
+def chunk (src : Array Int) (starts : List Int) (na : Int) : List Int :=
+  let a := lineStart src na.toNat
+  let nx := nextStart starts na (Int.ofNat src.size)
+  let b := if nx >= Int.ofNat src.size then src.size else lineStart src nx.toNat
+  (src.extract a b).toList
+
+-- ============================================================================
+-- AUDIT-DSA-EXEC Rank 8 & 13: O((F + |E|) log F) placement, binary-searched
+-- chunk boundaries, O(1) array indexing for jobs/signatures, and tail-recursive
+-- body concatenation.
+-- ============================================================================
+
+inductive StrMap (α : Type) where
+  | leaf : StrMap α
+  | node : Nat → StrMap α → String → α → StrMap α → StrMap α
+
+namespace StrMap
+
+def height {α : Type} : StrMap α → Nat
+  | .leaf => 0
+  | .node h _ _ _ _ => h
+
+def mkNode {α : Type} (l : StrMap α) (k : String) (v : α) (r : StrMap α) : StrMap α :=
+  let hl := height l
+  let hr := height r
+  .node ((if hl > hr then hl else hr) + 1) l k v r
+
+def bal {α : Type} (l : StrMap α) (k : String) (v : α) (r : StrMap α) : StrMap α :=
+  let hl := height l
+  let hr := height r
+  if hl > hr + 2 then
+    match l with
+    | .node _ ll lk lv lr =>
+      if height ll ≥ height lr then
+        mkNode ll lk lv (mkNode lr k v r)
+      else
+        match lr with
+        | .node _ lrl lrk lrv lrr =>
+          mkNode (mkNode ll lk lv lrl) lrk lrv (mkNode lrr k v r)
+        | .leaf => mkNode l k v r
+    | .leaf => mkNode l k v r
+  else if hr > hl + 2 then
+    match r with
+    | .node _ rl rk rv rr =>
+      if height rr ≥ height rl then
+        mkNode (mkNode l k v rl) rk rv rr
+      else
+        match rl with
+        | .node _ rll rlk rlv rlr =>
+          mkNode (mkNode l k v rll) rlk rlv (mkNode rlr rk rv rr)
+        | .leaf => mkNode l k v r
+    | .leaf => mkNode l k v r
+  else
+    mkNode l k v r
+
+def find {α : Type} : StrMap α → String → Option α
+  | .leaf, _ => none
+  | .node _ l k v r, q =>
+    if q < k then find l q
+    else if k < q then find r q
+    else some v
+
+def insert {α : Type} : StrMap α → String → α → StrMap α
+  | .leaf, q, v => .node 1 .leaf q v .leaf
+  | .node _ l k cur r, q, v =>
+    if q < k then bal (insert l q v) k cur r
+    else if k < q then bal l k cur (insert r q v)
+    else mkNode l q v r
+
+end StrMap
+
+def bytesStr (bs : List Int) : String :=
+  String.mk (bs.map (fun c => Char.ofNat c.toNat))
+
+def spanStr (st : St) (na nb : Int) : String :=
+  bytesStr (spanBytes 0 st na nb)
+
+def nameOf (st : St) (f : Fn) : String :=
+  spanStr st f.na f.nb
+
+def fnSrcStart (st : St) (srcSize : Nat) (f : Fn) : Int :=
+  if f.na < Int.ofNat srcSize then f.na
+  else fd 0 st (fd 0 st f.node 1) 1
+
+-- Each head's start position occupies the first of its four cells.
+def headStarts (heads : CellTable) : List Int :=
+  (List.range (cellLen heads / 4)).map fun i => cellAt heads (4 * i)
+
+partial def walk2FastGo (st : St) (id : Int) (e : Env) (sigMap : StrMap Sig) : Env × StrMap Sig :=
+  if e.err != 0 || id < 0 then (e, sigMap)
+  else if fd 0 st id 0 != 19 then (setE 0 e 6, sigMap)
+  else
+    let d : Int := fd 0 st id 1
+    let t : Int := fd 0 st d 0
+    let (e2, sigMap2) :=
+      if t == 28 then walk2FastGo st (fd 0 st d 1) e sigMap
+      else if t == 34 || t == 36 then walk2FastGo st (fd 0 st d 2) e sigMap
+      else if t == 20 then
+        let nm : Int := fd 0 st d 1
+        let qs : List Int := qsp 0 st nm
+        let na : Int := nthI qs 0
+        let nb : Int := nthI qs 1
+        let key := spanStr st na nb
+        match StrMap.find sigMap key with
+        | some old =>
+          if old.ret != 0 then (setE 0 e 6, sigMap)
+          else (e, sigMap)
+        | none =>
+          let sig : Int := fd 0 st d 2
+          let locs : _root_.Got := bindLocs st e.heads (fd 0 st sig 1)
+          if locs.err != 0 then (setE 0 e locs.err, sigMap)
+          else
+            let ps0 : List Int := tysOf locs.xs
+            let ar : _root_.Got := takeArrows st e.heads ps0 (fd 0 st sig 2)
+            if ar.err != 0 then (setE 0 e ar.err, sigMap)
+            else
+              let sg : Sig := { a := na, b := nb, ret := ar.ret, ps := ar.xs : Sig }
+              ({ e with err := 0, sigs := sg :: e.sigs },
+               StrMap.insert sigMap key sg)
+      else if t == 26 || t == 35 || t == 37 || t == 38 then (e, sigMap)
+      else (setE 0 e 6, sigMap)
+    if e2.err != 0 then (e2, sigMap2)
+    else walk2FastGo st (fd 0 st id 2) e2 sigMap2
+
+def walk2Fast (st : St) (id : Int) (e : Env) : Env × StrMap Sig :=
+  let sigMap0 := e.sigs.foldl (fun m sg => StrMap.insert m (spanStr st sg.a sg.b) sg) StrMap.leaf
+  walk2FastGo st id e sigMap0
+
+-- Qualification observes whether a binding exists and denotes a value.
+-- Downstream checking and lowering read the signature separately.
+structure QualValueRead where
+  owner : Int
+  name : String
+  observed : Option Bool
+
+private def qualValueFact (sig : Option Sig) : Option Bool :=
+  sig.map (fun sg => sg.ret != 0)
+
+def qualValueReadHolds (sigMap : StrMap Sig) (read : QualValueRead) : Bool :=
+  qualValueFact (StrMap.find sigMap read.name) == read.observed
+
+private def resValFastGo (sigMap : StrMap Sig) (owner : Int) (bs : List Int)
+    (reads : Option (Array QualValueRead)) : List OpenScope → List Int × Option (Array QualValueRead)
+  | [] => ([], reads)
+  | p :: rest =>
+    if inBss p.excepts bs then resValFastGo sigMap owner bs reads rest
+    else
+      let cand : List Int := joinDot 0 p.ns bs
+      let name := bytesStr cand
+      let hit := StrMap.find sigMap name
+      let reads := reads.map (fun trace => trace.push { owner, name, observed := qualValueFact hit })
+      match hit with
+      | some sg =>
+        if sg.ret != 0 then ([sg.a, sg.b], reads)
+        else if primL 0 cand then ([], reads)
+        else resValFastGo sigMap owner bs reads rest
+      | none =>
+        if primL 0 cand then ([], reads)
+        else resValFastGo sigMap owner bs reads rest
+
+private structure QualValueState where
+  st : St
+  reads : Option (Array QualValueRead)
+
+private partial def qExCFastGo (state : QualValueState) (e : Env) (sigMap : StrMap Sig) (owner id : Int)
+    (ns : List Int) (ops : List OpenScope) (nss : List (List Int)) (locs : List Int) : QualValueState :=
+  if id < 0 then state
+  else
+    let st := state.st
+    let t : Int := fd 0 st id 0
+    if t == 1 then
+      let na : Int := fd 0 st id 1
+      let nb : Int := fd 0 st id 2
+      if spanEq 0 st na nb "true" || spanEq 0 st na nb "false" then state
+      else if findLocal st locs na nb >= 0 then state
+      else
+        let prefs := prefsOf 0 ns ops
+        let (r, reads) := resValFastGo sigMap owner (spanBytes 0 st na nb) state.reads prefs
+        if lenI r == 0 then
+          let dot : Int := lastDot st na nb
+          if dot >= 0 && findLocal st locs na dot >= 0 then { st := setC 0 st id (-9), reads }
+          else if dot >= 0 then
+            let (r2, reads) := resValFastGo sigMap owner (spanBytes 0 st na dot) reads prefs
+            if lenI r2 == 0 then { st, reads }
+            else
+              let qbs : List Int := joinDot 0 (spanBytes 0 st (nthI r2 0) (nthI r2 1)) (spanBytes 0 st (dot + 1) nb)
+              let qa : Int := fileLenI 0 st + (Int.ofNat st.nxt + id + 1) * 128
+              let m1 : Map := putSpan 0 st.pool qa qbs
+              let m2 : Map := putDots m1 qa qbs
+              let st1 : St := setPool 0 st m2
+              { st := setAB 0 st1 id qa (qa + Int.ofNat (lenI qbs)), reads }
+          else { st, reads }
+        else { st := setAB 0 st id (nthI r 0) (nthI r 1), reads }
+    else if t == 19 then
+      let d : Int := fd 0 st id 1
+      let dt : Int := fd 0 st d 0
+      if dt == 35 then
+        let ops2 : List OpenScope := openTgtLis st nss ns ops (fd 0 st d 1) (fd 0 st d 2) ++ ops
+        qExCFastGo state e sigMap owner (fd 0 st id 2) ns ops2 nss locs
+      else if dt == 34 then
+        let nm : Int := fd 0 st d 1
+        let nb2 : List Int := joinDot 0 ns (spanBytes 0 st (fd 0 st nm 1) (fd 0 st nm 2))
+        let nss2 : List (List Int) := nss ++ pfxB nb2
+        let st1 : QualValueState := qExCFastGo state e sigMap owner (fd 0 st d 2) nb2 ops nss2 locs
+        qExCFastGo st1 e sigMap owner (fd 0 st id 2) ns ops nss2 locs
+      else if dt == 36 then
+        let ops2 : List OpenScope := openTgtLis st nss ns ops (fd 0 st d 1) (fd 0 st d 3) ++ ops
+        let st1 : QualValueState := qExCFastGo state e sigMap owner (fd 0 st d 2) ns ops2 nss locs
+        qExCFastGo st1 e sigMap owner (fd 0 st id 2) ns ops nss locs
+      else
+        let st1 : QualValueState := qExCFastGo state e sigMap owner d ns ops nss locs
+        qExCFastGo st1 e sigMap owner (fd 0 st id 2) ns ops nss locs
+    else if t == 20 then
+      let sg : Int := fd 0 st id 2
+      let ls : List Int := grpLocs st (fd 0 st sg 1)
+      qExCFastGo state e sigMap id (fd 0 st id 3) ns ops nss (ls ++ locs)
+    else if t == 24 then
+      let stp : St := qCtorPat st e (fd 0 st id 1) ns ops locs
+      let ls : List Int := patsOfLis stp (fd 0 st id 1) []
+      let st1 : QualValueState := qExCFastGo { state with st := stp } e sigMap owner (fd 0 st id 2) ns ops nss (ls ++ locs)
+      qExCFastGo st1 e sigMap owner (fd 0 st id 3) ns ops nss locs
+    else if t == 9 then
+      let r2 : Int := fd 0 st id 3
+      let nm : Int := fd 0 st id 1
+      let st1 : QualValueState := qExCFastGo state e sigMap owner (fd 0 st r2 1) ns ops nss locs
+      qExCFastGo st1 e sigMap owner (fd 0 st r2 2) ns ops nss ([fd 0 st nm 1, fd 0 st nm 2, 0] ++ locs)
+    else if t == 15 then
+      let st1 : QualValueState := qExCFastGo state e sigMap owner (fd 0 st id 2) ns ops nss locs
+      qExCFastGo st1 e sigMap owner (fd 0 st id 3) ns ops nss locs
+    else if t == 14 then
+      let st1 : QualValueState := if fd 0 st id 3 > 0 then qExCFastGo state e sigMap owner (fd 0 st id 3 - 1) ns ops nss locs else state
+      qExCFastGo st1 e sigMap owner (fd 0 st1.st id 2) ns ops nss locs
+    else if t == 26 then qExCFastGo state e sigMap owner (fd 0 st id 2) ns ops nss locs
+    else if t == 27 then
+      let tyId : Int := fd 0 st id 2
+      let st1 : QualValueState := if fd 0 st tyId 0 == 40 then qExCFastGo state e sigMap owner (fd 0 st tyId 2) ns ops nss locs else state
+      qExCFastGo st1 e sigMap owner (fd 0 st1.st id 3) ns ops nss locs
+    else if t == 5 || t == 10 || t == 12 || t == 31 then
+      let st1 : QualValueState := qExCFastGo state e sigMap owner (fd 0 st id 1) ns ops nss locs
+      qExCFastGo st1 e sigMap owner (fd 0 st id 2) ns ops nss locs
+    else if t == 6 then
+      let st1 : QualValueState := qExCFastGo state e sigMap owner (fd 0 st id 2) ns ops nss locs
+      qExCFastGo st1 e sigMap owner (fd 0 st id 3) ns ops nss locs
+    else if t == 8 then
+      let st1 : QualValueState := qExCFastGo state e sigMap owner (fd 0 st id 1) ns ops nss locs
+      let st2 : QualValueState := qExCFastGo st1 e sigMap owner (fd 0 st id 2) ns ops nss locs
+      qExCFastGo st2 e sigMap owner (fd 0 st id 3) ns ops nss locs
+    else if t == 7 then qExCFastGo state e sigMap owner (fd 0 st id 2) ns ops nss locs
+    else if t == 11 || t == 13 || t == 17 || t == 18 || t == 23 || t == 25 || t == 28 || t == 29 || t == 30 then
+      qExCFastGo state e sigMap owner (fd 0 st id 1) ns ops nss locs
+    else if t == 34 || t == 36 then qExCFastGo state e sigMap owner (fd 0 st id 2) ns ops nss locs
+    else state
+
+def qExCFast (st : St) (e : Env) (sigMap : StrMap Sig) (id : Int)
+    (ns : List Int) (ops : List OpenScope) (nss : List (List Int)) (locs : List Int) : St :=
+  (qExCFastGo { st, reads := none } e sigMap (-1) id ns ops nss locs).st
+
+-- Trace entries retain probe order, including the miss before a field-prefix
+-- fallback. The owner is the declaration node used by gatherFast.
+def qExCFastWithReads (st : St) (e : Env) (sigMap : StrMap Sig) (top : Int) : St × Array QualValueRead :=
+  let result := qExCFastGo { st, reads := some #[] } e sigMap (-1) top [] [] [] []
+  (result.st, result.reads.getD #[])
+
+def prepAndWalkFast (st : St) (top : Int) : St × Env × StrMap Sig :=
+  let st1 : St := qualDecls st top []
+  let e0 : Env := walk st1 0 top (emptyEnv 0)
+  if e0.err != 0 then (st1, e0, StrMap.leaf)
+  else
+    let st2 : St := if cellLen e0.heads == 0 && e0.abs.isEmpty then st1 else qExB st1 e0 top [] [] []
+    let e1 : Env := walk st2 1 top e0
+    if e1.err != 0 then (st2, e1, StrMap.leaf)
+    else
+      let (e2, sigMap) := walk2Fast st2 top e1
+      if e2.err != 0 then (st2, e2, sigMap)
+      else
+        let st3 : St := qExCFast st2 e2 sigMap top [] [] [] []
+        let st4 : St := if cellLen e2.heads == 0 then st3 else desugar st3 e2 top top [] 0
+        (st4, e2, sigMap)
+
+partial def gatherFastGo (st : St) (sigMap : StrMap Sig) (id : Int) (acc : Array Fn) : Array Fn :=
+  if id < 0 || fd 0 st id 0 != 19 then acc
+  else
+    let d : Int := fd 0 st id 1
+    let t : Int := fd 0 st d 0
+    let acc1 :=
+      if t == 20 then
+        let nm : Int := fd 0 st d 1
+        let qs : List Int := qsp 0 st nm
+        let na : Int := nthI qs 0
+        let nb : Int := nthI qs 1
+        let sg : Sig := (StrMap.find sigMap (spanStr st na nb)).getD (miss 0)
+        acc.push { na := na, nb := nb, ps := sg.ps, ret := sg.ret, node := d, cals := [], usesA := 0, resA := 0, part := fd 0 st (fd 0 st d 2) 3, bud := 0 : Fn }
+      else if t == 28 then
+        gatherFastGo st sigMap (fd 0 st d 1) acc
+      else if t == 34 || t == 36 then
+        gatherFastGo st sigMap (fd 0 st d 2) acc
+      else acc
+    gatherFastGo st sigMap (fd 0 st id 2) acc1
+
+def gatherFast (st : St) (sigMap : StrMap Sig) (top : Int) : List Fn :=
+  (gatherFastGo st sigMap top #[]).toList
+
+partial def ckSpineFast (st : St) (id : Int) : Int :=
+  if id < 0 then 0
+  else if fd 0 st id 0 != 19 then 6
+  else
+    let d : Int := fd 0 st id 1
+    let t : Int := fd 0 st d 0
+    let e : Int :=
+      if t == 20 || t == 26 || t == 35 || t == 37 || t == 38 then 0
+      else if t == 28 then ckSpineFast st (fd 0 st d 1)
+      else if t == 34 || t == 36 then ckSpineFast st (fd 0 st d 2)
+      else 6
+    if e != 0 then e else ckSpineFast st (fd 0 st id 2)
+
+def mergeSortedInts : List Int → List Int → List Int
+  | [], ys => ys
+  | xs, [] => xs
+  | x :: xt, y :: yt =>
+    if x <= y then x :: mergeSortedInts xt (y :: yt)
+    else y :: mergeSortedInts (x :: xt) yt
+  termination_by a b => a.length + b.length
+
+def sortIntList : Nat → List Int → List Int
+  | 0, xs => xs
+  | _, [] => []
+  | _, [x] => [x]
+  | fuel + 1, xs =>
+    let half := xs.length / 2
+    mergeSortedInts (sortIntList fuel (xs.take half)) (sortIntList fuel (xs.drop half))
+
+def sortStarts (starts : List Int) : Array Int :=
+  (sortIntList (starts.length + 2) starts).toArray
+
+-- Binary search for the smallest element in `sortedStarts` strictly greater than `a`.
+def nextStartArr (sortedStarts : Array Int) (a : Int) (lim : Int) : Int := Id.run do
+  let mut lo : Nat := 0
+  let mut hi : Nat := sortedStarts.size
+  let mut best : Int := lim
+  while lo < hi do
+    let mid := (lo + hi) / 2
+    let v := sortedStarts.getD mid lim
+    if v > a then
+      if v < best then best := v
+      hi := mid
+    else
+      lo := mid + 1
+  return best
+
+def chunkArr (src : Array Int) (sortedStarts : Array Int) (na : Int) : List Int :=
+  let a := lineStart src na.toNat
+  let nx := nextStartArr sortedStarts na (Int.ofNat src.size)
+  let b := if nx >= Int.ofNat src.size then src.size else lineStart src nx.toNat
+  (src.extract a b).toList
+
+-- Calls determine placement. Body reads also cover expressions that lowering
+-- incorporates directly and declarations examined for argument defaults.
+structure FnReads where
+  calls : Array Int
+  bodies : Array Int
+
+-- Placement retains the existing call order. Lowering can inspect references
+-- under additional term forms, which contribute key inputs only.
+partial def fnReadsWalk (st : St) (fsArr : Array Fn) (fnMap : StrMap Int) (placing : Bool) (id : Int)
+    (acc : FnReads) : FnReads :=
+  if id < 0 then acc
+  else
+    let t : Int := fd 0 st id 0
+    if t == 25 then fnReadsWalk st fsArr fnMap placing (fd 0 st id 1) acc
+    else if t == 23 then fnReadsAltsGo st fsArr fnMap placing (fd 0 st id 1) acc
+    else if t == 31 then
+      let scruts := fnReadsListGo st fsArr fnMap false (fd 0 st id 1) acc
+      fnReadsAltsGo st fsArr fnMap false (fd 0 st id 2) scruts
+    else if t == 24 then
+      let rhs := fnReadsWalk st fsArr fnMap placing (fd 0 st id 2) acc
+      fnReadsWalk st fsArr fnMap false (fd 0 st id 3) rhs
+    else if t == 32 then fnReadsWalk st fsArr fnMap false (fd 0 st id 2) acc
+    else if t == 1 then
+      if fd 0 st id 3 == -9 then acc
+      else
+        let na : Int := fd 0 st id 1
+        let nb : Int := fd 0 st id 2
+        let hit : Int := (StrMap.find fnMap (spanStr st na nb)).getD (-1)
+        if hit >= 0 then
+          let f : Fn := fsArr.getD hit.toNat default
+          let acc1 := { acc with bodies := acc.bodies.push hit }
+          if placing && f.ps.isEmpty && defConstInt st f < 0 then
+            { acc1 with calls := acc1.calls.push hit }
+          else acc1
+        else
+          let dot : Int := lastDot st na nb
+          if dot < 0 then acc
+          else
+            let hit2 : Int := (StrMap.find fnMap (spanStr st na dot)).getD (-1)
+            if hit2 < 0 then acc
+            else
+              let f : Fn := fsArr.getD hit2.toNat default
+              let acc1 := { acc with bodies := acc.bodies.push hit2 }
+              if f.ps.isEmpty && f.ret >= 100 && f.ret < 1000 then
+                let eid : Int := defLitFld st f (dot + 1) nb
+                if eid >= 0 then fnReadsWalk st fsArr fnMap placing eid acc1
+                else if placing then { acc1 with calls := acc1.calls.push hit2 }
+                else acc1
+              else acc1
+    else if t == 5 then
+      let fn : Int := getFn st id
+      let args : List Int := getArgs st id
+      let hit : Int :=
+        if fd 0 st fn 0 == 1 && fd 0 st fn 3 != -9 then
+          (StrMap.find fnMap (spanStr st (fd 0 st fn 1) (fd 0 st fn 2))).getD (-1)
+        else -1
+      let acc1 := if hit >= 0 then
+        { calls := if placing then acc.calls.push hit else acc.calls,
+          bodies := acc.bodies.push hit : FnReads }
+      else acc
+      let acc2 := if fd 0 st fn 0 == 29 then
+        fnReadsWalk st fsArr fnMap false (fd 0 st fn 1) acc1
+      else acc1
+      fnReadsArgsGo st fsArr fnMap placing args acc2
+    else if t == 6 then
+      let acc1 := fnReadsWalk st fsArr fnMap placing (fd 0 st id 2) acc
+      fnReadsWalk st fsArr fnMap placing (fd 0 st id 3) acc1
+    else if t == 7 then fnReadsWalk st fsArr fnMap placing (fd 0 st id 2) acc
+    else if t == 13 then fnReadsWalk st fsArr fnMap placing (fd 0 st id 1) acc
+    else if t == 8 then
+      let acc1 := fnReadsWalk st fsArr fnMap placing (fd 0 st id 1) acc
+      let acc2 := fnReadsWalk st fsArr fnMap placing (fd 0 st id 2) acc1
+      fnReadsWalk st fsArr fnMap placing (fd 0 st id 3) acc2
+    else if t == 9 then
+      let r2 : Int := fd 0 st id 3
+      let acc1 := fnReadsWalk st fsArr fnMap placing (fd 0 st r2 1) acc
+      fnReadsWalk st fsArr fnMap placing (fd 0 st r2 2) acc1
+    else if t == 10 then
+      let acc1 := fnReadsWalk st fsArr fnMap placing (fd 0 st id 1) acc
+      fnReadsWalk st fsArr fnMap placing (fd 0 st id 2) acc1
+    else if t == 33 || t == 42 then
+      let acc1 := fnReadsWalk st fsArr fnMap false (fd 0 st id 1) acc
+      fnReadsWalk st fsArr fnMap false (fd 0 st id 2) acc1
+    else if t == 11 then fnReadsListGo st fsArr fnMap placing (fd 0 st id 1) acc
+    else if t == 14 then
+      let fields := fnReadsWalk st fsArr fnMap placing (fd 0 st id 2) acc
+      fnReadsWalk st fsArr fnMap false (fd 0 st id 3 - 1) fields
+    else if t == 15 then
+      let acc1 := fnReadsWalk st fsArr fnMap placing (fd 0 st id 2) acc
+      fnReadsWalk st fsArr fnMap placing (fd 0 st id 3) acc1
+    else if t == 17 then fnReadsWalk st fsArr fnMap placing (fd 0 st id 1) acc
+    else if t == 29 then fnReadsWalk st fsArr fnMap placing (fd 0 st id 1) acc
+    else if t == 30 then fnReadsWalk st fsArr fnMap placing (fd 0 st id 1) acc
+    else if t == 20 then fnReadsWalk st fsArr fnMap placing (fd 0 st id 3) acc
+    else acc
+where
+  fnReadsAltsGo (st : St) (fsArr : Array Fn) (fnMap : StrMap Int) (placing : Bool) (id : Int) (acc : FnReads) : FnReads :=
+    if id < 0 then acc
+    else
+      let acc1 := fnReadsWalk st fsArr fnMap placing (fd 0 st id 2) acc
+      fnReadsAltsGo st fsArr fnMap placing (fd 0 st id 3) acc1
+  fnReadsArgsGo (st : St) (fsArr : Array Fn) (fnMap : StrMap Int) (placing : Bool) (args : List Int) (acc : FnReads) : FnReads :=
+    match args with
+    | [] => acc
+    | a :: as =>
+      let acc1 := fnReadsWalk st fsArr fnMap placing a acc
+      fnReadsArgsGo st fsArr fnMap placing as acc1
+  fnReadsListGo (st : St) (fsArr : Array Fn) (fnMap : StrMap Int) (placing : Bool) (li : Int) (acc : FnReads) : FnReads :=
+    if li < 0 then acc
+    else
+      let acc1 := fnReadsWalk st fsArr fnMap placing (fd 0 st li 1) acc
+      fnReadsListGo st fsArr fnMap placing (fd 0 st li 2) acc1
+
+def fnReadsGo (st : St) (fsArr : Array Fn) (fnMap : StrMap Int) (id : Int)
+    (acc : FnReads) : FnReads :=
+  fnReadsWalk st fsArr fnMap true id acc
+
+def fnMapOf (st : St) (arr : Array Fn) : StrMap Int := Id.run do
+  let mut fnMap : StrMap Int := .leaf
+  -- Insert from right to left so the first occurrence in `raw` wins (matching `fnIx`).
+  let mut k := arr.size
+  while k > 0 do
+    k := k - 1
+    let f := arr.get! k
+    fnMap := StrMap.insert fnMap (spanStr st f.na f.nb) (Int.ofNat k)
+  return fnMap
+
+def fillReadsFast (st : St) (raw : List Fn) : Array Fn × Array (List Int) := Id.run do
+  let arr := raw.toArray
+  let fnMap := fnMapOf st arr
+  let mut fns : Array Fn := Array.mkEmpty arr.size
+  let mut reads : Array (List Int) := Array.mkEmpty arr.size
+  for f in arr do
+    let r := fnReadsGo st arr fnMap f.node ⟨#[], #[]⟩
+    fns := fns.push { f with cals := r.calls.toList }
+    reads := reads.push (dedup r.bodies.toList [])
+  return (fns, reads)
+
+def fillCFast (st : St) (raw : List Fn) : Array Fn :=
+  (fillReadsFast st raw).1
+
+def fixUsesAFast (fs0 : List Fn) : Array Fn := Id.run do
+  let mut arr := fs0.toArray
+  let n := arr.size
+  let mut callers : Array (Array Nat) := mkArray n #[]
+  let mut queue : Array Nat := #[]
+  for i in [0:n] do
+    let f := arr.get! i
+    if f.usesA == 1 then
+      queue := queue.push i
+    for c in f.cals do
+      if c >= 0 && c.toNat < n then
+        let cIdx := c.toNat
+        callers := callers.set! cIdx ((callers.get! cIdx).push i)
+  let mut qHead : Nat := 0
+  while qHead < queue.size do
+    let cur := queue.get! qHead
+    qHead := qHead + 1
+    for caller in callers.get! cur do
+      let cf := arr.get! caller
+      if cf.usesA == 0 then
+        arr := arr.set! caller { cf with usesA := 1 }
+        queue := queue.push caller
+  return arr
+
+def betterIdx (st : St) (fsArr : Array Fn) (i j : Nat) : Bool :=
+  let a := fsArr.get! i
+  let b := fsArr.get! j
+  let c := cmpAt st a.na a.nb b.na b.nb
+  c < 0 || (c == 0 && i > j)
+
+def mergeIdx (st : St) (fsArr : Array Fn) : List Nat → List Nat → List Nat
+  | [], ys => ys
+  | xs, [] => xs
+  | x :: xt, y :: yt =>
+    if betterIdx st fsArr x y then x :: mergeIdx st fsArr xt (y :: yt)
+    else y :: mergeIdx st fsArr (x :: xt) yt
+  termination_by a b => a.length + b.length
+
+def sortIdxByName (st : St) (fsArr : Array Fn) : Nat → List Nat → List Nat
+  | 0, xs => xs
+  | _, [] => []
+  | _, [x] => [x]
+  | fuel + 1, xs =>
+    let half := xs.length / 2
+    mergeIdx st fsArr (sortIdxByName st fsArr fuel (xs.take half)) (sortIdxByName st fsArr fuel (xs.drop half))
+
+-- Callee-first topological placement with exact `orderI` (`cmpAt` + right-biased index) tie-breaking.
+def orderFnsFast (st : St) (fsArr : Array Fn) : Array Int := Id.run do
+  let n := fsArr.size
+  if n == 0 then return #[]
+  let sortedIdx := (sortIdxByName st fsArr (n + 2) (List.range n)).toArray
+  let mut unplaced : Array Nat := mkArray n 0
+  let mut callers : Array (Array Nat) := mkArray n #[]
+  for i in [0:n] do
+    let uniq := dedup (fsArr.get! i).cals []
+    let mut deg : Nat := 0
+    for c in uniq do
+      if c >= 0 && c.toNat < n then
+        deg := deg + 1
+        let cIdx := c.toNat
+        callers := callers.set! cIdx ((callers.get! cIdx).push i)
+    unplaced := unplaced.set! i deg
+  let mut isPlaced : Array Bool := mkArray n false
+  let mut out : Array Int := Array.mkEmpty n
+  for _ in [0:n] do
+    let mut pickOpt : Option Nat := none
+    for idx in sortedIdx do
+      if pickOpt.isNone && !(isPlaced.get! idx) && unplaced.get! idx == 0 then
+        pickOpt := some idx
+    let pick ← match pickOpt with
+      | some p => pure p
+      | none => do
+        let mut fallback : Nat := 0
+        let mut found := false
+        for idx in sortedIdx do
+          if !found && !(isPlaced.get! idx) then
+            fallback := idx
+            found := true
+        pure fallback
+    isPlaced := isPlaced.set! pick true
+    out := out.push (Int.ofNat pick)
+    for caller in callers.get! pick do
+      let d := unplaced.get! caller
+      if d > 0 then
+        unplaced := unplaced.set! caller (d - 1)
+  return out
+
+def ordPosOf (n : Nat) (ordArr : Array Int) : Array Int := Id.run do
+  let mut pos : Array Int := mkArray n (-1)
+  for k in [0:ordArr.size] do
+    let oi := (ordArr.get! k).toNat
+    if oi < n then
+      pos := pos.set! oi (Int.ofNat k)
+  return pos
+
+def fnSigsOf (pk : WireTables) (fsArr : Array Fn) : Array (List Int) := Id.run do
+  let mut out : Array (List Int) := Array.mkEmpty fsArr.size
+  for f in fsArr do
+    out := out.push (sigOf pk f)
+  return out
+
+def sigAllFast (fnSigs : Array (List Int)) (ordArr : Array Int) : List Int := Id.run do
+  let mut out : Array Int := #[]
+  for oi in ordArr do
+    for b in fnSigs.getD oi.toNat [] do
+      out := out.push b
+  return out.toList
+
+def mkJobsFast (st : St) (src : Array Int) (sortedStarts : Array Int) (ctxQ : List Int)
+    (fsArr : Array Fn) (ordArr : Array Int) (ordPos : Array Int) (fnSigs : Array (List Int))
+    (bodyReads : Array (List Int))
+    : List (Job × Fn) := Id.run do
+  let chunks := fsArr.map (fun f => chunkArr src sortedStarts (fnSrcStart st src.size f))
+  -- Earlier do blocks can renumber this body's generated continuation
+  -- literals without changing its raw chunk or any callee signature.
+  let procSeeds := fsArr.map (fun f => procContSeed st f.node)
+  let bodyQs := chunks.mapIdx (fun i ch =>
+    let seed := procSeeds.get! i
+    qOf "nf-read-def" (encList ch ++ (if seed == 0 then [] else encList [seed])))
+  let sigInputs := (fsArr.mapIdx fun i f =>
+    [f.part, f.bud, f.usesA, f.resA, f.ret] ++ encList f.ps ++ fnSigs.getD i [])
+  -- The closed Char wrapper optimization reads this lookup even in a caller
+  -- whose own body does not mention Char.ofNat.
+  let charShadow := fsArr.any (fun f => spanStr st f.na f.nb == "Char.ofNat")
+  let ctxQ := qOf "nf-lowering-context" (encList ctxQ ++ [if charShadow then 1 else 0])
+  let mut out : Array (Job × Fn) := Array.mkEmpty ordArr.size
+  for oi in ordArr do
+    let idx := oi.toNat
+    let f := fsArr.get! idx
+    let seed := procSeeds.get! idx
+    let callees := (dedup f.cals []).map (fun c =>
+      0 :: ordPos.getD c.toNat (-1) :: sigInputs.getD c.toNat [])
+    let inputs := (bodyReads.get! idx).map (fun c =>
+      1 :: ordPos.getD c.toNat (-1) :: encList (sigInputs.getD c.toNat []) ++ bodyQs.getD c.toNat [])
+    let job : Job := {
+      name := nameOf st f
+      node := chunks.get! idx
+      sigs := sigInputs.get! idx :: callees ++ inputs
+      ctx := if seed == 0 then ctxQ else ctxQ ++ [seed]
+    }
+    out := out.push (job, f)
+  return out.toList
+
+structure Plan where
+  ok : Bool
+  st : St
+  env : Env
+  fs : List Fn
+  ord : List Int
+  placed : List Fn
+  pk : WireTables
+  ctxQ : List Int
+  jobs : List (Job × Fn)
+
+def noPlan (st : St) : Plan :=
+  { ok := false, st := st, env := emptyEnv 0, fs := [], ord := [], placed := [],
+    pk := packEF emptyCells emptyCells emptyCells emptyCells 0 [] false, ctxQ := [], jobs := [] }
+
+-- The a-role front: parse, walk, gather, place. Same calls as emitParsed.
+def plan (bs : List Int) : Plan :=
+  let st0 := parseSrc 0 bs
+  if st0.err != 0 || st0.root < 0 then noPlan st0
+  else
+    let top : Int := fd 0 st0 st0.root 1
+    let (st, e2, sigMap) := prepAndWalkFast st0 top
+    if e2.err != 0 || ckSpineFast st top != 0 then noPlan st
+    else
+      let scc : TjState := recStructsOf e2.heads e2.fields e2.icts e2.iargs
+      let recs : List Int := scc.recs
+      if scc.err != 0 || hasIndRec e2.heads recs || checkArenaStructs e2.heads e2.fields recs != 0 then noPlan st
+      else
+        let hasProj : Bool :=
+          !recs.isEmpty && hasRecProj st (indexRecFields st e2.heads e2.fields recs (map0 0)) top
+        let singleL : Bool := allSingleListRecs e2.heads e2.fields (buildRecFlags e2.heads recs) recs
+        let nPre : Int :=
+          if lenI recs == 0 then 0
+          else if !hasProj then 1
+          else if singleL then 3
+          else 4
+        let pk : WireTables := packEF e2.fields e2.heads e2.icts e2.iargs nPre recs false
+        let raw : List Fn := gatherFast st sigMap top
+        let (fns, reads) := fillReadsFast st raw
+        let fs0 := fns.toList
+        if checkTypeDepth pk e2.heads e2.sigs != 0 || ckMixed 2 fs0 != 0 then noPlan st
+        else
+          let fs1 : List Fn := directUsesA st pk fs0
+          let fs2 : List Fn := (fixUsesAFast fs1).toList
+          let fs : List Fn := setPart 2 fs2 (fuelBudget 0)
+          let fsArr := fs.toArray
+          let ordArr := orderFnsFast st fsArr
+          let ord := ordArr.toList
+          let placed := (ordArr.map (fun oi => fsArr.get! oi.toNat)).toList
+          let ctxQ := contextQ st e2 nPre recs
+          let src := bs.toArray
+          let sortedStarts := sortStarts (fs.map (fun f => fnSrcStart st src.size f) ++ headStarts e2.heads)
+          let ordPos := ordPosOf fsArr.size ordArr
+          let fnSigs := fnSigsOf pk fsArr
+          let jobs := mkJobsFast st src sortedStarts ctxQ fsArr ordArr ordPos fnSigs reads
+          { ok := true, st := st, env := e2, fs := fs, ord := ord, placed := placed, pk := pk, ctxQ := ctxQ, jobs := jobs }
+
+def runUnit (p : Plan) (f : Fn) : List (List Int) :=
+  let e := ckOne p.st p.env f.node
+  if e != 0 then [[e, 1], []]
+  else
+    let b := lowDef p.st p.pk p.placed f
+    [[b.err], b.bs]
+
+structure NF where
+  bytes : List Int
+  refusal : Int
+  ran : List String
+  keys : List (String × List Int)
+  refused : List String
+  store : Lib.Rsd.Store.Store
+
+def firstErr : List (List (List Int)) → Int
+  | [] => 0
+  | ((e :: _) :: _) :: rest => if e != 0 then e else firstErr rest
+  | _ :: rest => firstErr rest
+
+def hasCheckErr : List (List (List Int)) → Bool
+  | [] => false
+  | ([e, 1] :: _) :: rest => (e != 0) || hasCheckErr rest
+  | _ :: rest => hasCheckErr rest
+
+def bodiesOf (outs : List (List (List Int))) : List Int := Id.run do
+  let mut acc : Array Int := #[]
+  for item in outs do
+    match item with
+    | _ :: b :: _ =>
+      acc := acc.push 1
+      for x in b do
+        acc := acc.push x
+    | _ => pure ()
+  acc := acc.push 0
+  return acc.toList
+
+def bodySlicesOf (outs : List (List (List Int))) : Array (List Int) := Id.run do
+  let mut acc : Array (List Int) := Array.mkEmpty outs.length
+  for item in outs do
+    match item with
+    | _ :: b :: _ => acc := acc.push b
+    | _ => acc := acc.push []
+  return acc
+
+-- Structured wire-tree output from signatures and bodies, without RSCM header framing
+-- (RSX-LRC-W10: hands the wire tree directly in process to FromWire / lib/lrc).
+def finishWire (pk : WireTables) (nPre : Int) (n : Nat) (sigBytes bodies : List Int) : WireProgram :=
+  let sourceMods : Int := nPre + Int.ofNat n
+  let used : ArithmeticUse := arithmeticUsed bodies []
+  if used.err != 0 then
+    { err := 6, pos := -1, stage := 12, nPre := 0, nTotal := 0, sigs := [], bodies := [], wholeSet := 0, reason := [], entryBytes := [] }
+  else
+    let legacy : List (List Int) := arithmeticClose used.keys
+    let arithmetic : List (List Int) :=
+      if legacy.any (fun key => nthF 0 key 0 == 44) then arithmeticDiscover pk legacy legacy else legacy
+    let totalMods : Int := sourceMods + Int.ofNat (lenLL arithmetic)
+    let linked : Bw := if lenLL arithmetic == 0 then bwOk 0 [] [] 0 bodies 0 else arithmeticLink pk bodies arithmetic sourceMods
+    if linked.err != 0 then
+      { err := 6, pos := -1, stage := 12, nPre := 0, nTotal := 0, sigs := [], bodies := [], wholeSet := 0, reason := [], entryBytes := [] }
+    else
+      { err := 0, pos := -1, stage := 0, nPre := nPre, nTotal := Int.toNat totalMods,
+        sigs := sigBytes ++ arithmeticSigs pk arithmetic,
+        bodies := preBodsW pk nPre linked.bs,
+        wholeSet := 0, reason := [], entryBytes := [] }
+
+-- The image of a program from the bytes of its signatures and of its bodies. A body names an
+-- integer composition by a marker (rsdc/Compile.rsd `arithmeticUsed`); every composition the bodies
+-- name is written once, after the source's functions, and each marker becomes a call of it. These
+-- are the last steps of rsdc/Compile.rsd `emitResultParsedB`, with its own functions: an image made
+-- any other way holds the markers as they are, and rsc refuses it.
+-- [] when a body holds a marker the front end does not know.
+def finishImage (pk : WireTables) (nPre : Int) (n : Nat) (sigBytes bodies : List Int) : List Int :=
+  let w := finishWire pk nPre n sigBytes bodies
+  if w.err != 0 then []
+  else [82, 83, 67, 77, 1] ++ leb (Int.ofNat w.nTotal) ++ w.sigs ++ w.bodies
+
+def emitNF (cfg : Cfg) (s : Lib.Rsd.Store.Store) (bs : List Int) : NF :=
+  let p := plan bs
+  if !p.ok then { bytes := [], refusal := -1, ran := [], keys := [], refused := [], store := s }
+  else
+    let r := fold cfg 1 (runUnit p) s p.jobs
+    let e := firstErr r.outs
+    let base := { bytes := [], refusal := e, ran := r.ran, keys := r.keys, refused := r.refused, store := r.store : NF }
+    if e != 0 then base
+    else
+      let fsArr := p.fs.toArray
+      let ordArr := p.ord.toArray
+      let fnSigs := fnSigsOf p.pk fsArr
+      let nPre : Int := nPreOf p.pk
+      let sigBytes : List Int := preSigsW p.pk nPre ++ sigAllFast fnSigs ordArr
+      if hasTyErr 80000 sigBytes then base
+      else
+        let out : List Int := finishImage p.pk nPre fsArr.size sigBytes (bodiesOf r.outs)
+        if out.isEmpty then { base with refusal := 6 }
+        else if hasTyErr 80000 out then base else { base with bytes := out }
+
+-- A body edit: the first decimal digit inside a def's chunk that stands
+-- alone as a numeral (not part of a name, not in a comment or string).
+def digitAt (src : Array Int) (i : Nat) : Bool :=
+  let c := src.getD i 0
+  let pr := if i == 0 then 32 else src.getD (i - 1) 0
+  let pr2 := if i < 2 then 32 else src.getD (i - 2) 0
+  let nx := src.getD (i + 1) 0
+  c >= 48 && c <= 57 && pr2 != 124
+    && (pr == 32 || pr == 40 || pr == 43 || pr == 45 || pr == 42 || pr == 61)
+    && (nx == 32 || nx == 41 || nx == 10 || nx == 59)
+
+def commentOrStr (src : Array Int) (a i : Nat) : Bool :=
+  let ls := lineStart src i
+  ((List.range (i - ls)).any (fun k => src.getD (ls + k) 0 == 45 && src.getD (ls + k + 1) 0 == 45))
+    || ((List.range (i - a)).filter (fun k => src.getD (a + k) 0 == 34)).length % 2 == 1
+
+def bytesOfBA (a : ByteArray) : List Int :=
+  a.toList.map (fun b => Int.ofNat b.toNat)
+
+def hex2 (b : Int) : String :=
+  let n := b.toNat
+  let d := fun (k : Nat) => Char.ofNat (if k < 10 then 48 + k else 87 + k)
+  String.mk [d (n / 16), d (n % 16)]
+
+def hexOf (bs : List Int) : String := String.join (bs.map hex2)
+
+def row (name : String) (ok : Bool) (detail : String) : IO Bool := do
+  IO.println s!"{name} {if ok then "ok" else "FAIL"} {detail}"
+  return ok
+
+def listStr (xs : List String) : String :=
+  if xs.length <= 12 then ",".intercalate xs else ",".intercalate (xs.take 12) ++ s!",...(+{xs.length - 12})"
+
+def sameSet (a b : List String) : Bool :=
+  a.all (fun x => b.contains x) && b.all (fun x => a.contains x) && a.length == b.length
+
+def strBytes (s : String) : List Int := s.toUTF8.toList.map (fun b => Int.ofNat b.toNat)
+
+def outQ (bs : List Int) : String := if bs.isEmpty then "refused" else hexOf (qOf "blob" bs)
+
+-- Candidate body edits: one digit bumped, in placed order from `want`.
+def editCands (p : Plan) (src : Array Int) : List (String × Nat) :=
+  let starts := p.fs.map (fun f => fnSrcStart p.st src.size f)
+  p.jobs.foldr (fun (j : Job × Fn) acc =>
+    let a := lineStart src (fnSrcStart p.st src.size j.2).toNat
+    let found := (List.range j.1.node.length).find? (fun k =>
+      digitAt src (a + k) && !commentOrStr src a (a + k))
+    let _ := starts
+    match found with
+    | some k => (j.1.name, a + k) :: acc
+    | none => acc) []
+
+def bump (src : Array Int) (i : Nat) : List Int :=
+  let c := src.getD i 48
+  (src.set! i (if c == 57 then 56 else c + 1)).toList
+
+end RsdcNF
+
+-- The driver `main` moved to rsdc/RsdcNFDrv.rsd (RSD-OPT-1): this file
+-- is concat'd into rsdc for emitStagesNF, and a second `def main`
+-- would collide with the rsdc entry point.

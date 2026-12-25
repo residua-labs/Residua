@@ -1,0 +1,404 @@
+-- provenance: ours (searched: Lean 4.14 Init/Data/Float.lean; rsdc/Compile.rsd)
+-- Float64 for ELAB-2, family 4. Eleven census externs.
+-- IEEE 754 binary64, roundTiesToEven (IEEE 754-2008). The significand is
+-- kept with three extra bits (guard, round, sticky), the split used by
+-- Berkeley SoftFloat (John R. Hauser); the source is not copied.
+-- `toString` is C `printf` "%f" / C++ `std::to_string`: six digits after the
+-- decimal, rounded to nearest with ties to even in Lean's default rounding
+-- mode. Lean's runtime (object.cpp, Apache-2.0,
+-- Copyright Microsoft Corporation; semantic reference, source not copied)
+-- forces every NaN to the string "NaN".
+-- `scaleB` is C `scalbn` when the exponent is a scalar int
+-- (INT_MIN .. INT_MAX, Lean's small-int range on this profile). Outside
+-- that, a negative exponent or a zero value yields +0, and a positive
+-- exponent yields x * +∞.
+-- Every product stays on base-2^32 limbs (Lib.Limb). A 56-bit working
+-- significand fits in a checked i64; a 53×53 product does not, so it is
+-- two limbs.
+namespace Lib.Float
+
+def p52 : Nat := 4503599627370496
+def p53 : Nat := 9007199254740992
+def p55 : Nat := 36028797018963968
+def p56 : Nat := 72057594037927936
+def kBias : Nat := 4096
+def kMin : Nat := 4097
+def kInf : Nat := 6143
+def signBit : Nat := 2147483648
+def intMax : Nat := 2147483647
+def intMinMag : Nat := 2147483648
+
+def qNan : Lib.Limb.U64 := { lo := 0, hi := 2146959360 }
+def posInf : Lib.Limb.U64 := { lo := 0, hi := 2146435072 }
+def negInf : Lib.Limb.U64 := { lo := 0, hi := 4293918720 }
+def negZero : Lib.Limb.U64 := { lo := 0, hi := 2147483648 }
+
+def signOf (u : Lib.Limb.U64) : Nat := u.hi / signBit
+
+def expOf (u : Lib.Limb.U64) : Nat := (u.hi / 1048576) % 2048
+
+def fracOf (u : Lib.Limb.U64) : Nat := (u.hi % 1048576) * Lib.Limb.base + u.lo
+
+def nanBits (u : Lib.Limb.U64) : Bool := expOf u == 2047 && fracOf u != 0
+
+def infBits (u : Lib.Limb.U64) : Bool := expOf u == 2047 && fracOf u == 0
+
+def zeroBits (u : Lib.Limb.U64) : Bool := expOf u == 0 && fracOf u == 0
+
+def pack (sign exp frac : Nat) : Lib.Limb.U64 :=
+  { lo := frac % Lib.Limb.base
+  , hi := frac / Lib.Limb.base + exp * 1048576 + sign * signBit }
+
+def infSign (sign : Nat) : Lib.Limb.U64 :=
+  if sign == 1 then negInf else posInf
+
+def zeroSign (sign : Nat) : Lib.Limb.U64 :=
+  if sign == 1 then negZero else Lib.Limb.uZero
+
+/-- Right shift. Bits that fall off stick in the least bit. `sh ≥ 63` keeps only that bit. -/
+def shrSticky (mag sh : Nat) : Nat :=
+  if mag == 0 || sh == 0 then mag
+  else if sh >= 63 then 1
+  else
+    let q := mag / Lib.Limb.pow2 sh
+    if mag % Lib.Limb.pow2 sh == 0 then q
+    else if q % 2 == 1 then q else q + 1
+
+structure Win where
+  expPlus : Nat
+  mag : Nat
+
+/-- `expPlus` is the biased exponent of bit 55, plus `kBias` (4096), so it stays a Nat. -/
+def decode (u : Lib.Limb.U64) : Win :=
+  let e := expOf u
+  let f := fracOf u
+  if e == 0 then { expPlus := kMin, mag := f * 8 }
+  else { expPlus := kBias + e, mag := (f + p52) * 8 }
+
+def normLeft : Nat → Nat → Nat → Win
+  | 0, e, m => { expPlus := e, mag := m }
+  | k + 1, e, m =>
+    if m == 0 || m >= p55 || e == 0 then { expPlus := e, mag := m }
+    else normLeft k (e - 1) (m * 2)
+
+/-- Round the window to binary64. Bit 55 is the hidden bit; bits 2..0 are guard, round, sticky. -/
+def roundWin (sign : Nat) (w0 : Win) : Lib.Limb.U64 :=
+  let w :=
+    if w0.mag >= p56 then { expPlus := w0.expPlus + 1, mag := shrSticky w0.mag 1 }
+    else w0
+  if w.expPlus >= kInf then infSign sign
+  else
+    let w :=
+      if w.expPlus >= kMin then w
+      else { expPlus := kBias, mag := shrSticky w.mag (kMin - w.expPlus) }
+    let grs := w.mag % 8
+    let main := w.mag / 8
+    let roundUp := grs > 4 || (grs == 4 && main % 2 == 1)
+    let main2 := if roundUp then main + 1 else main
+    if w.expPlus == kBias then
+      if main2 >= p52 then pack sign 1 0
+      else if main2 == 0 then zeroSign sign
+      else pack sign 0 main2
+    else
+      let stored := w.expPlus - kBias
+      if main2 >= p53 then
+        let stored2 := stored + 1
+        if stored2 >= 2047 then infSign sign else pack sign stored2 0
+      else if stored >= 2047 then infSign sign
+      else if main2 < p52 then zeroSign sign
+      else pack sign stored (main2 - p52)
+
+def xorSign (a b : Nat) : Nat :=
+  if a == b then 0 else 1
+
+/-- Addition of finite values. A larger magnitude is subtracted from, never the reverse. -/
+def sumFinite (a b : Lib.Limb.U64) : Lib.Limb.U64 :=
+  let wa := decode a
+  let wb := decode b
+  let aHi := wb.expPlus < wa.expPlus || (wa.expPlus == wb.expPlus && wb.mag <= wa.mag)
+  let wL := if aHi then wa else wb
+  let sL := if aHi then signOf a else signOf b
+  let wS := if aHi then wb else wa
+  let sS := if aHi then signOf b else signOf a
+  let aligned := shrSticky wS.mag (wL.expPlus - wS.expPlus)
+  if sL == sS then
+    let sum := wL.mag + aligned
+    let w : Win :=
+      if sum >= p56 then { expPlus := wL.expPlus + 1, mag := shrSticky sum 1 }
+      else { expPlus := wL.expPlus, mag := sum }
+    roundWin sL (normLeft 80 w.expPlus w.mag)
+  else if wL.mag == aligned then
+    Lib.Limb.uZero
+  else
+    roundWin sL (normLeft 80 wL.expPlus (wL.mag - aligned))
+
+def sum (a b : Lib.Limb.U64) : Lib.Limb.U64 :=
+  if nanBits a || nanBits b then qNan
+  else if infBits a && infBits b then
+    if signOf a == signOf b then a else qNan
+  else if infBits a then a
+  else if infBits b then b
+  else if zeroBits a && zeroBits b then
+    if signOf a == 1 && signOf b == 1 then negZero else Lib.Limb.uZero
+  else if zeroBits a then b
+  else if zeroBits b then a
+  else sumFinite a b
+
+def bitLen (xs : List Nat) : Nat :=
+  match Lib.Limb.fitsSmall (Lib.Limb.logL xs) with
+  | some n => n
+  | none => 0
+
+def natOf (xs : List Nat) : Nat :=
+  match Lib.Limb.fitsSmall xs with
+  | some n => n
+  | none => 0
+
+/-- Shift a limb number onto a 56-bit window whose top is bit 55. `extra` is a sticky bit below `xs`. -/
+def window (xs : List Nat) (extra : Bool) : Nat :=
+  let e := bitLen xs
+  if e >= 55 then
+    let sh := e - 55
+    let q := natOf (Lib.Limb.shrBy xs (Lib.Limb.packSmall sh))
+    let lost := Lib.Limb.subL xs (Lib.Limb.shlBy (Lib.Limb.packSmall q) (Lib.Limb.packSmall sh))
+    if lost == [] && !extra then q
+    else if q % 2 == 1 then q else q + 1
+  else
+    let ys := Lib.Limb.shlBits xs (55 - e)
+    let q := natOf ys
+    if !extra || q % 2 == 1 then q else q + 1
+
+def mulFinite (a b : Lib.Limb.U64) : Lib.Limb.U64 :=
+  let wa := normLeft 80 (decode a).expPlus (decode a).mag
+  let wb := normLeft 80 (decode b).expPlus (decode b).mag
+  let sigA := wa.mag / 8
+  let sigB := wb.mag / 8
+  let p := Lib.Limb.mulL (Lib.Limb.packSmall sigA) (Lib.Limb.packSmall sigB)
+  let e := bitLen p
+  -- unbiased result is ea + eb + log2(product) - 104. In `expPlus` that is this sum.
+  let expPlus := wa.expPlus + wb.expPlus + e - 5223
+  roundWin (xorSign (signOf a) (signOf b)) { expPlus, mag := window p false }
+
+def divFinite (a b : Lib.Limb.U64) : Lib.Limb.U64 :=
+  let wa := normLeft 80 (decode a).expPlus (decode a).mag
+  let wb := normLeft 80 (decode b).expPlus (decode b).mag
+  let sigA := wa.mag / 8
+  let sigB := wb.mag / 8
+  -- 108 extra bits put the sticky bit inside the quotient for every subnormal.
+  let dividend := Lib.Limb.shlBits (Lib.Limb.shlN (Lib.Limb.packSmall sigA) 3) 12
+  let qr := Lib.Limb.divRec (Lib.Limb.llen dividend + 4) dividend (Lib.Limb.packSmall sigB)
+  let e := bitLen qr.q
+  let expPlus := wa.expPlus + e + 5011 - wb.expPlus
+  let mag := window qr.q (qr.r != [])
+  roundWin (xorSign (signOf a) (signOf b)) { expPlus, mag }
+
+structure Sc where
+  neg : Bool
+  mag : Nat
+
+/-- `some` when the exponent fits in a C `int`. -/
+def scalarShift (e : Lib.Num.Zi) : Option Sc :=
+  match Lib.Limb.trim e.mag with
+  | [] => some { neg := false, mag := 0 }
+  | [n] =>
+    if e.neg then
+      if n <= intMax || n == intMinMag then some { neg := true, mag := n } else none
+    else if n <= intMax then some { neg := false, mag := n } else none
+  | _ => none
+
+def scaleFinite (u : Lib.Limb.U64) (neg : Bool) (sh : Nat) : Lib.Limb.U64 :=
+  let w0 := normLeft 80 (decode u).expPlus (decode u).mag
+  let w : Win :=
+    if neg then
+      if w0.expPlus > sh then { w0 with expPlus := w0.expPlus - sh }
+      else { expPlus := 0, mag := w0.mag }
+    else { w0 with expPlus := w0.expPlus + sh }
+  roundWin (signOf u) w
+
+def digs : Nat → List Nat → List Nat → List Nat
+  | 0, _, acc => acc
+  | k + 1, n, acc =>
+    let n := Lib.Limb.trim n
+    if n == [] then acc
+    else
+      let qr := Lib.Limb.divRec (Lib.Limb.llen n + 4) n [10]
+      let d := match qr.r with
+        | [d] => d
+        | _ => 0
+      digs k qr.q (d :: acc)
+
+def takeL : Nat → List Nat → List Nat
+  | 0, _ => []
+  | _, [] => []
+  | k + 1, x :: xs => x :: takeL k xs
+
+def dropL : Nat → List Nat → List Nat
+  | 0, xs => xs
+  | _, [] => []
+  | k + 1, _ :: xs => dropL k xs
+
+def asChars : List Nat → List Nat
+  | [] => []
+  | d :: ds => (48 + d) :: asChars ds
+
+def rep (n c : Nat) : List Nat :=
+  match n with
+  | 0 => []
+  | k + 1 => c :: rep k c
+
+/-- Six fractional digits. `ds` is the MSD-first decimal of the scaled magnitude. -/
+def fmt (neg : Bool) (ds : List Nat) : Lib.Coll.String.Str :=
+  let n := Lib.Limb.llen ds
+  let body :=
+    if n <= 6 then 48 :: 46 :: (rep (6 - n) 48 ++ asChars ds)
+    else asChars (takeL (n - 6) ds) ++ 46 :: asChars (dropL (n - 6) ds)
+  Lib.Coll.String.mk (if neg then 45 :: body else body)
+
+/-- Decimal digits of `|x| * 10^6`, rounded to nearest with ties to even. -/
+def scaled (u : Lib.Limb.U64) : List Nat :=
+  if zeroBits u || nanBits u || infBits u then []
+  else
+    let w := normLeft 80 (decode u).expPlus (decode u).mag
+    let num := Lib.Limb.mulL (Lib.Limb.packSmall (w.mag / 8)) [15625]
+    -- power of the significand, plus 6 from 10^6 = 15625 * 2^6.
+    if w.expPlus >= 5165 then
+      digs 400 (Lib.Limb.shlBy num (Lib.Limb.packSmall (w.expPlus - 5165))) []
+    else
+      let den := 5165 - w.expPlus
+      let q := Lib.Limb.shrBy num (Lib.Limb.packSmall den)
+      let kept := Lib.Limb.shlBy q (Lib.Limb.packSmall den)
+      let lost := Lib.Limb.subL num kept
+      let half := Lib.Limb.shlBy [1] (Lib.Limb.packSmall (den - 1))
+      let qOdd := match q with
+        | [] => false
+        | d :: _ => d % 2 == 1
+      let roundUp := Lib.Limb.ltL half lost || (Lib.Limb.eqL half lost && qOdd)
+      let q := if roundUp then Lib.Limb.addL q [1] else q
+      digs 400 q []
+
+namespace Float
+
+def isNaN (u : Lib.Limb.U64) : Bool := nanBits u
+
+def isInf (u : Lib.Limb.U64) : Bool := infBits u
+
+def isFinite (u : Lib.Limb.U64) : Bool := expOf u != 2047
+
+def neg (u : Lib.Limb.U64) : Lib.Limb.U64 :=
+  { u with hi := if u.hi >= signBit then u.hi - signBit else u.hi + signBit }
+
+def beq (a b : Lib.Limb.U64) : Bool :=
+  if nanBits a || nanBits b then false
+  else if zeroBits a && zeroBits b then true
+  else a.lo == b.lo && a.hi == b.hi
+
+def decLt (a b : Lib.Limb.U64) : Bool :=
+  if nanBits a || nanBits b then false
+  else if zeroBits a && zeroBits b then false
+  else
+    let sa := signOf a
+    let sb := signOf b
+    if sa != sb then sa == 1
+    else if sa == 0 then
+      expOf a < expOf b || (expOf a == expOf b && fracOf a < fracOf b)
+    else
+      expOf b < expOf a || (expOf a == expOf b && fracOf b < fracOf a)
+
+def decLe (a b : Lib.Limb.U64) : Bool := decLt a b || beq a b
+
+def sub (a b : Lib.Limb.U64) : Lib.Limb.U64 := sum a (neg b)
+
+def mul (a b : Lib.Limb.U64) : Lib.Limb.U64 :=
+  let s := xorSign (signOf a) (signOf b)
+  if nanBits a || nanBits b then qNan
+  else if infBits a || infBits b then
+    if zeroBits a || zeroBits b then qNan else infSign s
+  else if zeroBits a || zeroBits b then zeroSign s
+  else mulFinite a b
+
+def div (a b : Lib.Limb.U64) : Lib.Limb.U64 :=
+  let s := xorSign (signOf a) (signOf b)
+  if nanBits a || nanBits b then qNan
+  else if infBits a && infBits b then qNan
+  else if zeroBits a && zeroBits b then qNan
+  else if infBits a then infSign s
+  else if infBits b then zeroSign s
+  else if zeroBits b then infSign s
+  else if zeroBits a then zeroSign s
+  else divFinite a b
+
+/-- The saturating conversion used by `lean_float_to_uint64`. -/
+def toUInt64 (u : Lib.Limb.U64) : Lib.Limb.U64 :=
+  let e := expOf u
+  if nanBits u || signOf u == 1 || e < 1023 then Lib.Limb.uZero
+  else if e >= 1087 then { lo := Lib.Limb.base - 1, hi := Lib.Limb.base - 1 }
+  else
+    let sig := Lib.Limb.low64 [p52 + fracOf u]
+    let unbiased := e - 1023
+    if unbiased >= 52 then Lib.Limb.shl64 sig (unbiased - 52)
+    else Lib.Limb.shr64 sig (52 - unbiased)
+
+def toUInt8 (u : Lib.Limb.U64) : Nat :=
+  let w := toUInt64 u
+  if w.hi != 0 || w.lo >= 256 then 255 else w.lo
+
+def toUInt16 (u : Lib.Limb.U64) : Nat :=
+  let w := toUInt64 u
+  if w.hi != 0 || w.lo >= 65536 then 65535 else w.lo
+
+def toUInt32 (u : Lib.Limb.U64) : Nat :=
+  let w := toUInt64 u
+  if w.hi != 0 then Lib.Limb.base - 1 else w.lo
+
+/-- Exact conversion of an arbitrary-size library natural, rounded to binary64. -/
+def ofNat (xs : List Nat) : Lib.Limb.U64 :=
+  let xs := Lib.Limb.trim xs
+  if xs == [] then Lib.Limb.uZero
+  else
+    let e := bitLen xs
+    roundWin 0 { expPlus := kBias + 1023 + e, mag := window xs false }
+
+/-- Exact conversion of an arbitrary-size library integer, rounded to binary64. -/
+def ofInt (z : Lib.Num.Zi) : Lib.Limb.U64 :=
+  let mag := Lib.Limb.trim z.mag
+  let u := ofNat mag
+  if z.neg && mag != [] then neg u else u
+
+def signedDiff (a b : Nat) : Lib.Num.Zi :=
+  if b <= a then Lib.Num.zMk false (Lib.Limb.packSmall (a - b))
+  else Lib.Num.zMk true (Lib.Limb.packSmall (b - a))
+
+/-- C `frexp`: the significand retains the input sign; special values and
+    signed zero are returned unchanged with exponent zero. -/
+def frExp (u : Lib.Limb.U64) : Lib.Limb.U64 × Lib.Num.Zi :=
+  let e := expOf u
+  let f := fracOf u
+  if e == 0 then
+    if f == 0 then (u, Lib.Num.zMk false [])
+    else
+      let h := Lib.Limb.log2Nat 64 f
+      let sig := f * Lib.Limb.pow2 (52 - h)
+      (pack (signOf u) 1022 (sig - p52), signedDiff h 1073)
+  else if e == 2047 then (u, Lib.Num.zMk false [])
+  else (pack (signOf u) 1022 f, signedDiff e 1022)
+
+def scaleB (x : Lib.Limb.U64) (e : Lib.Num.Zi) : Lib.Limb.U64 :=
+  match scalarShift e with
+  | some sc =>
+    if nanBits x || infBits x || zeroBits x then x
+    else scaleFinite x sc.neg sc.mag
+  | none =>
+    if e.neg || zeroBits x then Lib.Limb.uZero
+    else if nanBits x then qNan
+    else infSign (signOf x)
+
+def toString (u : Lib.Limb.U64) : Lib.Coll.String.Str :=
+  if nanBits u then Lib.Coll.String.mk [78, 97, 78]
+  else if infBits u then
+    if signOf u == 1 then Lib.Coll.String.mk [45, 105, 110, 102]
+    else Lib.Coll.String.mk [105, 110, 102]
+  else fmt (signOf u == 1) (scaled u)
+
+end Float
+
+end Lib.Float

@@ -1,0 +1,379 @@
+-- Mechanical program generator, part 2: String, Array, ByteArray, UIntN,
+-- provenance: residua/tests/basic-data-wasm/Gen2.rsd@cbe608213c via export
+-- HashMap, decimal-literal naturals. Sealed tables are the same enumerations
+-- as Gen.rsd (lib/rt/StockLean*Rows.rsd). Surface forms were probed on this
+-- head: full-name calls (Array.get! a i, not a.get!), String.Pos.mk for
+-- positions, (Lean.HashMap.empty : Lean.HashMap Nat Int), container literals
+-- bound via `let` inside row arms (top-level value defs do not bind).
+-- Run (stock Lean 4.14, worktree root): lean --run tests/basic-data-wasm/Gen2.rsd
+
+def outRoot : String := "tests/basic-data-wasm/progs"
+
+def emit (rel : String) (text : String) : IO Unit := do
+  let path := outRoot ++ "/" ++ rel
+  match path.splitOn "/" |> List.reverse |> List.tail? with
+  | some dirs => IO.FS.createDirAll (String.intercalate "/" dirs.reverse)
+  | none => pure ()
+  IO.FS.writeFile path text
+
+def rowsText (n : Nat) : String :=
+  "def rows : Nat → String\n  | 0 => \"\"\n  | k+1 => row (" ++
+  toString n ++ "-1-k) ++ rows k\n"
+def driver (n : Nat) : String :=
+  rowsText n ++ "def main : String := rows " ++ toString n ++ "\n"
+def stockMain (n : Nat) : String :=
+  rowsText n ++ "def main : IO Unit := IO.print (rows " ++ toString n ++ ")\n"
+
+def inTable (fn ty : String) (vals : List String) : String :=
+  let arms := ((vals.zip (List.range vals.length)).map
+    (fun (v, i) => "| " ++ toString i ++ " => " ++ v)) ++ ["| _ => 0"]
+  "def " ++ fn ++ " : Nat → " ++ ty ++ "\n  " ++ String.intercalate "\n  " arms ++ "\n"
+
+-- row function whose arms are per-row expressions (each may embed literals).
+def armRow (bodies : List String) : String :=
+  let arms := ((bodies.zip (List.range bodies.length)).map
+    (fun (e, i) => "| " ++ toString i ++ " => " ++ e ++ " ++ \"\\n\"")) ++ ["| _ => \"\""]
+  "def row : Nat → String\n  " ++ String.intercalate "\n  " arms ++ "\n"
+
+structure ProgSpec where
+  family : String
+  name : String
+  body : String
+  stockBody : String := ""
+  rows : Nat
+  ops : List String
+  kind : String := "full"
+
+def emitProg (man : IO.Ref (List String)) (s : ProgSpec) : IO Unit := do
+  emit s!"{s.family}/{s.name}.rsd" ("-- gen basic-data-wasm " ++ s.name ++ "\n" ++ s.body)
+  emit s!"{s.family}/{s.name}.ref.lean" ("-- stock ref " ++ s.name ++ "\n" ++
+    (if s.stockBody.startsWith "import" then s.stockBody else "set_option maxHeartbeats 0\n" ++ s.stockBody))
+  man.modify (· ++ [s!"{s.family}\t{s.name}\t{toString s.rows}\t{s.kind}\t{String.intercalate "," s.ops}"])
+
+-- Export the original fixture bytes after the repository provenance line.
+def emitFrozenGetopt (man : IO.Ref (List String)) (size rows : Nat) : IO Unit := do
+  let name := s!"getopt_{size}"
+  for suffix in [".rsd", ".ref.lean"] do
+    let rel := s!"array/{name}{suffix}"
+    let source ← IO.FS.readFile ("tests/basic-data-wasm/frozen/" ++ rel)
+    match source.splitOn "\n" with
+    | provenance :: body@(_ :: _) =>
+      if !provenance.startsWith "-- provenance: " then
+        throw (IO.userError s!"missing frozen fixture provenance: {rel}")
+      emit rel (String.intercalate "\n" body)
+    | _ => throw (IO.userError s!"empty frozen fixture: {rel}")
+  man.modify (· ++ [s!"array\t{name}\t{rows}\tfull\tlean_array_get"])
+
+def rowCap : Nat := 400
+
+def selStride (total m : Nat) : Nat × Nat :=
+  if total <= rowCap then (0, 0) else
+    let s0 := (total + rowCap - 1) / rowCap
+    let rec fix (s : Nat) : Nat → Nat
+      | 0 => s
+      | f+1 => if m == 0 || Nat.gcd s m == 1 then s else fix (s+1) f
+    let s := fix (if s0 < 2 then 2 else s0) 64
+    let cnt := ((total - 1) / s) + 1
+    (s, if cnt > rowCap then rowCap else cnt)
+
+-- sel j = (j*s) % total: closed-form stride table, cheap to elaborate on
+-- both sides. cnt rows cover idx {0, s, 2s, ...} < total.
+def selText (s total : Nat) : String :=
+  "def sel (j : Nat) : Nat := (j * " ++ toString s ++ ") % " ++ toString total ++ "\n"
+
+def selRows (s total cnt : Nat) : String :=
+  selText s total ++ "def rows : Nat → String\n  | 0 => \"\"\n  | k+1 => row (sel (" ++
+    toString cnt ++ "-1-k)) ++ rows k\n"
+
+def driverSel (s total cnt : Nat) : String :=
+  selRows s total cnt ++ "def main : String := rows " ++ toString cnt ++ "\n"
+
+def stockSel (s total cnt : Nat) : String :=
+  selRows s total cnt ++ "def main : IO Unit := IO.print (rows " ++ toString cnt ++ ")\n"
+
+def fxProg (man : IO.Ref (List String)) (fam name : String)
+    (defs rowSrc : String) (n : Nat) (ops : List String) (kind := "full") (selMod := 0) : IO Unit := do
+  let rowD := "def row : Nat → String\n  | i => " ++ rowSrc ++ " ++ \"\\n\"\n"
+  let (st, cnt) := selStride n selMod
+  emitProg man ⟨fam, name, defs ++ rowD ++ (if cnt == 0 then driver n else driverSel st n cnt),
+                defs ++ rowD ++ (if cnt == 0 then stockMain n else stockSel st n cnt),
+                (if cnt == 0 then n else cnt), ops, (if cnt == 0 then kind else "stride")⟩
+
+-- Program whose rows are explicit arms (no index tables needed).
+def armsProg (man : IO.Ref (List String)) (fam name : String)
+    (defs : String) (bodies : List String) (ops : List String) (kind := "full") : IO Unit := do
+  emitProg man ⟨fam, name, defs ++ armRow bodies ++ driver bodies.length,
+                defs ++ armRow bodies ++ stockMain bodies.length, bodies.length, ops, kind⟩
+
+-- Chain text says Lean.HashMap; stock 4.14 resolves it as Std.HashMap with an
+-- import. The swap is mechanical (names only, values unchanged).
+def leanToStd (body : String) : String :=
+  "import Std.Data.HashMap\nset_option maxHeartbeats 0\n" ++ String.intercalate "Std.HashMap" (body.splitOn "Lean.HashMap")
+
+-- ------------------------------------------------------------------ sealed
+def sealedBoundaryNats : List Nat :=
+  [0, 1, 2, 42] ++ [31, 32, 62, 63, 64, 128].flatMap
+    (fun bit => [2^bit-1, 2^bit, 2^bit+1]) ++
+  [2^96+2^32+7, 2^160+2^64+3, 2^255+2^127+11]
+
+def sealedStringChars : List Nat := [0, 65, 127, 128, 2047, 2048, 55295, 57344, 65535, 65536, 1114111]
+def sealedContainerSizes : List Nat :=
+  [0, 1, 2, 7, 31, 32, 33, 255, 256, 257, 1023, 1024, 1025, 4095, 4096, 4097]
+def sealedFixtureElem (i : Nat) (heap : Bool) : Nat :=
+  if heap then sealedBoundaryNats[i % sealedBoundaryNats.length]! else i
+def sealedFixtureByte (i : Nat) : Nat := (i*73+255) % 256
+
+def sealedNaturals : List Nat := Id.run do
+  let mut values := [0, 1, 2, 9, 10, 11, 99, 100, 127, 128] ++
+    [31, 32, 62, 63, 64, 128].flatMap (fun bit => [2^bit-1, 2^bit, 2^bit+1])
+  let mut seed : UInt32 := 0x4e415430
+  for i in [:256] do
+    let mut n := 0
+    for _ in [:1+i%128] do
+      seed := seed*1664525+1013904223
+      n := n*2^32+seed.toNat
+    values := values ++ [n]
+  return values
+
+def sealedStringFixtures : List (List Nat) :=
+  [[], [65], [97, 98], [0],
+   sealedStringChars,
+   [955, 20013, 128512],
+   List.replicate 4097 955] ++
+  sealedStringChars.map (fun c => [c, 88, c])
+
+def sealedStringPositions (byteSize : Nat) : List Nat :=
+  (List.range (min (byteSize+2) 20) ++
+   [byteSize/2, byteSize-1, byteSize, byteSize+1] ++ sealedBoundaryNats).eraseDups
+
+def sealedStringExtractCases (byteSize : Nat) : List (Nat × Nat) :=
+  [(0,0), (0,byteSize), (1,2), (1,byteSize),
+   (0,1), (0,2), (2,1), (byteSize,byteSize+1)] ++
+  sealedBoundaryNats.flatMap (fun i => [(0,i), (i,byteSize), (i,i)])
+
+def utf8LenOf (chars : List Nat) : Nat :=
+  chars.foldl (fun n c => n + (if c < 128 then 1 else if c < 2048 then 2 else if c < 65536 then 3 else 4)) 0
+
+def stringLit (chars : List Nat) : String :=
+  if chars.all (fun c => c >= 32 && c != 34 && c != 92 && c != 127) then
+    "\"" ++ String.mk (chars.map Char.ofNat) ++ "\""
+  else
+    let parts := chars.map (fun c =>
+      if c == 0 then "(String.singleton (Char.ofNat 0))"
+      else if c == 34 then "\"\\\"\""
+      else if c == 92 then "\"\\\\\""
+      else if c < 32 || c == 127 then "(String.singleton (Char.ofNat " ++ toString c ++ "))"
+      else "\"" ++ String.singleton (Char.ofNat c) ++ "\"")
+    if parts.isEmpty then "\"\"" else String.intercalate " ++ " parts
+
+def mapKey (i : Nat) : Nat := sealedBoundaryNats[i % sealedBoundaryNats.length]! * 2^64 + i
+def collideKey (i : Nat) : Nat := i * 2^64 + 1
+def mapAbsent : Nat := 2^256 + 2^128 + 2^64 + 999999
+def mapVal (i : Nat) : Int :=
+  let n := Int.ofNat (sealedBoundaryNats[i % sealedBoundaryNats.length]! + i)
+  if i % 2 == 0 then n else -n-1
+def mapSizes : List Nat := [0, 1, 2, 11, 12, 13, 23, 24, 25, 47, 48, 49, 63, 64, 65, 255, 256, 257]
+
+def main : IO UInt32 := do
+  let man ← IO.mkRef ([] : List String)
+  let inNatB := inTable "inB" "Nat" (sealedBoundaryNats.map toString)
+
+  -- ------------------------------------------------------------ String
+  -- length/utf8: one program, one arm per fixture (string values cannot sit
+  -- in a Nat -> String table; the front end refuses non-scalar codomains).
+  let strLits := sealedStringFixtures.map stringLit
+  armsProg man "string" "length" ""
+    (strLits.map (fun l => "toString (String.length (" ++ l ++ ")) ++ \";\" ++ toString (String.utf8ByteSize (" ++ l ++ "))"))
+    ["lean_string_length", "lean_string_utf8_byte_size"]
+  for (chars, f) in sealedStringFixtures.zip (List.range sealedStringFixtures.length) do
+    let lit := stringLit chars
+    let bs := utf8LenOf chars
+    let poss := sealedStringPositions bs
+    let ptab := inTable "inP" "Nat" (poss.map toString)
+    let sdef := "let s := " ++ lit ++ "; "
+    -- get: OOB positions print 0, else char code + 1
+    fxProg man "string" s!"get_f{f}" (ptab)
+      (sdef ++ "let p := inP i; toString (if String.atEnd s (String.Pos.mk p) then 0 else (String.get s (String.Pos.mk p)).toNat + 1) ++ \";\" ++ toString p")
+      poss.length ["lean_string_get"]
+    fxProg man "string" s!"next_f{f}" (ptab)
+      (sdef ++ "let p := inP i; toString (String.Pos.byteIdx (String.next s (String.Pos.mk p))) ++ \";\" ++ toString p")
+      poss.length ["lean_string_next"]
+    fxProg man "string" s!"prev_f{f}" (ptab)
+      (sdef ++ "let p := inP i; toString (String.Pos.byteIdx (String.prev s (String.Pos.mk p))) ++ \";\" ++ toString p")
+      poss.length ["lean_string_prev"]
+    let cases := sealedStringExtractCases bs
+    let extractDefs :=
+      "-- provenance: residua/tests/basic-data-wasm/Gen2.rsd@cbe608213c via export\n" ++
+      inTable "inStart" "Nat" (cases.map (fun (start, _) => toString start)) ++
+      inTable "inStop" "Nat" (cases.map (fun (_, stop) => toString stop))
+    -- Fixtures contain no LF. A decimal index and semicolon distinguish
+    -- every row while preserving the exact extract bytes, including NUL.
+    -- Run the extract references with Lean 4.14 `lean -c` and `leanc`.
+    -- Its runtime returns the borrowed fixture for a heap position, and
+    -- native code makes the closed fixture persistent.
+    fxProg man "string" s!"extract_f{f}" extractDefs
+      ("let s := (" ++ lit ++ "); toString i ++ \";\" ++ String.extract s (String.Pos.mk (inStart i)) (String.Pos.mk (inStop i))")
+      cases.length ["lean_string_extract"]
+  -- append/eq over fixture pairs: per-left programs with per-right arms.
+  for (la, f) in strLits.zip (List.range strLits.length) do
+    armsProg man "string" s!"append_l{f}" ""
+      (strLits.map (fun lb => "let z := " ++ la ++ " ++ " ++ lb ++ "; z ++ \";\" ++ toString (String.utf8ByteSize z)"))
+      ["lean_string_append"]
+    armsProg man "string" s!"eq_l{f}" ""
+      (strLits.map (fun lb => "let a := " ++ la ++ "; toString (if a == " ++ lb ++ " then 1 else 0) ++ \";\" ++ toString (if a != " ++ lb ++ " then 1 else 0)"))
+      ["lean_string_eq", "lean_string_dec_eq"]
+  armsProg man "string" "append_alias" ""
+    (strLits.map (fun l => "let a := " ++ l ++ "; let z := a ++ a; z ++ \";\" ++ toString (String.utf8ByteSize z)"))
+    ["lean_string_append_alias"]
+
+  -- ------------------------------------------------------------ Array Nat
+  for size in sealedContainerSizes do
+    for heap in [false, true] do
+      let elems : List String := (List.range size).map (fun j => toString (sealedFixtureElem j heap))
+      let mkA := if elems.isEmpty then "Array.mk ([] : List Nat)" else "Array.mk [" ++ String.intercalate "," elems ++ "]"
+      for sh in [false, true] do
+        let tag := s!"_{if heap then "h" else "i"}_{size}_{if sh then "s" else "u"}"
+        let ib := if size == 0 then [] else [0, size/2, size-1].eraseDups
+        let idxs := ib ++ [size, size+1]
+        let nGet := idxs.length
+        let setIdxs := idxs
+        let nSet := setIdxs.length
+        let nRow := nGet + nSet + 3
+        let ptab := inTable "inP" "Nat" (idxs.map toString)
+        let stab := inTable "inS" "Nat" (setIdxs.map toString)
+        let pre := if sh then "let a := " ++ mkA ++ "; let old := a; " else "let a := " ++ mkA ++ "; "
+        let getRow := "let p := inP i; toString (Array.get! a p) ++ \";\" ++ toString p"
+        let setRow := "let p := inS (i-" ++ toString nGet ++ "); let a2 := Array.set! a p (inB p); " ++
+          "toString (Array.get! a2 p) ++ \";\" ++ toString p ++ \";\" ++ toString (Array.size a2)"
+        let sizeRow := "\"size;\" ++ toString (Array.size a)"
+        let pushRow := "let a2 := Array.push a (inB i); \"push;\" ++ toString (Array.size a2) ++ \";\" ++ toString (Array.get! a2 (Array.size a2 - 1)) ++ \";\" ++ toString (Array.size a)"
+        let popRow := "let a2 := Array.pop a; \"pop;\" ++ toString (Array.size a2) ++ \";\" ++ toString (Array.size a)"
+        let rowSrc := "def row : Nat → String\n  | i => " ++ pre ++
+          "let z := if i < " ++ toString nGet ++ " then " ++ getRow ++
+          " else if i < " ++ toString (nGet+nSet) ++ " then " ++ setRow ++
+          " else if i < " ++ toString (nGet+nSet+1) ++ " then " ++ sizeRow ++
+          " else if i < " ++ toString (nGet+nSet+2) ++ " then " ++ pushRow ++
+          " else " ++ popRow ++
+          "; z ++ \"\\n\"\n"
+        emitProg man ⟨"array", "arr" ++ tag, inNatB ++ ptab ++ stab ++ rowSrc ++ driver nRow,
+                      inNatB ++ ptab ++ stab ++ rowSrc ++ stockMain nRow,
+                      nRow, ["lean_array_get", "lean_array_set", "lean_array_size", "lean_array_push", "lean_array_pop"], "full"⟩
+  -- Array.getD rows: value or default, in-bounds and out-of-bounds.
+  -- The stock reference routes literal getD applications through a local
+  -- `never_extract` wrapper: stock Lean's closed-term extraction otherwise
+  -- hoists the in-bounds `Array.get` branch of an out-of-bounds literal row
+  -- into eager initialization, where the native reference trips Lean's array
+  -- bounds assertion before the row can print. The product source is unchanged.
+  for size in [0, 7, 257] do
+    let elems : List String := (List.range size).map (fun j => toString (sealedFixtureElem j false))
+    let mkA := if elems.isEmpty then "Array.mk ([] : List Nat)" else "Array.mk [" ++ String.intercalate "," elems ++ "]"
+    let idxs := ([0, size/2] ++ [size, size+1]).eraseDups
+    let bodies := idxs.map (fun p => "let a := " ++ mkA ++ "; toString (Array.getD a " ++ toString p ++ " 7) ++ \";\" ++ toString " ++ toString p)
+    let stockBodies := idxs.map (fun p => "let a := " ++ mkA ++ "; toString (arrayGetDRef a " ++ toString p ++ " 7) ++ \";\" ++ toString " ++ toString p)
+    emitProg man ⟨"array", s!"getd_{size}",
+      armRow bodies ++ driver bodies.length,
+      "@[never_extract] def arrayGetDRef (a : Array Nat) (i : Nat) (d : Nat) : Nat := Array.getD a i d\n" ++
+        armRow stockBodies ++ stockMain bodies.length,
+      bodies.length, ["lean_array_get", "lean_array_getD"], "full"⟩
+  emitProg man ⟨"array", "mk_empty",
+    "def main : String := toString (Array.size (Array.mk ([] : List Nat)))\n",
+    "def main : IO Unit := IO.print (toString (Array.size (Array.mk ([] : List Nat))))\n",
+    1, ["lean_mk_array", "lean_array_size"], "full"⟩
+
+  -- ------------------------------------------------------------ ByteArray
+  for size in sealedContainerSizes do
+    let elems : List String := (List.range size).map (fun j => "(" ++ toString (sealedFixtureByte j) ++ " : UInt8)")
+    let mkB := if elems.isEmpty then "ByteArray.mk (Array.mk ([] : List UInt8))" else "ByteArray.mk (Array.mk [" ++ String.intercalate "," elems ++ "])"
+    for sh in [false, true] do
+      let tag := s!"_{size}_{if sh then "s" else "u"}"
+      let ib := if size == 0 then [] else [0, size/2, size-1].eraseDups
+      let idxs := ib ++ [size, size+1]
+      let nGet := idxs.length
+      let nRow := nGet + nGet + 2
+      let ptab := inTable "inP" "Nat" (idxs.map toString)
+      let stab := inTable "inS" "Nat" (idxs.map toString)
+      let pre := if sh then "let a := " ++ mkB ++ "; let old := a; " else "let a := " ++ mkB ++ "; "
+      let getRow := "let p := inP i; toString ((ByteArray.get! a p).toNat) ++ \";\" ++ toString p"
+      let setRow := "let p := inS (i-" ++ toString nGet ++ "); let a2 := ByteArray.set! a p (inB p).toUInt8; " ++
+        "toString ((ByteArray.get! a2 p).toNat) ++ \";\" ++ toString p"
+      let sizeRow := "\"size;\" ++ toString (ByteArray.size a)"
+      let pushRow := "let a2 := ByteArray.push a (inB i).toUInt8; \"push;\" ++ toString (ByteArray.size a2) ++ \";\" ++ toString ((ByteArray.get! a2 (ByteArray.size a2 - 1)).toNat)"
+      let rowSrc := "def row : Nat → String\n  | i => " ++ pre ++
+        "let z := if i < " ++ toString nGet ++ " then " ++ getRow ++
+        " else if i < " ++ toString (nGet+nGet) ++ " then " ++ setRow ++
+        " else if i < " ++ toString (nGet+nGet+1) ++ " then " ++ sizeRow ++
+        " else " ++ pushRow ++
+        "; z ++ \"\\n\"\n"
+      emitProg man ⟨"bytearray", "ba" ++ tag, inNatB ++ ptab ++ stab ++ rowSrc ++ driver nRow,
+                    inNatB ++ ptab ++ stab ++ rowSrc ++ stockMain nRow,
+                    nRow, ["lean_byte_array_get", "lean_byte_array_set", "lean_byte_array_size", "lean_byte_array_push"], "full"⟩
+  emitProg man ⟨"bytearray", "empty",
+    "def main : String := toString (ByteArray.size ByteArray.empty)\n",
+    "def main : IO Unit := IO.print (toString (ByteArray.size ByteArray.empty))\n",
+    1, ["lean_byte_array_empty"], "full"⟩
+
+  -- ------------------------------------------------------------ UIntN
+  let wordVals := sealedBoundaryNats ++ [8, 16].flatMap (fun w => [2^w-1, 2^w, 2^w+1])
+  for (fam, ty, cvt) in [("uint8", "UInt8", "toUInt8"), ("uint16", "UInt16", "toUInt16"),
+                         ("uint32", "UInt32", "toUInt32"), ("uint64", "UInt64", "toUInt64")] do
+    let inW := inTable "inA" "Nat" (wordVals.map toString) ++ inTable "inB" "Nat" (wordVals.map toString)
+    fxProg man fam "ofnat_tonat" inW
+      ("let x : " ++ ty ++ " := (inA i)." ++ cvt ++ "; toString x.toNat ++ \";\" ++ toString (inA i)")
+      wordVals.length ["lean_uint_to_nat", "ofnat"]
+    fxProg man fam "dec" inW
+      ("let x : " ++ ty ++ " := (inA (i/" ++ toString wordVals.length ++ "))." ++ cvt ++
+       "; let y : " ++ ty ++ " := (inB (i%" ++ toString wordVals.length ++ "))." ++ cvt ++
+       "; toString (if x == y then 1 else 0) ++ \";\" ++ toString (if x < y then 1 else 0) ++ \";\" ++ toString (if x <= y then 1 else 0)")
+      (wordVals.length*wordVals.length) ["dec_eq", "dec_lt", "dec_le"] "full" wordVals.length
+
+  -- ------------------------------------------------------------ HashMap
+  for (kname, keys) in [("nat", mapKey), ("collide", collideKey)] do
+    for size in mapSizes do
+      for sh in [false, true] do
+        let nK := size + 1
+        let ins := ((List.range size).map (fun j => "let m" ++ toString (j+1) ++
+          " := Lean.HashMap.insert m" ++ toString j ++ " " ++ toString (keys j) ++
+          " (" ++ toString (mapVal j) ++ "); ")).foldl (· ++ ·) ""
+        let kt := inTable "inK" "Nat" ((List.range nK).map
+          (fun j => if j == size then toString mapAbsent else toString (keys j)))
+        let findRow := "let k := inK i; toString (Lean.HashMap.findD m" ++ toString size ++ " k (0:Int)) ++ \";\" ++ toString (if Lean.HashMap.contains m" ++ toString size ++ " k then 1 else 0)"
+        let eraseRow := "let k := inK (i-" ++ toString nK ++ "); let m2 := Lean.HashMap.erase m" ++ toString size ++ " k; toString (Lean.HashMap.findD m2 k (0:Int)) ++ \";\" ++ toString (Lean.HashMap.size m2)"
+        let nRow := 2*nK + 1
+        let szRow := "\"size;\" ++ toString (Lean.HashMap.size m" ++ toString size ++ ")"
+        let rowSrc := "def row : Nat → String\n  | i => let m0 := (Lean.HashMap.empty : Lean.HashMap Nat Int); " ++
+          ins ++ (if sh then "let old := m" ++ toString size ++ "; " else "") ++
+          "let z := if i < " ++ toString nK ++ " then " ++ findRow ++
+          " else if i < " ++ toString (2*nK) ++ " then " ++ eraseRow ++
+          " else " ++ szRow ++ "; z ++ \"\\n\"\n"
+        let tag := s!"{kname}_{size}_{if sh then "s" else "u"}"
+        let (st, cnt) := selStride nRow 0
+        emitProg man ⟨"hashmap", "map_" ++ tag,
+                      inNatB ++ kt ++ rowSrc ++ (if cnt == 0 then driver nRow else driverSel st nRow cnt),
+                      leanToStd (inNatB ++ kt ++ rowSrc ++ (if cnt == 0 then stockMain nRow else stockSel st nRow cnt)),
+                      (if cnt == 0 then nRow else cnt),
+                      ["lean_hashmap_find", "lean_hashmap_insert", "lean_hashmap_erase", "lean_hashmap_size"],
+                      (if cnt == 0 then "full" else "stride")⟩
+
+  -- ------------------------------------------------------------ decimal naturals
+  let natTab := inTable "inA" "Nat" (sealedNaturals.map toString)
+  fxProg man "decimal" "lit_nat" natTab
+    "toString (inA i)" sealedNaturals.length ["nat_lit_decimal"]
+  fxProg man "decimal" "lit_int" natTab
+    "toString (Int.ofNat (inA i)) ++ \";\" ++ toString (-(Int.ofNat (inA i)) - 1)"
+    sealedNaturals.length ["int_lit_decimal", "lean_int_neg_succ_of_nat"]
+
+  for (size, rows) in [(0, 2), (7, 4), (257, 4)] do
+    emitFrozenGetopt man size rows
+
+  -- The aggregate fixtures are supplied by the checkout, outside the generation loop.
+  for (name, ops) in [("append", "lean_string_append"), ("eq", "lean_string_eq,lean_string_dec_eq")] do
+    for suffix in [".rsd", ".ref.lean"] do
+      let rel := s!"string/{name}{suffix}"
+      let path : System.FilePath := outRoot ++ "/" ++ rel
+      if !(← path.pathExists) then
+        throw (IO.userError s!"missing checked-in String aggregate: {rel}")
+    man.modify (· ++ [s!"string\t{name}\t324\tfull\t{ops}"])
+
+  IO.FS.writeFile "tests/basic-data-wasm/manifest2.tsv"
+    (String.intercalate "\n" (← man.get) ++ "\n")
+  return 0

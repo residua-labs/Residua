@@ -1,0 +1,3228 @@
+-- rsd/rsdc.rsd — the compile side of RSD-0. Invoked by the `rsd`
+-- dispatcher on a cache miss (or directly for debugging); does the full
+-- pipeline and always writes mod/<modQ>:
+--   .rsd → REF-Q import closure (computeModuleDecls / buildManifest /
+--   resolveClosureVia over the q-dir store) → checked rsdc → lambda-RC → wasm
+--   (patched to export memory) → store objects by q → write the record → run
+--   under the shared host protocol. The record's file manifest is what the
+--   small dispatcher revalidates on the warm path.
+-- `main : Proc UInt8` runs on the 9P execution host with argv in /env/args.
+-- `main : Int` prints its value and exits with the low 8 bits. `main : String`
+-- prints the UTF-8 text. `main : Bool` prints `true` or `false`.
+-- Concatenate after common.rsd + the RefQBase module set (see rsd/build.rsd).
+-- closure_claim = 0.
+
+open Lib.Rsd.RefQRun
+
+namespace Rsd
+
+-- rsdc front-end err legend (Compile.rsd `refusal`): 1 syntax, 2 unclosed,
+-- 3 fuel, 4 nonassoc, 5 unbound, 6 type, 7 arity, 9 type_depth.
+def errName (err : Int) : String :=
+  if err == 1 then "syntax"
+  else if err == 2 then "unclosed"
+  else if err == 3 then "fuel"
+  else if err == 4 then "nonassoc"
+  else if err == 5 then "unbound"
+  else if err == 6 then "type"
+  else if err == 7 then "arity"
+  else if err == 8 then "arena_field"
+  else if err == 9 then "type_depth"
+  else if err == 10 then "dup_binder"
+  else if err == 11 then "budget"
+  else if err == 12 then "mixed_partial"
+  else if err == 13 then "rec_ind"
+  else if err == 14 then "runtime_primitive_scope"
+  else "refusal"
+
+def refuseRsdc (o : Opts) (stage : String) (err : Int) (pos : Int) (s : String) : IO UInt32 := do
+  let base : UInt32 := if stage == "parse" then 20 else 30
+  let lc := lcOf 0 (s.toUTF8.data.toList.map (fun b => (b.toNat : Int))) pos
+  let detail := if pos < 0 then s!"stage={stage}" else s!"stage={stage} pos={nthI lc 0}:{nthI lc 1}"
+  refuseO o s!"rsdc_{errName err}" detail (base + err.toNat.toUInt32)
+
+-- A 32-byte q as the List Int the NF keys carry (hex → bytes → Int list).
+def qListOf (hex : String) : List Int :=
+  (unhex hex).data.toList.map (fun b => Int.ofNat b.toNat)
+
+-- A module name is one of `M` or `A.B.C`; `Lib.` marks the lib/ root and is
+-- dropped before path mapping. Files are matched case-insensitively on the
+-- last segment after lowercasing the directory segments (lib/expr/Expr.rsd
+-- and lib/rsd/graph.rsd are both served).
+def moduleCandidates (libDir : String) (m : String) : List String :=
+  let segs := m.splitOn "."
+  match segs with
+  | [] => []
+  | [x] => [s!"{libDir}/{x}.rsd", s!"{libDir}/{x.toLower}.rsd"]
+  | _ =>
+    let base := if segs.head! == "Lib" then segs.drop 1 else segs
+    let dirs := base.dropLast.map (·.toLower)
+    let last := base.getLastD ""
+    let dir := String.intercalate "/" dirs
+    [ s!"{libDir}/{dir}/{last}.rsd", s!"{libDir}/{dir}/{last.toLower}.rsd" ]
+
+def toolchainImport (m : String) : Bool :=
+  let head := (m.splitOn ".").headD ""
+  ["Init", "Lean", "Std", "Batteries", "Mathlib", "IO", "System"].contains head
+
+-- ============================================================================
+-- The store: a q-addressed directory. Objects live under `q/<hex>` exactly as
+-- the 9P REF-Q servers serve them, so the same directory is a valid store
+-- mount when a 9P server fronts it. Module derivations index under `mod/`.
+-- ============================================================================
+
+-- REF-Q declarations can carry a Q-FORMAT blob header in their identity.
+-- Stored bytes omit that header. Raw Wasm keeps its bare digest.
+def readQDir (store qHex : String) (allowTaggedBlob : Bool := true) : IO ReadResult := do
+  if !validHex64 qHex then
+    return { ok := false, residue := "q_invalid", bytes := ByteArray.empty }
+  let path := s!"{store}/q/{qHex}"
+  if !(← System.FilePath.pathExists path) then
+    return { ok := false, residue := "does_not_exist", bytes := ByteArray.empty }
+  let bs ← IO.FS.readBinFile path
+  let blobMatches := fun () =>
+    sha256HexByteArray (intListToByteArray (Lib.Sha256.qHeader "blob" bs.size) ++ bs) == qHex
+  if sha256HexByteArray bs != qHex && !(allowTaggedBlob && blobMatches ()) then
+    return { ok := false, residue := "hash_mismatch", bytes := ByteArray.empty }
+  return { ok := true, residue := "", bytes := bs }
+
+-- An existing object is reused only if it rehashes to its name; a tampered
+-- one is refused by name and rewritten (EMIT-FAST-0's `[emit_cache_tampered]`
+-- rule: refuse, recompute).
+def storePut (store : String) (bytes : ByteArray) : IO String := do
+  let q := sha256HexByteArray bytes
+  let path := s!"{store}/q/{q}"
+  if ← System.FilePath.pathExists path then
+    if (← digestFile path) == q then return q
+    IO.eprintln s!"[rsd_cache_tampered] q/{q}"
+  IO.FS.writeBinFile path bytes
+  return q
+
+def storeDeclObjects (store : String) (ds : List DeclMeta) : IO Unit := do
+  for d in ds do
+    let srcPath := s!"{store}/q/{d.srcQ}"
+    if !(← System.FilePath.pathExists srcPath) then
+      IO.FS.writeBinFile srcPath d.slice.toUTF8
+    let uniPath := s!"{store}/q/{d.unisonQ}"
+    if !(← System.FilePath.pathExists uniPath) then
+      IO.FS.writeBinFile uniPath d.canonAst.toUTF8
+
+-- ============================================================================
+-- Z6 + Rank 9: per-declaration slice memoization for computeModuleDecls.
+-- When a single function in a large module is edited, unchanged declarations
+-- reuse their tokenization and `srcQ`, and declarations outside the edited
+-- declaration's dependency cone reuse their canonical Unison AST and `unisonQ`.
+-- ============================================================================
+
+structure DeclSliceEntry where
+  toks : Array String
+  sQ : String
+  meta : DeclMeta
+  depBindings : List (String × Option String)
+
+structure ScriptDeclCache where
+  namesKey : Option (String × List (String × List String) × List (List String)) := none
+  slices : StrMap DeclSliceEntry := StrMap.empty
+
+structure DeclDepsScan where
+  depsArr : Array String := #[]
+  depsSet : StrMap Bool := StrMap.empty
+  bindings : StrMap (Option String) := StrMap.empty
+  depBindings : List (String × Option String) := []
+  selfCount : Nat := 0
+
+-- Keep the recursive call in tail position. `while` lowers through forIn
+-- continuations here and retains one C frame for every literal token.
+partial def scanDeclDeps (toks : Array String) (names : List String)
+    (knownQ : StrMap String) (nameOwner : StrMap String) (primary : String)
+    (i : Nat) (st : DeclDepsScan) : DeclDepsScan :=
+  if i >= toks.size then st
+  else
+    let t := toks.get! i
+    let selfCount := if names.contains t then st.selfCount + 1 else st.selfCount
+    let st' := if isIdentTok t then Id.run do
+      let base := (t.splitOn ".").headD t
+      let mut bindings := st.bindings
+      let mut depBindings := st.depBindings
+      let mut depsSet := st.depsSet
+      let mut depsArr := st.depsArr
+      for cand in [t, base] do
+        if !(StrMap.contains bindings cand) then
+          let q := StrMap.find knownQ cand
+          bindings := StrMap.insert bindings cand q
+          depBindings := (cand, q) :: depBindings
+        match StrMap.find nameOwner cand with
+        | some target =>
+          if target != primary && !(StrMap.contains depsSet target) then
+            depsSet := StrMap.insert depsSet target true
+            depsArr := depsArr.push target
+        | none => pure ()
+      return { depsArr, depsSet, bindings, depBindings, selfCount }
+    else { st with selfCount := selfCount }
+    scanDeclDeps toks names knownQ nameOwner primary (i + 1) st'
+
+def computeModuleDeclsCached (cacheRef : IO.Ref ScriptDeclCache) (modName : String) (src : String)
+    (importedDecls : List DeclMeta) : IO (List String × List DeclMeta) := do
+  let prevCache ← cacheRef.get
+  let (imports, rawDecls) := segmentModuleDecls src
+  let namesKey := some (modName, importedDecls.map (fun d => (d.declName, d.allNames)), rawDecls.map (·.names))
+  let sameNames := prevCache.namesKey == namesKey
+  let mut nameOwner : StrMap String := StrMap.empty
+  let mut knownQ : StrMap String := StrMap.empty
+  for im in importedDecls do
+    for nm in im.allNames do
+      nameOwner := StrMap.insert nameOwner nm im.declName
+      knownQ := StrMap.insert knownQ nm im.unisonQ
+  let mut newSlices : StrMap DeclSliceEntry := StrMap.empty
+  let mut out : Array DeclMeta := Array.mkEmpty rawDecls.length
+  for d in rawDecls do
+    let primary := d.names.headD s!"decl_{d.idx}"
+    let cachedOpt := StrMap.find prevCache.slices d.slice
+    let mut reused : Option (DeclMeta × DeclSliceEntry) := none
+    match cachedOpt with
+    | some entry =>
+      if sameNames && entry.meta.modName == modName && entry.meta.declName == primary &&
+         entry.meta.allNames == d.names && entry.meta.kind == d.kind &&
+         entry.depBindings.all (fun (dn, qOld) => StrMap.find knownQ dn == qOld) then
+        reused := some (entry.meta, entry)
+    | none => pure ()
+    match reused with
+    | some (m, entry) =>
+      for nm in d.names do
+        nameOwner := StrMap.insert nameOwner nm primary
+        knownQ := StrMap.insert knownQ nm m.unisonQ
+      newSlices := StrMap.insert newSlices d.slice entry
+      out := out.push m
+    | none =>
+      let (toks, sQ) := match cachedOpt with
+        | some entry => (entry.toks, entry.sQ)
+        | none => (tokenizeDeclArray d.slice, sha256HexString d.slice)
+      let depScan := scanDeclDeps toks d.names knownQ nameOwner primary 0 {}
+      let depsInScope := depScan.depsArr.toList
+      let sccNames := Lib.Rsd.Graph.sortS d.names
+      let isSelfCyclic : Bool := decide (sccNames.length > 1) || decide (depScan.selfCount > sccNames.length)
+      let (canonAst, depQs) := normalizeUnisonAstToks d toks sccNames isSelfCyclic knownQ
+      let uQ := sha256HexString canonAst
+      let meta : DeclMeta := {
+        modName := modName
+        declName := primary
+        allNames := d.names
+        kind := d.kind
+        unisonQ := uQ
+        srcQ := sQ
+        depNames := depsInScope
+        depQs := depQs
+        canonAst := canonAst
+        slice := d.slice
+      }
+      for nm in d.names do
+        nameOwner := StrMap.insert nameOwner nm primary
+        knownQ := StrMap.insert knownQ nm uQ
+      let entry : DeclSliceEntry := { toks := toks, sQ := sQ, meta := meta, depBindings := depScan.depBindings }
+      newSlices := StrMap.insert newSlices d.slice entry
+      out := out.push meta
+  cacheRef.set { namesKey := namesKey, slices := newSlices }
+  return (imports, out.toList)
+
+-- ============================================================================
+-- Import loading: name → file → decls (REF-Q), dependencies first. Also
+-- collects the file manifest (real path + content sha) the mod record pins.
+-- ============================================================================
+
+def findModuleFile (libDir : String) (m : String) : IO (Option String × List (String × String)) := do
+  let mut missed := []
+  for c in moduleCandidates libDir m do
+    if ← System.FilePath.pathExists c then return (some c, missed)
+    missed := (c, "absent") :: missed
+  return (none, missed)
+
+structure ModCacheEntry where
+  modName : String
+  srcQ : String
+  priorDecls : List (String × List String × String)
+  imps : List String
+  ds : List DeclMeta
+
+partial def loadModuleGoCached (libDir store : String)
+    (modCache : IO.Ref (StrMap ModCacheEntry))
+    (fuel : Nat)
+    (visited : List String) (decls : List DeclMeta) (files : List (String × String))
+    (queue : List String)
+    : IO (String × List String × List DeclMeta × List (String × String)) := do
+  match fuel, queue with
+  | 0, _ => return ("import_fuel", visited, decls, files)
+  | _, [] => return ("", visited, decls, files)
+  | k + 1, m :: rest =>
+    if toolchainImport m then
+      return (s!"import_toolchain {m}", visited, decls, files)
+    if visited.contains m then
+      loadModuleGoCached libDir store modCache k visited decls files rest
+    else
+      let (found, missed) ← findModuleFile libDir m
+      match found with
+      | none => return (s!"import_unresolved {m}", visited, decls, files ++ missed)
+      | some file =>
+        let real ← IO.FS.realPath file
+        let realStr := real.toString
+        -- Read before consulting the resident cache. FileStat is an
+        -- observation only: equal (sec,nsec,size) does not identify bytes.
+        let src ← IO.FS.readFile file
+        let srcQ := contentQ src.toUTF8
+        let imps := headerImportList src
+        let priorDecls := decls.map (fun d => (d.declName, d.allNames, d.unisonQ))
+        let hit := match StrMap.find (← modCache.get) realStr with
+          | some entry =>
+            if m == entry.modName && srcQ == entry.srcQ && priorDecls == entry.priorDecls then
+              some (entry.imps, entry.ds)
+            else none
+          | none => none
+        match hit with
+        | some (imps, ds) =>
+          storeDeclObjects store ds
+          loadModuleGoCached libDir store modCache k (visited ++ [m]) (decls ++ ds)
+            (files ++ missed ++ [(file, srcQ)]) (rest ++ imps)
+        | none =>
+          match imps.find? toolchainImport with
+          | some t => return (s!"import_toolchain {t}", visited, decls, files)
+          | none => pure ()
+          -- Resolve imports before hashing this module: imported names must
+          -- participate in dependency discovery and in the Unison identity.
+          let pending := imps.filter (fun im => !(visited.contains im))
+          if !pending.isEmpty then
+            return ← loadModuleGoCached libDir store modCache k visited decls files
+              (pending ++ [m] ++ rest)
+          let (_, ds) := computeModuleDecls m src decls
+          storeDeclObjects store ds
+          modCache.modify (fun mc => StrMap.insert mc realStr {
+            modName := m, srcQ := srcQ, priorDecls := priorDecls, imps := imps, ds := ds
+          })
+          loadModuleGoCached libDir store modCache k (visited ++ [m]) (decls ++ ds)
+            (files ++ missed ++ [(file, srcQ)]) (rest ++ imps)
+
+def loadModuleGo (libDir store : String) (fuel : Nat)
+    (visited : List String) (decls : List DeclMeta) (files : List (String × String))
+    (queue : List String)
+    : IO (String × List String × List DeclMeta × List (String × String)) := do
+  let mc ← IO.mkRef StrMap.empty
+  loadModuleGoCached libDir store mc fuel visited decls files queue
+
+-- ============================================================================
+-- The rsdc stages, replayed so each refusal keeps its name. Mirrors
+-- emitParsed (Compile.rsd): parse → sigs walk → types walk → order → bodies.
+-- `main`'s wire index is its position in `ord`; the export is `f<pos>`.
+-- ============================================================================
+
+structure EmitOut where
+  err : Int
+  stage : String
+  pos : Int
+  rscm : List Int
+  mainWire : Int
+  mainPs : List Int
+  mainRet : Int
+  procStep : Option Int := none
+  wireArena : Bool := false
+  wire : Option WireProgram := none
+  checked : Option CheckedProgram := none
+
+-- A Proc main and its driver are ordinary functions in the same RSCM.
+-- The wire is the placed position plus the arena helper prefix.
+def entryMetadata (st : St) (e : Env) (fs : Array Fn) (ord : Array Int)
+    (nPre : Int) (entry : String) : Int × List Int × Int × Option Int × Bool := Id.run do
+  let name := findHeadBE st e [80, 114, 111, 99]
+  let procTy := match name with
+    | [a, b] => findStruct st e.heads a b
+    | _ => -1
+  let ints := listTy 0 1
+  let mut wire := -1
+  let mut ps := []
+  let mut ret := 0
+  let mut step := -1
+  let mut wireArena := false
+  for i in [0:ord.size] do
+    let f := fs.get! (ord.get! i).toNat
+    if spanEq 0 st f.na f.nb entry then
+      wire := nPre + Int.ofNat i
+      ps := f.ps
+      ret := f.ret
+      wireArena := f.usesA == 1
+    if procTy >= 0 && f.ps == [procTy, ints, ints] && f.ret == ints &&
+        spanEq 0 st f.na f.nb "drive9" then
+      step := nPre + Int.ofNat i
+  return (wire, ps, ret, (if procTy >= 0 && ret == procTy then some step else none), wireArena)
+
+def emitStages (clk : Clock) (entry : String) (s : String) : IO EmitOut := do
+  let bs : List Int := s.toUTF8.data.toList.map (fun b => (b.toNat : Int))
+  let st := parseSrc 0 bs
+  clk.mark "r_parse"
+  if st.err != 0 then
+    return { err := Int.ofNat st.err, stage := "parse", pos := st.pos, rscm := [], mainWire := -1, mainPs := [], mainRet := 0 }
+  if st.root < 0 then
+    return { err := 1, stage := "parse", pos := st.pos, rscm := [], mainWire := -1, mainPs := [], mainRet := 0 }
+  let top := fd 0 st st.root 1
+  let st1 := qualDecls st top []
+  let e0 := walk st1 0 top (emptyEnv 0)
+  clk.mark "r_sigs"
+  if e0.err != 0 then
+    return { err := e0.err, stage := "sigs", pos := walkPos st1 0 top (emptyEnv 0), rscm := [], mainWire := -1, mainPs := [], mainRet := 0 }
+  let st2 := if cellLen e0.heads == 0 && e0.abs.isEmpty then st1 else qExB st1 e0 top [] [] []
+  let e1 := walk st2 1 top e0
+  clk.mark "r_fields"
+  if e1.err != 0 then
+    return { err := e1.err, stage := "fields", pos := walkPos st2 1 top e0, rscm := [], mainWire := -1, mainPs := [], mainRet := 0 }
+  let (e2, sigMap) := RsdcNF.walk2Fast st2 top e1
+  clk.mark "r_types"
+  if e2.err != 0 then
+    return { err := e2.err, stage := "types", pos := walkPos st2 2 top e1, rscm := [], mainWire := -1, mainPs := [], mainRet := 0 }
+  let st3 := RsdcNF.qExCFast st2 e2 sigMap top [] [] [] []
+  let st := desugar st3 (indexStructDefaults st3 top e2) top top [] 0
+  let cf := ckFile st e2 top
+  clk.mark "r_check"
+  if cf != 0 then
+    return { err := cf, stage := "check", pos := ckErrPos st e2 top, rscm := [], mainWire := -1, mainPs := [], mainRet := 0 }
+  let scc := recStructsOf e2.heads e2.fields e2.icts e2.iargs
+  let ae := if scc.err != 0 then scc.err else checkHeapTypes e2 scc.recs
+  if ae != 0 then
+    return { err := ae, stage := "arena", pos := if scc.err != 0 then cellAt e2.heads 0 else arenaErrPos e2.heads e2.fields scc.recs, rscm := [], mainWire := -1, mainPs := [], mainRet := 0 }
+  let recs := scc.recs
+  let hasInd := hasIndRec e2.heads recs
+  let hasProj := hasInd || !recs.isEmpty && hasRecProj st (indexRecFields st e2.heads e2.fields recs (map0 0)) top
+  let singleL := !hasInd && allSingleListRecs e2.heads e2.fields (buildRecFlags e2.heads recs) recs
+  let nPre : Int :=
+    if lenI recs == 0 then 0
+    else if !hasProj then 1
+    else if singleL then 3
+    else 4
+  let pk := packEF e2.fields e2.heads e2.icts e2.iargs nPre recs false
+  if checkTypeDepth pk e2.heads e2.sigs != 0 then
+    return { err := 9, stage := "emit", pos := depthErrPos pk e2.heads e2.sigs, rscm := [], mainWire := -1, mainPs := [], mainRet := 0 }
+  clk.mark "r_arena"
+  let raw := RsdcNF.gatherFast st sigMap top
+  let fs0 := (RsdcNF.fillCFast st raw).toList
+  if ckMixed 2 fs0 != 0 then
+    return { err := ckMixed 2 fs0, stage := "check", pos := ckErrPos st e2 top, rscm := [], mainWire := -1, mainPs := [], mainRet := 0 }
+  let fs1 := directUsesA st pk fs0
+  let fs2 := (RsdcNF.fixUsesAFast fs1).toList
+  let fs := setPart 2 fs2 (fuelBudget 0)
+  let fsArr := fs.toArray
+  let n := fsArr.size
+  let ordArr := RsdcNF.orderFnsFast st fsArr
+  let placed := (ordArr.map (fun oi => fsArr.get! oi.toNat)).toList
+  clk.mark "r_order"
+  let fnSigs := RsdcNF.fnSigsOf pk fsArr
+  let sigBytes := preSigsW pk nPre ++ RsdcNF.sigAllFast fnSigs ordArr
+  if hasTyErr 0 sigBytes then
+    return { err := 9, stage := "emit", pos := depthSigPos pk e2.sigs, rscm := [], mainWire := -1, mainPs := [], mainRet := 0 }
+  let bod := bodyAll st pk placed (rangeI n 0)
+  clk.mark "r_bodies"
+  if bod.err != 0 then
+    return { err := bod.err, stage := "body", pos := bodyErrPos st pk placed (rangeI n 0), rscm := [], mainWire := -1, mainPs := [], mainRet := 0 }
+  let (wire, ps, ret, procStep, wireArena) := entryMetadata st e2 fsArr ordArr nPre entry
+  -- the integer compositions the bodies name are linked here, as Compile.rsd's own emission ends
+  let w := RsdcNF.finishWire pk nPre n sigBytes bod.bs
+  if w.err != 0 then
+    return { err := 6, stage := "body", pos := -1, rscm := [], mainWire := -1, mainPs := [], mainRet := 0 }
+  let tyErr := hasTyErr 0 w.sigs || hasTyErr 0 w.bodies
+  clk.mark "r_selfcheck"
+  if tyErr then
+    return { err := 9, stage := "emit", pos := -1, rscm := [], mainWire := -1, mainPs := [], mainRet := 0 }
+  return { err := 0, stage := "", pos := -1, rscm := [], mainWire := wire, mainPs := ps, mainRet := ret, procStep := procStep, wireArena := wireArena, wire := some w }
+
+-- Single-pass UTF-8 ByteArray -> List Int with zero intermediate Array/List UInt8.
+def byteArrayToIntList (ba : ByteArray) : List Int := Id.run do
+  let mut acc : List Int := []
+  let mut i := ba.size
+  while i > 0 do
+    i := i - 1
+    acc := Int.ofNat (ba.get! i).toNat :: acc
+  return acc
+
+def utf8ToIntList (s : String) : List Int :=
+  byteArrayToIntList s.toUTF8
+
+-- Direct AST-to-lambda-RC front-end stages (RSX-LRC-W10 Item 3: ZERO bodyAll, ZERO WireProgram,
+-- ZERO RSCM, ZERO arena prelude `nPre`, ZERO FromWire).
+def emitStagesDirect (clk : Clock) (entry : String) (s : String) : IO EmitOut := do
+  let bs : List Int := utf8ToIntList s
+  let st := parseSrc 0 bs
+  clk.mark "r_parse"
+  if st.err != 0 then
+    return { err := Int.ofNat st.err, stage := "parse", pos := st.pos, rscm := [], mainWire := -1, mainPs := [], mainRet := 0 }
+  if st.root < 0 then
+    return { err := 1, stage := "parse", pos := st.pos, rscm := [], mainWire := -1, mainPs := [], mainRet := 0 }
+  let top := fd 0 st st.root 1
+  let st1 := qualDecls st top []
+  let e0 := walk st1 0 top (emptyEnv 0)
+  clk.mark "r_sigs"
+  if e0.err != 0 then
+    return { err := e0.err, stage := "sigs", pos := walkPos st1 0 top (emptyEnv 0), rscm := [], mainWire := -1, mainPs := [], mainRet := 0 }
+  let st2 := if cellLen e0.heads == 0 && e0.abs.isEmpty then st1 else qExB st1 e0 top [] [] []
+  let e1 := walk st2 1 top e0
+  clk.mark "r_fields"
+  if e1.err != 0 then
+    return { err := e1.err, stage := "fields", pos := walkPos st2 1 top e0, rscm := [], mainWire := -1, mainPs := [], mainRet := 0 }
+  let (e2, sigMap) := RsdcNF.walk2Fast st2 top e1
+  clk.mark "r_types"
+  if e2.err != 0 then
+    return { err := e2.err, stage := "types", pos := walkPos st2 2 top e1, rscm := [], mainWire := -1, mainPs := [], mainRet := 0 }
+  let st3 := RsdcNF.qExCFast st2 e2 sigMap top [] [] [] []
+  let st := desugar st3 (indexStructDefaults st3 top e2) top top [] 0
+  let cf := ckFile st e2 top
+  clk.mark "r_check"
+  if cf != 0 then
+    return { err := cf, stage := "check", pos := ckErrPos st e2 top, rscm := [], mainWire := -1, mainPs := [], mainRet := 0 }
+  let scc := recStructsOf e2.heads e2.fields e2.icts e2.iargs
+  let ae := if scc.err != 0 then scc.err else checkHeapTypes e2 scc.recs
+  if ae != 0 then
+    return { err := ae, stage := "arena", pos := if scc.err != 0 then cellAt e2.heads 0 else arenaErrPos e2.heads e2.fields scc.recs, rscm := [], mainWire := -1, mainPs := [], mainRet := 0 }
+  let recs := scc.recs
+  let pk := packEF e2.fields e2.heads e2.icts e2.iargs 0 recs false
+  if checkTypeDepth pk e2.heads e2.sigs != 0 then
+    return { err := 9, stage := "emit", pos := depthErrPos pk e2.heads e2.sigs, rscm := [], mainWire := -1, mainPs := [], mainRet := 0 }
+  clk.mark "r_arena"
+  let raw := RsdcNF.gatherFast st sigMap top
+  let fs0 := (RsdcNF.fillCFast st raw).toList
+  if ckMixed 2 fs0 != 0 then
+    return { err := ckMixed 2 fs0, stage := "check", pos := ckErrPos st e2 top, rscm := [], mainWire := -1, mainPs := [], mainRet := 0 }
+  let fs := setPart 2 fs0 (fuelBudget 0)
+  let fsArr := fs.toArray
+  let ordArr := RsdcNF.orderFnsFast st fsArr
+  let placed := (ordArr.map (fun oi => fsArr.get! oi.toNat)).toList
+  clk.mark "r_order"
+  let (wire, ps, ret, procStep, _) := entryMetadata st e2 fsArr ordArr 0 entry
+  let cp : CheckedProgram := {
+    err := 0, pos := -1, stage := 0, st := st, env := e2, pk := pk, recs := recs,
+    placed := placed, nPre := 0, bud := fuelBudget 0, wholeSet := 0, reason := [] }
+  return { err := 0, stage := "", pos := -1, rscm := [], mainWire := wire, mainPs := ps, mainRet := ret, procStep := procStep, checked := some cp }
+
+-- ============================================================================
+-- RSD-OPT-1 + Ranks 7, 8, 13 + Z5: the bodies stage as an NF per function
+-- (lib/FnNF.rsd + rsdc/RsdcNF.rsd key discipline, store.rsd's durable encoding)
+-- with O((F + |E|) log F) front-end walks/placement and per-function incremental
+-- re-parsing/lowering when only a small set of function bodies changed.
+-- ============================================================================
+
+structure EmitNFOut where
+  out : EmitOut
+  store : Lib.Rsd.Store.Store
+  ran : List String
+  keys : List (String × List Int)
+  refused : List String
+  nPre : Int := 0
+  sigBytes : List Int := []
+  bodySlices : Array (List Int) := #[]
+  depEdges : Nat := 0
+  rscmBytesOpt : Option ByteArray := none
+  incremental : Bool := false
+
+def utf8ToIntArray (s : String) : Array Int := Id.run do
+  let ba := s.toUTF8
+  let mut out : Array Int := Array.mkEmpty ba.size
+  for i in [0:ba.size] do
+    out := out.push (Int.ofNat (ba.get! i).toNat)
+  return out
+
+def assembleRscmBytes (hdr : ByteArray) (sliceBytes : Array ByteArray) : ByteArray := Id.run do
+  let mut total := hdr.size + 1
+  for sb in sliceBytes do
+    total := total + sb.size
+  let mut out := ByteArray.mkEmpty total
+  out := out ++ hdr
+  for sb in sliceBytes do
+    out := out ++ sb
+  out := out.push 0
+  return out
+
+def rscmSlicesGo : Nat → List Int → List (List Int) → Option (List (List Int))
+  | 0, [0], acc => some acc.reverse
+  | 0, _, _ => none
+  | k + 1, 1 :: bs, acc =>
+    let sk := Rsc.skipE Rsc.dgNone (bs.length * 2 + 8) bs
+    if sk.ok != Rsc.profile.cOk then none
+    else rscmSlicesGo k sk.rest (bs.take (bs.length - sk.rest.length) :: acc)
+  | _ + 1, _, _ => none
+
+def preSlicesOf (pk : WireTables) (nPre : Int) : Array (List Int) :=
+  if nPre <= 0 then #[]
+  else ((rscmSlicesGo nPre.toNat (preBodsW pk nPre [0]) []).getD []).toArray
+
+structure IncRsdcState where
+  entry : String
+  compilerQ : List Int
+  profileQ : List Int
+  dropSigs : Bool
+  nPre : Int
+  recs : List Int
+  st : St
+  e2 : Env
+  sigMap : RsdcNF.StrMap Sig
+  pk : WireTables
+  ctx : List Int
+  fsArr : Array Fn
+  ordArr : Array Int
+  ordPos : Array Int
+  fnSigs : Array (List Int)
+  sigBytes : List Int
+  placed : List Fn
+  fnMap : RsdcNF.StrMap Int
+  prefixBytes : List Int
+  structChunks : Array (List Int)
+  rawChunks : Array (List Int)
+  bodyReads : Array (List Int)
+  readBodies : Array Bool
+  hasDefaults : Bool
+  placedJobs : Array Lib.FnNF.Job
+  placedKeys : Array (String × List Int)
+  placedOuts : Array (List (List Int))
+  bodySlices : Array (List Int)
+  rscmHeaderBytes : ByteArray
+  sliceBytes : Array ByteArray
+  mainWire : Int
+  mainPs : List Int
+  mainRet : Int
+  procStep : Option Int
+  wireArena : Bool
+  depEdges : Nat
+
+def readBodiesOf (reads : Array (List Int)) : Array Bool := Id.run do
+  let mut out := Array.mkArray reads.size false
+  for deps in reads do
+    for dep in deps do
+      out := out.set! dep.toNat true
+  return out
+
+def fnHasDefaults (st : St) (f : Fn) : Bool :=
+  let group := fd 0 st (fd 0 st f.node 2) 1
+  (defDefaults st group).xs.any (· >= 0)
+
+def matchBytesAt (src : Array Int) (pos : Nat) (pat : List Int) : Bool :=
+  let rec go (i : Nat) : List Int → Bool
+    | [] => true
+    | b :: bs => if i < src.size && src.get! i == b then go (i + 1) bs else false
+  go pos pat
+
+-- Scan top-level line starts for `structure ` (`true`) and `def ` / `partial def ` / `private def ` (`false`).
+-- Returns `none` if any top-level `inductive`, `mutual`, `namespace`, `open`, or `abbrev` line is seen.
+def scanTopDeclStarts (src : Array Int) : Option (Array (Bool × Nat)) := Id.run do
+  let n := src.size
+  let mut starts : Array (Bool × Nat) := #[]
+  let mut i : Nat := 0
+  while i < n do
+    if matchBytesAt src i [105, 110, 100, 117, 99, 116, 105, 118, 101, 32] ||
+       matchBytesAt src i [109, 117, 116, 117, 97, 108] ||
+       matchBytesAt src i [110, 97, 109, 101, 115, 112, 97, 99, 101, 32] ||
+       matchBytesAt src i [111, 112, 101, 110, 32] ||
+       matchBytesAt src i [97, 98, 98, 114, 101, 118, 32] then
+      return none
+    if matchBytesAt src i [115, 116, 114, 117, 99, 116, 117, 114, 101, 32] then
+      starts := starts.push (true, i)
+    else if matchBytesAt src i [100, 101, 102, 32] ||
+       matchBytesAt src i [112, 97, 114, 116, 105, 97, 108, 32, 100, 101, 102, 32] ||
+       matchBytesAt src i [112, 114, 105, 118, 97, 116, 101, 32, 100, 101, 102, 32] then
+      starts := starts.push (false, i)
+    while i < n && src.get! i != 10 do
+      i := i + 1
+    if i < n then i := i + 1
+  return some starts
+
+def tryEmitStagesNFInc (clk : Clock) (entry : String) (src : Array Int)
+    (cfg : Lib.FnNF.Cfg) (dur : Option String) (store0 : Lib.Rsd.Store.Store)
+    (incRef : IO.Ref (Option IncRsdcState)) : IO (Option EmitNFOut) := do
+  if (← IO.getEnv "RSD_NO_INC").isSome then return none
+  match ← incRef.get with
+  | none => return none
+  | some prev =>
+    if prev.entry != entry || prev.compilerQ != cfg.compilerQ ||
+        prev.profileQ != cfg.profileQ || prev.dropSigs != cfg.dropSigs then
+      return none
+    if prev.fsArr.size == 0 then
+      return none
+    let n := prev.fsArr.size
+    let nStructs := prev.structChunks.size
+    match scanTopDeclStarts src with
+    | none => return none
+    | some declStarts =>
+      if declStarts.size != nStructs + n || prev.rawChunks.size != n then
+        return none
+      let pfxNew := (src.extract 0 (declStarts.get! 0).2).toList
+      if pfxNew != prev.prefixBytes then
+        return none
+      let mut sIdx : Nat := 0
+      let mut dIdx : Nat := 0
+      let mut changedRaw : Array (Nat × List Int) := #[]
+      for idx in [0:declStarts.size] do
+        let (isStruct, a) := declStarts.get! idx
+        let b := if idx + 1 < declStarts.size then (declStarts.get! (idx + 1)).2 else src.size
+        let ch := (src.extract a b).toList
+        if isStruct then
+          if sIdx >= nStructs || ch != prev.structChunks.get! sIdx then
+            return none
+          sIdx := sIdx + 1
+        else
+          if dIdx >= n then
+            return none
+          if ch != prev.rawChunks.get! dIdx then
+            changedRaw := changedRaw.push (dIdx, ch)
+          dIdx := dIdx + 1
+      if sIdx != nStructs || dIdx != n || changedRaw.size > 8 then
+        return none
+      -- A dependency body may change code in an otherwise unchanged caller.
+      -- Full preparation recomputes its key and still reuses other jobs.
+      if changedRaw.any (fun (idx, _) => prev.readBodies.get! idx) ||
+          (prev.hasDefaults && !changedRaw.isEmpty) then
+        return none
+      let mut stCur := prev.st
+      let mut fsArrCur := prev.fsArr
+      let mut rawChunksCur := prev.rawChunks
+      let mut placedJobsCur := prev.placedJobs
+      let mut placedKeysCur := prev.placedKeys
+      let mut placedOutsCur := prev.placedOuts
+      let mut bodySlicesCur := prev.bodySlices
+      let mut sliceBytesCur := prev.sliceBytes
+      let mut storeCur := store0
+      let mut ranAcc : List String := []
+      let recFields := indexRecFields prev.st prev.e2.heads prev.e2.fields prev.recs (map0 0)
+      for (rawIdx, ch) in changedRaw do
+        let oldFn := fsArrCur.get! rawIdx
+        -- A do block can change numbering in other declarations. Let full
+        -- preparation desugar the whole unit before consulting the memo.
+        if procContSeed stCur oldFn.node != 0 then
+          return none
+        -- Node ids are dense in st.nodes. The old nxt pad was a pool-key gap.
+        -- The chunk is placed at pos0, past the bytes already in input, so new
+        -- spans read the chunk and earlier spans still read the prefix.
+        let size := stCur.input.size
+        let pos0 := stCur.pos + 100000 + rawIdx * 100000
+        let pos1 := if pos0 > size then pos0 else size
+        let input := stCur.input ++ Array.mkArray (pos1 - size) (0 : Int) ++ ch.toArray
+        let stInit : St := {
+          pool := stCur.pool, nodes := stCur.nodes, input := input, cur := ch,
+          nxt := stCur.nxt, pos := pos1,
+          line := 0, col := 0, indent := 0, err := 0, ret := -1, root := -1, depth := 0, cutCol := -1 }
+        let stD := parseFile stInit
+        if stD.err != 0 || stD.root < 0 then
+          return none
+        let topD0 := fd 0 stD stD.root 1
+        if fd 0 stD topD0 0 != 19 || fd 0 stD topD0 2 >= 0 || spineHasDo stD topD0 then
+          return none
+        let stD1 := if cellLen prev.e2.heads == 0 && prev.e2.abs.isEmpty then stD else qExB stD prev.e2 topD0 [] [] []
+        let stD2 := RsdcNF.qExCFast stD1 prev.e2 prev.sigMap topD0 [] [] [] []
+        let stD := if cellLen prev.e2.heads == 0 then stD2 else desugar stD2 prev.e2 topD0 topD0 [] 0
+        let topD := fd 0 stD stD.root 1
+        let dNode := fd 0 stD topD 1
+        if fd 0 stD dNode 0 != 20 then
+          return none
+        let nmNode := fd 0 stD dNode 1
+        let naD := fd 0 stD nmNode 1
+        let nbD := fd 0 stD nmNode 2
+        if RsdcNF.spanStr stD naD nbD != RsdcNF.spanStr prev.st oldFn.na oldFn.nb then
+          return none
+        let sigNode := fd 0 stD dNode 2
+        let locs := bindLocs stD prev.e2.heads (fd 0 stD sigNode 1)
+        if locs.err != 0 then
+          return none
+        let ar := takeArrows stD prev.e2.heads (tysOf locs.xs) (fd 0 stD sigNode 2)
+        if ar.err != 0 || ar.xs != oldFn.ps || ar.ret != oldFn.ret then
+          return none
+        if fd 0 stD sigNode 3 != oldFn.part then
+          return none
+        let reads := RsdcNF.fnReadsGo stD fsArrCur prev.fnMap dNode ⟨#[], #[]⟩
+        let csD := reads.calls.toList
+        if RsdcNF.dedup csD [] != RsdcNF.dedup oldFn.cals [] ||
+            RsdcNF.dedup reads.bodies.toList [] != prev.bodyReads.get! rawIdx then
+          return none
+        if !prev.recs.isEmpty && hasRecProj stD recFields dNode != hasRecProj prev.st recFields oldFn.node then
+          return none
+        let fNew : Fn := { oldFn with na := naD, nb := nbD, node := dNode, cals := csD }
+        if fnHasDefaults stD fNew then
+          return none
+        let fs1Check := directUsesA stD prev.pk [fNew]
+        if (fs1Check.headD fNew).usesA != oldFn.usesA then
+          return none
+        stCur := { stD with pos := stD.pos + ch.length + 100 }
+        fsArrCur := fsArrCur.set! rawIdx fNew
+        rawChunksCur := rawChunksCur.set! rawIdx ch
+      let placedNew := (prev.ordArr.map (fun oi => fsArrCur.get! oi.toNat)).toList
+      for (rawIdx, ch) in changedRaw do
+        let placedIdx := (prev.ordPos.get! rawIdx).toNat
+        let fNew := fsArrCur.get! rawIdx
+        let oldJob := placedJobsCur.get! placedIdx
+        let jobNew : Lib.FnNF.Job := { oldJob with node := ch }
+        let (keyNew, kbNew) := Lib.FnNF.keyAndBytes cfg 1 jobNew
+        storeCur ← match dur with
+          | none => pure storeCur
+          | some dir => Lib.Rsd.DirStore.loadInto dir storeCur [keyNew]
+        let runOne (f : Fn) : List (List Int) :=
+          let ce := ckOne stCur prev.e2 f.node
+          if ce != 0 then [[ce, 1], []]
+          else
+            let b := lowDef stCur prev.pk placedNew f
+            [[b.err], b.bs]
+        let r := Lib.FnNF.foldPrepared runOne storeCur [((jobNew, keyNew, kbNew), fNew)]
+        if RsdcNF.firstErr r.outs != 0 || !r.refused.isEmpty then
+          return none
+        match dur with
+        | none => pure ()
+        | some dir => Lib.Rsd.DirStore.saveRan dir r.ran r.keys r.store
+        storeCur := r.store
+        ranAcc := ranAcc ++ r.ran
+        let outItem := r.outs.headD [[0], []]
+        let sliceItem := match outItem with | _ :: b :: _ => b | _ => []
+        if hasTyErr 0 sliceItem then
+          return none
+        placedJobsCur := placedJobsCur.set! placedIdx jobNew
+        placedKeysCur := placedKeysCur.set! placedIdx (jobNew.name, keyNew)
+        placedOutsCur := placedOutsCur.set! placedIdx outItem
+        let slIdx := prev.nPre.toNat + placedIdx
+        bodySlicesCur := bodySlicesCur.set! slIdx sliceItem
+        sliceBytesCur := sliceBytesCur.set! slIdx (intListToByteArray (1 :: sliceItem))
+      clk.mark "r_inc_bodies"
+      -- The header and the slices are patched as bytes only while no body names an integer
+      -- composition. A marker is no byte, and the functions it stands for follow the source's and
+      -- are counted in the header: with one in any body the image is made as the full emission
+      -- makes it.
+      let arith := bodySlicesCur.any (fun sl => sl.any (fun b => b < 0))
+      let w := RsdcNF.finishWire prev.pk prev.nPre n prev.sigBytes (RsdcNF.bodiesOf placedOutsCur.toList)
+      if w.err != 0 then
+        return none
+      let verify := (← IO.getEnv "RSD_VERIFY_PATCH") == some "1"
+      let rscm : List Int := if verify || arith then
+        [82, 83, 67, 77, 1] ++ leb (Int.ofNat w.nTotal) ++ w.sigs ++ w.bodies
+      else []
+      let rscmBytes := if arith then intListToByteArray rscm else assembleRscmBytes prev.rscmHeaderBytes sliceBytesCur
+      clk.mark "r_selfcheck"
+      let newState : IncRsdcState := {
+        prev with
+        st := stCur
+        fsArr := fsArrCur
+        placed := placedNew
+        rawChunks := rawChunksCur
+        placedJobs := placedJobsCur
+        placedKeys := placedKeysCur
+        placedOuts := placedOutsCur
+        bodySlices := bodySlicesCur
+        sliceBytes := sliceBytesCur
+      }
+      incRef.set (some newState)
+      return some {
+        out := { err := 0, stage := "", pos := -1, rscm := rscm, mainWire := prev.mainWire, mainPs := prev.mainPs, mainRet := prev.mainRet, procStep := prev.procStep, wireArena := prev.wireArena, wire := some w }
+        store := storeCur
+        ran := ranAcc
+        keys := placedKeysCur.toList
+        refused := []
+        nPre := prev.nPre
+        sigBytes := prev.sigBytes
+        bodySlices := bodySlicesCur
+        depEdges := prev.depEdges
+        rscmBytesOpt := some rscmBytes
+      }
+
+def emitStagesNFFull (clk : Clock) (entry : String) (bs : List Int)
+    (cfg : Lib.FnNF.Cfg) (dur : Option String) (store0 : Lib.Rsd.Store.Store)
+    (incRef : Option (IO.Ref (Option IncRsdcState)) := none) : IO EmitNFOut := do
+  let nf0 (e : Int) (stage : String) (st : Lib.Rsd.Store.Store) (pos : Int := -1) : EmitNFOut :=
+    { out := { err := e, stage := stage, pos := pos, rscm := [], mainWire := -1, mainPs := [], mainRet := 0 }
+    , store := st, ran := [], keys := [], refused := [] }
+  let st := parseSrc 0 bs
+  clk.mark "r_parse"
+  if st.err != 0 then
+    return nf0 (Int.ofNat st.err) "parse" store0 st.pos
+  if st.root < 0 then
+    return nf0 1 "parse" store0 st.pos
+  let top := fd 0 st st.root 1
+  let st1 := qualDecls st top []
+  let e0 := walk st1 0 top (emptyEnv 0)
+  clk.mark "r_sigs"
+  if e0.err != 0 then
+    return nf0 e0.err "sigs" store0 (walkPos st1 0 top (emptyEnv 0))
+  let st2 := if cellLen e0.heads == 0 && e0.abs.isEmpty then st1 else qExB st1 e0 top [] [] []
+  let e1 := walk st2 1 top e0
+  clk.mark "r_fields"
+  if e1.err != 0 then
+    return nf0 e1.err "fields" store0 (walkPos st2 1 top e0)
+  let (e2, sigMap) := RsdcNF.walk2Fast st2 top e1
+  clk.mark "r_types"
+  if e2.err != 0 then
+    return nf0 e2.err "types" store0 (walkPos st2 2 top e1)
+  let st3 := RsdcNF.qExCFast st2 e2 sigMap top [] [] [] []
+  let st := desugar st3 (indexStructDefaults st3 top e2) top top [] 0
+  let cf := RsdcNF.ckSpineFast st top
+  clk.mark "r_check"
+  if cf != 0 then
+    return nf0 cf "check" store0 (ckErrPos st e2 top)
+  let scc := recStructsOf e2.heads e2.fields e2.icts e2.iargs
+  let ae := if scc.err != 0 then scc.err else checkHeapTypes e2 scc.recs
+  if ae != 0 then
+    return nf0 ae "arena" store0
+      (if scc.err != 0 then cellAt e2.heads 0 else arenaErrPos e2.heads e2.fields scc.recs)
+  let recs := scc.recs
+  let hasInd := hasIndRec e2.heads recs
+  let hasProj := hasInd || !recs.isEmpty && hasRecProj st (indexRecFields st e2.heads e2.fields recs (map0 0)) top
+  let singleL := !hasInd && allSingleListRecs e2.heads e2.fields (buildRecFlags e2.heads recs) recs
+  let nPre : Int :=
+    if lenI recs == 0 then 0
+    else if !hasProj then 1
+    else if singleL then 3
+    else 4
+  let pk := packEF e2.fields e2.heads e2.icts e2.iargs nPre recs false
+  if checkTypeDepth pk e2.heads e2.sigs != 0 then
+    return nf0 9 "emit" store0 (depthErrPos pk e2.heads e2.sigs)
+  clk.mark "r_arena"
+  let raw := RsdcNF.gatherFast st sigMap top
+  let (fns, bodyReads) := RsdcNF.fillReadsFast st raw
+  let fs0 := fns.toList
+  if ckMixed 2 fs0 != 0 then
+    return nf0 (ckMixed 2 fs0) "check" store0 (ckErrPos st e2 top)
+  let fs1 := directUsesA st pk fs0
+  let fs2 := (RsdcNF.fixUsesAFast fs1).toList
+  let fs := setPart 2 fs2 (fuelBudget 0)
+  let fsArr := fs.toArray
+  let n := fsArr.size
+  let ordArr := RsdcNF.orderFnsFast st fsArr
+  let placed := (ordArr.map (fun oi => fsArr.get! oi.toNat)).toList
+  clk.mark "r_order"
+  let ordPos := RsdcNF.ordPosOf n ordArr
+  let fnSigs := RsdcNF.fnSigsOf pk fsArr
+  let sigBytes := preSigsW pk nPre ++ RsdcNF.sigAllFast fnSigs ordArr
+  if hasTyErr 0 sigBytes then
+    return nf0 9 "emit" store0 (depthSigPos pk e2.sigs)
+  let src := bs.toArray
+  let sortedStarts := RsdcNF.sortStarts (fs.map (fun f => RsdcNF.fnSrcStart st src.size f) ++ RsdcNF.headStarts e2.heads)
+  let ctx := RsdcNF.contextQ st e2 nPre recs
+  let jobs := RsdcNF.mkJobsFast st src sortedStarts ctx fsArr ordArr ordPos fnSigs bodyReads
+  let runUnit (f : Fn) : List (List Int) :=
+    let ce := ckOne st e2 f.node
+    if ce != 0 then [[ce, 1], []]
+    else
+      let b := lowDef st pk placed f
+      [[b.err], b.bs]
+  let prepared := jobs.map (fun (j, u) =>
+    let (k, kb) := Lib.FnNF.keyAndBytes cfg 1 j
+    ((j, k, kb), u))
+  let storeA ← match dur with
+  | none => pure store0
+  | some dir =>
+    Lib.Rsd.DirStore.loadInto dir store0 (prepared.map (fun ((_, k, _), _) => k))
+  let r := Lib.FnNF.foldPrepared runUnit storeA prepared
+  match dur with
+  | none => pure ()
+  | some dir => Lib.Rsd.DirStore.saveRan dir r.ran r.keys r.store
+  clk.mark "r_bodies"
+  let e := RsdcNF.firstErr r.outs
+  if e != 0 then
+    let isCk := RsdcNF.hasCheckErr r.outs
+    let stage := if isCk then "check" else "body"
+    let errPos := if isCk then ckErrPos st e2 top else bodyErrPos st pk placed (rangeI n 0)
+    return { out := { err := e, stage := stage, pos := errPos, rscm := [], mainWire := -1, mainPs := [], mainRet := 0 }
+           , store := r.store, ran := r.ran, keys := r.keys, refused := r.refused }
+  let (wire, ps, ret, procStep, wireArena) := entryMetadata st e2 fsArr ordArr nPre entry
+  let bodySlices := preSlicesOf pk nPre ++ RsdcNF.bodySlicesOf r.outs
+  let depEdges := fs.foldl (fun acc f => acc + (RsdcNF.dedup f.cals []).length) 0
+  let totalMods : Int := nPre + Int.ofNat n
+  let w := RsdcNF.finishWire pk nPre n sigBytes (RsdcNF.bodiesOf r.outs)
+  if w.err != 0 then
+    return { out := { err := 6, stage := "body", pos := -1, rscm := [], mainWire := -1, mainPs := [], mainRet := 0 }
+           , store := r.store, ran := r.ran, keys := r.keys, refused := r.refused }
+  let tyErr := hasTyErr 0 w.sigs || hasTyErr 0 w.bodies
+  clk.mark "r_selfcheck"
+  if tyErr then
+    return { out := { err := 9, stage := "emit", pos := -1, rscm := [], mainWire := -1, mainPs := [], mainRet := 0 }
+           , store := r.store, ran := r.ran, keys := r.keys, refused := r.refused }
+  match incRef with
+  | some ref =>
+    if n > 0 && r.refused.isEmpty then
+      match scanTopDeclStarts src with
+      | none => pure ()
+      | some declStarts =>
+        let nStructs := cellLen e2.heads / 4
+        if declStarts.size == nStructs + n then
+          let pfx := (src.extract 0 (declStarts.get! 0).2).toList
+          let mut structChunks : Array (List Int) := Array.mkEmpty nStructs
+          let mut rawChunks : Array (List Int) := Array.mkEmpty n
+          let mut matchOk := true
+          for idx in [0:declStarts.size] do
+            let (isStruct, a) := declStarts.get! idx
+            let b := if idx + 1 < declStarts.size then (declStarts.get! (idx + 1)).2 else src.size
+            let ch := (src.extract a b).toList
+            if isStruct then
+              structChunks := structChunks.push ch
+            else
+              let dIdx := rawChunks.size
+              if dIdx >= n || a != RsdcNF.lineStart src (RsdcNF.fnSrcStart st src.size (fsArr.get! dIdx)).toNat then
+                matchOk := false
+              rawChunks := rawChunks.push ch
+          if matchOk && structChunks.size == nStructs && rawChunks.size == n then
+            ref.set (some {
+              entry := entry
+              compilerQ := cfg.compilerQ
+              profileQ := cfg.profileQ
+              dropSigs := cfg.dropSigs
+              nPre := nPre
+              recs := recs
+              st := st
+              e2 := e2
+              sigMap := sigMap
+              pk := pk
+              ctx := ctx
+              fsArr := fsArr
+              ordArr := ordArr
+              ordPos := ordPos
+              fnSigs := fnSigs
+              sigBytes := sigBytes
+              placed := placed
+              fnMap := RsdcNF.fnMapOf st fsArr
+              prefixBytes := pfx
+              structChunks := structChunks
+              rawChunks := rawChunks
+              bodyReads := bodyReads
+              readBodies := readBodiesOf bodyReads
+              hasDefaults := fsArr.any (fnHasDefaults st)
+              placedJobs := (jobs.map (·.1)).toArray
+              placedKeys := r.keys.toArray
+              placedOuts := r.outs.toArray
+              bodySlices := bodySlices
+              rscmHeaderBytes := intListToByteArray ([82, 83, 67, 77, 1] ++ leb totalMods ++ sigBytes)
+              sliceBytes := bodySlices.map (fun sl => intListToByteArray (1 :: sl))
+              mainWire := wire
+              mainPs := ps
+              mainRet := ret
+              procStep := procStep
+              wireArena := wireArena
+              depEdges := depEdges
+            })
+  | none => pure ()
+  return { out := { err := 0, stage := "", pos := -1, rscm := [], mainWire := wire, mainPs := ps, mainRet := ret, procStep := procStep, wireArena := wireArena, wire := some w }
+         , store := r.store, ran := r.ran, keys := r.keys, refused := r.refused
+         , nPre := nPre, sigBytes := sigBytes, bodySlices := bodySlices, depEdges := depEdges
+         , rscmBytesOpt := none }
+
+def emitNFBytes (res : EmitNFOut) : ByteArray :=
+  match res.rscmBytesOpt with
+  | some bs => bs
+  | none =>
+    if !res.out.rscm.isEmpty then intListToByteArray res.out.rscm
+    else match res.out.wire with
+      | some w => intListToByteArray ([82, 83, 67, 77, 1] ++ leb (Int.ofNat w.nTotal) ++ w.sigs ++ w.bodies)
+      | none => ByteArray.empty
+
+def sameEmitNFOutcome (a b : EmitNFOut) : Bool :=
+  a.out.err == b.out.err && a.out.stage == b.out.stage && a.out.pos == b.out.pos &&
+    a.out.mainWire == b.out.mainWire && a.out.mainPs == b.out.mainPs &&
+    a.out.mainRet == b.out.mainRet && a.out.procStep == b.out.procStep &&
+    a.out.wireArena == b.out.wireArena &&
+    (emitNFBytes a).data == (emitNFBytes b).data
+
+def emptyRsdcMemo : Lib.Rsd.Store.Store :=
+  Lib.Rsd.Store.declare "blob" "nf-key"
+
+def emitStagesNF (clk : Clock) (entry : String) (s : String)
+    (cfg : Lib.FnNF.Cfg) (dur : Option String) (store0 : Lib.Rsd.Store.Store)
+    (incRef : Option (IO.Ref (Option IncRsdcState)) := none) : IO EmitNFOut := do
+  let src := utf8ToIntArray s
+  match incRef with
+  | some ref =>
+    match ← tryEmitStagesNFInc clk entry src cfg dur store0 ref with
+    | some res =>
+      if (← IO.getEnv "RSD_VERIFY_PATCH") == some "1" then
+        let full ← emitStagesNFFull clk entry src.toList cfg none emptyRsdcMemo
+        let eq := sameEmitNFOutcome res full
+        IO.eprintln s!"[rsd_inc_rsdc] ok={eq} ran={res.ran.length}/{res.keys.length}"
+        if !eq then
+          ref.set none
+          return full
+      return { res with incremental := true }
+    | none => emitStagesNFFull clk entry src.toList cfg dur store0 (some ref)
+  | none =>
+    emitStagesNFFull clk entry src.toList cfg dur store0 none
+
+-- ============================================================================
+-- The durable NF memo directories: one per compiler under the q-dir
+-- store's own directory so a store copy carries the memo with it.
+-- ============================================================================
+
+def nfPath (store kind : String) : String :=
+  s!"{store}/nf/{kind}"
+
+def nfEnabled : IO Bool := do
+  return (← IO.getEnv "RSD_NF") != some "0"
+
+-- ============================================================================
+-- rsc: the cached native binary, keyed by its compiler/host import closure.
+-- Includes R025 fix (canonical real paths + cwd = closure/build dir + relative
+-- filenames + leanRoot resolved in `home` so stores anywhere produce
+-- byte-identical rsc-native). The input manifest uses the same content and
+-- absence observations as the module record.
+-- ============================================================================
+
+def checkRscNativeInputs (home statPath : String) (dirs : List String)
+    : IO (Option (String × List (String × String))) := do
+  let raw ← try IO.FS.readFile statPath catch _ => return none
+  let first :: sha :: checkedHome :: expectedQ :: lines := raw.splitOn "\n" | return none
+  if first != "rsc-native-inputs-v4" || !validHex64 sha || checkedHome != home then return none
+  if expectedQ != qHexKind "text" ("\n".intercalate (sha :: home :: lines)).toUTF8 then
+    return none
+  let mut files := []
+  for l in lines do
+    if l != "" then
+      let some obs := parseFileObservation l | return none
+      files := obs :: files
+  if !(files.any (fun (p, q) => q != "absent" &&
+      [s!"{home}/rsc/rsc.rsd", s!"{home}/oracle/rsc/RscHost.lean",
+        s!"{home}/rsc/RscHost.lean"].contains p)) ||
+      !(← fileObservationsMatch files) then return none
+  let name := s!"rsc-native-{String.take sha 12}"
+  for dir in dirs do
+    let p := s!"{dir}/{name}"
+    if ← System.FilePath.pathExists p then
+      return some (p, files.reverse)
+  return none
+
+def bundleRscNativeInputs (home out : String) : IO (String × System.FilePath ×
+    List (String × String) × List (String × String)) := do
+  let lib := System.FilePath.mk s!"{home}/lib"
+  let oracle := s!"{home}/oracle/rsc/RscHost.lean"
+  let legacy := s!"{home}/rsc/RscHost.lean"
+  let (root, absent) ← if ← System.FilePath.pathExists oracle then pure (oracle, [])
+    else if ← System.FilePath.pathExists legacy then pure (legacy, [(oracle, "absent")])
+    else pure (s!"{home}/rsc/rsc.rsd", [(oracle, "absent"), (legacy, "absent")])
+  let missed ← IO.mkRef absent
+  let resolve (m : String) : IO System.FilePath := do
+    let picked ← RscSourceBundle.modulePath lib m
+    match (moduleCandidates lib.toString m).map (fun p => (System.FilePath.mk p).normalize) with
+    | [first, second] =>
+      if picked == second && picked != first then
+        missed.modify (fun xs => (first.toString, "absent") :: xs)
+    | _ => pure ()
+    return picked
+  let (sha, source) ← RscSourceBundle.bundleWithResolver resolve root lib out
+  let memPath := s!"{out}/rsc-closure-{sha}.members"
+  let mut sourceMembers := []
+  if source.toString == root then
+    sourceMembers := [(root, sha)]
+  else if ← System.FilePath.pathExists memPath then
+    for l in (← IO.FS.readFile memPath).splitOn "\n" do
+      if l != "" then
+        let [q, path] := l.splitOn "\t" | throw (IO.userError "rsc_native_member")
+        sourceMembers := (path, q) :: sourceMembers
+  else
+    throw (IO.userError "rsc_native_members_missing")
+  let homePath : System.FilePath := home
+  let runtimeSources := ["lib/rt/V1.rsd", "lib/rt/Reuse.rsd", "lib/rt/AllocFast.rsd"].map System.FilePath.mk
+  let mut resolved := []
+  let mut observed := []
+  let mut rawMembers := []
+  for (path, expectedRawQ) in sourceMembers.reverse do
+    if let some rel := runtimeSources.find? (fun rel => (homePath / rel).normalize.toString == path) then
+      let checked ← rtCheckedPath homePath rel
+      resolved := (path, resolvedPathObservation checked) :: resolved
+    let bytes ← IO.FS.readBinFile path
+    let rawQ := digestBytes bytes
+    if rawQ != expectedRawQ then throw (IO.userError s!"rsc_native_member_changed: {path}")
+    observed := (path, contentQ bytes) :: observed
+    rawMembers := (path, rawQ) :: rawMembers
+  unless resolved.isEmpty do
+    let rt := (homePath / "lib" / "rt").normalize
+    resolved := (rt.toString, resolvedPathObservation rt) :: resolved
+  return (sha, source, observed.reverse ++ resolved.reverse ++ (← missed.get).eraseDups,
+    rawMembers.reverse)
+
+def ensureRscNativeChecked (home store : String) (tcm : IO.Ref String)
+    : IO (Option (String × List (String × String))) := do
+  let root := s!"{home}/rsc/rsc.rsd"
+  if !(← System.FilePath.pathExists root) then return none
+  let bdir0 := s!"{store}/build"
+  let cdir0 := s!"{bdir0}/closure"
+  IO.FS.createDirAll cdir0
+  let bdir := (← IO.FS.realPath bdir0).toString
+  let cdir := (← IO.FS.realPath cdir0).toString
+  let linkRsc (target : String) : IO Unit := do
+    let link := s!"{bdir}/rsc-native"
+    if ← System.FilePath.pathExists link then
+      try
+        if (← IO.FS.realPath link) == (← IO.FS.realPath target) then return
+      catch _ => pure ()
+    let _ ← IO.Process.output
+      { cmd := "ln", args := #["-sfn", target, link] }
+    pure ()
+  let mut dirs := [bdir]
+  match ← IO.getEnv "RSC_BUILD" with
+  | some d =>
+    if ← System.FilePath.pathExists d then
+      dirs := dirs ++ [(← IO.FS.realPath d).toString]
+  | none => pure ()
+  for d in dirs do
+    match ← checkRscNativeInputs home s!"{d}/rsc-native.inputs" dirs with
+    | some (p, files) =>
+      linkRsc p
+      return some (p, files)
+    | none => pure ()
+  let (sha, source, files, rawMembers) ← bundleRscNativeInputs home cdir
+  let srcPath := source.toString
+  if sha == "" then return none
+  if !((home :: files.map (·.1)).any (·.contains '\n')) then
+    let lines := files.map (fun (p, q) => fileObservationLine p q) ++ [""]
+    let manifestQ := qHexKind "text" ("\n".intercalate (sha :: home :: lines)).toUTF8
+    let manifest := "\n".intercalate (["rsc-native-inputs-v4", sha, home, manifestQ] ++ lines)
+    let tmp := s!"{bdir}/.rsc-inputs-{← IO.monoNanosNow}"
+    IO.FS.writeFile tmp manifest
+    IO.FS.rename tmp s!"{bdir}/rsc-native.inputs"
+    -- Keep the legacy observation export for ExportSameHead. It is never
+    -- consulted for cache admission.
+    let mut stats := [s!"sha {sha}"]
+    for (p, rawQ) in rawMembers do
+      if let some st ← fileStatOf p then
+        stats := formatFstatLine p rawQ st :: stats
+    IO.FS.writeFile s!"{bdir}/rsc-native.stat" ("\n".intercalate stats.reverse ++ "\n")
+  let name := s!"rsc-native-{String.take sha 12}"
+  for dir in dirs do
+    let p := s!"{dir}/{name}"
+    if ← System.FilePath.pathExists p then
+      linkRsc p
+      return some (p, files)
+  -- R025 + R015: resolve leanRoot with cwd = home so `<home>/lean-toolchain`
+  -- governs even when rsdc is invoked from a directory outside the repo.
+  let lrA ← IO.getEnv "RSD_LEANROOT"
+  let lrB ← IO.getEnv "RSC_LEANROOT"
+  let leanRoot ← match lrA, lrB with
+    | some r, _ => pure r
+    | none, some r => pure r
+    | none, none => do
+      let r ← IO.Process.output
+        { cmd := "sh", args := #["-c", "lean --print-prefix 2>/dev/null || true"], cwd := some home }
+      pure r.stdout.trim
+  if leanRoot == "" then
+    IO.eprintln "[rsc_build_leanroot] no Lean toolchain (RSD_LEANROOT/RSC_LEANROOT/leanc on PATH)"
+    return none
+  let lv ← IO.Process.output
+    { cmd := "sh", args := #["-c", s!"'{leanRoot}/bin/lean' --version 2>/dev/null || true"], cwd := some home }
+  let got := (((lv.stdout.trim.splitOn "version ").getD 1 "").splitOn ",").headD ""
+  if got.trim != "4.14.0" then
+    let h := if got.trim == "" then "none" else got.trim
+    tcm.set s!"have={h} want=4.14.0 (leanprover/lean4:v4.14.0)"
+    IO.eprintln s!"[toolchain_mismatch] have={h} want=4.14.0 (leanprover/lean4:v4.14.0)"
+    return none
+  -- R025: run `lean -c` in `cdir` with `--root=.` and relative input `srcName`,
+  -- and run `leanc` + `strip` + `mv` in `bdir` with relative `cName` and `-o <name>.tmp`,
+  -- so stores inside and outside the repo produce byte-identical `rsc-native-<sha12>`.
+  let cName := s!"rsc-{String.take sha 12}.c"
+  let cFile := s!"{bdir}/{cName}"
+  let srcName := (System.FilePath.mk srcPath).fileName.getD srcPath
+  let r1 ← IO.Process.output
+    { cmd := "nice", args := #["-n", "15",
+      s!"{leanRoot}/bin/lean", "-M", "6144", "--root=.", "-c", cFile, srcName], cwd := some cdir }
+  if r1.exitCode != 0 then
+    IO.eprintln s!"[rsc_build_lean] {r1.stderr.trim}"
+    return none
+  let ccEnv : Array (String × Option String) :=
+    if (← IO.getEnv "RSD_NO_APPLE_LD").isSome then #[] else #[("LEAN_CC", some "/usr/bin/clang")]
+  let stripFlag := if System.Platform.getIsOSX () then "-Wl,-dead_strip" else "-Wl,--gc-sections"
+  let r2 ← IO.Process.output
+    { cmd := "nice", args := #["-n", "15",
+      s!"{leanRoot}/bin/leanc", "-O3", "-DNDEBUG", stripFlag, s!"-L{leanRoot}/lib", cName,
+      "-o", s!"{name}.tmp"], cwd := some bdir, env := ccEnv }
+  if r2.exitCode != 0 then
+    IO.eprintln s!"[rsc_build_leanc] {r2.stderr.trim}"
+    return none
+  let _ ← IO.Process.output { cmd := "strip", args := #[s!"{name}.tmp"], cwd := some bdir }
+  let r3 ← IO.Process.output { cmd := "mv", args := #[s!"{name}.tmp", name], cwd := some bdir }
+  if r3.exitCode != 0 then
+    IO.eprintln s!"[rsc_build_mv] {r3.stderr.trim}"
+    return none
+  linkRsc s!"{bdir}/{name}"
+  return some (s!"{bdir}/{name}", files)
+
+def ensureRscNative (home store : String) (tcm : IO.Ref String) : IO (Option String) := do
+  return (← ensureRscNativeChecked home store tcm).map (·.1)
+
+-- ============================================================================
+-- Wasm section patching (Export section 7 + Z5 Code section 10).
+-- ============================================================================
+
+def ulebA (n : Nat) : Array UInt8 := Id.run do
+  let mut out : Array UInt8 := #[]
+  let mut m := n
+  while true do
+    let mut b := (m &&& 0x7f).toUInt8
+    m := m >>> 7
+    if m != 0 then b := b ||| 0x80
+    out := out.push b
+    if m == 0 then break
+  return out
+
+-- (value, next offset)
+def lebAtArr (a : Array UInt8) (o : Nat) : Nat × Nat := Id.run do
+  let mut n := 0
+  let mut s := 0
+  let mut i := o
+  while i < a.size do
+    let b := a[i]!.toNat
+    n := n ||| ((b &&& 0x7f) <<< s)
+    i := i + 1
+    if b &&& 0x80 == 0 then break
+    s := s + 7
+  return (n, i)
+
+partial def exportNamesGo (body : Array UInt8) (o : Nat) (n : Nat) (acc : List String)
+    : List String :=
+  match n with
+  | 0 => acc
+  | k + 1 =>
+    if o >= body.size then acc
+    else
+      let (nl, o1) := lebAtArr body o
+      let nm := String.fromUTF8! (ByteArray.mk (body.extract o1 (o1 + nl)))
+      let (_, o3) := lebAtArr body (o1 + nl + 1)
+      exportNamesGo body o3 k (nm :: acc)
+
+-- Append a `memory` export (kind 2, index 0) to the export section if absent.
+def patchWasmMemory (bs : ByteArray) : ByteArray := Id.run do
+  let a := bs.data
+  let mut o := 8
+  let mut esSecStart : Nat := 0
+  let mut esOff : Nat := 0
+  let mut esLen : Nat := 0
+  let mut count7 : Nat := 0
+  while o + 1 < a.size do
+    let secStart := o
+    let id := a[o]!.toNat
+    let (ln, o2) := lebAtArr a (o + 1)
+    if id == 7 then
+      count7 := count7 + 1; esSecStart := secStart; esOff := o2; esLen := ln
+    o := o2 + ln
+  if count7 == 0 || esOff + esLen > a.size then return bs
+  let (cnt, q1) := lebAtArr a esOff
+  if q1 <= esOff + esLen && (exportNamesGo a q1 cnt []).contains "memory" then return bs
+  let extra : Array UInt8 :=
+    ulebA 6 ++ ("memory".toUTF8).data ++ #[(2 : UInt8)] ++ ulebA 0
+  let newBody := ulebA (cnt + 1) ++ a.extract q1 (esOff + esLen) ++ extra
+  if count7 == 1 then
+    let esEnd := esOff + esLen
+    let hdr := #[a[esSecStart]!] ++ ulebA newBody.size
+    let mut out : Array UInt8 := Array.mkEmpty (esSecStart + hdr.size + newBody.size + (a.size - esEnd))
+    out := out ++ a.extract 0 esSecStart
+    out := out ++ hdr
+    out := out ++ newBody
+    out := out ++ a.extract esEnd a.size
+    return ByteArray.mk out
+  let mut out := a.extract 0 8
+  o := 8
+  while o + 1 < a.size do
+    let id := a[o]!
+    let (ln, o2) := lebAtArr a (o + 1)
+    let b := if id.toNat == 7 then newBody else a.extract o2 (o2 + ln)
+    out := out ++ #[id] ++ ulebA b.size ++ b
+    o := o2 + ln
+  return ByteArray.mk out
+
+-- Z5: Splice replaced function code entries, including each ULEB128 body
+-- length, into Wasm Section 10 (the Code section).
+def patchWasmCodeSection (bs : ByteArray) (patches : List (Nat × Array UInt8)) : Option ByteArray := Id.run do
+  if patches.isEmpty then return some bs
+  let a := bs.data
+  if a.size < 8 then return none
+  let mut o : Nat := 8
+  let mut csSecStart : Nat := 0
+  let mut csPayStart : Nat := 0
+  let mut csPayLen : Nat := 0
+  let mut found := false
+  while o + 1 < a.size do
+    let id := a[o]!.toNat
+    let (ln, o2) := lebAtArr a (o + 1)
+    if o2 + ln > a.size then return none
+    if id == 10 then
+      found := true
+      csSecStart := o
+      csPayStart := o2
+      csPayLen := ln
+    o := o2 + ln
+  if !found then return none
+  let pay := a.extract csPayStart (csPayStart + csPayLen)
+  let (fnCount, q0) := lebAtArr pay 0
+  let mut q := q0
+  let mut newPay : Array UInt8 := ulebA fnCount
+  for idx in [0:fnCount] do
+    if q >= pay.size then return none
+    let (bodyLen, qBody) := lebAtArr pay q
+    let qNext := qBody + bodyLen
+    if qNext > pay.size then return none
+    match patches.find? (fun (pIdx, _) => pIdx == idx) with
+    | some (_, newEntry) => newPay := newPay ++ newEntry
+    | none => newPay := newPay ++ pay.extract q qNext
+    q := qNext
+  if q != pay.size then return none
+  let csSecEnd := csPayStart + csPayLen
+  let out := a.extract 0 csSecStart ++ #[(10 : UInt8)] ++ ulebA newPay.size ++ newPay ++ a.extract csSecEnd a.size
+  return some (ByteArray.mk out)
+
+-- ============================================================================
+-- Z5: Incremental per-function Wasm lowering & Section 10 code patching.
+-- ============================================================================
+
+structure IncWasmState where
+  tqRsdc : String
+  tqRsc : String
+  layBits : Int
+  n : Nat
+  rtBase : Nat
+  rts : List Nat
+  eqt : List (List Int)
+  hasEq : Bool
+  hasArena : Bool
+  closed : Bool
+  sigBytes : List Int
+  ss : Array (List Int)
+  slices : Array (List Int)
+  cen1 : Array (List (List Int))
+  cen2 : Array (List (List Int))
+  biBeta : Array (List Int)
+  biLoops : List Int
+  biEdges : Array (List Int)
+  biBetaMap : Option Map := none
+  rawQ : String
+  wasmQ : String
+  rawWasm : ByteArray
+
+def layBitsOf (lay : Rsc.Layers) : Int :=
+  (if lay.arr then 1 else 0) +
+  (if lay.reg then 2 else 0) +
+  (if lay.tail then 4 else 0) +
+  (if lay.qbe then 8 else 0) +
+  (if lay.cte then 16 else 0) +
+  (if lay.fuse then 32 else 0) +
+  (if lay.facts then 64 else 0) +
+  (if lay.rc then 128 else 0) +
+  (if lay.borrow then 256 else 0) +
+  (if lay.dropSpec then 512 else 0)
+
+def buildBetaMap (biBeta : Array (List Int)) : Map := Id.run do
+  let mut m : Map := map0 0
+  for i in [0:biBeta.size] do
+    m := (ins m (Int.ofNat i) 0 0 0 (biBeta.get! i)).m
+  return m
+
+def scanOneBiFn (lay : Rsc.Layers) (i : Nat) (sig sl : List Int) : Option Lib.Beans.FlowFn :=
+  let count := Rsc.sigCount sig
+  let params := Rsc.biParams 0 count
+  let fuel := sl.length * Rsc.profile.lowerMul + Rsc.profile.lowerAdd
+  let walk := Rsc.biWalk Rsc.dgNone fuel 0 0 0 0 (Rsc.biParamEnv params)
+    { rest := sl, next := count, self := Int.ofNat i } true
+  if walk.ok != Rsc.profile.cOk || !walk.rest.isEmpty then none
+  else
+    let fr := Rsc.biFree Rsc.dgNone fuel 0 0 { rest := sl }
+    if fr.ok != Rsc.profile.cOk || !fr.rest.isEmpty then none
+    else
+      let facts := if (Rsc.heapKindWithLayers lay) Rsc.dgNone i sig sl != 0 then [] else [0, walk.value] :: walk.facts
+      some { params := params, facts := facts }
+
+def checkIncBiFn (n : Nat) (ss : Array (List Int)) (betaMap : Map)
+    (biBeta : Array (List Int)) (biEdges : Array (List Int)) (i : Nat) (fn : Lib.Beans.FlowFn) : Bool := Id.run do
+  if i >= biBeta.size || i >= biEdges.size then return false
+  for fact in fn.facts do
+    match fact with
+    | [0, x] => if x < 0 then return false
+    | [1, z, x] => if z < 0 || x < 0 then return false
+    | 2 :: f :: args | 4 :: f :: args =>
+      if f < 0 || f.toNat >= n then return false
+      if args.length != Rsc.sigCount (ss.get! f.toNat) then return false
+      if !Lib.Beans.flowNonnegative args then return false
+    | 3 :: args =>
+      if !Lib.Beans.flowNonnegative args then return false
+    | _ => return false
+  let calls := Lib.Beans.flowCalls fn.facts {} []
+  if calls != biEdges.get! i then return false
+  let oldBits := biBeta.get! i
+  let seed := Lib.Beans.flowOwnArgs {} (fn.params.map Int.ofNat) oldBits
+  let closed := Lib.Beans.flowClose betaMap fn.facts (Lib.Beans.flowOperandCount fn.facts + 1) seed
+  if closed.err != 0 then return false
+  let fresh := Lib.Beans.flowParamBits closed.owned fn.params
+  if Lib.Beans.flowJoin oldBits fresh != oldBits then return false
+  let closed0 := Lib.Beans.flowClose betaMap fn.facts (Lib.Beans.flowOperandCount fn.facts + 1) {}
+  if closed0.err != 0 then return false
+  let fresh0 := Lib.Beans.flowParamBits closed0.owned fn.params
+  if fresh0 != oldBits then return false
+  for fact in fn.facts do
+    match fact with
+    | 4 :: f :: args =>
+      let fOld := biBeta.get! f.toNat
+      let fFresh := Lib.Beans.flowParamBits closed.owned (args.map Int.toNat)
+      if Lib.Beans.flowJoin fOld fFresh != fOld then return false
+    | _ => pure ()
+  return true
+
+def cenReplay (cen : List (List Int)) (entriesChron : List (List Int)) : List (List Int) :=
+  entriesChron.foldl (fun acc e => if Rsc.memW acc e then acc else e :: acc) cen
+
+def combineCens (cens : Array (List (List Int))) : List (List Int) := Id.run do
+  let mut acc : List (List Int) := []
+  for c in cens do
+    acc := cenReplay acc c
+  return acc
+
+def intListToU8Arr (xs : List Int) : Array UInt8 := Id.run do
+  let mut arr : Array UInt8 := Array.mkEmpty xs.length
+  for b in xs do
+    arr := arr.push (UInt8.ofNat b.toNat)
+  return arr
+
+-- Binary persistence for IncWasmState under `<store>/inc/wasm.bin` so both
+-- one-shot and resident/watch modes can patch Wasm Section 10 in place.
+def putU32 (b : Array UInt8) (v : Nat) : Array UInt8 :=
+  b.push (v &&& 0xff).toUInt8
+   |>.push ((v >>> 8) &&& 0xff).toUInt8
+   |>.push ((v >>> 16) &&& 0xff).toUInt8
+   |>.push ((v >>> 24) &&& 0xff).toUInt8
+
+def getU32 (b : Array UInt8) (o : Nat) : Option (Nat × Nat) :=
+  if o + 4 > b.size then none
+  else
+    let v := b[o]!.toNat ||| (b[o + 1]!.toNat <<< 8) ||| (b[o + 2]!.toNat <<< 16) ||| (b[o + 3]!.toNat <<< 24)
+    some (v, o + 4)
+
+def putI32 (b : Array UInt8) (x : Int) : Array UInt8 :=
+  putU32 b (x + 2147483648).toNat
+
+def getI32 (b : Array UInt8) (o : Nat) : Option (Int × Nat) :=
+  match getU32 b o with
+  | some (u, o2) => some (Int.ofNat u - 2147483648, o2)
+  | none => none
+
+def putStrB (b : Array UInt8) (s : String) : Array UInt8 :=
+  let u := s.toUTF8.data
+  putU32 b u.size ++ u
+
+def getStrB (b : Array UInt8) (o : Nat) : Option (String × Nat) :=
+  match getU32 b o with
+  | none => none
+  | some (len, o1) =>
+    if o1 + len > b.size then none
+    else some (String.fromUTF8! (ByteArray.mk (b.extract o1 (o1 + len))), o1 + len)
+
+def putIntListB (b : Array UInt8) (xs : List Int) : Array UInt8 := Id.run do
+  let mut out := putU32 b xs.length
+  for x in xs do
+    out := putI32 out x
+  return out
+
+def getIntListB (b : Array UInt8) (o : Nat) : Option (List Int × Nat) := Id.run do
+  match getU32 b o with
+  | none => return none
+  | some (len, o1) =>
+    let mut cur := o1
+    let mut acc : Array Int := Array.mkEmpty len
+    for _ in [0:len] do
+      match getI32 b cur with
+      | none => return none
+      | some (x, nxt) =>
+        acc := acc.push x
+        cur := nxt
+    return some (acc.toList, cur)
+
+def putLLB (b : Array UInt8) (xss : List (List Int)) : Array UInt8 := Id.run do
+  let mut out := putU32 b xss.length
+  for xs in xss do
+    out := putIntListB out xs
+  return out
+
+def getLLB (b : Array UInt8) (o : Nat) : Option (List (List Int) × Nat) := Id.run do
+  match getU32 b o with
+  | none => return none
+  | some (len, o1) =>
+    let mut cur := o1
+    let mut acc : Array (List Int) := Array.mkEmpty len
+    for _ in [0:len] do
+      match getIntListB b cur with
+      | none => return none
+      | some (xs, nxt) =>
+        acc := acc.push xs
+        cur := nxt
+    return some (acc.toList, cur)
+
+def putArrLLB (b : Array UInt8) (arr : Array (List (List Int))) : Array UInt8 := Id.run do
+  let mut out := putU32 b arr.size
+  for xss in arr do
+    out := putLLB out xss
+  return out
+
+def getArrLLB (b : Array UInt8) (o : Nat) : Option (Array (List (List Int)) × Nat) := Id.run do
+  match getU32 b o with
+  | none => return none
+  | some (len, o1) =>
+    let mut cur := o1
+    let mut acc : Array (List (List Int)) := Array.mkEmpty len
+    for _ in [0:len] do
+      match getLLB b cur with
+      | none => return none
+      | some (xss, nxt) =>
+        acc := acc.push xss
+        cur := nxt
+    return some (acc, cur)
+
+def saveIncWasmDisk (store : String) (st : IncWasmState) : IO Unit := do
+  try
+    IO.FS.createDirAll s!"{store}/inc"
+    let mut b : Array UInt8 := #[]
+    b := putU32 b 2 -- version
+    b := putStrB b st.tqRsdc
+    b := putStrB b st.tqRsc
+    b := putI32 b st.layBits
+    b := putU32 b st.n
+    b := putU32 b st.rtBase
+    b := putIntListB b (st.rts.map Int.ofNat)
+    b := putLLB b st.eqt
+    b := putU32 b (if st.hasEq then 1 else 0)
+    b := putU32 b (if st.hasArena then 1 else 0)
+    b := putU32 b (if st.closed then 1 else 0)
+    b := putIntListB b st.sigBytes
+    b := putLLB b st.ss.toList
+    b := putLLB b st.slices.toList
+    b := putArrLLB b st.cen1
+    b := putArrLLB b st.cen2
+    b := putLLB b st.biBeta.toList
+    b := putIntListB b st.biLoops
+    b := putLLB b st.biEdges.toList
+    b := putStrB b st.rawQ
+    b := putStrB b st.wasmQ
+    let tmp := s!"{store}/inc/.wasm.tmp"
+    IO.FS.writeBinFile tmp (ByteArray.mk b)
+    IO.FS.rename tmp s!"{store}/inc/wasm.bin"
+  catch _ => pure ()
+
+def loadIncWasmDisk (store : String) : IO (Option IncWasmState) := do
+  let p := s!"{store}/inc/wasm.bin"
+  if !(← System.FilePath.pathExists p) then return none
+  try
+    let ba ← IO.FS.readBinFile p
+    let b := ba.data
+    let some (ver, o1) := getU32 b 0 | return none
+    if ver != 2 then return none
+    let some (tqRsdc, o2) := getStrB b o1 | return none
+    let some (tqRsc, o3) := getStrB b o2 | return none
+    let some (layBits, o3b) := getI32 b o3 | return none
+    let some (n, o4) := getU32 b o3b | return none
+    let some (rtBase, o5) := getU32 b o4 | return none
+    let some (rtsI, o6) := getIntListB b o5 | return none
+    let some (eqt, o7) := getLLB b o6 | return none
+    let some (hasEqU, o8) := getU32 b o7 | return none
+    let some (hasArenaU, o9) := getU32 b o8 | return none
+    let some (closedU, o10) := getU32 b o9 | return none
+    let some (sigBytes, o11) := getIntListB b o10 | return none
+    let some (ssL, o12) := getLLB b o11 | return none
+    let some (slicesL, o13) := getLLB b o12 | return none
+    let some (cen1, o14) := getArrLLB b o13 | return none
+    let some (cen2, o15) := getArrLLB b o14 | return none
+    let some (biBetaL, o16) := getLLB b o15 | return none
+    let some (biLoops, o17) := getIntListB b o16 | return none
+    let some (biEdgesL, o18) := getLLB b o17 | return none
+    let some (rawQ, o19) := getStrB b o18 | return none
+    let some (wasmQ, _) := getStrB b o19 | return none
+    let rawR ← readQDir store rawQ false
+    if !rawR.ok then return none
+    let biBetaArr := biBetaL.toArray
+    return some {
+      tqRsdc := tqRsdc
+      tqRsc := tqRsc
+      layBits := layBits
+      n := n
+      rtBase := rtBase
+      rts := rtsI.map Int.toNat
+      eqt := eqt
+      hasEq := hasEqU != 0
+      hasArena := hasArenaU != 0
+      closed := closedU != 0
+      sigBytes := sigBytes
+      ss := ssL.toArray
+      slices := slicesL.toArray
+      cen1 := cen1
+      cen2 := cen2
+      biBeta := biBetaArr
+      biLoops := biLoops
+      biEdges := biEdgesL.toArray
+      biBetaMap := if biBetaArr.isEmpty then none else some (buildBetaMap biBetaArr)
+      rawQ := rawQ
+      wasmQ := wasmQ
+      rawWasm := rawR.bytes
+    }
+  catch _ => return none
+
+-- Same index space as `compileFrom`. Runtime bodies call absolute indices
+-- (bump, runtimeFailure, the generated slot query). A shorter prefix leaves
+-- those calls past the last defined function.
+def rtIndexSpace (lay : Rsc.Layers) : List Nat :=
+  List.range (Rsc.runtimeCountWithLayers lay)
+
+-- Try to lower only the changed functions in `emN.bodySlices` and patch Section 10
+-- of `prev.rawWasm` in place. Returns `some (rawBytes, changedCount, newState)` on hit.
+def tryPatchIncWasm (lay : Rsc.Layers) (store tqRsdc tqRsc : String) (emN : EmitNFOut)
+    (incWasmRef : IO.Ref (Option IncWasmState)) : IO (Option (ByteArray × Nat × IncWasmState)) := do
+  if (← IO.getEnv "RSD_NO_PATCH").isSome then return none
+  if emN.bodySlices.isEmpty then return none
+  if lay.arr || lay.tail || lay.qbe || lay.cte || lay.reg || lay.fuse || lay.facts then return none
+  let mut prevOpt ← incWasmRef.get
+  if prevOpt.isNone then
+    prevOpt ← loadIncWasmDisk store
+  match prevOpt with
+  | none => return none
+  | some prev =>
+    let n := emN.bodySlices.size
+    let wantBits := layBitsOf lay
+    if prev.tqRsdc != tqRsdc || prev.tqRsc != tqRsc || prev.layBits != wantBits then return none
+    if prev.n != n || prev.sigBytes != emN.sigBytes || prev.closed then return none
+    if prev.ss.size != n || prev.slices.size != n || prev.cen1.size != n || prev.cen2.size != n then return none
+    let mut changed : Array Nat := #[]
+    for i in [0:n] do
+      if emN.bodySlices.get! i != prev.slices.get! i then
+        changed := changed.push i
+    if changed.size > 32 then return none
+    if changed.isEmpty then
+      return some (prev.rawWasm, 0, prev)
+    let betaMap : Map :=
+      if Rsc.biOnWithLayers lay then
+        match prev.biBetaMap with
+        | some m => m
+        | none => buildBetaMap prev.biBeta
+      else map0 0
+    if Rsc.biOnWithLayers lay then
+      if prev.biBeta.size != n || prev.biEdges.size != n then return none
+      for i in changed do
+        let s := prev.ss.get! i
+        let sl := emN.bodySlices.get! i
+        match scanOneBiFn lay i s sl with
+        | none => return none
+        | some fn =>
+          if !checkIncBiFn n prev.ss betaMap prev.biBeta prev.biEdges i fn then
+            return none
+    let bi0 : Rsc.BiPlan :=
+      if Rsc.biOnWithLayers lay then
+        { flow := { beta := betaMap, loops := prev.biLoops }, base := 0, free := map0 0 }
+      else {}
+    let tbl := Rsc.tableWithLayers lay
+    let ssList := prev.ss.toList
+    let mut cen1New := prev.cen1
+    for i in changed do
+      let s := prev.ss.get! i
+      let sl := emN.bodySlices.get! i
+      let fs1i := Rsc.lowerFnsWithLayers lay Rsc.dgNone bi0 tbl (Rsc.runtimeCountWithLayers lay) [] ssList [] [] [] [] 0 n i [s] (1 :: sl ++ [0]) Rsc.cenEmpty
+      if fs1i.ok != Rsc.profile.cOk then return none
+      cen1New := cen1New.set! i (Rsc.revW fs1i.cen.es [])
+    let fullCen1 := combineCens cen1New
+    let closedNew := Rsc.memW fullCen1 [6, 0]
+    let eqtNew := Rsc.eqTysOf Rsc.dgNone fullCen1 fullCen1
+    let hasEqNew := Rsc.hasEqOf fullCen1
+    let hasArenaNew := Rsc.hasArenaMark fullCen1
+    if closedNew || eqtNew != prev.eqt || hasEqNew != prev.hasEq || hasArenaNew != prev.hasArena then
+      return none
+    let mut cen2New := prev.cen2
+    if !hasEqNew && !hasArenaNew && eqtNew.isEmpty then
+      cen2New := cen1New
+    else
+      let eqb1 := Rsc.runtimeCountWithLayers lay + n
+      let bi1 := { bi0 with base := eqb1 + eqtNew.length }
+      for i in changed do
+        let s := prev.ss.get! i
+        let sl := emN.bodySlices.get! i
+        let fs2i := Rsc.lowerFnsWithLayers lay Rsc.dgNone bi1 tbl (Rsc.runtimeCountWithLayers lay) [] ssList [] [] [] eqtNew eqb1 n i [s] (1 :: sl ++ [0]) Rsc.cenEmpty
+        if fs2i.ok != Rsc.profile.cOk then return none
+        cen2New := cen2New.set! i (Rsc.revW fs2i.cen.es [])
+    let rtsNew := rtIndexSpace lay
+    if rtsNew != prev.rts then return none
+    let rtBase := prev.rtBase
+    let tbl2 := Rsc.bindRt (Rsc.rtMapOf rtsNew) tbl
+    let eqb := rtBase + n
+    let bi3 := { bi0 with base := eqb + eqtNew.length }
+    let mut patches : List (Nat × Array UInt8) := []
+    for i in changed do
+      let s := prev.ss.get! i
+      let sl := emN.bodySlices.get! i
+      let fsi := Rsc.lowerFnsWithLayers lay Rsc.dgNone bi3 tbl2 rtBase [] ssList [] [] [] eqtNew eqb n i [s] (1 :: sl ++ [0]) Rsc.cenEmpty
+      if fsi.ok != Rsc.profile.cOk then return none
+      let wfns := if Rsc.biOnWithLayers lay then fsi.fns
+        else Rsc.arenaPublicFnsWithLayers Rsc.dgNone lay [] [s] fsi.fns
+      let codeIdx := if Rsc.biOnWithLayers lay then bi3.base + i else rtBase + i
+      match wfns with
+      | [wfn] =>
+        let body := Rsc.encodeLocals wfn.locals ++ wfn.code
+        let enc := intListToU8Arr (Rsc.lebU body.length ++ body)
+        patches := patches ++ [(codeIdx, enc)]
+      | _ => return none
+    match patchWasmCodeSection prev.rawWasm patches with
+    | none => return none
+    | some newRawWasm =>
+      let newState : IncWasmState := {
+        prev with
+        slices := emN.bodySlices
+        cen1 := cen1New
+        cen2 := cen2New
+        biBetaMap := if Rsc.biOnWithLayers lay then some betaMap else none
+        rawWasm := newRawWasm
+      }
+      return some (newRawWasm, changed.size, newState)
+
+def rscReason (c : Int) : String :=
+  if c == Rsc.profile.cTrunc then "[rscm_truncated]"
+  else if c == Rsc.profile.cHeader then "[rscm_bad_header]"
+  else if c == Rsc.profile.cType then "[rscm_bad_type]"
+  else if c == Rsc.profile.cBody then "[rscm_bad_body]"
+  else if c == Rsc.profile.cTrail then "[rscm_trailing]"
+  else if c == Rsc.profile.cVar then "[rscm_bad_var]"
+  else if c == Rsc.profile.cCall then "[rscm_bad_call]"
+  else if c == Rsc.profile.cArity then "[rscm_arity]"
+  else if c == Rsc.profile.cLayerBits then "[layer_bits]"
+  else if c == Rsc.profile.cTmpl then "[rscm_no_template]"
+  else if c == Rsc.profile.cHole then "[rscm_hole]"
+  else if c == Rsc.profile.cRef then "[rscm_bad_ref]"
+  else if c == Rsc.profile.cRefKind then "[rscm_ref_kind]"
+  else if c == Rsc.profile.cTypeMis then "[rscm_type_mismatch]"
+  else if c == Rsc.profile.cWide then "[result_too_wide]"
+  else if c == Rsc.profile.cUnsup + 100 then "[eq_type]"
+  -- the stage's refusal under its word (rsc/rsc.rsd `lrcRefused`): the class of the cause
+  -- (lib/lrc/FromWire.rsd `Residue`, `refusalClass`) and the function it stopped at (999 for any later one)
+  else if c ≥ Rsc.lrcRefusedBase then s!"[lrc_refused class={(c - Rsc.lrcRefusedBase) / 1000} function={(c - Rsc.lrcRefusedBase) % 1000}]"
+  else if c ≥ Rsc.profile.cUnsup then s!"[unsupported_{c - Rsc.profile.cUnsup}]"
+  else s!"[rscm_{c}]"
+
+def writeMod (store modQ : String) (tq : String × String × String)
+    (closureQ wasmQ rawQ rscmQ : String) (entry ret arity : Int) (procStep : Option Int)
+    (files : List (String × String)) (nfLines : String) (paramTys : List Int) (wireArena : Bool) : IO Unit := do
+  if files.any (fun (p, _) => p.contains '\n') then return
+  IO.FS.createDirAll s!"{store}/mod"
+  let mut lines : Array String := #[
+    "v3",
+    s!"tq_rsdc {tq.1}",
+    s!"tq_rsc {tq.2.1}",
+    s!"tq_host {tq.2.2}",
+    s!"closure_q {closureQ}",
+    s!"derivation_q {modDerivationQ modQ tq closureQ files (wasmQ, entry, ret, arity, procStep, paramTys) wireArena}",
+    s!"wasm {wasmQ}",
+    s!"wasm_raw {rawQ}",
+    s!"rscm {rscmQ}",
+    s!"entry {entry}",
+    s!"ret {ret}",
+    s!"arity {arity}",
+    s!"files {files.length}"
+  ]
+  if let some step := procStep then
+    lines := lines.push s!"proc_step {step}"
+  if wireArena then
+    lines := lines.push "wire_arena 1"
+  if !paramTys.isEmpty then
+    lines := lines.push s!"params {String.intercalate "," (paramTys.map toString)}"
+  for (p, h) in files do
+    lines := lines.push (fileObservationLine p h)
+  let body := "\n".intercalate lines.toList ++ "\n" ++ nfLines
+  let tmp := s!"{store}/mod/.tmp-{modQ.take 16}-{← IO.monoNanosNow}"
+  IO.FS.writeFile tmp body
+  IO.FS.rename tmp s!"{store}/mod/{modQ}"
+
+-- ============================================================================
+-- MST-NF Layer-3 incremental direct front-end (`IncDirectState`):
+-- Re-parses, qualifies, desugars, and `ckOne`-checks only changed top-level
+-- `def` chunks (up to 32 per step), preserving 100% parity with `emitStagesDirect`
+-- and feeding per-function read-set jobs directly to `Lib.Incr.LrcPipeline`.
+-- ============================================================================
+
+structure IncDirectBank where
+  entry : String
+  top : Int
+  st : St
+  e2 : Env
+  sigMap : RsdcNF.StrMap Sig
+  structDefs : Env
+  pk : WireTables
+  recs : List Int
+  fsArr : Array Fn
+  ordArr : Array Int
+  ordPos : Array Int
+  fnMap : RsdcNF.StrMap Int
+  placed : List Fn
+  placedChunks : Array (List Int)
+  placedJobs : Array Lib.FnNF.Job
+  prefixBytes : List Int
+  structChunks : Array (List Int)
+  rawChunks : Array (List Int)
+  bodyReads : Array (List Int)
+  hasDefaults : Bool
+  mainWire : Int
+  mainPs : List Int
+  mainRet : Int
+  procStep : Option Int
+  chunkCursor : Nat := 1000000000
+
+structure IncDirectState where
+  cur : IncDirectBank
+  banks : List IncDirectBank := []
+
+def emitStagesDirectFull (clk : Clock) (entry : String) (s : String)
+    (incRef : Option (IO.Ref (Option IncDirectState)) := none)
+    : IO (EmitOut × Option (Array Lib.FnNF.Job)) := do
+  let bs : List Int := utf8ToIntList s
+  let st := parseSrc 0 bs
+  clk.mark "r_parse"
+  if st.err != 0 then
+    return ({ err := Int.ofNat st.err, stage := "parse", pos := st.pos, rscm := [], mainWire := -1, mainPs := [], mainRet := 0 }, none)
+  if st.root < 0 then
+    return ({ err := 1, stage := "parse", pos := st.pos, rscm := [], mainWire := -1, mainPs := [], mainRet := 0 }, none)
+  let top := fd 0 st st.root 1
+  let st1 := qualDecls st top []
+  let e0 := walk st1 0 top (emptyEnv 0)
+  clk.mark "r_sigs"
+  if e0.err != 0 then
+    return ({ err := e0.err, stage := "sigs", pos := walkPos st1 0 top (emptyEnv 0), rscm := [], mainWire := -1, mainPs := [], mainRet := 0 }, none)
+  let st2 := if cellLen e0.heads == 0 && e0.abs.isEmpty then st1 else qExB st1 e0 top [] [] []
+  let e1 := walk st2 1 top e0
+  clk.mark "r_fields"
+  if e1.err != 0 then
+    return ({ err := e1.err, stage := "fields", pos := walkPos st2 1 top e0, rscm := [], mainWire := -1, mainPs := [], mainRet := 0 }, none)
+  let (e2, sigMap) := RsdcNF.walk2Fast st2 top e1
+  clk.mark "r_types"
+  if e2.err != 0 then
+    return ({ err := e2.err, stage := "types", pos := walkPos st2 2 top e1, rscm := [], mainWire := -1, mainPs := [], mainRet := 0 }, none)
+  let st3 := RsdcNF.qExCFast st2 e2 sigMap top [] [] [] []
+  let structDefs := indexStructDefaults st3 top e2
+  let st := desugar st3 structDefs top top [] 0
+  let cf := ckFile st e2 top
+  clk.mark "r_check"
+  if cf != 0 then
+    return ({ err := cf, stage := "check", pos := ckErrPos st e2 top, rscm := [], mainWire := -1, mainPs := [], mainRet := 0 }, none)
+  let scc := recStructsOf e2.heads e2.fields e2.icts e2.iargs
+  let ae := if scc.err != 0 then scc.err else checkHeapTypes e2 scc.recs
+  if ae != 0 then
+    return ({ err := ae, stage := "arena", pos := if scc.err != 0 then cellAt e2.heads 0 else arenaErrPos e2.heads e2.fields scc.recs, rscm := [], mainWire := -1, mainPs := [], mainRet := 0 }, none)
+  let recs := scc.recs
+  let pk := packEF e2.fields e2.heads e2.icts e2.iargs 0 recs false
+  if checkTypeDepth pk e2.heads e2.sigs != 0 then
+    return ({ err := 9, stage := "emit", pos := depthErrPos pk e2.heads e2.sigs, rscm := [], mainWire := -1, mainPs := [], mainRet := 0 }, none)
+  clk.mark "r_arena"
+  let raw := RsdcNF.gatherFast st sigMap top
+  let (fnsArr, bodyReadsRaw) := RsdcNF.fillReadsFast st raw
+  let fs0 := fnsArr.toList
+  if ckMixed 2 fs0 != 0 then
+    return ({ err := ckMixed 2 fs0, stage := "check", pos := ckErrPos st e2 top, rscm := [], mainWire := -1, mainPs := [], mainRet := 0 }, none)
+  let fs := setPart 2 fs0 (fuelBudget 0)
+  let fsArr := fs.toArray
+  let ordArr := RsdcNF.orderFnsFast st fsArr
+  let placed := (ordArr.map (fun oi => fsArr.get! oi.toNat)).toList
+  clk.mark "r_order"
+  let (wire, ps, ret, procStep, _) := entryMetadata st e2 fsArr ordArr 0 entry
+  let cp : CheckedProgram := {
+    err := 0, pos := -1, stage := 0, st := st, env := e2, pk := pk, recs := recs,
+    placed := placed, nPre := 0, bud := fuelBudget 0, wholeSet := 0, reason := [] }
+  let out : EmitOut := { err := 0, stage := "", pos := -1, rscm := [], mainWire := wire, mainPs := ps, mainRet := ret, procStep := procStep, checked := some cp }
+  let mut jobsOpt : Option (Array Lib.FnNF.Job) := none
+  if let some ref := incRef then
+    let priorBanks : List IncDirectBank := match ← ref.get with
+      | none => []
+      | some p => (p.cur :: p.banks).take 5
+    let src := utf8ToIntArray s
+    let n := fsArr.size
+    let ordPos := RsdcNF.ordPosOf n ordArr
+    let fnMap := RsdcNF.fnMapOf st fsArr
+    let hasDefs := fsArr.any (fnHasDefaults st)
+    let mut savedOk := false
+    if n > 0 && !hasDefs then
+      if let some declStarts := scanTopDeclStarts src then
+        if !declStarts.isEmpty then
+          let mut sChunks : Array (List Int) := #[]
+          let mut rChunks : Array (List Int) := #[]
+          for idx in [0:declStarts.size] do
+            let (isStruct, a) := declStarts.get! idx
+            let b := if idx + 1 < declStarts.size then (declStarts.get! (idx + 1)).2 else src.size
+            let ch := (src.extract a b).toList
+            if isStruct then sChunks := sChunks.push ch else rChunks := rChunks.push ch
+          if rChunks.size == n then
+            let pfx := (src.extract 0 (declStarts.get! 0).2).toList
+            let placedChunks := ordArr.map (fun oi => rChunks.get! oi.toNat)
+            let placedJobs := Lib.Incr.LrcPipeline.buildDirectJobs cp (some placedChunks)
+            let bank : IncDirectBank := {
+              entry := entry
+              top := top
+              st := st
+              e2 := e2
+              sigMap := sigMap
+              structDefs := structDefs
+              pk := pk
+              recs := recs
+              fsArr := fsArr
+              ordArr := ordArr
+              ordPos := ordPos
+              fnMap := fnMap
+              placed := placed
+              placedChunks := placedChunks
+              placedJobs := placedJobs
+              prefixBytes := pfx
+              structChunks := sChunks
+              rawChunks := rChunks
+              bodyReads := bodyReadsRaw
+              hasDefaults := hasDefs
+              mainWire := wire
+              mainPs := ps
+              mainRet := ret
+              procStep := procStep
+              chunkCursor := 1000000000
+            }
+            ref.set (some { cur := bank, banks := priorBanks })
+            jobsOpt := some placedJobs
+            savedOk := true
+    if !savedOk then
+      ref.set none
+  return (out, jobsOpt)
+
+partial def putChunkSuffixes (pool : Map) (p rem : Int) : List Int → Map
+  | [] => pool
+  | x :: xs =>
+    let pool1 := (ins pool (0 - p - 1) rem p (p + rem) (x :: xs)).m
+    putChunkSuffixes pool1 (p + 1) (rem - 1) xs
+
+private def tryOneIncBank (clk : Clock) (entry : String) (pfxNew : List Int)
+    (sChunksNew rChunksNew : Array (List Int)) (prev : IncDirectBank)
+    : IO (Option (IncDirectBank × EmitOut × Array Lib.FnNF.Job)) := do
+  if prev.entry != entry || prev.hasDefaults || prev.fsArr.size == 0 then
+    return none
+  let n := prev.fsArr.size
+  if sChunksNew.size != prev.structChunks.size || rChunksNew.size != n || prev.rawChunks.size != n then
+    return none
+  if pfxNew != prev.prefixBytes || sChunksNew != prev.structChunks then
+    return none
+  let mut changedRaw : Array (Nat × List Int) := #[]
+  for dIdx in [0:n] do
+    let ch := rChunksNew.get! dIdx
+    if ch != prev.rawChunks.get! dIdx then
+      changedRaw := changedRaw.push (dIdx, ch)
+  if changedRaw.size > 32 then
+    return none
+  if changedRaw.isEmpty then
+    clk.mark "r_inc_direct_cutoff"
+    let cpPrev : CheckedProgram := {
+      err := 0, pos := -1, stage := 0, st := prev.st, env := prev.e2, pk := prev.pk, recs := prev.recs,
+      placed := prev.placed, nPre := 0, bud := fuelBudget 0, wholeSet := 0, reason := [] }
+    return some (prev, {
+      err := 0, stage := "", pos := -1, rscm := [], mainWire := prev.mainWire,
+      mainPs := prev.mainPs, mainRet := prev.mainRet, procStep := prev.procStep,
+      checked := some cpPrev }, prev.placedJobs)
+  let mut stCur := prev.st
+  let mut fsArrCur := prev.fsArr
+  let mut rawChunksCur := prev.rawChunks
+  let mut placedChunksCur := prev.placedChunks
+  let mut bodyReadsCur := prev.bodyReads
+  let mut curCursor : Nat := prev.chunkCursor
+  let mut fastJobsOk := true
+  let mut changedMask : Array Bool := Array.mkArray n false
+  let mut sigChangedMask : Array Bool := Array.mkArray n false
+  let mut anySigChanged := false
+  let mut sigsCur := prev.e2.sigs
+  let mut sigMapCur := prev.sigMap
+  let mut workItems : Array (Nat × List Int × Int × Int) := #[]
+  -- Pass 1: parse + qExB each edited declaration and collect any signature updates.
+  for (rawIdx, ch) in changedRaw do
+    changedMask := changedMask.set! rawIdx true
+    let oldFn := prev.fsArr.get! rawIdx
+    if ch.length > 4096 || procContSeed stCur oldFn.node != 0 then
+      return none
+    let pos1 : Nat := if curCursor > stCur.input.size + 100000000 then curCursor else stCur.input.size + 100000000
+    let poolInit := putChunkSuffixes stCur.pool (Int.ofNat pos1) (Int.ofNat ch.length) ch
+    let stInit : St := {
+      pool := poolInit, nodes := stCur.nodes, input := stCur.input, cur := ch,
+      nxt := stCur.nxt, pos := pos1,
+      line := 0, col := 0, indent := 0, err := 0, ret := -1, root := -1, depth := 0, cutCol := -1 }
+    let stD0 := parseFile stInit
+    if stD0.err != 0 || stD0.root < 0 then
+      return none
+    let topD0 := fd 0 stD0 stD0.root 1
+    if fd 0 stD0 topD0 0 != 19 || fd 0 stD0 topD0 2 >= 0 || spineHasDo stD0 topD0 then
+      return none
+    let stD1 := if cellLen prev.e2.heads == 0 && prev.e2.abs.isEmpty then stD0 else qExB stD0 prev.e2 topD0 [] [] []
+    let dNode0 := fd 0 stD1 topD0 1
+    if fd 0 stD1 dNode0 0 != 20 then
+      return none
+    let nmNode0 := fd 0 stD1 dNode0 1
+    let qs0 := qsp 0 stD1 nmNode0
+    let na0 := nthI qs0 0
+    let nb0 := nthI qs0 1
+    let fnName := RsdcNF.spanStr prev.st oldFn.na oldFn.nb
+    if RsdcNF.spanStr stD1 na0 nb0 != fnName then
+      return none
+    let sigNode0 := fd 0 stD1 dNode0 2
+    if (defDefaults stD1 (fd 0 stD1 sigNode0 1)).xs.any (· >= 0) then
+      return none
+    let locs0 := bindLocs stD1 prev.e2.heads (fd 0 stD1 sigNode0 1)
+    if locs0.err != 0 then
+      return none
+    let ar0 := takeArrows stD1 prev.e2.heads (tysOf locs0.xs) (fd 0 stD1 sigNode0 2)
+    if ar0.err != 0 || ar0.ret == 0 then
+      return none
+    let part0 := fd 0 stD1 sigNode0 3
+    curCursor := pos1 + ch.length + 64
+    stCur := { stD1 with pos := curCursor }
+    let sigDiff := ar0.xs != oldFn.ps || ar0.ret != oldFn.ret
+    let partDiff := (part0 != 0) != (oldFn.part != 0)
+    if sigDiff || partDiff then
+      fastJobsOk := false
+    if sigDiff then
+      let (sigsNext, sgNewOpt) := Id.run do
+        let mut found := false
+        let mut sgMade : Option Sig := none
+        let mut acc : Array Sig := Array.mkEmpty sigsCur.length
+        for sg in sigsCur do
+          if !found && RsdcNF.spanStr prev.st sg.a sg.b == fnName then
+            let sgN : Sig := { sg with ret := ar0.ret, ps := ar0.xs }
+            acc := acc.push sgN
+            found := true
+            sgMade := some sgN
+          else
+            acc := acc.push sg
+        return (acc.toList, sgMade)
+      match sgNewOpt with
+      | none => return none
+      | some sgNew =>
+        sigsCur := sigsNext
+        sigMapCur := RsdcNF.StrMap.insert sigMapCur fnName sgNew
+        sigChangedMask := sigChangedMask.set! rawIdx true
+        anySigChanged := true
+    workItems := workItems.push (rawIdx, ch, topD0, part0)
+  let e2Cur : Env :=
+    if !anySigChanged then prev.e2
+    else { prev.e2 with
+      sigs := sigsCur,
+      sigNames := if prev.e2.indexed then indexSigs stCur sigsCur emptySigNameIndex else prev.e2.sigNames }
+  let structDefsCur : Env :=
+    if !anySigChanged then prev.structDefs
+    else { prev.structDefs with
+      sigs := sigsCur,
+      sigNames := if prev.structDefs.indexed then indexSigs stCur sigsCur emptySigNameIndex else prev.structDefs.sigNames }
+  -- If any signature changed, validate type depth and re-parse unchanged callers into workItems.
+  if anySigChanged then
+    if checkTypeDepth prev.pk e2Cur.heads e2Cur.sigs != 0 then
+      return none
+    for uIdx in [0:n] do
+      if !(changedMask.get! uIdx) then
+        let uFn := prev.fsArr.get! uIdx
+        let refsChanged :=
+          uFn.cals.any (fun c => c >= 0 && c.toNat < n && sigChangedMask.get! c.toNat) ||
+          (prev.bodyReads.get! uIdx).any (fun c => c >= 0 && c.toNat < n && sigChangedMask.get! c.toNat)
+        if refsChanged then
+          if workItems.size >= 32 then
+            return none
+          let uCh := prev.rawChunks.get! uIdx
+          if uCh.length > 4096 || procContSeed stCur uFn.node != 0 then
+            return none
+          let pos1 : Nat := if curCursor > stCur.input.size + 100000000 then curCursor else stCur.input.size + 100000000
+          let poolInit := putChunkSuffixes stCur.pool (Int.ofNat pos1) (Int.ofNat uCh.length) uCh
+          let stInit : St := {
+            pool := poolInit, nodes := stCur.nodes, input := stCur.input, cur := uCh,
+            nxt := stCur.nxt, pos := pos1,
+            line := 0, col := 0, indent := 0, err := 0, ret := -1, root := -1, depth := 0, cutCol := -1 }
+          let stU0 := parseFile stInit
+          if stU0.err != 0 || stU0.root < 0 then
+            return none
+          let topU0 := fd 0 stU0 stU0.root 1
+          if fd 0 stU0 topU0 0 != 19 || fd 0 stU0 topU0 2 >= 0 || spineHasDo stU0 topU0 then
+            return none
+          let stU1 := if cellLen e2Cur.heads == 0 && e2Cur.abs.isEmpty then stU0 else qExB stU0 e2Cur topU0 [] [] []
+          let dNodeU := fd 0 stU1 topU0 1
+          if fd 0 stU1 dNodeU 0 != 20 then
+            return none
+          let partU0 := fd 0 stU1 (fd 0 stU1 dNodeU 2) 3
+          curCursor := pos1 + uCh.length + 64
+          stCur := { stU1 with pos := curCursor }
+          workItems := workItems.push (uIdx, uCh, topU0, partU0)
+  -- Pass 2: qualify, desugar, type-check, and extract call/body reads under updated signatures.
+  for (wIdx, wCh, topW0, part0) in workItems do
+    let oldFn := prev.fsArr.get! wIdx
+    let stW2 := RsdcNF.qExCFast stCur e2Cur sigMapCur topW0 [] [] [] []
+    let stW := desugar stW2 structDefsCur prev.top topW0 [] 0
+    if stW.err != 0 then
+      return none
+    let dNode := fd 0 stW topW0 1
+    if fd 0 stW dNode 0 != 20 then
+      return none
+    let nmNode := fd 0 stW dNode 1
+    let qs := qsp 0 stW nmNode
+    let naD := nthI qs 0
+    let nbD := nthI qs 1
+    if RsdcNF.spanStr stW naD nbD != RsdcNF.spanStr prev.st oldFn.na oldFn.nb then
+      return none
+    let sigNode := fd 0 stW dNode 2
+    let locs := bindLocs stW e2Cur.heads (fd 0 stW sigNode 1)
+    if locs.err != 0 then
+      return none
+    let ar := takeArrows stW e2Cur.heads (tysOf locs.xs) (fd 0 stW sigNode 2)
+    if ar.err != 0 || ar.ret == 0 then
+      return none
+    let ce := ckOne stW e2Cur dNode
+    if ce != 0 then
+      return none
+    let reads := RsdcNF.fnReadsGo stW fsArrCur prev.fnMap dNode ⟨#[], #[]⟩
+    let csD := reads.calls.toList
+    let brD := RsdcNF.dedup reads.bodies.toList []
+    if oldFn.ps.isEmpty || ar.xs.isEmpty ||
+        RsdcNF.dedup csD [] != RsdcNF.dedup oldFn.cals [] ||
+        brD != prev.bodyReads.get! wIdx then
+      fastJobsOk := false
+    let (partInit, budInit) :=
+      if (part0 != 0) == (oldFn.part != 0) then (oldFn.part, oldFn.bud) else (part0, 0)
+    let fNew : Fn := {
+      oldFn with
+      na := naD, nb := nbD, ps := ar.xs, ret := ar.ret,
+      part := partInit, bud := budInit, node := dNode, cals := csD }
+    if fnHasDefaults stW fNew then
+      return none
+    stCur := { stW with pos := curCursor }
+    fsArrCur := fsArrCur.set! wIdx fNew
+    rawChunksCur := rawChunksCur.set! wIdx wCh
+    bodyReadsCur := bodyReadsCur.set! wIdx brD
+    let placedIdx := (prev.ordPos.get! wIdx).toNat
+    placedChunksCur := placedChunksCur.set! placedIdx wCh
+  -- Verify mixed-recursion and recompute placement order if any signature or call edge changed.
+  let mut fsArrFinal := fsArrCur
+  let mut ordArrFinal := prev.ordArr
+  let mut ordPosFinal := prev.ordPos
+  let mut placedChunksFinal := placedChunksCur
+  if !fastJobsOk then
+    let fs0List := fsArrCur.toList
+    if ckMixed 2 fs0List != 0 then
+      return none
+    let fsSet := (setPart 2 fs0List (fuelBudget 0)).toArray
+    let ordNew := RsdcNF.orderFnsFast stCur fsSet
+    fsArrFinal := fsSet
+    ordArrFinal := ordNew
+    if ordNew != prev.ordArr then
+      ordPosFinal := RsdcNF.ordPosOf n ordNew
+      placedChunksFinal := ordNew.map (fun oi => rawChunksCur.get! oi.toNat)
+  let placedNew := (ordArrFinal.map (fun oi => fsArrFinal.get! oi.toNat)).toList
+  let (mainWireNew, mainPsNew, mainRetNew, procStepNew) :=
+    if anySigChanged || ordArrFinal != prev.ordArr then
+      let (w, ps, r, p, _) := entryMetadata stCur e2Cur fsArrFinal ordArrFinal 0 entry
+      (w, ps, r, p)
+    else
+      (prev.mainWire, prev.mainPs, prev.mainRet, prev.procStep)
+  let cpNew : CheckedProgram := {
+    err := 0, pos := -1, stage := 0, st := stCur, env := e2Cur, pk := prev.pk, recs := prev.recs,
+    placed := placedNew, nPre := 0, bud := fuelBudget 0, wholeSet := 0, reason := [] }
+  let placedJobsNew : Array Lib.FnNF.Job :=
+    if fastJobsOk then Id.run do
+      let mut js := prev.placedJobs
+      for (rawIdx, ch) in changedRaw do
+        let placedIdx := (prev.ordPos.get! rawIdx).toNat
+        let oldJob := js.get! placedIdx
+        js := js.set! placedIdx { oldJob with node := ch }
+      return js
+    else
+      Lib.Incr.LrcPipeline.buildDirectJobs cpNew (some placedChunksFinal)
+  clk.mark "r_inc_direct"
+  let newBank : IncDirectBank := {
+    prev with
+    st := stCur
+    e2 := e2Cur
+    sigMap := sigMapCur
+    structDefs := structDefsCur
+    fsArr := fsArrFinal
+    ordArr := ordArrFinal
+    ordPos := ordPosFinal
+    placed := placedNew
+    placedChunks := placedChunksFinal
+    placedJobs := placedJobsNew
+    rawChunks := rawChunksCur
+    bodyReads := bodyReadsCur
+    mainWire := mainWireNew
+    mainPs := mainPsNew
+    mainRet := mainRetNew
+    procStep := procStepNew
+    chunkCursor := curCursor
+  }
+  return some (newBank, {
+    err := 0, stage := "", pos := -1, rscm := [], mainWire := mainWireNew,
+    mainPs := mainPsNew, mainRet := mainRetNew, procStep := procStepNew,
+    checked := some cpNew }, placedJobsNew)
+
+def tryEmitStagesDirectInc (clk : Clock) (entry : String) (s : String)
+    (incRef : IO.Ref (Option IncDirectState))
+    : IO (Option (EmitOut × Option (Array Lib.FnNF.Job))) := do
+  if (← IO.getEnv "RSD_NO_INC").isSome then return none
+  match ← incRef.get with
+  | none => return none
+  | some prev =>
+    let src := utf8ToIntArray s
+    match scanTopDeclStarts src with
+    | none => return none
+    | some declStarts =>
+      if declStarts.isEmpty then return none
+      let pfxNew := (src.extract 0 (declStarts.get! 0).2).toList
+      let mut sChunksNew : Array (List Int) := #[]
+      let mut rChunksNew : Array (List Int) := #[]
+      for idx in [0:declStarts.size] do
+        let (isStruct, a) := declStarts.get! idx
+        let b := if idx + 1 < declStarts.size then (declStarts.get! (idx + 1)).2 else src.size
+        let ch := (src.extract a b).toList
+        if isStruct then sChunksNew := sChunksNew.push ch else rChunksNew := rChunksNew.push ch
+      let allBanks : List IncDirectBank := prev.cur :: prev.banks
+      let mut idx : Nat := 0
+      for cand in allBanks do
+        match ← tryOneIncBank clk entry pfxNew sChunksNew rChunksNew cand with
+        | some (updatedBank, emitOut, placedJobsNew) =>
+          let mut otherRev : List IncDirectBank := []
+          let mut j : Nat := 0
+          for b in allBanks do
+            if j != idx then otherRev := b :: otherRev
+            j := j + 1
+          incRef.set (some { cur := updatedBank, banks := otherRev.reverse.take 5 })
+          return some (emitOut, some placedJobsNew)
+        | none => idx := idx + 1
+      return none
+
+def emitStagesDirectCached (clk : Clock) (entry : String) (s : String)
+    (incRef : Option (IO.Ref (Option IncDirectState)))
+    : IO (EmitOut × Option (Array Lib.FnNF.Job)) := do
+  match incRef with
+  | some ref =>
+    match ← tryEmitStagesDirectInc clk entry s ref with
+    | some r => return r
+    | none => emitStagesDirectFull clk entry s (some ref)
+  | none =>
+    emitStagesDirectFull clk entry s none
+
+-- ============================================================================
+-- main
+-- ============================================================================
+
+def layersFullKey (lay : Rsc.Layers) : List Int :=
+  let b := fun (x : Bool) => if x then (1 : Int) else 0
+  [ b lay.arr, b lay.reg, b lay.tail, b lay.qbe, b lay.cte, b lay.fuse, b lay.facts,
+    b lay.rc, b lay.borrow, b lay.dropSpec, b lay.reuse, b lay.static, b lay.alloc,
+    b lay.ctor, b lay.narrow, b lay.addr64, b lay.scopedAlloc ]
+
+structure NfRefs where
+  on : Bool
+  rsdc : IO.Ref Lib.Rsd.Store.Store
+  modCache : IO.Ref (StrMap ModCacheEntry)
+  declCache : IO.Ref ScriptDeclCache
+  declBanks : IO.Ref (List ScriptDeclCache)
+  qDirCache : IO.Ref (Lean.HashMap String (String × ByteArray × String))
+  incDirect : IO.Ref (Option IncDirectState)
+  incRsdc : IO.Ref (Option IncRsdcState)
+  incWasm : IO.Ref (Option IncWasmState)
+  lrcPipeline : IO.Ref Lib.Incr.LrcPipeline.PipelineState
+  lrcGroups : IO.Ref Lib.Rsd.Store.Store
+  lrcTraces : IO.Ref Lib.Incr.LrcEmit.TraceState
+  lrcKeys : IO.Ref Lib.Incr.LrcEmit.KeyState
+  lrcReplay : IO.Ref (StrMap Lib.Incr.LrcEmit.Replay)
+  compileQbe : IO.Ref Lib.Rsd.Store.Store
+  compileQbeHits : IO.Ref Nat
+
+def nfRefsNew (on : Bool) (_store : String) : IO NfRefs := do
+  return {
+    on := on
+    rsdc := ← IO.mkRef emptyRsdcMemo
+    modCache := ← IO.mkRef StrMap.empty
+    declCache := ← IO.mkRef {}
+    declBanks := ← IO.mkRef []
+    qDirCache := ← IO.mkRef Lean.HashMap.empty
+    incDirect := ← IO.mkRef none
+    incRsdc := ← IO.mkRef none
+    incWasm := ← IO.mkRef none
+    lrcPipeline := ← IO.mkRef {}
+    lrcGroups := ← IO.mkRef emptyRsdcMemo
+    lrcTraces := ← IO.mkRef {}
+    lrcKeys := ← IO.mkRef {}
+    lrcReplay := ← IO.mkRef StrMap.empty
+    compileQbe := ← IO.mkRef emptyRsdcMemo
+    compileQbeHits := ← IO.mkRef 0
+  }
+
+private def computeModuleDeclsBanked (nf : NfRefs) (modName : String) (src : String)
+    (importedDecls : List DeclMeta) : IO (List String × List DeclMeta) := do
+  let banks ← nf.declBanks.get
+  if banks.length > 1 then
+    let (_, rawDecls) := segmentModuleDecls src
+    let nk := some (modName, importedDecls.map (fun d => (d.declName, d.allNames)), rawDecls.map (·.names))
+    let cur ← nf.declCache.get
+    if cur.namesKey != nk then
+      if let some hit := banks.find? (fun b => b.namesKey == nk) then
+        nf.declCache.set hit
+  let res ← computeModuleDeclsCached nf.declCache modName src importedDecls
+  let updated ← nf.declCache.get
+  if updated.namesKey.isSome then
+    nf.declBanks.set ((updated :: banks.filter (fun b => b.namesKey != updated.namesKey)).take 6)
+  return res
+
+-- Stat-guarded verified `<store>/q/<q>` closure object read cache.
+-- Uses C `stat(2)` signature (`fastFileStatSig`, checking dev/ino/size/mtime/ctime/nlink/quiescent);
+-- any mutation (even same-size + utimes) changes `ctime` and re-verifies via `readQDir`.
+def readQDirCached (nf : NfRefs) (incOk : Bool) (store q : String) : IO (ReadResult × String) := do
+  let path := s!"{store}/q/{q}"
+  if incOk then
+    let sig ← fastFileStatSig path
+    if sig != "" && sig.endsWith ":1" then
+      if let some (oldSig, bs, cq) := (← nf.qDirCache.get).find? path then
+        if oldSig == sig then
+          return ({ ok := true, residue := "", bytes := bs }, cq)
+    let res ← readQDir store q
+    if !res.ok then
+      return (res, "")
+    let cq := contentQ res.bytes
+    if sig != "" && sig.endsWith ":1" then
+      let sigAfter ← fastFileStatSig path
+      if sigAfter == sig then
+        nf.qDirCache.modify (fun m => m.insert path (sig, res.bytes, cq))
+    return (res, cq)
+  else
+    let res ← readQDir store q
+    if !res.ok then return (res, "")
+    return (res, contentQ res.bytes)
+
+-- A Proc entry needs the host-called driver and the Lib.Proc definitions
+-- referenced by do lowering after the REF-Q closure has been assembled.
+def procRoots (manifest : List ManifestEntry) (script : List DeclMeta) : List Int := Id.run do
+  let roots := moduleClosureRootIds manifest ["Lib.Proc"]
+  if roots.isEmpty then return []
+  let some main := script.find? (·.declName == "main") | return []
+  let st := parseFile (initSt 0 (utf8ToIntList main.slice))
+  if st.err != 0 || st.root < 0 then return []
+  let defn := fd 0 st (fd 0 st st.root 1) 1
+  let ret := fd 0 st (fd 0 st defn 2) 2
+  let head := getFn st ret
+  if fd 0 st head 0 == 1 && spanEq 0 st (fd 0 st head 1) (fd 0 st head 2) "Proc" then
+    return roots
+  return []
+
+private def qmapHasActionKey (target : List Int) : Lib.Rsd.Store.QMap Lib.Incr.LrcEmit.KeyEntry → Bool
+  | .leaf => false
+  | .node _ l _ entry r =>
+    entry.action.2.1 == target || qmapHasActionKey target l || qmapHasActionKey target r
+
+-- The checked production path and the comparison use the same admitted
+-- declarations, optimized pipeline, runtime and module layout.
+def compileCheckedGroups (clk : Clock) (lay : Rsc.Layers) (cp : CheckedProgram)
+    (cfg : Lib.FnNF.Cfg) (dir : String) (memo : IO.Ref Lib.Rsd.Store.Store)
+    (traces : IO.Ref Lib.Incr.LrcEmit.TraceState) (keys : IO.Ref Lib.Incr.LrcEmit.KeyState)
+    (pipeRef : IO.Ref Lib.Incr.LrcPipeline.PipelineState)
+    (placedJobsOpt : Option (Array Lib.FnNF.Job))
+    (audit : Option (String × IO.Ref (StrMap Lib.Incr.LrcEmit.Replay))) :
+    IO (Except String Rsc.Out) := do
+  if !(Rsc.layerConflict lay).isEmpty then
+    return Except.error (Rsdc.LrcEmit.refusalText (.layerBad Rsc.profile.cLayerBits))
+  let incPipeOn := (← IO.getEnv "RSD_NO_INC").isNone && (← IO.getEnv "RSD_NO_INC_PIPELINE").isNone
+  let pState0 ← pipeRef.get
+  let layKey := layersFullKey lay
+  let snapCfg : List Int := Lib.FnNF.encLL [layKey, cfg.compilerQ, cfg.profileQ]
+  let admittedRes : Except Rsdc.LrcEmit.Refusal (Rsdc.LrcEmit.Admitted × Lib.Incr.LrcPipeline.LowerMemoState) :=
+    if incPipeOn then
+      Lib.Incr.LrcPipeline.admitCheckedMemo lay cp [] placedJobsOpt pState0.lowerMemo
+    else
+      (Rsdc.LrcEmit.admitChecked lay cp).map (fun a => (a, pState0.lowerMemo))
+  match admittedRes with
+  | Except.error err => return Except.error (Rsdc.LrcEmit.refusalText err)
+  | Except.ok (a, lowerMemo1) =>
+    clk.mark "c_direct_lower"
+    -- Mokhov §5.3 Early Cutoff #1: identical lowered DirectOut under same layer/config -> reuse Wasm.
+    if incPipeOn && audit.isNone then
+      if let some snap := pState0.lastLoweredSnap then
+        if Lib.Incr.LrcPipeline.snapshotMatches snap snapCfg a.n a.sigs a.translated.pubs a.translated.decls then
+          pipeRef.set { pState0 with lowerMemo := lowerMemo1 }
+          IO.eprintln s!"[rsd_lrc_groups] rebuilt=0 reused={snap.totalGroups} cone=0 rebuilt_in_cone=0 rebuilt_outside_cone=0 cone_reused=0 affected=0 total={snap.totalGroups} refused=0 reused_keys={snap.totalGroups}"
+          clk.mark "c_cutoff_lower"
+          return Except.ok snap.out
+    let pipeOpts := Rsdc.LrcEmit.pipelineOpts lay
+    let (piped, pState1, _) :=
+      if incPipeOn then
+        Lib.Incr.LrcPipeline.pipelineWithMemo pipeOpts a.translated.n a.translated.decls
+          { pState0 with lowerMemo := lowerMemo1 }
+      else
+        (Rsc.Lrc.pipelineWith pipeOpts a.translated.n a.translated.decls,
+          { pState0 with lowerMemo := lowerMemo1 }, {})
+    clk.mark "c_lrc_pipeline"
+    if audit.isSome && incPipeOn then
+      let pipedClean := Rsc.Lrc.pipelineWith pipeOpts a.translated.n a.translated.decls
+      unless Lib.Incr.LrcGroups.declsExactEq piped pipedClean do
+        return Except.error "pipeline_memo_divergence"
+    -- Mokhov §5.3 Early Cutoff #3: identical post-pipeline IR -> skip module plan & Wasm emission.
+    if incPipeOn && audit.isNone then
+      if let some snap := pState1.lastPipedSnap then
+        if Lib.Incr.LrcPipeline.snapshotMatches snap snapCfg a.n a.sigs a.translated.pubs piped then
+          pipeRef.set { pState1 with
+            lastLoweredSnap := some {
+              cfg := snapCfg, n := a.n, sigs := a.sigs, pubs := a.translated.pubs,
+              decls := a.translated.decls, out := snap.out, totalGroups := snap.totalGroups } }
+          IO.eprintln s!"[rsd_lrc_groups] rebuilt=0 reused={snap.totalGroups} cone=0 rebuilt_in_cone=0 rebuilt_outside_cone=0 cone_reused=0 affected=0 total={snap.totalGroups} refused=0 reused_keys={snap.totalGroups}"
+          clk.mark "c_cutoff_piped"
+          return Except.ok snap.out
+    let (rt, pState2) := Lib.Incr.LrcPipeline.getRtCompiled lay layKey pState1
+    if rt.error != 0 then return Except.error (Rsdc.LrcEmit.refusalText (.layerBad rt.error))
+    let (planned, pState3) :=
+      if incPipeOn then Lib.Incr.LrcPipeline.lrcModulePlanMemo rt.fns lay a.n a.translated.pubs piped true none pState2
+      else (Rsc.lrcModulePlanByMode rt.fns lay a.n a.translated.pubs piped true none, pState2)
+    let some plan := planned.plan | return Except.ok (Rsc.outFail
+      (if planned.layerBad then Rsc.profile.cLayerBits
+       else Rsc.lrcRefused (.nodeNotWritten planned.fn)))
+    let sigs := Rsc.Lrc.emSigsOfWire a.types a.sigs
+    let empty := Rsc.Lrc.emSigOfWire a.types []
+    let some (units, nextTraces, affected) := Lib.Incr.LrcEmit.planUnitsFrom plan sigs empty false (← traces.get)
+      | return Except.error "group_placement"
+    let priorKeys ← keys.get
+    let (prepared, nextKeys, reused) := Lib.Incr.LrcEmit.prepareFrom cfg units priorKeys
+    let notSameSlot := prepared.filter (fun ((_, key, _), u) =>
+      match priorKeys.entries.find u.semantic.members with
+      | some e => e.action.2.1 != key
+      | none => true)
+    let coneRows := notSameSlot.filter (fun ((_, key, _), _) => !qmapHasActionKey key priorKeys.entries)
+    let coneNames := coneRows.map (fun ((job, _, _), _) => job.name)
+    let current ← memo.get
+    let resident ← Lib.Rsd.DirStore.loadInto dir current (prepared.map (fun ((_, key, _), _) => key))
+    clk.mark "c_group_keys"
+    let (res, emitted, outOpt, nextVerified) :=
+      Lib.Incr.LrcEmit.runAssembleAndFinish plan false resident units prepared nextKeys.verified audit.isSome
+    if !emitted.ok then return Except.ok (Rsc.outFail (Rsc.lrcRefused (.nodeNotWritten emitted.fn)))
+    if !plan.nativeOk then return Except.ok (Rsc.outFail (Rsc.lrcRefused (.nodeNotWritten 0)))
+    let out := outOpt.getD (Rsc.lrcModuleFinish plan emitted)
+    clk.mark "c_group_emit"
+    if let some (script, replays) := audit then
+      let prior := (StrMap.find (← replays.get) script).getD {}
+      let some next := Lib.Incr.LrcEmit.replay plan false prior units res
+        | return Except.error "group_replay_input"
+      let clean := Rsdc.LrcEmit.compileAdmittedToWasm lay a
+      let same := clean.ok == Rsc.profile.cOk && out.ok == clean.ok && out.bytes == clean.bytes
+      IO.eprintln s!"[rsd_lrc_replay] under={next.under} over={next.over} divergent={next.divergent} sampled={next.sampled} bytes_equal={same}"
+      clk.mark "c_group_replay"
+      unless same && next.divergent == 0 do return Except.error "group_replay_divergence"
+      replays.modify (fun rows => StrMap.insert rows script next)
+    Lib.Rsd.DirStore.saveRan dir res.ran res.keys res.store
+    memo.set res.store
+    traces.set nextTraces
+    keys.set { nextKeys with verified := nextVerified }
+    if incPipeOn && out.ok == Rsc.profile.cOk then
+      pipeRef.set { pState3 with
+        lastLoweredSnap := some {
+          cfg := snapCfg, n := a.n, sigs := a.sigs, pubs := a.translated.pubs,
+          decls := a.translated.decls, out := out, totalGroups := res.keys.length }
+        lastPipedSnap := some {
+          cfg := snapCfg, n := a.n, sigs := a.sigs, pubs := a.translated.pubs,
+          decls := piped, out := out, totalGroups := res.keys.length } }
+    else
+      pipeRef.set pState3
+    let rebuiltInCone := (res.ran.filter coneNames.contains).length
+    IO.eprintln s!"[rsd_lrc_groups] rebuilt={res.ran.length} reused={res.keys.length - res.ran.length} cone={coneNames.length} rebuilt_in_cone={rebuiltInCone} rebuilt_outside_cone={res.ran.length - rebuiltInCone} cone_reused={coneNames.length - rebuiltInCone} affected={affected} total={res.keys.length} refused={res.refused.length} reused_keys={reused}"
+    clk.mark "c_group_store"
+    return Except.ok out
+
+def rsdcRun (o : Opts) (nf : NfRefs) : IO UInt32 := do
+  let clk ← clockNew
+  match ← findHome o with
+  | none => refuseO o "host_unavailable" "no repo home (set --home or RSD_HOME)" 70
+  | some selectedHome => do
+      let home ← canonicalPath selectedHome
+      let libDir ← canonicalPath (libDirOf home o)
+      IO.FS.createDirAll s!"{o.store}/q"
+      let store := (← IO.FS.realPath o.store).toString
+      let o := { o with store := store }
+      -- 1. source identity: file bytes, minus a leading `#!` line.
+      let realScript ← canonicalPath o.file
+      let raw ← IO.FS.readFile o.file
+      let feed := stripShebang raw
+      let srcQ := contentQ feed.toUTF8
+      let profileQ ← compileProfileQ
+      let modQ := modRecordQ srcQ realScript home libDir profileQ
+      -- 2. imports: name → lib file → REF-Q decls, dependencies first.
+      let imps := headerImportList feed
+      match imps.find? toolchainImport with
+      | some t => return ← refuseO o "import_toolchain" t 61
+      | none => pure ()
+      clk.mark "c_source"
+      let (imErr, _, decls, files) ← loadModuleGoCached libDir store nf.modCache 64 [] [] [] imps
+      clk.mark "c_imports"
+      if imErr != "" then
+        let nm := (imErr.splitOn " ").headD ""
+        let det := ((imErr.splitOn " ").drop 1).foldl (fun a b => if a == "" then b else s!"{a} {b}") ""
+        return ← refuseO o nm det (if nm == "import_toolchain" then 61 else 60)
+      -- 3. the script's own decls join the manifest; the closure root is the
+      --    script module. Assembly verifies every addressed object it reads.
+      let (_, scriptDecls) ← computeModuleDeclsBanked nf "Script" feed decls
+      storeDeclObjects store scriptDecls
+      let allDecls := decls ++ scriptDecls
+      let manifest := buildManifest allDecls
+      let driverRoots := procRoots manifest scriptDecls
+      let rootIds := moduleClosureRootIds manifest ["Script"] ++ driverRoots
+      let incOk := nf.on && (← IO.getEnv "RSD_NO_INC").isNone
+      let closureReads ← IO.mkRef (Lean.HashMap.empty : Lean.HashMap String String)
+      let clos ← resolveClosureVia (fun q => do
+        let (result, cq) ← readQDirCached nf incOk store q
+        if result.ok then
+          closureReads.modify (fun reads => reads.insert q cq)
+        return result) manifest rootIds
+      if !clos.ok then
+        return ← refuseO o s!"closure_{clos.residue}" clos.failedDecl 65
+      let closureQ := qHexKind "text" (String.intercalate "\n" clos.orderedUnisonQs).toUTF8
+      clk.mark "c_closure"
+      -- 4. The production compiler admits checked source directly to lambda-RC.
+      let layersEnv := (← IO.getEnv "RSC_LAYERS").getD ""
+      let some layInProc := (if layersEnv == "" then some Rsc.layersDefault else Rsc.parseLayers layersEnv)
+        | return ← refuseO o "layer_invalid" layersEnv 40
+      unless Rsc.lrcOn layInProc do
+        return ← refuseO o "layer_not_direct" layersEnv 40
+      if (← IO.getEnv "RSD_FORCE_RSC_SUBPROC").isSome ||
+          (← IO.getEnv "RSD_NF_RSC") == some "1" then
+        return ← refuseO o "legacy_wire_route_retired" "use the direct compiler" 40
+      let some host ← findHost store home
+        | return ← refuseO o "host_unavailable" "no wasm host (build rsd-host or keep runhost.cjs)" 70
+      let rq ← binIdentity store (← IO.appPath).toString
+      let hq ← executionHostIdentity home store (some host)
+      let tq := (rq, rq, hq)
+      let backendFiles : List (String × String) := []
+      clk.mark "c_toolchain"
+      -- 4b. Compile-Level QBE via the shared Layer-1 store seam (`Lib.Incr.QbeSeam`):
+      -- key on reachable Unison normal-form `closureQ` + actual content-verified read-set
+      -- + toolchain/profile/layer identity, with deterministic sampled re-audit ρ.
+      let qbeCompileOn := (← IO.getEnv "RSD_QBE") != some "0"
+      let qbeRhoDenom := ((← IO.getEnv "RSD_QBE_RHO").bind String.toNat?).getD 64
+      let qbeProvOk := (← IO.getEnv "RSD_QBE_UNTRUSTED_PROV") != some "1"
+      let readRows := (← closureReads.get).toList.map (fun (dq, oq) => qListOf dq ++ qListOf oq)
+      let qbeUnit : Lib.Incr.QbeSeam.CompileUnitInput := {
+        normalFormQ := qListOf closureQ
+        readSetQ := Lib.Incr.QbeSeam.actualReadSetQ readRows
+        compilerQ := qListOf rq
+        profileQ := qListOf profileQ
+        layersQ := layersFullKey layInProc
+        provenanceOk := qbeProvOk
+      }
+      let (qbeKey, _) := Lib.Incr.QbeSeam.compileUnitKeyAndBytes qbeUnit
+      let qbeDir := nfPath store "compile-qbe"
+      let qbeOutcome ← if qbeCompileOn then do
+          let s0 ← nf.compileQbe.get
+          let sLoaded ← Lib.Rsd.DirStore.loadInto qbeDir s0 [qbeKey]
+          nf.compileQbe.set sLoaded
+          let seq ← nf.compileQbeHits.get
+          let out := Lib.Incr.QbeSeam.lookupCompileReceipt sLoaded qbeUnit qbeRhoDenom seq
+          match out with
+          | .hit _ | .reaudit _ => nf.compileQbeHits.set (seq + 1)
+          | _ => pure ()
+          pure out
+        else pure .miss
+      let rscmQ := "direct-lrc"
+      let nfLines := ""
+      let (wasmBytes, mainWire, mainRet, mainPs, procStep, wireArena) ← match qbeOutcome with
+        | .refused reason =>
+          return ← refuseO o s!"qbe_[{reason}]" "" 40
+        | .hit rec =>
+          if clk.on then
+            IO.eprintln s!"[rsd_qbe] compile_skip=1 normal_form_q={closureQ}"
+          clk.mark "c_qbe_hit"
+          pure (ByteArray.mk (intListToU8Arr rec.wasmBytes), rec.mainWire, rec.mainRet, rec.mainPs, rec.procStep, rec.wireArena)
+        | .miss | .reaudit _ =>
+          -- 5. rsdc checked program → direct lambda-RC → Wasm.
+          let incFrontRef := if incOk then some nf.incDirect else none
+          let (em, placedJobsOpt) ← emitStagesDirectCached clk "main" clos.assembledSource incFrontRef
+          if em.err != 0 then
+            return ← refuseRsdc o em.stage em.err em.pos clos.assembledSource
+          if em.mainWire < 0 then
+            return ← refuseO o "main_absent" "script defines no `main`" 62
+          if em.procStep.isSome && (driverRoots.isEmpty || em.procStep == some (-1)) then
+            return ← refuseO o "proc_driver_missing" "expected Lib.Proc.drive9" 63
+          if (← IO.getEnv "RSD_NF_LRC_AUDIT") == some "1" && incOk then
+            let emCold ← emitStagesDirect clk "main" clos.assembledSource
+            unless em.err == emCold.err && em.mainWire == emCold.mainWire && em.mainRet == emCold.mainRet do
+              return ← refuseO o "rsc_[inc_direct_divergence]" "" 40
+          clk.mark "c_rsdc"
+          let some cp := em.checked
+            | return ← refuseO o "rsc_[checked_missing]" "" 40
+          let t0 ← IO.monoMsNow
+          let groupMemo := nf.on && (← IO.getEnv "RSD_NF_LRC") != some "0"
+          let compiled ← if groupMemo then
+              let audit := if (← IO.getEnv "RSD_NF_LRC_AUDIT") == some "1"
+                then some (realScript, nf.lrcReplay) else none
+              compileCheckedGroups clk layInProc cp
+                { compilerQ := qListOf rq, profileQ := qListOf profileQ, dropSigs := false }
+                (nfPath store "lrc-groups") nf.lrcGroups nf.lrcTraces nf.lrcKeys
+                nf.lrcPipeline placedJobsOpt audit
+            else pure ((Rsdc.LrcEmit.compileCheckedToWasm layInProc cp).mapError Rsdc.LrcEmit.refusalText)
+          let wb ← match compiled with
+            | Except.error ref => return ← refuseO o s!"rsc_[{ref}]" "" 40
+            | Except.ok oOut =>
+              if oOut.ok != Rsc.profile.cOk then
+                return ← refuseO o s!"rsc_{rscReason oOut.ok}" "" 40
+              pure (ByteArray.mk (intListToU8Arr oOut.bytes))
+          let t1 ← IO.monoMsNow
+          if clk.on then
+            IO.eprintln s!"[rsd_time] rsc_compile_ms_self {t1 - t0}"
+          nf.incWasm.set none
+          clk.mark "c_rsc"
+          let mkFreshRec : Unit → Lib.Incr.QbeSeam.CompileReceipt := fun () => {
+            wasmBytes := byteArrayToIntList wb
+            mainWire := em.mainWire
+            mainRet := em.mainRet
+            procStep := em.procStep
+            mainPs := em.mainPs
+            wireArena := em.wireArena
+          }
+          match qbeOutcome with
+          | .reaudit cachedRec =>
+            match Lib.Incr.QbeSeam.verifyCompileReaudit cachedRec (mkFreshRec ()) with
+            | .error tag => return ← refuseO o s!"qbe_[{tag}]" "" 40
+            | .ok () =>
+              if clk.on then
+                IO.eprintln s!"[rsd_qbe] compile_reaudit_ok=1 normal_form_q={closureQ}"
+          | .miss =>
+            if qbeCompileOn then
+              let (sNext, storedKey) := Lib.Incr.QbeSeam.recordCompileReceipt (← nf.compileQbe.get) qbeUnit (mkFreshRec ())
+              if !storedKey.isEmpty then
+                Lib.Rsd.DirStore.saveRan qbeDir ["u0"] [("u0", storedKey)] sNext
+                nf.compileQbe.set sNext
+          | _ => pure ()
+          pure (wb, em.mainWire, em.mainRet, em.mainPs, em.procStep, em.wireArena)
+      let rawQ ← storePut store wasmBytes
+      let patched := patchWasmMemory wasmBytes
+      let wasmQ ← if patched.size == wasmBytes.size then pure rawQ else storePut store patched
+      match ← nf.incWasm.get with
+      | some st =>
+        let st2 := { st with rawQ := rawQ, wasmQ := wasmQ }
+        nf.incWasm.set (some st2)
+        if o.worker.isNone && !o.watch then
+          saveIncWasmDisk store st2
+      | none => pure ()
+      let objects := (← closureReads.get).toList.map (fun (q, objectQ) => (s!"{store}/q/{q}", objectQ))
+      let rawFileQ := if raw.utf8ByteSize == feed.utf8ByteSize then srcQ else contentQ raw.toUTF8
+      let allFiles := (realScript, rawFileQ) :: files ++ objects ++ backendFiles
+      writeMod store modQ tq closureQ wasmQ rawQ rscmQ
+        mainWire mainRet (Int.ofNat mainPs.length) procStep allFiles nfLines mainPs wireArena
+      clk.mark "c_store"
+      let code ← runModule clk host home store hq wasmQ mainWire mainRet
+        (Int.ofNat mainPs.length) procStep o (pure true) mainPs wireArena
+      return code.getD 66
+
+-- ============================================================================
+-- The resident server (RSD-OPT-1). `rsdc serve` is spawned by the
+-- dispatcher's `rsd serve` (shell.rsd): it holds the NF memo store in
+-- memory across requests, polls <store>/serve/ for req-<id> files the
+-- dispatcher's client writes, and answers res-<id>.{ack,out,err,code}.
+-- ============================================================================
+
+def homeAt (dir : String) : IO Bool := do
+  return (← System.FilePath.pathExists s!"{dir}/lib") && (← System.FilePath.pathExists s!"{dir}/rsc/rsc.rsd")
+
+def serveHome (o : Opts) : IO (Option String) := do
+  if o.home != "" then return some o.home
+  match ← IO.getEnv "RSD_HOME" with
+  | some h => return some h
+  | none => pure ()
+  let mut dir : Option String := some (← IO.currentDir).toString
+  for _ in [0:12] do
+    match dir with
+    | none => return none
+    | some d =>
+      if ← homeAt d then return some d
+      dir := (System.FilePath.mk d).parent.map (·.toString)
+  return none
+
+partial def serveOptsGo (o : Opts) (args : List String) : IO (Option Opts) := do
+  match args with
+  | [] => return some o
+  | [a] =>
+    IO.eprintln s!"serve flag {a} needs a value"
+    return none
+  | a :: v :: rest =>
+    if a == "--store" then do
+      if v != o.store then
+        IO.eprintln s!"[store] host store is fixed at {o.store}; refusing --store {v} as the write store"
+      serveOptsGo o rest
+    else if a == "--home" then serveOptsGo { o with home := v } rest
+    else if a == "--lib" then serveOptsGo { o with libDir := v } rest
+    else if a == "--fuel" then serveOptsGo { o with fuel := v } rest
+    else
+      IO.eprintln s!"unknown serve flag {a}"
+      return none
+
+def serveOpts (args : List String) : IO (Option Opts) := do
+  serveOptsGo { store := ← hostStore } args
+
+def serveHandle (o : Opts) (home : String) (nf : NfRefs)
+    (tq : String × String × String) (id : String) : IO Unit := do
+  let store := o.store
+  let body := (← IO.FS.readFile (reqPath store id)).splitOn "\n"
+  try IO.FS.removeFile (reqPath store id) catch _ => pure ()
+  let argN := (body.getD 3 "0").toNat?.getD 0
+  let ctx := body.drop (4 + argN)
+  let hasCtx := ctx.headD "" == "ctx-v2"
+  let o2 := { o with
+    file := body.headD "",
+    fuel := body.getD 1 o.fuel,
+    printVal := body.getD 2 "0" == "1",
+    scriptArgs := (body.drop 4).take argN,
+    home := if hasCtx then ctx.getD 1 o.home else o.home,
+    libDir := if hasCtx then ctx.getD 2 o.libDir else o.libDir,
+    outPath := resPath store id "out",
+    errPath := resPath store id "err" }
+  IO.FS.writeFile (resPath store id "ack") ""
+  let code ←
+    if !(← System.FilePath.pathExists o2.file) then
+      refuseO o2 "usage" s!"no such file: {o2.file}" 2
+    else do
+      let clk ← clockNew
+      let requestHome ← canonicalPath (if o2.home == "" then home else o2.home)
+      let requestLib ← canonicalPath (libDirOf requestHome o2)
+      let serverHome ← canonicalPath home
+      let serverLib ← canonicalPath (libDirOf serverHome o)
+      let sameContext := requestHome == serverHome && requestLib == serverLib
+      let requestHost ← findHost store requestHome
+      let requestTq ← toolchainParts requestHome store requestHost
+      let o2 := { o2 with
+        home := requestHome,
+        libDir := requestLib,
+        worker := if sameContext && requestTq.2.2 == tq.2.2 then o.worker else none }
+      let feed := stripShebang (← IO.FS.readFile o2.file)
+      let srcQ := contentQ feed.toUTF8
+      let realScript ← canonicalPath o2.file
+      let modQ := modRecordQ srcQ realScript requestHome requestLib (← compileProfileQ)
+      let mut hit : Option UInt32 := none
+      let verifyPatch := (← IO.getEnv "RSD_VERIFY_PATCH") == some "1"
+      match ← if verifyPatch then pure none else readMod store modQ with
+      | some rec =>
+        if (← validateMod requestTq rec) then
+          match requestHost with
+          | some host =>
+            hit ← runModule clk host requestHome store requestTq.2.2 rec.wasmQ rec.entry rec.ret rec.arity
+              rec.procStep o2 (wasmOk store rec.wasmQ) rec.paramTys rec.wireArena
+          | none => pure ()
+      | none => pure ()
+      match hit with
+      | some c => pure c
+      | none => rsdcRun o2 nf
+  IO.FS.writeFile (resPath store id "code") s!"{code.toNat}\n"
+
+def serveMain (args : List String) : IO UInt32 := do
+  match ← serveOpts args with
+  | none => return 2
+  | some o => do
+    match ← serveHome o with
+    | none => refuse "host_unavailable" "no repo home (set --home or RSD_HOME)" 70
+    | some home => do
+      IO.FS.createDirAll (serveDir o.store)
+      let store := (← IO.FS.realPath o.store).toString
+      let o := { o with store := store }
+      let liveBin := (← IO.appPath).toString
+      let nf ← nfRefsNew (← nfEnabled) store
+      let hostOpt ← findHost store home
+      if (← IO.getEnv "RSD_NO_RSC_NATIVE") != some "1" then
+        let _ ← ensureRscNative home store (← IO.mkRef "")
+      let tq ← toolchainParts home store hostOpt
+      let w ← match hostOpt with
+        | some h =>
+          if h.precompile then
+            try
+              let hw ← hostWorkerSpawn h
+              pure (some hw)
+            catch _ => pure none
+          else pure none
+        | none => pure none
+      IO.FS.writeFile (serveLivePath store)
+        s!"{liveBin}\n{← binIdentity store liveBin}\n{← compileProfileQ}\n"
+      IO.eprintln s!"[rsd_serve] live store={store}"
+      while true do
+        let es ← try (System.FilePath.mk (serveDir store)).readDir catch _ => pure #[]
+        for e in es do
+          let nm := e.fileName
+          if nm.startsWith "req-" then
+            try
+              serveHandle { o with worker := w, home := home } home nf tq (nm.drop 4)
+            catch _ =>
+              IO.FS.writeFile (resPath store (nm.drop 4) "code") "70\n"
+        IO.sleep 1
+      return 0
+
+-- ============================================================================
+-- Z5: Watch mode (`rsd watch` / `rsd --watch` / `--watch-steps N`).
+-- Holds `NfRefs` and a pooled `rsd-host --worker` in memory. Polls the script
+-- and import observations by content and reruns incrementally on change.
+-- ============================================================================
+
+def watchedFilesOf (store script scriptQ modQ : String) : IO (List (String × String)) := do
+  let mut out := [(script, scriptQ)]
+  match ← readMod store modQ with
+  | some rec =>
+    for (p, q) in rec.files do
+      if !(out.contains (p, q)) then
+        out := out ++ [(p, q)]
+  | none => pure ()
+  return out
+
+def watchChanged (watched : List (String × String)) : IO Bool := do
+  for (p, q) in watched do
+    if q == "absent" || q.startsWith "path:" then
+      if !(← fileObservationMatches p q) then return true
+    else
+      let now ← fileContentQ p
+      if now != q then
+        if now != contentQ ByteArray.empty then return true
+        -- Editors may truncate a file briefly before replacing its contents.
+        IO.sleep 2
+        let next ← fileContentQ p
+        if next != q then return true
+  return false
+
+def watchMain (o : Opts) : IO UInt32 := do
+  if !(← System.FilePath.pathExists o.file) then
+    return ← refuseO o "usage" s!"no such file: {o.file}" 2
+  match ← findHome o with
+  | none => refuseO o "host_unavailable" "no repo home (set --home or RSD_HOME)" 70
+  | some home => do
+    IO.FS.createDirAll s!"{o.store}/q"
+    let store := (← IO.FS.realPath o.store).toString
+    let o := { o with store := store }
+    let nf ← nfRefsNew (← nfEnabled) store
+    let hostOpt ← findHost store home
+    if (← IO.getEnv "RSD_NO_RSC_NATIVE") != some "1" then
+      let _ ← ensureRscNative home store (← IO.mkRef "")
+    let startupTq ← toolchainParts home store hostOpt
+    let w ← match hostOpt with
+      | some h =>
+        if h.precompile then
+          try
+            let hw ← hostWorkerSpawn h
+            pure (some hw)
+          catch _ => pure none
+        else pure none
+      | none => pure none
+    let oRun := { o with worker := w, home := home }
+    let runStep (step : Nat) : IO (UInt32 × List (String × String)) := do
+      let t0 ← IO.monoNanosNow
+      let clk ← clockNew
+      let realScript ← try pure (← IO.FS.realPath oRun.file).toString catch _ => pure oRun.file
+      let raw ← IO.FS.readFile oRun.file
+      let feed := stripShebang raw
+      let srcQ := contentQ feed.toUTF8
+      let realLib ← canonicalPath (libDirOf home oRun)
+      let realHome ← canonicalPath home
+      let modQ := modRecordQ srcQ realScript realHome realLib (← compileProfileQ)
+      let hostOpt ← findHost store home
+      let tq ← toolchainParts home store hostOpt
+      let oRun := { oRun with worker := if tq.2.2 == startupTq.2.2 then w else none }
+      let verifyPatch := (← IO.getEnv "RSD_VERIFY_PATCH") == some "1"
+      let mut hit : Option UInt32 := none
+      if step > 1 && !verifyPatch then
+        match ← readMod store modQ with
+        | some rec =>
+          if ← validateMod tq rec then
+            match hostOpt with
+            | some host =>
+              hit ← runModule clk host home store tq.2.2 rec.wasmQ rec.entry rec.ret rec.arity
+                rec.procStep oRun (wasmOk store rec.wasmQ) rec.paramTys rec.wireArena
+            | none => pure ()
+        | none => pure ()
+      let code ← match hit with
+        | some c => pure c
+        | none => rsdcRun oRun nf
+      let elapsedUs := ((← IO.monoNanosNow) - t0) / 1000
+      if clk.on then
+        IO.eprintln s!"[rsd_time] watch_step_{step}_us {elapsedUs}"
+      let watched ← watchedFilesOf store oRun.file (contentQ raw.toUTF8) modQ
+      (← IO.getStdout).flush
+      (← IO.getStderr).flush
+      return (code, watched)
+    let (code1, watched1) ← runStep 1
+    if o.watchSteps == 1 then
+      return code1
+    let mut watched := watched1
+    let mut step : Nat := 1
+    let mut lastCode := code1
+    let stopFile := s!"{store}/watch/stop"
+    while o.watchSteps == 0 || step < o.watchSteps do
+      if ← System.FilePath.pathExists stopFile then
+        try IO.FS.removeFile stopFile catch _ => pure ()
+        break
+      if ← watchChanged watched then
+        step := step + 1
+        let (c, wNext) ← runStep step
+        lastCode := c
+        watched := wNext
+      else
+        IO.sleep 2
+    return lastCode
+
+-- ============================================================================
+-- DIRECT-C: emit standalone C11 directly from `.rsd` source through the direct
+-- lambda-RC path (`parse -> check -> DirectLrc -> Lrc.pipelineWith -> EmitC`,
+-- ZERO wire image, ZERO `FromWire`).
+-- ============================================================================
+
+structure EmitCOpts where
+  inFile : String := ""
+  outFile : String := ""
+  entriesRev : List String := []
+  layers : String := ""
+  entryFile : String := ""
+  nargsFile : String := ""
+  standalone : Bool := false
+  -- the program is the public entries and what they reach (`--whole-program`)
+  whole : Bool := false
+  libDir : String := ""
+  store : String := ""
+  home : String := ""
+
+def emitCUsage : IO UInt32 := do
+  IO.eprintln "usage: rsdc emit-c [--entry NAME ...] [--layers CSV] [--entry-file PATH] [--nargs-file PATH] [--standalone] [--whole-program] [--lib DIR] [--store DIR] [--home DIR] FILE.rsd OUT.c"
+  IO.eprintln "repeat --entry only with --whole-program"
+  return 2
+
+def emitWasmUsage : IO UInt32 := do
+  IO.eprintln "usage: rsdc emit-wasm [--entry NAME ...] [--layers CSV] [--entry-file PATH] [--nargs-file PATH] [--standalone] [--whole-program] [--lib DIR] [--store DIR] [--home DIR] FILE.rsd OUT.wasm"
+  IO.eprintln "repeat --entry for metadata rows; --whole-program accepts one entry"
+  return 2
+
+def emitDirectUsage (wantWasm : Bool) : IO UInt32 :=
+  if wantWasm then emitWasmUsage else emitCUsage
+
+partial def parseEmitCOptsGo (eo : EmitCOpts) (args : List String) : IO (Option EmitCOpts) := do
+  match args with
+  | [] => return if eo.inFile == "" || eo.outFile == "" then none else some eo
+  | a :: r =>
+    if a == "--entry" then
+      match r with | v :: r2 => parseEmitCOptsGo { eo with entriesRev := v :: eo.entriesRev } r2 | [] => return none
+    else if a == "--layers" then
+      match r with | v :: r2 => parseEmitCOptsGo { eo with layers := v } r2 | [] => return none
+    else if a == "--entry-file" then
+      match r with | v :: r2 => parseEmitCOptsGo { eo with entryFile := v } r2 | [] => return none
+    else if a == "--nargs-file" then
+      match r with | v :: r2 => parseEmitCOptsGo { eo with nargsFile := v } r2 | [] => return none
+    else if a == "--standalone" then
+      parseEmitCOptsGo { eo with standalone := true } r
+    else if a == "--whole-program" then
+      parseEmitCOptsGo { eo with whole := true } r
+    else if a == "--lib" then
+      match r with | v :: r2 => parseEmitCOptsGo { eo with libDir := v } r2 | [] => return none
+    else if a == "--store" then
+      match r with
+      | v :: r2 => do
+        if v != eo.store then
+          IO.eprintln s!"[store] host store is fixed at {eo.store}; refusing --store {v} as the write store"
+        parseEmitCOptsGo eo r2
+      | [] => return none
+    else if a == "--home" then
+      match r with | v :: r2 => parseEmitCOptsGo { eo with home := v } r2 | [] => return none
+    else if a.startsWith "--" then
+      IO.eprintln s!"unknown flag {a}"
+      return none
+    else if eo.inFile == "" then
+      parseEmitCOptsGo { eo with inFile := a } r
+    else if eo.outFile == "" then
+      parseEmitCOptsGo { eo with outFile := a } r
+    else
+      return none
+
+def findPlacedFn (st : St) (entry : String) (i : Nat) : List Fn → Int
+  | [] => -1
+  | f :: fs => if spanEq 0 st f.na f.nb entry then Int.ofNat i else findPlacedFn st entry (i + 1) fs
+
+def emitDirectMain (wantWasm : Bool) (argv : List String) : IO UInt32 := do
+  let some eo ← parseEmitCOptsGo { store := ← hostStore } argv | return ← emitDirectUsage wantWasm
+  let o : Opts := { file := eo.inFile, libDir := eo.libDir, store := eo.store, home := eo.home }
+  let entries := if eo.entriesRev.isEmpty then ["main"] else eo.entriesRev.reverse
+  if wantWasm && entries.contains "-" then
+    return ← refuseO o "usage" "emit-wasm requires named entries" 2
+  if wantWasm && eo.whole && entries.length != 1 then
+    return ← refuseO o "usage" "emit-wasm --whole-program requires exactly one entry" 2
+  if !wantWasm && entries.length > 1 && (!eo.whole || entries.contains "-") then
+    return ← refuseO o "usage" "multiple entries require --whole-program and named roots" 2
+  if !(← System.FilePath.pathExists eo.inFile) then
+    return ← refuseO o "usage" s!"no such file: {eo.inFile}" 2
+  let layersEnv ← IO.getEnv "RSC_LAYERS"
+  let layersStr := if eo.layers != "" then eo.layers else layersEnv.getD ""
+  let layOpt :=
+    if layersStr == "" then some Rsc.layersDefault
+    else Rsc.parseLayers layersStr
+  let some lay := layOpt | return ← refuseO o "rsc_[layer_bits]" "" 40
+  if !(Rsc.layerConflict lay).isEmpty || (!wantWasm && lay.narrow) || !Rsc.lrcOn lay then
+    return ← refuseO o "rsc_[layer_bits]" "" 40
+  let raw ← IO.FS.readFile eo.inFile
+  let feed := stripShebang raw
+  let imps := headerImportList feed
+  let mut assembled := feed
+  if !(eo.standalone || imps.isEmpty) then
+    match imps.find? toolchainImport with
+    | some t => return ← refuseO o "import_toolchain" t 61
+    | none => pure ()
+    match ← findHome o with
+    | none => return ← refuseO o "host_unavailable" "no repo home (set --home or RSD_HOME)" 70
+    | some selectedHome =>
+      let home ← canonicalPath selectedHome
+      let libDir ← canonicalPath (libDirOf home o)
+      IO.FS.createDirAll s!"{o.store}/q"
+      let store := (← IO.FS.realPath o.store).toString
+      let nf ← nfRefsNew false store
+      let (imErr, _, decls, _) ← loadModuleGoCached libDir store nf.modCache 64 [] [] [] imps
+      if imErr != "" then
+        let nm := (imErr.splitOn " ").headD ""
+        let det := ((imErr.splitOn " ").drop 1).foldl (fun a b => if a == "" then b else s!"{a} {b}") ""
+        return ← refuseO o nm det (if nm == "import_toolchain" then 61 else 60)
+      let (_, scriptDecls) ← computeModuleDeclsCached nf.declCache "Script" feed decls
+      storeDeclObjects store scriptDecls
+      let allDecls := decls ++ scriptDecls
+      let manifest := buildManifest allDecls
+      let driverRoots := procRoots manifest scriptDecls
+      let rootIds := moduleClosureRootIds manifest ["Script"] ++ driverRoots
+      let clos ← resolveClosureVia (fun q => readQDir store q) manifest rootIds
+      if !clos.ok then
+        return ← refuseO o s!"closure_{clos.residue}" clos.failedDecl 65
+      assembled := clos.assembledSource
+  let bs : List Int := assembled.toUTF8.data.toList.map (fun b => (b.toNat : Int))
+  let cp := emitCheckedSrcB 0 (fuelBudget 0) bs
+  if cp.err != 0 then
+    return ← refuseRsdc o (emitStageName cp.stage) (Int.ofNat cp.err) cp.pos assembled
+  let mut reversedEntryOuts : List Int := []
+  for entry in entries do
+    let entryOut : Int := if entry == "-" then -1 else findPlacedFn cp.st entry 0 cp.placed
+    if entry != "-" && entryOut < 0 then
+      let rname := if entry == "main" then "main_absent" else "entry_absent"
+      return ← refuseO o rname s!"script defines no `{entry}`" 62
+    reversedEntryOuts := entryOut :: reversedEntryOuts
+  let entryOuts := reversedEntryOuts.reverse
+  let roots := if eo.whole && entries != ["-"] then entryOuts else []
+  match Rsdc.LrcEmit.admitCheckedRoots lay cp roots with
+  | Except.error (Rsdc.LrcEmit.Refusal.frontEnd err stage pos) =>
+    return ← refuseRsdc o (emitStageName stage) (Int.ofNat err) pos assembled
+  | Except.error ref =>
+    return ← refuseO o s!"rsc_[{Rsdc.LrcEmit.refusalText ref}]" "" 40
+  | Except.ok a =>
+    if wantWasm then do
+      let out := Rsdc.LrcEmit.compileAdmittedToWasm lay a
+      if out.ok != Rsc.profile.cOk then
+        return ← refuseO o s!"rsc_{rscReason out.ok}" "" 40
+      else do
+        match (System.FilePath.mk eo.outFile).parent with
+        | some d => IO.FS.createDirAll d.toString
+        | none => pure ()
+        IO.FS.writeBinFile eo.outFile (ByteArray.mk (intListToU8Arr out.bytes))
+        if eo.entryFile != "" then
+          IO.FS.writeFile eo.entryFile ("\n".intercalate (entryOuts.map toString) ++ "\n")
+        if eo.nargsFile != "" then
+          IO.FS.writeFile eo.nargsFile ("\n".intercalate (entryOuts.map fun ix => toString (Rsdc.LrcEmit.entryWireNargs a ix)) ++ "\n")
+        for entryOut in entryOuts do
+          let nargs := Rsdc.LrcEmit.entryWireNargs a entryOut
+          let argKinds := Rsdc.LrcEmit.entryWireArgKinds a entryOut
+          let resKinds := Rsdc.LrcEmit.entryWireResKinds a entryOut
+          IO.println s!"compiled_wasm out={eo.outFile} bytes={out.bytes.length} entry={entryOut} nargs={nargs} arg_kinds={argKinds} res_kinds={resKinds} decls={a.n}"
+        return 0
+    else
+      match Rsdc.LrcEmit.compileAdmittedToCRoots lay a roots with
+      | Except.error ref =>
+        return ← refuseO o s!"rsc_[{Rsdc.LrcEmit.refusalText ref}]" "" 40
+      | Except.ok code =>
+        match (System.FilePath.mk eo.outFile).parent with
+        | some d => IO.FS.createDirAll d.toString
+        | none => pure ()
+        IO.FS.writeFile eo.outFile code
+        if eo.entryFile != "" then
+          IO.FS.writeFile eo.entryFile ("\n".intercalate (entryOuts.map toString) ++ "\n")
+        if eo.nargsFile != "" then
+          IO.FS.writeFile eo.nargsFile ("\n".intercalate (entryOuts.map fun ix => toString (Rsdc.LrcEmit.entryWireNargs a ix)) ++ "\n")
+        for entryOut in entryOuts do
+          let nargs := Rsdc.LrcEmit.entryWireNargs a entryOut
+          let argKinds := Rsdc.LrcEmit.entryWireArgKinds a entryOut
+          let resKinds := Rsdc.LrcEmit.entryWireResKinds a entryOut
+          IO.println s!"compiled_c out={eo.outFile} bytes={code.length} entry={entryOut} nargs={nargs} arg_kinds={argKinds} res_kinds={resKinds} decls={a.n}"
+        return 0
+
+def emitCMain (argv : List String) : IO UInt32 :=
+  emitDirectMain false argv
+
+def emitWasmMain (argv : List String) : IO UInt32 :=
+  emitDirectMain true argv
+
+def emitCRefusalTag : Rsdc.LrcEmit.Refusal → String
+  | Rsdc.LrcEmit.Refusal.frontEnd err stage pos => s!"frontEnd:{err}:{stage}:{pos}"
+  | Rsdc.LrcEmit.Refusal.wireBad c => s!"wireBad:{c}"
+  | Rsdc.LrcEmit.Refusal.lrcGate r => s!"lrcGate:{Rsc.Lrc.residueName r}:{Rsc.Lrc.refusalFn r}"
+  | Rsdc.LrcEmit.Refusal.layerBad c => s!"layerBad:{c}"
+
+def emitCRefusalPair (path : String) : IO
+    (Except Rsdc.LrcEmit.Refusal (Rsdc.LrcEmit.Admitted × Rsc.Out) ×
+      Except Rsdc.LrcEmit.Refusal (Rsdc.LrcEmit.Admitted × String)) := do
+  let raw ← IO.FS.readFile path
+  let bytes := (stripShebang raw).toUTF8.data.toList.map (fun b => (b.toNat : Int))
+  let layers := Rsc.layersDefault
+  return (Rsdc.LrcEmit.compileSrcToWasm layers bytes, Rsdc.LrcEmit.compileSrcToC layers bytes)
+
+def emitCRefusalProducts (corpusPath work : String) : IO UInt32 := do
+  for line in (← IO.FS.readFile corpusPath).splitOn "\n" do
+    if line.startsWith "#" || line.trim.isEmpty then continue
+    let tag :: _ :: path :: _ := line.splitOn "\t" | throw (IO.userError "invalid refusal corpus row")
+    unless !tag.isEmpty && tag.toList.all (fun c => c.isAlphanum || c == '_' || c == '-') do
+      throw (IO.userError "invalid refusal corpus name")
+    let dir := s!"{work}/{tag}"
+    IO.FS.createDirAll dir
+    let (wasm, c) ← emitCRefusalPair path
+    match wasm with
+    | .error e => IO.FS.writeFile s!"{dir}/wasm.status" s!"refused\t{emitCRefusalTag e}\n"
+    | .ok (_, bytes) =>
+      IO.FS.writeFile s!"{dir}/wasm.status" s!"admitted\t{bytes.ok}\n"
+      IO.FS.writeBinFile s!"{dir}/module.wasm" (.mk (bytes.bytes.toArray.map fun b => UInt8.ofNat b.toNat))
+    match c with
+    | .error e => IO.FS.writeFile s!"{dir}/c.status" s!"refused\t{emitCRefusalTag e}\n"
+    | .ok (_, code) =>
+      IO.FS.writeFile s!"{dir}/c.status" "admitted\n"
+      IO.FS.writeFile s!"{dir}/module.c" code
+  return 0
+
+def emitCRefusalsMain (argv : List String) : IO UInt32 := do
+  let corpusPath := match argv with
+    | p :: _ => p
+    | [] => "reports/rsx-lrc/W10-CORPUS.tsv"
+  let txt ← IO.FS.readFile corpusPath
+  let mut tot := 0
+  let mut refWasm := 0
+  let mut refEq := 0
+  let mut admWasm := 0
+  let mut admC := 0
+  let mut mis := 0
+  for line in txt.splitOn "\n" do
+    if line.startsWith "#" || line.trim.isEmpty then continue
+    match line.splitOn "\t" with
+    | tag :: _ :: path :: _ =>
+      tot := tot + 1
+      let (rw, rc) ← emitCRefusalPair path
+      match rw, rc with
+      | Except.error ew, Except.error ec =>
+        refWasm := refWasm + 1
+        if emitCRefusalTag ew == emitCRefusalTag ec then
+          refEq := refEq + 1
+        else
+          mis := mis + 1
+          IO.println s!"REFUSAL_DIFF {tag} wasm={emitCRefusalTag ew} c={emitCRefusalTag ec}"
+      | Except.ok (_, ow), Except.ok _ =>
+        if ow.ok == Rsc.profile.cOk then
+          admWasm := admWasm + 1
+          admC := admC + 1
+        else
+          mis := mis + 1
+          IO.println s!"WASM_OUT_FAIL {tag} ok={ow.ok}"
+      | Except.error ew, Except.ok _ =>
+        refWasm := refWasm + 1
+        mis := mis + 1
+        IO.println s!"REFUSAL_MISS {tag} wasm={emitCRefusalTag ew} c=OK"
+      | Except.ok _, Except.error ec =>
+        admWasm := admWasm + 1
+        mis := mis + 1
+        IO.println s!"C_ONLY_REFUSE {tag} c={emitCRefusalTag ec}"
+    | _ => pure ()
+  IO.println s!"REFUSAL_SUMMARY total={tot} admitted_c={admC}/{admWasm} refusals_equal={refEq}/{refWasm} mismatches={mis}"
+  return if mis == 0 then 0 else 1
+
+def rsdcMain (argv : List String) : IO UInt32 := do
+  match argv with
+  | "emit-c" :: rest => emitCMain rest
+  | "emit-wasm" :: rest => emitWasmMain rest
+  | "emit-c-refusals" :: rest => emitCRefusalsMain rest
+  | ["emit-c-refusal-products", corpus, work] => emitCRefusalProducts corpus work
+  | "serve" :: rest => serveMain rest
+  | "watch" :: rest =>
+    match ← parseOpts ("--watch" :: rest) with
+    | none => usage "rsdc"
+    | some o => watchMain o
+  | _ =>
+    match ← parseOpts argv with
+    | none => usage "rsdc"
+    | some o => do
+      if o.watch then
+        watchMain o
+      else
+        let nf ← nfRefsNew (← nfEnabled) o.store
+        rsdcRun o nf
+
+end Rsd
+
+-- `def main` lives at the end of suite.rsd (the last rsdc module): it
+-- dispatches `suite` to Rsd.suiteMain and everything else to rsdcMain.

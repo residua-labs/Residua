@@ -1,0 +1,819 @@
+-- provenance: ours (searched: leanprover/lean4@410fab728470 src/Lean/Compiler/LCNF/Specialize.lean, SpecInfo.lean and src/library/compiler/specialize.cpp: the decisions followed, cited by line at each definition; Lean's pass works on LCNF, this stage's program is the defunctionalized r2 form)
+--
+-- One specialization of a function for one ground closure. The mask, the key and the cache are the
+-- three decisions in those files. closure_claim = 0.
+import Std.Data.HashMap
+import AvlMap
+import Lib.Lrc.CallGraph
+import Lib.Lrc.KnownApply
+import Lib.Lrc.Inline
+import Lib.Lrc.ResultArity
+
+namespace Lrc.Specialize
+
+-- Shape of a specialized argument. Specialize.lean mkKey (194-199) abstracts the argument;
+-- specialize.cpp mk_cache_key (466-475) is the function applied to the masked arguments.
+-- A pap is its code and the shapes of its captures. A constructor is its tag and the shapes of
+-- its fields. Two values with the same code and different captured values are different keys.
+inductive Shape where
+  | pap (fn : Nat) (caps : List Shape)
+  | ctor (tag size ssize tid : Nat) (fields : List Shape)
+  | opaque
+  deriving BEq, Inhabited
+
+-- Free variables of the value. Specialize.lean abstract (141-144) and specialize.cpp
+-- abstract_spec_ctx (885-916) turn them into parameters of the copy. The key keeps an opaque
+-- hole for each one, so the key stays ground (Specialize.lean:126).
+structure Ground where
+  shape : Shape
+  frees : List Nat
+  deriving Inhabited
+
+-- The dynamic arguments in specialize.cpp:466-475 occupy distinct positions in the key.
+structure Key where
+  fn : Nat
+  positions : List Nat
+  args : List Shape
+  holes : List Nat := []
+  deriving BEq
+
+mutual
+private def hashShape : Shape → UInt64
+  | .pap fn caps => mixHash 1 (mixHash (hash fn) (hashShapes caps))
+  | .ctor tag sz ss tid fields =>
+    mixHash 2 (mixHash (hash tag) (mixHash (hash sz) (mixHash (hash ss) (mixHash (hash tid) (hashShapes fields)))))
+  | .opaque => 3
+private def hashShapes : List Shape → UInt64
+  | [] => 7
+  | s :: ss => mixHash (hashShape s) (hashShapes ss)
+end
+
+instance : Hashable Shape := ⟨hashShape⟩
+
+instance : Hashable Key where
+  hash k := mixHash (hash k.fn) (mixHash (hash k.positions) (mixHash (hashShapes k.args) (hash k.holes)))
+
+-- A parameter or capture that is a closure or a constructor of closures, fixed through every
+-- recursive call (specialize.cpp 149-152), and ground at the call.
+mutual
+private def isClosure : Shape → Bool
+  | .pap _ _ => true
+  | .ctor _ _ _ _ fields => closures fields
+  | .opaque => false
+private def closures : List Shape → Bool
+  | [] => false
+  | s :: ss => isClosure s && (ss.isEmpty || closures ss)
+end
+
+private def structuralMask (fixed : Bool) (g : Ground) : Bool :=
+  fixed && isClosure g.shape
+
+-- SpecInfo.lean (16-43, 146-196) and specialize.cpp to_bool_mask (415-446) are the mask once the
+-- exporter carries the three facts. Until then this is the one mask, and the structural rule is
+-- what it calls (2026-11-26).
+def paramMask (fixed : Bool) (g : Ground) : Bool :=
+  structuralMask fixed g
+
+private def included (region : KnownApply.Region) (d : Decl) : Bool :=
+  !d.ext && d.f >= region.first && !region.isApplyFn d.f
+
+-- specialize.cpp update_info_buffer (122-163): a recursive argument that is not the same variable
+-- is Other. No recursive call leaves the parameter fixed.
+private def demote (xs : List Param) (ys : List Int) (bs : List Bool) : List Bool :=
+  match xs, ys, bs with
+  | [], _, _ => []
+  | _ :: ps, [], _ :: bs => false :: demote ps [] bs
+  | _ :: ps, [], [] => false :: demote ps [] []
+  | p :: ps, y :: ys, b :: bs => (b && y == (p.x : Int)) :: demote ps ys bs
+  | _, _, [] => []
+
+private partial def fixedGo (self : Nat) (n : N) (bs : List Bool) (xs : List Param) : List Bool :=
+  if n.op == opVDecl then
+    let e := vdeclExpr n
+    let bs := if e.op == opFap && fapFn e == self && !fapSame e then demote xs (fapArgs e) bs else bs
+    fixedGo self (bodyOf n) bs xs
+  else if n.op == opJDecl then fixedGo self (bodyOf n) (fixedGo self (jdeclBody n) bs xs) xs
+  else if n.op == opCase then (caseAlts n).foldl (fun bs a => fixedGo self (altBody a) bs xs) bs
+  else if isTerminal n then bs
+  else fixedGo self (bodyOf n) bs xs
+
+private def fixedParams (d : Decl) : List Bool :=
+  fixedGo d.f d.body (d.xs.map (fun _ => true)) d.xs
+
+/-! ### Fixed through a block
+
+Lean's fixed parameters are those of a block of mutually recursive definitions (Lean 4.14,
+src/Lean/Compiler/LCNF/FixedParams.lean `mkFixedParamsMap`): the body of the function being analysed is read
+with its parameters as abstract values; a call of another function of the block is read in that function's body
+under the values of the arguments; and what a call of the function itself, met anywhere in the block, gives a
+place decides whether the place is fixed. In Lean a source function is one definition. Here it arrives as
+several declarations (its lifted lambdas, the arms of its matches), and its recursion is a cycle of calls
+between them: a closure that one of them builds around its own parameter and passes on (`go (lift ρ) b`)
+reaches the parameter's place again through the others, where no call of a function to itself shows it. A copy
+for each such value is a copy for each level of the recursion: the keys nest one deeper every time round the
+cycle and never repeat, and the copies end only at the program's cap. (The stage's own converter of expressions,
+semantics/Rsx/LowerCode.rsd `convArenaGo`, passes `liftRen ρ` down under every binder; with its pieces calling
+each other directly, five declarations got 1,102 and 1,103 copies each, with keys 1,103 deep, 95 percent of an
+image of 256 MB: the IO window's job run of 2026-12-05.)
+
+The reading here is Lean's, with two differences.
+
+What takes a place away. Lean asks that every call give the place its own parameter back. On this stage's
+lowered form that takes away places whose copies pay (the compiler as a guest ran 1.21 percent more
+instructions with it: run of 2026-12-05 against
+run of 2026-12-05), and it is more than the copies' end needs. A key is built from
+what a call passes: a parameter of the function it stands in (the value the copy was made for, and nothing
+new), a value that is not known (a hole in the key), a closure or constructor written in the body (one of the
+finitely many the program's text has), or a closure or constructor written in the body AROUND such a parameter:
+only the last makes a key that holds the key it came from. So a call from another function takes a place away
+where it passes a value built around a parameter of the function being analysed, and no other call does. The
+function's calls of itself decide as they did (`fixedParams` above: the place keeps its own parameter).
+
+The block. Lean is given the block; here it would be the function's component of the call graph. The reading
+does not need it: it follows every direct call from the function's body, so it reads the block and what the
+block calls, and a function outside the block never calls the function back. Two things keep that small. Only a
+function that some other function calls with a value built around one of the caller's own parameters is read at
+all (`wrapSites`: one pass over the round's bodies; the reading then finds out whether that parameter is the
+function's own, come round); and the reading gives up after `readBudget` bodies, and then the places that such
+a call names are not fixed. `Region.specComponents` off leaves `fixedParams` alone. -/
+
+-- FixedParams.lean 38-42 `AbsValue`, for the question asked here. `param`: a parameter of the function being
+-- analysed, or what a function it calls got for one (Lean keeps which one). `closure`: a closure or a
+-- constructor of closures written in the body, which a call's key can hold (`note` below, `isClosure`).
+-- `built`: such a value around a parameter, or around a built value. `top`: anything else.
+private inductive Abs where
+  | top
+  | param
+  | closure
+  | built
+  deriving BEq, Inhabited
+
+private structure FixSt where
+  -- 65 `visited`: the bodies read so far, each with the values of its parameters
+  visited : List (Nat × List Abs) := []
+  -- 70 `fixed`
+  fixed : List Bool
+  -- 130-131: nothing is fixed any more, and the reading ends
+  done : Bool := false
+  -- the bodies the reading may still read; at none it gives up
+  left : Nat
+  gaveUp : Bool := false
+
+-- the bodies one reading reads at most
+private def readBudget : Nat := 512
+
+-- 80-89 `evalFVar`, `evalArg`
+private def absOf (asg : Std.HashMap Nat Abs) (y : Int) : Abs :=
+  if y < 0 then .top else (asg[y.toNat]?).getD .top
+
+-- 94-98 `mkAssignment`: a parameter that gets a parameter, or a value built around one, holds one
+private def asgOf (xs : List Param) (values : List Abs) : Std.HashMap Nat Abs :=
+  (xs.zip values).foldl (fun (m : Std.HashMap Nat Abs) ((p, v) : Param × Abs) =>
+    if v == Abs.param || v == Abs.built then m.insert p.x Abs.param else m) {}
+
+-- What a closure or a constructor written in a body is, by its captures or fields (`note` below: a closure is
+-- one whatever it captures; a constructor is one when it has fields and every one of them is one).
+private def absBuilt (isPap : Bool) (caps : List Abs) : Abs :=
+  let around := caps.any fun (v : Abs) => v == Abs.param || v == Abs.built
+  if isPap then (if around then .built else .closure)
+  else if !caps.isEmpty && caps.all (fun (v : Abs) => v == Abs.closure || v == Abs.built) then
+    (if around then .built else .closure)
+  else .top
+
+-- the value a binding gives its variable
+private def absBound (asg : Std.HashMap Nat Abs) (e : N) : Abs :=
+  if e.op == opPap then absBuilt true ((papArgs e).map (absOf asg))
+  else if e.op == opCtor then absBuilt false (e.ys.map (absOf asg))
+  else .top
+
+mutual
+-- 102-112 `evalLetValue`, `evalCode`: the body of `cur` under `asg`. A call is a direct call that is not at its
+-- caller's fuel (the calls the pass copies for: `onFap`). A join point's parameters hold nothing here, as they
+-- hold no known value where the pass walks a body (`walk`).
+private partial def fixCode (tab : DeclTab) (main : Decl) (cur : Nat) (asg : Std.HashMap Nat Abs) (n : N)
+    (s : FixSt) : FixSt :=
+  if s.done then s
+  else if n.op == opVDecl then
+    let e := vdeclExpr n
+    let s := if e.op == opFap && !fapSame e then fixApp tab main cur asg (fapFn e) (fapArgs e) s else s
+    let v := absBound asg e
+    fixCode tab main cur (if v == Abs.top then asg else asg.insert (vdeclVar n) v) (bodyOf n) s
+  else if n.op == opJDecl then
+    fixCode tab main cur asg (bodyOf n) (fixCode tab main cur asg (jdeclBody n) s)
+  else if n.op == opCase then
+    (caseAlts n).foldl (fun (s : FixSt) (a : N) => fixCode tab main cur asg (altBody a) s) s
+  else if isTerminal n then s
+  else fixCode tab main cur asg (bodyOf n) s
+
+-- 114-145 `evalApp`: a call of `f` in the body of `cur`
+private partial def fixApp (tab : DeclTab) (main : Decl) (cur : Nat) (asg : Std.HashMap Nat Abs) (f : Nat)
+    (ys : List Int) (s : FixSt) : FixSt :=
+  let vals := ys.map (absOf asg)
+  -- 116-131: a call of the function being analysed from another function: a place that gets a value built
+  -- around a parameter is not fixed (the function's calls of itself are `fixedParams`')
+  let s := if f != main.f || cur == main.f then s else
+    let fixed := (enumL s.fixed).map fun ((i, b) : Nat × Bool) => b && vals[i]? != some Abs.built
+    { s with fixed, done := !fixed.contains true }
+  if s.done then s
+  else
+    -- 132-145: the called function's body under the arguments' values (the function itself too)
+    match dtFind tab f with
+    | none => s
+    | some d =>
+      if d.ext then s
+      else
+        let values := (List.range d.xs.length).map fun (i : Nat) =>
+          match vals[i]? with
+          | some Abs.param | some Abs.built => Abs.param
+          | _ => Abs.top
+        if s.visited.contains (f, values) then s
+        else if s.left == 0 then { s with done := true, gaveUp := true }
+        else fixCode tab main f (asgOf d.xs values) d.body
+          { s with visited := (f, values) :: s.visited, left := s.left - 1 }
+end
+
+-- 149-153 `mkInitialValues`, 166-174 `mkFixedParamsMap` for one function: the places its calls of itself
+-- leave, less those that other functions take away. `named`: the places at which some other function passes a
+-- value built around one of its own parameters (`wrapSites`); with none there is nothing to read, and where the
+-- reading gives up they are not fixed.
+private def fixedInBlock (tab : DeclTab) (main : Decl) (named : List Nat) : List Bool :=
+  let own := fixedParams main
+  if named.isEmpty then own
+  else
+    let values := main.xs.map fun (_ : Param) => Abs.param
+    let s := fixCode tab main main.f (asgOf main.xs values) main.body
+      { fixed := own, done := !own.contains true, left := readBudget }
+    if s.gaveUp then (enumL own).map fun ((i, b) : Nat × Bool) => b && !named.contains i else s.fixed
+
+-- The calls of one body that pass another function a value built around a parameter of the body's own
+-- function: the called function, with the places.
+private partial def wrapsIn (self : Nat) (asg : Std.HashMap Nat Abs) (n : N)
+    (acc : Std.HashMap Nat (List Nat)) : Std.HashMap Nat (List Nat) :=
+  if n.op == opVDecl then
+    let e := vdeclExpr n
+    let acc := if e.op == opFap && !fapSame e && fapFn e != self then
+        (enumL (fapArgs e)).foldl (fun (acc : Std.HashMap Nat (List Nat)) ((i, y) : Nat × Int) =>
+          if absOf asg y == Abs.built && !(acc.getD (fapFn e) []).contains i then
+            acc.insert (fapFn e) (i :: acc.getD (fapFn e) [])
+          else acc) acc
+      else acc
+    let v := absBound asg e
+    wrapsIn self (if v == Abs.top then asg else asg.insert (vdeclVar n) v) (bodyOf n) acc
+  else if n.op == opJDecl then wrapsIn self asg (bodyOf n) (wrapsIn self asg (jdeclBody n) acc)
+  else if n.op == opCase then
+    (caseAlts n).foldl (fun (acc : Std.HashMap Nat (List Nat)) (a : N) => wrapsIn self asg (altBody a) acc) acc
+  else if isTerminal n then acc
+  else wrapsIn self asg (bodyOf n) acc
+
+private def wrapSites (decls : List Decl) : Std.HashMap Nat (List Nat) :=
+  decls.foldl (fun (acc : Std.HashMap Nat (List Nat)) (d : Decl) =>
+    if d.ext || d.xs.isEmpty then acc
+    else wrapsIn d.f (asgOf d.xs (d.xs.map fun (_ : Param) => Abs.param)) d.body acc) {}
+
+-- A local that is not itself a closure is a free variable of this value (Specialize.lean:141-144).
+private def groundsOf (grounds : Std.HashMap Nat Ground) : List Int → Option (List Ground)
+  | [] => some []
+  | y :: ys => do
+    if y < 0 then none
+    let g := match grounds[y.toNat]? with
+      | some g => g
+      | none => { shape := .opaque, frees := [y.toNat] }
+    let rest ← groundsOf grounds ys
+    pure (g :: rest)
+
+private def freesOf : List Ground → List Nat
+  | [] => []
+  | g :: gs => g.frees ++ freesOf gs
+
+private def note (grounds : Std.HashMap Nat Ground) (x : Nat) (e : N) : Std.HashMap Nat Ground :=
+  if e.op == opPap then
+    match groundsOf grounds (papArgs e) with
+    | some gs =>
+      let g : Ground := { shape := .pap (papFn e) (gs.map (·.shape)), frees := freesOf gs }
+      if isClosure g.shape then grounds.insert x g else grounds
+    | none => grounds
+  else if e.op == opCtor then
+    match groundsOf grounds e.ys with
+    | some gs =>
+      let i := infoOf e
+      let g : Ground :=
+        { shape := .ctor i.cidx i.size i.ssize i.tid (gs.map (·.shape)), frees := freesOf gs }
+      if isClosure g.shape then grounds.insert x g else grounds
+    | none => grounds
+  else grounds
+
+private def maskOf (xs : List Param) (fixed : List Bool) (grounds : Std.HashMap Nat Ground)
+    (ys : List Int) : List Nat :=
+  let rec go : List Param → List Bool → List Int → Nat → List Nat
+    | [], _, _, _ => []
+    | _, [], _, _ => []
+    | _, _, [], _ => []
+    | _ :: ps, b :: bs, y :: ys, i =>
+      let rest := go ps bs ys (i + 1)
+      if y >= 0 then
+        match grounds[y.toNat]? with
+        | some g => if paramMask b g then i :: rest else rest
+        | none => rest
+      else rest
+  go xs fixed ys 0
+
+private def dropAt : List Nat → List Int → Nat → List Int
+  | _, [], _ => []
+  | mask, y :: ys, i =>
+    let rest := dropAt mask ys (i + 1)
+    if mask.contains i then rest else y :: rest
+
+-- A copy replaces a call by a call, so its caller does not grow by it and it is not charged to the caller's
+-- budget: Lean's specializer has no bound by the caller (Specialize.lean 264-296 `specializeApp?`,
+-- specialize.cpp `specialize`); the program's cap in `ensure` bounds the growth. The budget alone refused every
+-- copy to a caller above the limit, and those callers hold more than half of the compiler's own image.
+-- With `freeCopies` off a site is charged as before: per caller, the 512 of CompileWasm callerLimit, charged as
+-- ilBudgetTargets charges an inline (Inline.rsd 197-208), the callee's size plus two.
+private def withinCaller (region : KnownApply.Region) (callerSize calleeSize : Nat) : Bool :=
+  if region.freeCopies then true else
+  match region.inlineLimit with
+  | none => true
+  | some limit =>
+    let remaining := limit - callerSize
+    remaining != 0 && calleeSize + 2 <= remaining
+
+private structure Planned where
+  vars : List Nat
+  next : Nat
+  wrap : N → N
+
+-- `ids` are the copy's parameters for this value's free variables, in the order `frees` records them.
+-- An opaque hole takes one. A pap or a constructor allocates one local and plans its children first.
+mutual
+private def plan (next : Nat) (ids : List Nat) : Shape → Planned × List Nat
+  | .pap fn caps =>
+    let (r, ids) := planAll next ids caps
+    let v := r.next
+    ({ vars := [v], next := v + 1,
+       wrap := fun k => r.wrap (mkVDecl v tyTObj (mkPap fn (r.vars.map Int.ofNat)) k) }, ids)
+  | .ctor tag sz ss tid fields =>
+    let (r, ids) := planAll next ids fields
+    let v := r.next
+    let info : CtorInfo := { cidx := tag, size := sz, ssize := ss, tid := tid }
+    ({ vars := [v], next := v + 1,
+       wrap := fun k => r.wrap (mkVDecl v tyTObj (mkCtor info (r.vars.map Int.ofNat)) k) }, ids)
+  | .opaque =>
+    match ids with
+    | v :: rest => ({ vars := [v], next, wrap := fun k => k }, rest)
+    | [] => ({ vars := [], next, wrap := fun k => k }, [])
+private def planAll (next : Nat) (ids : List Nat) : List Shape → Planned × List Nat
+  | [] => ({ vars := [], next, wrap := fun k => k }, ids)
+  | sh :: rest =>
+    let (p, ids) := plan next ids sh
+    let (q, ids) := planAll p.next ids rest
+    ({ vars := p.vars ++ q.vars, next := q.next, wrap := fun k => p.wrap (q.wrap k) }, ids)
+end
+
+/-! ## Only the copies that close a cycle are held (`loopHeads`)
+
+A copy is held so that the request that comes back to it finds it: a function's key comes again from code that came
+out of the function's own body, and then the copy calls itself (`roundsWith` below). That can happen only to a
+function on a cycle of the program's calls and closures, and on a cycle only to a function that two places name: one
+place outside the cycle, through which it is asked for first, and one on it. A function that one place names is
+written where that place is written and nowhere else, so its key comes again only when the function that holds the
+place is written again, and that function is held or is written once. So the functions on a cycle that two places
+name are the ones whose copies stay (`loopHeads`), with the copies and the forms of such a copy; the copy of any
+other function goes into its caller in the round that made it, as it did before the hold.
+
+With every copy held alike the parts of a loop stayed functions as well. The lowering makes a function of each
+alternative of a match and of what stands behind each bind, and each has one place, in the loop. Their copies were
+still functions when the next round asked for the loop from inside such a part, with the part's parameters where the
+loop's copy has its closures: that was a second key, so a second copy of the loop, the parts called from both, and
+when the phase ended a cycle of functions that call each other where the rule before the hold had one function that
+calls itself.
+
+A function and its forms (lib/lrc/ResultArity.rsd) are one function here: a form's body has the function's places
+once more, so where the function is alive the form's body is not read, and a place that names a form names the
+function. -/
+
+-- the functions that a body calls or builds a closure of, one entry for each place
+private partial def refsGo (n : N) (acc : List Nat) : List Nat :=
+  if n.op == opVDecl then
+    let e := vdeclExpr n
+    refsGo (bodyOf n)
+      (if e.op == opFap then fapFn e :: acc else if e.op == opPap then papFn e :: acc else acc)
+  else if n.op == opJDecl then refsGo (bodyOf n) (refsGo (jdeclBody n) acc)
+  else if n.op == opCase then (caseAlts n).foldl (fun acc a => refsGo (altBody a) acc) acc
+  else if isTerminal n then acc
+  else refsGo (bodyOf n) acc
+
+-- The functions of the region that lie on a cycle of calls and closures and that two places name. A root is named
+-- from outside the program: that is one place.
+def loopHeads (region : KnownApply.Region) (decls : List Decl) : Std.HashMap Nat Unit := Id.run do
+  let baseOf : Std.HashMap Nat Nat := region.arityForms.fold
+    (fun (m : Std.HashMap Nat Nat) (key : Nat × Nat) (form : Nat) => m.insert form key.1) {}
+  let own := fun (f : Nat) => match baseOf[f]? with
+    | some g => (baseOf[g]?).getD g
+    | none => f
+  let live : Std.HashMap Nat Unit := decls.foldl (fun s d =>
+    if included region d && d.body.op != opUnreachable then s.insert d.f () else s) {}
+  let mut places : Std.HashMap Nat Nat := {}
+  for f in region.roots.getD [] do
+    places := places.insert (own f) (places.getD (own f) 0 + 1)
+  let mut out : Std.HashMap Nat (List Int) := {}
+  for d in decls do
+    if live.contains d.f && !(baseOf.contains d.f && live.contains (own d.f)) then
+      let mut edges := out.getD (own d.f) []
+      for f in refsGo d.body [] do
+        let g := own f
+        places := places.insert g (places.getD g 0 + 1)
+        if !edges.contains (Int.ofNat g) then edges := Int.ofNat g :: edges
+      out := out.insert (own d.f) edges
+  let mut adj := map0 0
+  let mut vertices : List Nat := []
+  for (f, edges) in out.toList do
+    if !edges.isEmpty then
+      adj := mapPut adj (Int.ofNat f) 1 0 0 edges
+      vertices := f :: vertices
+  -- the components of the calls and closures (lib/lrc/CallGraph.rsd, as lib/lrc/KnownApply.rsd `candidates` walks them)
+  let order := vertices.mergeSort fun a b => a <= b
+  let s := order.foldl (fun s v => if tjfGet s.disc v == tjfNoDisc then tjfVisit adj v s else s) tjfInit
+  let mut heads : Std.HashMap Nat Unit := {}
+  for g in s.groups do
+    let onCycle := match g with
+      | [v] => (mapXs adj v).contains v
+      | _ => true
+    if onCycle then
+      for v in g do
+        if places.getD v.toNat 0 >= 2 then heads := heads.insert v.toNat ()
+  return heads
+
+private structure S where
+  region : KnownApply.Region
+  live : Nat
+  added : List Decl := []
+  tab : DeclTab
+  sizes : Std.HashMap Nat Nat
+  fixed : Std.HashMap Nat (List Bool) := {}
+  -- the round's functions that another function calls with a value built around a parameter of its own, each
+  -- with the places (`wrapSites`)
+  wrapped : Std.HashMap Nat (List Nat) := {}
+  cache : List (Key × Nat)
+  cacheMap : Std.HashMap Key Nat := {}
+  nextFn : Nat
+  -- the first function index of this round: a cached copy at or above it is being made now
+  firstNew : Nat
+  copies : Nat
+  -- a call was sent to a copy (of this round or of an earlier one)
+  rewrote : Bool := false
+  stopped : Bool := false
+  stopFn : Nat := 0
+  notTaken : Nat := 0
+  -- a key's copy keeps its number (`Carry.keep`); the copies of earlier rounds that this round wrote again
+  keep : Bool := false
+  again : List Nat := []
+  -- the functions whose copies the rounds hold with those copies, and the ones this phase wrote
+  -- (`KnownApply.Region.holdFns`, `holdNow`)
+  holdFns : Std.HashMap Nat Unit := {}
+  holdNow : Std.HashMap Nat Unit := {}
+  -- no copy is made: a call goes to the copy that its key has, or stays (`Carry.hitsOnly`)
+  hitsOnly : Bool := false
+
+private def cacheAt (c : List (Key × Nat)) (k : Key) : Option Nat :=
+  match c with
+  | [] => none
+  | (k', f) :: rest => if k' == k then some f else cacheAt rest k
+
+-- A copy of an earlier round that the simplifier has since emptied (no caller was left, `KnownApply.prune`) is
+-- no hit: a call sent to it would stop. A copy of this round is not in the table while its body is walked.
+private def copyLive (st : S) (f : Nat) : Bool :=
+  f >= st.firstNew || st.again.contains f || (match dtFind st.tab f with
+    | some d => d.body.op != opUnreachable
+    | none => false)
+
+private def cacheLive (st : S) (k : Key) : Option Nat :=
+  match st.cacheMap[k]? with
+  | some f => if copyLive st f then some f else none
+  | none => none
+
+private def liveCount : List Decl → Nat
+  | [] => 0
+  | d :: ds => (if d.ext || d.body.op == opUnreachable then 0 else 1) + liveCount ds
+
+private def maxFn : List Decl → Nat
+  | [] => 0
+  | d :: ds => max d.f (maxFn ds)
+
+private def specPairs (xs : List Param) (mask : List Nat) (ys : List Int)
+    (grounds : Std.HashMap Nat Ground) : List (Nat × Ground) :=
+  mask.filterMap fun i =>
+    match xs[i]?, ys[i]? with
+    | some p, some y => if y >= 0 then (grounds[y.toNat]?).map fun g => (p.x, g) else none
+    | _, _ => none
+
+private def keyShapes (pairs : List (Nat × Ground)) : List Shape :=
+  pairs.map fun (_, g) => g.shape
+
+private def keepParams (xs : List Param) (mask : List Nat) : List Param :=
+  xs.foldl (fun (i, acc) p =>
+    (i + 1, if mask.contains i then acc else acc ++ [p])) (0, ([] : List Param)) |>.2
+
+private def pairFrees (pairs : List (Nat × Ground)) : List Nat :=
+  freesOf (pairs.map fun p => p.2)
+
+private def dedupFrees (xs : List Nat) : List Nat × List Nat :=
+  let (_, uniqRev, holesRev) := xs.foldl (fun (acc : Std.HashMap Nat Nat × List Nat × List Nat) x =>
+    let (seen, uRev, hRev) := acc
+    match seen[x]? with
+    | some idx => (seen, uRev, idx :: hRev)
+    | none =>
+      let idx := seen.size
+      (seen.insert x idx, x :: uRev, idx :: hRev)) ({}, [], [])
+  (uniqRev.reverse, holesRev.reverse)
+
+private def spRenExpr (m : IMap) (e : N) : N :=
+  if e.op == opAp then { e with a := renIdx m e.a, ys := renArgs m e.ys }
+  else renExpr m e
+
+private def natsFrom (start count : Nat) : List Nat :=
+  (List.range count).map (· + start)
+
+private def paramsAt (start count : Nat) : List Param :=
+  (natsFrom start count).map fun x => { x, borrow := false, ty := tyObj }
+
+-- `ids` is the parameter supply for every free variable of `pairs`, in `pairFrees` order.
+-- The ground stored at the rebuilt value names those parameters, so a recursive call passes them.
+private def bindArgs (next : Nat) (ren : IMap) (grounds : Std.HashMap Nat Ground) (ids : List Nat) :
+    List (Nat × Ground) → IMap × Std.HashMap Nat Ground × (N → N) × List Nat
+  | [] => (ren, grounds, fun k => k, ids)
+  | (old, g) :: rest =>
+    let mine := ids.take g.frees.length
+    let ids := ids.drop g.frees.length
+    let g' : Ground := { g with frees := mine }
+    let (p, _) := plan next mine g.shape
+    match p.vars with
+    | v :: _ =>
+      let (ren, grounds, wrap, ids) :=
+        bindArgs p.next (imInsert ren old v) (grounds.insert v g') ids rest
+      (ren, grounds, fun k => p.wrap (wrap k), ids)
+    | [] => bindArgs next ren grounds ids rest
+
+-- The cache stops a recursive function specializing itself again (Specialize.lean 111-112, 280-286).
+-- specialize.cpp spec_ctx.m_cache (376-401, 838-853) is the same map.
+mutual
+private partial def ensure (st : S) (d : Decl) (mask : List Nat) (ys : List Int)
+    (grounds : Std.HashMap Nat Ground) (callerSize : Nat) : S × Option (Nat × List Int) :=
+  let pairs := specPairs d.xs mask ys grounds
+  let (uniqFrees, holes) := dedupFrees (pairFrees pairs)
+  let key : Key := { fn := d.f, positions := mask, args := keyShapes pairs, holes }
+  let extra := uniqFrees.map Int.ofNat
+  if pairs.length != mask.length then (st, none)
+  else if !withinCaller st.region callerSize (st.sizes.getD d.f 0) then (st, none)
+  else match cacheLive st key with
+    | some f =>
+      if st.stopped then ({ st with notTaken := st.notTaken + 1 }, none)
+      else ({ st with rewrote := true }, some (f, extra))
+    | none =>
+      if st.hitsOnly then (st, none)
+      else if st.stopped || st.copies + 1 > st.live then
+        ({ st with stopped := true, stopFn := d.f, notTaken := st.notTaken + 1 }, none)
+      else
+        -- With `keep` the key's copy keeps its number: one that the simplifier emptied is written again in its
+        -- place, so that a form of it (`KnownApply.Region.arityForms`) is still the form of this key's copy.
+        let old := if st.keep then st.cacheMap[key]? else none
+        let newFn := old.getD st.nextFn
+        let st : S := { st with
+          cache := (if old.isSome then st.cache else (key, newFn) :: st.cache),
+          cacheMap := st.cacheMap.insert key newFn,
+          nextFn := (if old.isSome then st.nextFn else newFn + 1), copies := st.copies + 1,
+          again := (if old.isSome then newFn :: st.again else st.again),
+          holdFns := (if st.holdFns.contains d.f then st.holdFns.insert newFn () else st.holdFns),
+          holdNow := (if st.holdFns.contains d.f then st.holdNow.insert newFn () else st.holdNow),
+          sizes := if st.region.freeCopies then st.sizes else st.sizes.insert newFn (st.sizes.getD d.f 0) }
+        let start := declMaxIndex d + 1
+        let uniqIds := natsFrom start uniqFrees.length
+        let ids := holes.map fun h => uniqIds.getD h 0
+        let (ren, gmap, wrap, _) := bindArgs (start + uniqFrees.length) imEmpty {} ids pairs
+        let (st, inner) := walk st ren gmap (st.sizes.getD d.f 0) d.body []
+        let body := wrap inner
+        let copy : Decl :=
+          { d with f := newFn, xs := keepParams d.xs mask ++ paramsAt start uniqFrees.length, body }
+        ({ st with added := copy :: st.added, tab := dtSet st.tab copy, rewrote := true }, some (newFn, extra))
+
+private partial def onFap (st : S) (grounds : Std.HashMap Nat Ground) (callerSize : Nat) (e : N) :
+    S × N :=
+  let fn := fapFn e
+  -- (a call at the caller's own fuel: of a form of lib/lrc/ResultArity.rsd; its copy is called at that fuel too)
+  if e.op != opFap || (fapSame e && !(st.region.resultArity && e.d == 0)) || st.region.isApplyFn fn then (st, e)
+  else match dtFind st.tab fn with
+    | none => (st, e)
+    | some d =>
+      if !included st.region d then (st, e)
+      -- no argument is a ground closure: no place can be in the mask, whatever is fixed
+      else if !(fapArgs e).any (fun (y : Int) => y >= 0 && grounds.contains y.toNat) then (st, e)
+      else
+        -- A fixed mask depends only on the callee and its block. Read them once, on the first lookup.
+        let (st, fixed) := match st.fixed[d.f]? with
+          | some bs => (st, bs)
+          | none =>
+            let bs := if !st.region.specComponents then fixedParams d
+              else fixedInBlock st.tab d (st.wrapped.getD d.f [])
+            ({ st with fixed := st.fixed.insert d.f bs }, bs)
+        let mask := maskOf d.xs fixed grounds (fapArgs e)
+        if mask.isEmpty then (st, e)
+        else
+          let (st, f?) := ensure st d mask (fapArgs e) grounds callerSize
+          match f? with
+          | none => (st, e)
+          | some (f, extra) =>
+            let args := dropAt mask (fapArgs e) 0 ++ extra
+            (st, if fapSame e then mkFapSame f args else mkFapAt (fapDepth e) f args)
+
+private partial def walk (st : S) (ren : IMap) (grounds : Std.HashMap Nat Ground)
+    (callerSize : Nat) (n : N) (rev : List N) : S × N :=
+  if n.op == opVDecl then
+    let e0 := spRenExpr ren (vdeclExpr n)
+    let (st, e) := onFap st grounds callerSize e0
+    let grounds := note grounds (vdeclVar n) e
+    walk st ren grounds callerSize (bodyOf n) ({ n with kids := [e, mkUnreachable] } :: rev)
+  else if n.op == opJDecl then
+    let (st, jb) := walk st ren grounds callerSize (jdeclBody n) []
+    let join := jdeclSetBody n jb
+    walk st ren grounds callerSize (bodyOf n) (setBody join mkUnreachable :: rev)
+  else if n.op == opCase then
+    let (st, alts) := walkAlts st ren grounds callerSize (caseAlts n)
+    (st, reshapeRev rev { n with a := renIdx ren n.a, kids := alts })
+  else if n.op == opRet then (st, reshapeRev rev { n with ys := renArgs ren n.ys })
+  else if n.op == opJmp then (st, reshapeRev rev { n with ys := renArgs ren n.ys })
+  else if isTerminal n then (st, reshapeRev rev n)
+  else walk st ren grounds callerSize (bodyOf n) (setBody (renIns ren n) mkUnreachable :: rev)
+
+private partial def walkAlts (st : S) (ren : IMap) (grounds : Std.HashMap Nat Ground)
+    (callerSize : Nat) : List N → S × List N
+  | [] => (st, [])
+  | a :: as =>
+    let (st, b) := walk st ren grounds callerSize (altBody a) []
+    let (st, rest) := walkAlts st ren grounds callerSize as
+    (st, altSetBody a b :: rest)
+end
+
+structure Result where
+  decls : List Decl
+  report : String
+  copies : Nat
+  stopped : Nat
+  -- the declarations whose body this round replaced, and its copies
+  changed : List Nat := []
+  -- the region's held functions with this round's copies of them
+  holdFns : Std.HashMap Nat Unit := {}
+  holdNow : Std.HashMap Nat Unit := {}
+  deriving Inhabited
+
+-- What a round hands to the next: the keys with their copies, the copies made so far, and the live declarations
+-- of the first round, which the program's cap counts them against.
+structure Carry where
+  cache : List (Key × Nat) := []
+  cacheMap : Std.HashMap Key Nat := {}
+  copies : Nat := 0
+  live : Nat := 0
+  -- a key's copy keeps its number over the rounds (`roundsWith`)
+  keep : Bool := false
+  -- the walk makes no copy: it sends a call to the copy that its key has (`roundsWith`, when a phase's rounds are
+  -- spent)
+  hitsOnly : Bool := false
+  deriving Inhabited
+
+-- One copy per key, and the new declarations may not outnumber the live ones. Past that the pass
+-- stops taking candidates; the calls left keep the general path. The report names the callee and
+-- the number of candidates not taken. `copies` is the number this round made.
+def runFrom (region : KnownApply.Region) (carry : Carry) (decls : List Decl) : Result × Carry :=
+  let sizes := if region.freeCopies then ({} : Std.HashMap Nat Nat)
+    else decls.foldl (fun m d => m.insert d.f (ilSize d.body)) ({} : Std.HashMap Nat Nat)
+  let first := maxFn decls + 1
+  let live := if carry.live == 0 then liveCount decls else carry.live
+  let cmap := if carry.cacheMap.isEmpty && !carry.cache.isEmpty then
+      carry.cache.foldr (fun (k, f) m => m.insert k f) ({} : Std.HashMap Key Nat)
+    else carry.cacheMap
+  let st0 : S := {
+    region, live := live, tab := dtOfList decls, sizes := sizes,
+    wrapped := (if region.specComponents then wrapSites decls else {}),
+    cache := carry.cache, cacheMap := cmap, nextFn := first, firstNew := first, copies := carry.copies,
+    keep := carry.keep, hitsOnly := carry.hitsOnly, holdFns := region.holdFns, holdNow := region.holdNow }
+  let (st, originals, rewritten) := decls.foldl (fun (st, acc, changed) d =>
+    if !included region d || d.body.op == opUnreachable then (st, d :: acc, changed)
+    else
+      let (st, body) := walk st imEmpty {} (st.sizes.getD d.f 0) d.body []
+      if bodyEq d.body body then (st, d :: acc, changed)
+      else (st, { d with body } :: acc, d.f :: changed)) (st0, [], ([] : List Nat))
+  let made := st.copies - carry.copies
+  let report := if st.stopped then s!"specialize stop f{st.stopFn} {st.notTaken}"
+    else s!"specialize copies={made}"
+  -- Nested copies finish before their parents. The direct emitter indexes declarations by f.
+  -- a copy of an earlier round that is written again stands where it stood
+  let (redone, fresh) := st.added.partition (fun d => d.f < first)
+  let result := if !st.rewrote then decls else
+    (if redone.isEmpty then originals.reverse
+      else originals.reverse.map fun d => (redone.find? (·.f == d.f)).getD d) ++
+    fresh.mergeSort (fun l r => l.f <= r.f)
+  ({ decls := result, report, copies := made, stopped := st.notTaken,
+     changed := rewritten ++ st.added.map (·.f), holdFns := st.holdFns, holdNow := st.holdNow },
+    { cache := st.cache, cacheMap := st.cacheMap, copies := st.copies, live := live, keep := carry.keep })
+
+def run (region : KnownApply.Region) (decls : List Decl) : Result :=
+  (runFrom region {} decls).1
+
+-- Lean's specializer simplifies a copy and specializes inside it again (Specialize.lean 264-296: `mkSpecDecl`,
+-- `simp`, then `visitCode` on the copy). Here the simplifier is KnownApply's pass over the program, so the two
+-- alternate: a round of copies, then `optimize`, which turns the applications of the now-known closures inside
+-- the copies into direct calls, and those calls are the next round's sites (a closure read out of a known
+-- constructor is ground only after `optimize` has folded the projection). The keys and the program's cap carry
+-- over. The alternation ends with a round that makes no copy, or after `region.specRounds` rounds. Between two
+-- rounds the simplifier starts from what the round changed (`KnownApply.optimizeAfter`), as Lean simplifies the
+-- copy alone; with `region.specIncremental` off it runs over the whole program.
+--
+-- The copy of a cycle's head stays a function until the rounds are through (`region.specHold`). In Lean the copy
+-- is a definition of its own: the key is in the cache before the copy's body is visited, the copy is simplified
+-- alone, and a call of the same function with the same closures that the simplified body shows is a call of the
+-- copy (Specialize.lean 111-112, 264-296). That is how a loop closes whose next round goes through a continuation:
+-- the function hands `bind` a closure that calls the function again, and the call is in the body only when the
+-- simplifier has applied the known `bind` to that closure. Here the simplifier is the pass over the program, and a
+-- copy has one call when it is made, so the simplifier wrote the copy's body where the call stood and emptied the
+-- copy in the round that made it. The next round found the call that closes the loop in the caller, with the key's
+-- copy gone, and made a copy again: one or two rounds of the loop were written into the caller by each round of
+-- copies, and behind the last one stood the general function with its applications through the apply worker. So
+-- while the rounds run the copy of a cycle's head is no candidate for expansion, and neither is the head
+-- (`loopHeads` above; `KnownApply.Region.holdFns`, `holdNow`): the next round's walk finds the call in the copy,
+-- with the key's copy alive, and the copy calls itself. The copy of any other function goes into its caller in the
+-- round that made it. When a phase's rounds are spent one more walk sends each call to the copy that its key has
+-- and makes no copy (`Carry.hitsOnly`). Then the held functions are candidates like every function, the callers of
+-- those whose standing changed are visited once more (`KnownApply.optimizeAfterWith`), and a copy that calls
+-- itself stays by the rule for a function of a cycle (`KnownApply.cycleStays`). That is one phase. Where a copy's
+-- body went into its caller then, the caller knows what the copy returns, and an application of it is a call that
+-- no round has seen: a phase that made a copy is followed by another (`region.specPhases` at most), whose copies
+-- are held in turn.
+--
+-- A copy's form closes the loop of a monad with a state (`region.specForms`). A copy of a function of such a monad
+-- returns a closure that waits for the state, and its next round is a closure handed to the known `bind`, no call:
+-- no round sees it, and the general loop stayed behind the copies. The copy's form that takes the state too
+-- (lib/lrc/ResultArity.rsd) has the application in its body; there the simplifier applies the known `bind`, the next
+-- round becomes a call with the known closures, the key sends it to the copy, and the copy's form calls itself. So
+-- the result-arity pass runs behind each round's simplifier, under the round's region (the forms of a held
+-- function are held with it: `KnownApply.Region.holdForms`), and its forms are the region's
+-- (`KnownApply.Region.arityForms`). A key's copy and a function's form keep their numbers over the rounds
+-- (`Carry.keep`, lib/lrc/ResultArity.rsd `Carry`): the simplifier empties a copy or a form whose last caller went
+-- to its own copy or form, and a second number for the same request is a second key, with which each round wrote
+-- one more round of the loop and none closed. A specialization is named by its request: Lean's cache names the
+-- copy by its key (Specialize.lean 111-112), and its result is a declaration that the next request finds. With the
+-- switch off the rounds are the hold's alone: no form is asked for, and a copy that the simplifier emptied gets a
+-- new number when its key comes again.
+--
+-- The region comes back with the forms of case functions and the table of forms as the rounds left them: the
+-- route's next run of the result-arity pass goes on from there.
+def roundsWith (region : KnownApply.Region) (decls : List Decl) (maps : KnownApply.Maps := {}) :
+    KnownApply.Region × List Decl :=
+  if !region.specHold then
+    let rec go : Nat → Carry → List Decl → List Decl
+      | 0, _, ds => ds
+      | n + 1, carry, ds =>
+        let (r, carry) := runFrom region carry ds
+        if r.copies == 0 then r.decls
+        else go n carry (if region.specIncremental then (KnownApply.optimizeAfter region ds r.decls r.changed maps).decls
+          else (KnownApply.optimize region r.decls maps).decls)
+    (region, go region.specRounds {} decls)
+  else
+    -- The functions whose copies stay, with the forms they have already. While the rounds run none of them goes into
+    -- a caller either: a call of such a function with its closures known is the next round's site, and the simplifier
+    -- wrote the function's body there before the round saw the call.
+    let heads := loopHeads region decls
+    let start := ({ region with holdFns := heads }).holdForms []
+    let base := start.holdFns
+    -- the rounds of one phase: the region as the forms left it, what the last round was given, what it left, the
+    -- declarations it changed, the keys, and whether a round made a copy
+    let rec heldRounds : Nat → KnownApply.Region → Carry → List Decl → Bool →
+        KnownApply.Region × List Decl × List Decl × List Nat × Carry × Bool
+      | 0, held, carry, ds, made =>
+        -- The rounds are spent. One more walk sends each call to the copy that its key has and makes no copy: the
+        -- call that closes a loop is often all that the last round's simplifier has left to do.
+        let (r, _) := runFrom held { carry with hitsOnly := true } ds
+        (held, ds, r.decls, r.changed, carry, made)
+      | n + 1, held, carry, ds, made =>
+        let (r, carry) := runFrom held carry ds
+        let held := { held with holdFns := r.holdFns, holdNow := r.holdNow }
+        if r.copies == 0 then (held, ds, r.decls, r.changed, carry, made)
+        else
+          let ds := if region.specIncremental then (KnownApply.optimizeAfter held ds r.decls r.changed maps).decls
+            else (KnownApply.optimize held r.decls maps).decls
+          let (held, ds) := if region.specForms then ResultArity.again held ds maps else (held, ds)
+          heldRounds n held carry ds true
+    let rec phases : Nat → KnownApply.Region → Carry → List Decl → KnownApply.Region × List Decl
+      | 0, region, _, ds => (region, ds)
+      | n + 1, region, carry, ds =>
+        let held : KnownApply.Region := { region with holdNow := base }
+        let (held, before, after, changed, carry, made) := heldRounds region.specRounds held carry ds false
+        -- the phase is through: the region as the rounds left it (their forms, the functions whose copies stay),
+        -- without the hold
+        let region := { held with holdNow := {} }
+        let next := (KnownApply.optimizeAfterWith held region before after changed maps).decls
+        if made then phases n region carry next else (region, next)
+    let (region, ds) := phases region.specPhases start { keep := region.specForms } decls
+    ({ region with holdFns := {}, holdNow := {} }, ds)
+
+def rounds (region : KnownApply.Region) (decls : List Decl) (maps : KnownApply.Maps := {}) : List Decl :=
+  (roundsWith region decls maps).2
+
+end Lrc.Specialize

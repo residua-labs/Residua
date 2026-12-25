@@ -74,6 +74,1227 @@ def plStructuralFuel : List Decl → List Decl
   | [] => []
   | d :: ds => (if !d.ext && sfObserverOk d then { d with fuelFree := true } else d) :: plStructuralFuel ds
 
+/-! ## Fuel on cycles only
+
+The wire's fuel is the depth of calls: a function tests it where it is entered, and a call gives one less. The
+test is there so that every run ends, and for that it is enough that every cycle of calls has a function that
+tests and a call that gives less. `fuelOnCycles` marks the other functions `fuelFree`: a function that is on no
+cycle of direct calls and makes no call through the table. Such a function tests no fuel, and a call of it gives
+the caller's fuel (lib/lrc/Emit.rsd `emCall`), as with the functions `plStructuralFuel` marks.
+
+Every run still ends. A cycle of direct calls lies in one component of the call graph, and the functions of a
+component with a cycle stay unmarked; any other cycle has a call through the table, and the function that makes
+it stays unmarked. A call of an unmarked function gives less fuel than the nearest unmarked caller above it has,
+and an unmarked function refuses at 0 and below (lib/lrc/Emit.rsd "Fuel as a signed number": a marked function
+may give a number below 0). So a chain of calls holds at most as many unmarked functions as the entry has fuel,
+and between two of them each marked function at most once.
+Within one function the only way round is its self tail call. That is a jump that tests the fuel and
+counts it down, or one that only counts down after a test of the same round: a guard, or a returned call of a
+function that still tests. The passes before decide that on the word of every callee; the marks take the test
+from some, so this step ends with the check that decides it again (lib/lrc/GuardElim.rsd `fuelKnownChecked`).
+
+The chain's relation holds: a run that returned a value returns it, at the same fuel and at smaller ones; a run
+that stopped for fuel stops or returns the value. This is no step of `pipelineWithRoots`: a route asks for it after
+the pipeline (semantics/Rsx/CompileWasm.rsd) and tells its module's plan (rsc/LrcAssembly.rsd `lrcModulePlan`). In
+the compiler run as a guest on its syntax input it takes 5.1 percent of the instructions and 7 percent of the
+module's bytes. -/
+
+mutual
+-- does a body call through the table
+partial def fcIndirect (n : N) : Bool :=
+  if n.op == opVDecl then (vdeclExpr n).op == opCInd || fcIndirect (bodyOf n)
+  else if n.op == opJDecl then fcIndirect (jdeclBody n) || fcIndirect (bodyOf n)
+  else if n.op == opCase then fcIndirectAlts (caseAlts n)
+  else if isTerminal n then false
+  else fcIndirect (bodyOf n)
+partial def fcIndirectAlts : List N → Bool
+  | [] => false
+  | alt :: alts => fcIndirect (altBody alt) || fcIndirectAlts alts
+end
+
+-- `recs`: the functions on a cycle of direct calls (lib/lrc/CallGraph.rsd `callScc`)
+def fcMark (nImg : Nat) (recs : VSet) : List Decl → List Decl
+  | [] => []
+  | d :: ds =>
+    (if d.ext || d.fuelFree || declIsClosed d || isOwnFn nImg d.f || vsContains recs d.f || fcIndirect d.body then d
+     else { d with fuelFree := true }) :: fcMark nImg recs ds
+
+-- `decls` in the order of their function numbers. A self tail call that an earlier pass left without its test
+-- because a callee had tested (lib/lrc/GuardElim.rsd `fuelKnown`, `coalesceFuelGuards`) gets the test back where
+-- that callee is marked now (`fuelKnownChecked`): the loop of a function on a cycle keeps a test in every round.
+def fuelOnCycles (nImg : Nat) (decls : List Decl) : List Decl :=
+  fuelKnownChecked nImg (fcMark nImg (callScc decls).recs decls)
+
+/-! ## Compositional structural-induction cycle fuel elimination -/
+
+def scfPrimTotal (p : Nat) : Bool :=
+  primTotal p && p != primIOHost && p != primFuelGt
+
+def scfUsesStrict (root : Nat) (strict : VSet) : List Int → Bool
+  | [] => false
+  | y :: ys =>
+    (y >= 0 && (y.toNat == root || vsContains strict y.toNat)) || scfUsesStrict root strict ys
+
+def scfArgAt : Nat → List Int → Int
+  | _, [] => -1
+  | 0, y :: _ => y
+  | i + 1, _ :: ys => scfArgAt i ys
+
+def scfInitMask : Nat → List Bool
+  | 0 => []
+  | k + 1 => true :: scfInitMask k
+
+def scfMeetArgs (strict : VSet) : List Bool → List Int → List Bool
+  | b :: bs, y :: ys => (b && y >= 0 && vsContains strict y.toNat) :: scfMeetArgs strict bs ys
+  | _, _ => []
+
+def scfBindJoinStrict : List Param → List Bool → VSet → VSet
+  | p :: ps, b :: bs, s =>
+    scfBindJoinStrict ps bs (if b && tyIsObj p.ty then vsInsert s p.x else s)
+  | _, _, s => s
+
+def scfEraseVars : List Int → VSet → VSet
+  | x :: _ :: rest, s => scfEraseVars rest (if x >= 0 then vsErase s x.toNat else s)
+  | _, s => s
+
+def scfEraseParams : List Param → VSet → VSet
+  | [], s => s
+  | p :: ps, s => scfEraseParams ps (vsErase s p.x)
+
+structure ScfJoinScan where
+  jumps : Nat
+  mask : List Bool
+  deriving Inhabited
+
+mutual
+partial def scfScanJumps (root j np : Nat) (n : N) (strict : VSet) (acc : ScfJoinScan) : ScfJoinScan :=
+  if n.op == opVDecl then
+    let e := vdeclExpr n
+    let s1 := scfEraseVars (vdeclBinds n) strict
+    let s2 :=
+      if n.ys.isEmpty && e.op == opProj && (projVar e == root || vsContains strict (projVar e)) && tyIsObj (vdeclTy n) then
+        vsInsert s1 (vdeclVar n)
+      else s1
+    scfScanJumps root j np (bodyOf n) s2 acc
+  else if n.op == opJDecl then
+    let acc1 := scfScanJumps root j np (bodyOf n) strict acc
+    let jps := jdeclParams n
+    let sub := scfScanJumps root (jdeclId n) jps.length (bodyOf n) strict
+      { jumps := 0, mask := scfInitMask jps.length }
+    if sub.jumps == 0 then acc1
+    else
+      let sJoin := scfBindJoinStrict jps sub.mask (scfEraseParams jps strict)
+      scfScanJumps root j np (jdeclBody n) sJoin acc1
+  else if n.op == opCase then
+    scfScanJumpsAlts root j np (caseAlts n) strict acc
+  else if n.op == opJmp then
+    if jmpId n == j && (jmpArgs n).length == np then
+      { jumps := acc.jumps + 1, mask := scfMeetArgs strict acc.mask (jmpArgs n) }
+    else acc
+  else if isTerminal n then acc
+  else scfScanJumps root j np (bodyOf n) strict acc
+
+partial def scfScanJumpsAlts (root j np : Nat) : List N → VSet → ScfJoinScan → ScfJoinScan
+  | [], _, acc => acc
+  | alt :: alts, strict, acc =>
+    scfScanJumpsAlts root j np alts strict (scfScanJumps root j np (altBody alt) strict acc)
+end
+
+mutual
+partial def scfAllPureBody (nImg self : Nat) (pureFree : VSet) (n : N) : Bool :=
+  if n.op == opVDecl then
+    let e := vdeclExpr n
+    let okExpr :=
+      if e.op == opLit || e.op == opLitStr || e.op == opProj || e.op == opSProj || e.op == opIsShared ||
+         e.op == opCtor || e.op == opReset || e.op == opReuse || e.op == opBox || e.op == opUnbox then
+        true
+      else if e.op == opPrim then
+        scfPrimTotal (primOp e)
+      else if e.op == opFap then
+        let fn := fapFn e
+        fn == self || fapClosed e || isOwnFn nImg fn || vsContains pureFree fn
+      else false
+    okExpr && scfAllPureBody nImg self pureFree (bodyOf n)
+  else if n.op == opJDecl then
+    scfAllPureBody nImg self pureFree (jdeclBody n) && scfAllPureBody nImg self pureFree (bodyOf n)
+  else if n.op == opCase then
+    scfAllPureAlts nImg self pureFree (caseAlts n)
+  else if n.op == opInc || n.op == opDec || n.op == opDel || n.op == opSet ||
+          n.op == opSetTag || n.op == opSSet || n.op == opUSet then
+    scfAllPureBody nImg self pureFree (bodyOf n)
+  else if n.op == opMData then
+    n.a == 1 && scfAllPureBody nImg self pureFree (bodyOf n)
+  else n.op == opRet || n.op == opJmp
+
+partial def scfAllPureAlts (nImg self : Nat) (pureFree : VSet) : List N → Bool
+  | [] => true
+  | alt :: alts =>
+    scfAllPureBody nImg self pureFree (altBody alt) && scfAllPureAlts nImg self pureFree alts
+end
+
+structure ScfRes where
+  ok : Bool
+  sawSelf : Bool
+  deriving Inhabited
+
+def scfBoth (a b : ScfRes) : ScfRes :=
+  { ok := a.ok && b.ok, sawSelf := a.sawSelf || b.sawSelf }
+
+mutual
+partial def scfGo (nImg : Nat) (pureFree : VSet) (self root pos np : Nat) (n : N) (strict : VSet) : ScfRes :=
+  if n.op == opVDecl then
+    let e := vdeclExpr n
+    let s1 := scfEraseVars (vdeclBinds n) strict
+    if e.op == opLit || e.op == opLitStr || e.op == opSProj || e.op == opIsShared ||
+       e.op == opCtor || e.op == opBox || e.op == opUnbox then
+      scfGo nImg pureFree self root pos np (bodyOf n) s1
+    else if e.op == opReset || e.op == opReuse then
+      if !scfUsesStrict root strict (e.a :: e.ys) then
+        scfGo nImg pureFree self root pos np (bodyOf n) s1
+      else { ok := false, sawSelf := false }
+    else if e.op == opProj then
+      let p := projVar e
+      let s2 := if (p == root || vsContains strict p) && n.ys.isEmpty && tyIsObj (vdeclTy n) then
+          vsInsert s1 (vdeclVar n)
+        else s1
+      scfGo nImg pureFree self root pos np (bodyOf n) s2
+    else if e.op == opPrim then
+      let p := primOp e
+      if scfPrimTotal p && (!primConsumes p || !scfUsesStrict root strict e.ys) then
+        scfGo nImg pureFree self root pos np (bodyOf n) s1
+      else { ok := false, sawSelf := false }
+    else if e.op == opFap then
+      let fn := fapFn e
+      if fn == self then
+        let arg := scfArgAt pos e.ys
+        if e.ys.length == np && arg >= 0 && vsContains strict arg.toNat then
+          let r := scfGo nImg pureFree self root pos np (bodyOf n) s1
+          { r with sawSelf := true }
+        else { ok := false, sawSelf := true }
+      else if fapClosed e || isOwnFn nImg fn || vsContains pureFree fn then
+        scfGo nImg pureFree self root pos np (bodyOf n) s1
+      else { ok := false, sawSelf := false }
+    else { ok := false, sawSelf := false }
+  else if n.op == opJDecl then
+    let rb := scfGo nImg pureFree self root pos np (bodyOf n) strict
+    if !rb.ok then rb
+    else
+      let jps := jdeclParams n
+      let scan := scfScanJumps root (jdeclId n) jps.length (bodyOf n) strict
+        { jumps := 0, mask := scfInitMask jps.length }
+      if scan.jumps == 0 then rb
+      else
+        let sJoin := scfBindJoinStrict jps scan.mask (scfEraseParams jps strict)
+        scfBoth rb (scfGo nImg pureFree self root pos np (jdeclBody n) sJoin)
+  else if n.op == opCase then
+    scfAlts nImg pureFree self root pos np (caseAlts n) strict
+  else if n.op == opInc || n.op == opDec || n.op == opDel || n.op == opSSet || n.op == opUSet then
+    scfGo nImg pureFree self root pos np (bodyOf n) strict
+  else if n.op == opSet then
+    if setVar n != root && !vsContains strict (setVar n) then
+      scfGo nImg pureFree self root pos np (bodyOf n) strict
+    else { ok := false, sawSelf := false }
+  else if n.op == opSetTag then
+    if n.a.toNat != root && !vsContains strict n.a.toNat then
+      scfGo nImg pureFree self root pos np (bodyOf n) strict
+    else { ok := false, sawSelf := false }
+  else if n.op == opMData then
+    if n.a == 1 then scfGo nImg pureFree self root pos np (bodyOf n) strict
+    else { ok := false, sawSelf := false }
+  else if n.op == opRet || n.op == opJmp then
+    { ok := true, sawSelf := false }
+  else { ok := false, sawSelf := false }
+
+partial def scfAlts (nImg : Nat) (pureFree : VSet) (self root pos np : Nat) : List N → VSet → ScfRes
+  | [], _ => { ok := true, sawSelf := false }
+  | alt :: alts, strict =>
+    let r1 := scfGo nImg pureFree self root pos np (altBody alt) strict
+    if !r1.ok then r1 else scfBoth r1 (scfAlts nImg pureFree self root pos np alts strict)
+end
+
+def scfUniqueParamPos (x : Nat) : Nat → Nat → List Param → Bool
+  | _, _, [] => true
+  | pos, cur, p :: ps =>
+    (if cur == pos then p.x == x else p.x != x) && scfUniqueParamPos x pos (cur + 1) ps
+
+def scfTryParams (nImg : Nat) (pureFree : VSet) (d : Decl) (np : Nat) : Nat → List Param → Bool
+  | _, [] => false
+  | pos, p :: ps =>
+    let okHere :=
+      if tyIsObj p.ty && scfUniqueParamPos p.x pos 0 d.xs then
+        let r := scfGo nImg pureFree d.f p.x pos np d.body vsEmpty
+        r.ok && r.sawSelf
+      else false
+    okHere || scfTryParams nImg pureFree d np (pos + 1) ps
+
+structure ScfSolve where
+  pureFree : VSet
+  newlyFree : VSet
+  anyNew : Bool
+  deriving Inhabited
+
+structure ScfSccTarget where
+  f : Nat
+  idx : Nat
+  pos : Nat
+  np : Nat
+  deriving Inhabited
+
+def scfFindSccTarget (f : Nat) : List ScfSccTarget → Option ScfSccTarget
+  | [] => none
+  | t :: ts => if t.f == f then some t else scfFindSccTarget f ts
+
+def scfBindsContains (x : Nat) : List Int → Bool
+  | y :: _ :: rest => (y >= 0 && y.toNat == x) || scfBindsContains x rest
+  | _ => false
+
+def scfParamsContains (x : Nat) : List Param → Bool
+  | [] => false
+  | p :: ps => p.x == x || scfParamsContains x ps
+
+structure ScfSccRes where
+  ok : Bool
+  sawScc : Bool
+  zeroEdges : List (Nat × Nat)
+  deriving Inhabited
+
+def scfSccBoth (a b : ScfSccRes) : ScfSccRes :=
+  { ok := a.ok && b.ok, sawScc := a.sawScc || b.sawScc, zeroEdges := a.zeroEdges ++ b.zeroEdges }
+
+mutual
+partial def scfGoScc (nImg : Nat) (pureFree : VSet) (targets : List ScfSccTarget) (myIdx root : Nat) (n : N) (strict : VSet) : ScfSccRes :=
+  if n.op == opVDecl then
+    let e := vdeclExpr n
+    let binds := vdeclBinds n
+    if scfBindsContains root binds then { ok := false, sawScc := false, zeroEdges := [] }
+    else
+      let s1 := scfEraseVars binds strict
+      if e.op == opLit || e.op == opLitStr || e.op == opSProj || e.op == opIsShared ||
+         e.op == opCtor || e.op == opBox || e.op == opUnbox then
+        scfGoScc nImg pureFree targets myIdx root (bodyOf n) s1
+      else if e.op == opReset || e.op == opReuse then
+        if !scfUsesStrict root strict (e.a :: e.ys) then
+          scfGoScc nImg pureFree targets myIdx root (bodyOf n) s1
+        else { ok := false, sawScc := false, zeroEdges := [] }
+      else if e.op == opProj then
+        let p := projVar e
+        let s2 := if (p == root || vsContains strict p) && n.ys.isEmpty && tyIsObj (vdeclTy n) then
+            vsInsert s1 (vdeclVar n)
+          else s1
+        scfGoScc nImg pureFree targets myIdx root (bodyOf n) s2
+      else if e.op == opPrim then
+        let p := primOp e
+        if scfPrimTotal p && (!primConsumes p || !scfUsesStrict root strict e.ys) then
+          scfGoScc nImg pureFree targets myIdx root (bodyOf n) s1
+        else { ok := false, sawScc := false, zeroEdges := [] }
+      else if e.op == opFap then
+        let fn := fapFn e
+        match scfFindSccTarget fn targets with
+        | some tgt =>
+          let arg := scfArgAt tgt.pos e.ys
+          if e.ys.length == tgt.np && arg >= 0 then
+            if vsContains strict arg.toNat then
+              let r := scfGoScc nImg pureFree targets myIdx root (bodyOf n) s1
+              { r with sawScc := true }
+            else if arg.toNat == root && tgt.idx != myIdx then
+              let r := scfGoScc nImg pureFree targets myIdx root (bodyOf n) s1
+              { ok := r.ok, sawScc := true, zeroEdges := (myIdx, tgt.idx) :: r.zeroEdges }
+            else { ok := false, sawScc := true, zeroEdges := [] }
+          else { ok := false, sawScc := true, zeroEdges := [] }
+        | none =>
+          if fapClosed e || isOwnFn nImg fn || vsContains pureFree fn then
+            scfGoScc nImg pureFree targets myIdx root (bodyOf n) s1
+          else { ok := false, sawScc := false, zeroEdges := [] }
+      else { ok := false, sawScc := false, zeroEdges := [] }
+  else if n.op == opJDecl then
+    let jps := jdeclParams n
+    if scfParamsContains root jps then { ok := false, sawScc := false, zeroEdges := [] }
+    else
+      let rb := scfGoScc nImg pureFree targets myIdx root (bodyOf n) strict
+      if !rb.ok then rb
+      else
+        let scan := scfScanJumps root (jdeclId n) jps.length (bodyOf n) strict
+          { jumps := 0, mask := scfInitMask jps.length }
+        if scan.jumps == 0 then rb
+        else
+          let sJoin := scfBindJoinStrict jps scan.mask (scfEraseParams jps strict)
+          scfSccBoth rb (scfGoScc nImg pureFree targets myIdx root (jdeclBody n) sJoin)
+  else if n.op == opCase then
+    scfAltsScc nImg pureFree targets myIdx root (caseAlts n) strict
+  else if n.op == opInc || n.op == opDec || n.op == opDel || n.op == opSSet || n.op == opUSet then
+    scfGoScc nImg pureFree targets myIdx root (bodyOf n) strict
+  else if n.op == opSet then
+    if setVar n != root && !vsContains strict (setVar n) then
+      scfGoScc nImg pureFree targets myIdx root (bodyOf n) strict
+    else { ok := false, sawScc := false, zeroEdges := [] }
+  else if n.op == opSetTag then
+    if n.a.toNat != root && !vsContains strict n.a.toNat then
+      scfGoScc nImg pureFree targets myIdx root (bodyOf n) strict
+    else { ok := false, sawScc := false, zeroEdges := [] }
+  else if n.op == opMData then
+    if n.a == 1 then scfGoScc nImg pureFree targets myIdx root (bodyOf n) strict
+    else { ok := false, sawScc := false, zeroEdges := [] }
+  else if n.op == opRet || n.op == opJmp then
+    { ok := true, sawScc := false, zeroEdges := [] }
+  else { ok := false, sawScc := false, zeroEdges := [] }
+
+partial def scfAltsScc (nImg : Nat) (pureFree : VSet) (targets : List ScfSccTarget) (myIdx root : Nat) : List N → VSet → ScfSccRes
+  | [], _ => { ok := true, sawScc := false, zeroEdges := [] }
+  | alt :: alts, strict =>
+    let r1 := scfGoScc nImg pureFree targets myIdx root (altBody alt) strict
+    if !r1.ok then r1 else scfSccBoth r1 (scfAltsScc nImg pureFree targets myIdx root alts strict)
+end
+
+def scfNatMem (x : Nat) : List Nat → Bool
+  | [] => false
+  | y :: ys => y == x || scfNatMem x ys
+
+def scfHasOutEdge (u : Nat) (rem : List Nat) : List (Nat × Nat) → Bool
+  | [] => false
+  | (a, b) :: rest => (a == u && scfNatMem b rem) || scfHasOutEdge u rem rest
+
+def scfPruneSinks (rem : List Nat) (edges : List (Nat × Nat)) : List Nat → List Nat
+  | [] => []
+  | u :: us =>
+    if scfHasOutEdge u rem edges then u :: scfPruneSinks rem edges us
+    else scfPruneSinks rem edges us
+
+def scfAcyclicRounds (edges : List (Nat × Nat)) : Nat → List Nat → Bool
+  | _, [] => true
+  | 0, _ => false
+  | r + 1, rem =>
+    let rem1 := scfPruneSinks rem edges rem
+    if rem1.length == rem.length then false
+    else scfAcyclicRounds edges r rem1
+
+def scfZeroEdgesAcyclic (k : Nat) (edges : List (Nat × Nat)) : Bool :=
+  scfAcyclicRounds edges k (List.range k)
+
+def scfCollectSccDecls (nImg : Nat) (tab : DeclTab) : List Int → Option (List Decl)
+  | [] => some []
+  | fi :: rest =>
+    if fi < 0 then none
+    else
+      match dtFind tab fi.toNat with
+      | none => none
+      | some d =>
+        if d.ext || d.fuelFree || d.cloSlot.isSome || declIsClosed d || isOwnFn nImg d.f || fcIndirect d.body then none
+        else
+          match scfCollectSccDecls nImg tab rest with
+          | none => none
+          | some ds => some (d :: ds)
+
+def scfObjParamCands (d : Decl) : Nat → List Param → List (Nat × Nat)
+  | _, [] => []
+  | pos, p :: ps =>
+    let rest := scfObjParamCands d (pos + 1) ps
+    if tyIsObj p.ty && scfUniqueParamPos p.x pos 0 d.xs then (pos, p.x) :: rest else rest
+
+def scfBuildCandLists : List Decl → Option (List (List (Nat × Nat)))
+  | [] => some []
+  | d :: ds =>
+    let cs := scfObjParamCands d 0 d.xs
+    if cs.isEmpty then none
+    else
+      match scfBuildCandLists ds with
+      | none => none
+      | some rest => some (cs :: rest)
+
+def scfExpandCands (limit : Nat) (cs : List (Nat × Nat)) : List (List (Nat × Nat)) → List (List (Nat × Nat))
+  | [] => []
+  | tail :: tails =>
+    (cs.map (fun c => c :: tail) ++ scfExpandCands limit cs tails).take limit
+
+def scfEnumAssigns (limit : Nat) : List (List (Nat × Nat)) → List (List (Nat × Nat))
+  | [] => [[]]
+  | cs :: rest => scfExpandCands limit cs (scfEnumAssigns limit rest)
+
+def scfMkTargets : Nat → List Decl → List (Nat × Nat) → List ScfSccTarget
+  | idx, d :: ds, (pos, _) :: ps =>
+    { f := d.f, idx := idx, pos := pos, np := d.xs.length } :: scfMkTargets (idx + 1) ds ps
+  | _, _, _ => []
+
+def scfCheckSccAssign (nImg : Nat) (pureFree : VSet) (targets : List ScfSccTarget)
+    : Nat → List Decl → List (Nat × Nat) → List (Nat × Nat) → Bool
+  | _, [], [], edges => scfZeroEdgesAcyclic targets.length edges
+  | idx, d :: ds, (_, root) :: ps, edges =>
+    let r := scfGoScc nImg pureFree targets idx root d.body vsEmpty
+    if !r.ok || !r.sawScc then false
+    else scfCheckSccAssign nImg pureFree targets (idx + 1) ds ps (r.zeroEdges ++ edges)
+  | _, _, _, _ => false
+
+def scfTrySccAssigns (nImg : Nat) (pureFree : VSet) (ds : List Decl) : List (List (Nat × Nat)) → Bool
+  | [] => false
+  | assign :: rest =>
+    let targets := scfMkTargets 0 ds assign
+    if scfCheckSccAssign nImg pureFree targets 0 ds assign [] then true
+    else scfTrySccAssigns nImg pureFree ds rest
+
+def scfMarkSccDecls : List Decl → ScfSolve → ScfSolve
+  | [], st => st
+  | d :: ds, st =>
+    scfMarkSccDecls ds
+      { pureFree := vsInsert st.pureFree d.f, newlyFree := vsInsert st.newlyFree d.f, anyNew := true }
+
+def scfSolveGroups (nImg : Nat) (tab : DeclTab) : List (List Int) → ScfSolve → ScfSolve
+  | [], st => st
+  | grp :: grps, st =>
+    let st1 :=
+      match grp with
+      | [fi] =>
+        if fi < 0 then st
+        else
+          match dtFind tab fi.toNat with
+          | none => st
+          | some d =>
+            if d.ext then st
+            else if d.fuelFree then
+              if !fcIndirect d.body && scfAllPureBody nImg d.f st.pureFree d.body then
+                { st with pureFree := vsInsert st.pureFree d.f }
+              else st
+            else if d.cloSlot.isNone && !declIsClosed d && !isOwnFn nImg d.f &&
+                    scfTryParams nImg st.pureFree d d.xs.length 0 d.xs then
+              { pureFree := vsInsert st.pureFree d.f, newlyFree := vsInsert st.newlyFree d.f, anyNew := true }
+            else st
+      | _ =>
+        if grp.length >= 2 && grp.length <= 8 then
+          match scfCollectSccDecls nImg tab grp with
+          | none => st
+          | some ds =>
+            match scfBuildCandLists ds with
+            | none => st
+            | some candLists =>
+              let assigns := scfEnumAssigns 64 candLists
+              if scfTrySccAssigns nImg st.pureFree ds assigns then scfMarkSccDecls ds st
+              else st
+        else st
+    scfSolveGroups nImg tab grps st1
+
+def scfApplySet (newlyFree : VSet) : List Decl → List Decl
+  | [] => []
+  | d :: ds =>
+    (if !d.fuelFree && vsContains newlyFree d.f then { d with fuelFree := true } else d) :: scfApplySet newlyFree ds
+
+def structuralCycleFuel (nImg : Nat) (decls : List Decl) : List Decl :=
+  let scc := callScc decls
+  let solved := scfSolveGroups nImg (dtOfList decls) scc.groups
+    { pureFree := vsEmpty, newlyFree := vsEmpty, anyNew := false }
+  if !solved.anyNew then decls
+  else fuelKnownChecked nImg (scfApplySet solved.newlyFree decls)
+
+private def applyPrimBind (n : N) (prim : Nat) (imm : Int) (args : List Int) : Bool :=
+  let e := vdeclExpr n
+  n.op == opVDecl && n.ys.isEmpty && e.op == opPrim && primOp e == prim &&
+    e.b == imm && e.c == 0 && e.ys == args
+
+private def applyTestCase (n : N) (prim x : Nat) : Option N :=
+  let k := bodyOf n
+  if applyPrimBind n prim 0 [Int.ofNat x] && k.op == opCase && caseVar k == vdeclVar n then some k
+  else none
+
+private def applyCtorArm (k : N) (tag : Nat) : Option N :=
+  ((caseAlts k).find? (fun a => a.op == opAltCtor && a.a == Int.ofNat tag)).map altBody
+
+private def applyHeapArm (k : N) : Option N :=
+  applyCtorArm k 0 <|> ((caseAlts k).find? altIsDefault).map altBody
+
+-- The saturated binary arm already carries the worker's ownership and indirect call.
+-- Retain the original worker for each other packed header.
+private def packedApply1Body (core : N) (worker : Decl) (head : Nat) (call : N) : Option N := do
+  let flat := flatten core
+  let [count, packed, shape] := flat.bs | none
+  let [hot, cold] := caseAlts flat.term | none
+  if !applyPrimBind count primOther 0 [Int.ofNat head] ||
+    !applyPrimBind packed primLd8At 0 [Int.ofNat head, Int.ofNat (vdeclVar count)] ||
+    !applyPrimBind shape primShrW 32 [Int.ofNat (vdeclVar packed)] ||
+    flat.term.op != opCase || caseVar flat.term != vdeclVar shape ||
+    hot.op != opAltCtor || hot.a != Int.ofNat (2 + lwCodeMul) || !altIsDefault cold then none
+  else
+    let result := declMaxIndex worker + 1
+    let fallback := { call with ys := worker.xs.map (Int.ofNat ∘ Param.x) }
+    let tailCall := mkVDecl result tyObj fallback (mkRet [Int.ofNat result])
+    let fixedCase := altBody hot
+    let [one, invalid] := caseAlts fixedCase | none
+    if vdeclTy packed != tyI64 || fixedCase.op != opCase || caseVar fixedCase != vdeclVar count ||
+      caseTy fixedCase != tyI64 || one.op != opAltCtor || one.a != 1 ||
+      !altIsDefault invalid || (altBody invalid).op != opUnreachable then none
+    else
+      let dispatch := { flat.term with kids := [altSetBody hot (altBody one), altSetBody cold tailCall] }
+      -- The count check puts the packed word immediately after one captured field.
+      let readPacked := mkVDecl (vdeclVar packed) tyI64 (mkSProj 1 0 head) (setBody shape dispatch)
+      return setBody count { fixedCase with kids := [altSetBody one readPacked, altSetBody invalid tailCall] }
+
+private def inlinePackedWrapper (nImg : Nat) (wrapper : Decl) (decls : List Decl) : Option Decl := do
+  let [x, y] := wrapper.xs | none
+  let tagCase ← applyTestCase wrapper.body primTagOf x.x
+  let clo ← applyCtorArm tagCase lwCloTag
+  let scalarCase ← applyTestCase clo primIsScalar x.x
+  let call ← applyHeapArm scalarCase
+  let e := vdeclExpr call
+  if call.op != opVDecl || e.op != opFap || !fapSame e || fapCold e || fapClosed e ||
+    e.ys != [Int.ofNat x.x, Int.ofNat y.x] || !ilIsTail (vdeclBinds call) (bodyOf call) then none
+  else
+    let f := fapFn e
+    let [onlyCall] := ilCallList wrapper.body [] true | none
+    if onlyCall != Int.ofNat f || f < nImg + nHelpers then none
+    else
+      let worker ← decls.find? (fun d => d.f == f && !d.ext && d.cloSlot.isNone)
+      let [head, _] := worker.xs | none
+      let workerScalar ← applyTestCase worker.body primIsScalar head.x
+      let heap ← applyHeapArm workerScalar
+      let workerTag ← applyTestCase heap primTagOf head.x
+      let core ← applyCtorArm workerTag lwCloTag
+      let body ← packedApply1Body core worker head.x e
+      let checksEntry := wrapper.fuelFree || isOwnFn nImg wrapper.f
+      let body := if checksEntry && !worker.fuelFree then mkEntryGuard body else body
+      let tab := dtOfList [{ worker with body := body }]
+      let inlined := ilGo (vsOfList [f]) tab nImg wrapper.body (declMaxIndex wrapper + 1)
+      return { wrapper with body := inlined.node }
+
+-- Run after counting and fuel marking. The checked wrapper keeps its original
+-- fuel convention and can skip the worker's repeated scalar and tag tests.
+def inlinePackedApply1 (nImg applyFn : Nat) (decls : List Decl) : List Decl :=
+  match (decls.find? (fun d => d.f == applyFn)).bind (fun d => inlinePackedWrapper nImg d decls) with
+  | none => decls
+  | some d => decls.map (fun old => if old.f == d.f then d else old)
+
+/-! ## Two applications of one argument in a row
+
+The front end writes an application `g a` of a local `g` as one call of the unary wrapper
+(semantics/Rsx/LowerLrc.rsd `.apply`, `applyDecl`), the inner application of a spine one call deeper. So `f a b`
+of an unknown `f` is `t := W1 f a; r := W1 t b`: where `f` lacks two arguments or more, the first call builds a
+closure in the worker's under-application arm and the second takes it apart again. Such a pair, where only
+bindings that run nothing stand between the two calls and `t` has no other use, becomes one call
+`r := A2 f a b` of a declaration that the step adds to the workers:
+
+    A2 f a b = fuel above 1; if f is a closure whose packed word agrees with its header and that lacks two
+               arguments or more: the worker of two arguments at A2's fuel; else `t := W1 f a; W1 t b`.
+
+The fuel is the pair's at every budget: A2 stands at the second call's depth; "above 1" is the entry test of the
+first wrapper, which ran one deeper; the worker of two arguments calls the target one below A2, as the second
+wrapper's worker did; and where the first application runs a target (the closure lacks one argument) the pair
+runs as it was written. A program whose applications all have one argument has no worker of two; the step
+then writes it with the lowering's own generator (lib/lrc/Closures.rsd `lwApplyWorker`).
+
+The step is not trusted: the pipeline takes its result only where `acAccepts` holds ("The check of the pairs"
+below). Option 35184372088832 leaves the pairs. -/
+
+mutual
+-- the calls of a body
+partial def acCalls (n : N) (acc : List N) : List N :=
+  if n.op == opVDecl then
+    let e := vdeclExpr n
+    acCalls (bodyOf n) (if e.op == opFap || e.op == opCInd || e.op == opAp || e.op == opPap then e :: acc else acc)
+  else if n.op == opJDecl then acCalls (bodyOf n) (acCalls (jdeclBody n) acc)
+  else if n.op == opCase then acCallsAlts (caseAlts n) acc
+  else if isTerminal n then acc
+  else acCalls (bodyOf n) acc
+partial def acCallsAlts : List N → List N → List N
+  | [], acc => acc
+  | alt :: alts, acc => acCallsAlts alts (acCalls (altBody alt) acc)
+end
+
+-- the unary wrapper: two parameters, and its only call is the worker's, at its own fuel, with them in order (it may
+-- have a slot: a closure can hold it)
+def acWrapper (w1 : Nat) (d : Decl) : Bool :=
+  !d.ext && (match d.xs with
+    | [p1, p2] => (match acCalls d.body [] with
+        | [e] => e.op == opFap && fapSame e && fapFn e == w1 && e.ys == [(p1.x : Int), (p2.x : Int)] && e.d == 0
+        | _ => false)
+    | _ => false)
+
+-- A node between the two calls runs nothing: it builds a cell, reads a field or a literal, or stores a scalar into
+-- a cell that was built between the two calls (`fresh`). It does not name t.
+def acQuiet (t : Nat) (fresh : List Nat) (n : N) : Bool :=
+  if n.op == opVDecl then
+    let e := vdeclExpr n
+    n.ys.isEmpty && (e.op == opCtor || e.op == opProj || e.op == opSProj || e.op == opLit || e.op == opLitStr)
+      && !exprHasVar e t
+  else n.op == opSSet && n.a >= 0 && fresh.contains n.a.toNat && intAt 0 n.ys != (t : Int)
+
+-- the quiet nodes at the head of n (latest first, each without its body), and what follows them
+partial def acQuietRun (t : Nat) (fresh : List Nat) (n : N) (rev : List N) : List N × N :=
+  if acQuiet t fresh n then
+    let fresh := if n.op == opVDecl && (vdeclExpr n).op == opCtor then vdeclVar n :: fresh else fresh
+    acQuietRun t fresh (bodyOf n) (setBody n mkUnreachable :: rev)
+  else (rev, n)
+
+-- a call of the unary wrapper that takes fuel
+def acUnary (w1 : Nat) (n : N) : Bool :=
+  let e := vdeclExpr n
+  n.op == opVDecl && n.ys.isEmpty && n.a >= 0 && e.op == opFap && !fapSame e && fapFn e == w1 && e.c == 0 && e.d == 0
+    && e.ys.length == 2
+
+mutual
+-- `rev`: the instructions passed, latest first (a body after the simplifier is deeper than a call stack)
+partial def acGoRev (w1 a2 : Nat) (n : N) (rev : List N) : N :=
+  if n.op == opVDecl then
+    if acUnary w1 n then
+      let e := vdeclExpr n
+      let t := vdeclVar n
+      let run := acQuietRun t [] (bodyOf n) []
+      let next := run.2
+      let e2 := vdeclExpr next
+      if acUnary w1 next && intAt 0 e2.ys == (t : Int) && intAt 1 e2.ys != (t : Int)
+          && fapDepth e == fapDepth e2 + 1 && !hasFreeVar (bodyOf next) t then
+        let call := { next with kids := [mkFapAt (fapDepth e2) a2 (e.ys ++ [intAt 1 e2.ys]), mkUnreachable] }
+        acGoRev w1 a2 (bodyOf next) (call :: (run.1 ++ rev))
+      else acGoRev w1 a2 (bodyOf n) (setBody n mkUnreachable :: rev)
+    else acGoRev w1 a2 (bodyOf n) (setBody n mkUnreachable :: rev)
+  else if n.op == opJDecl then
+    let join := { n with kids := [acGoRev w1 a2 (jdeclBody n) [], mkUnreachable] }
+    acGoRev w1 a2 (bodyOf n) (join :: rev)
+  else if n.op == opCase then reshapeRev rev { n with kids := acGoAlts w1 a2 (caseAlts n) }
+  else if isTerminal n then reshapeRev rev n
+  else acGoRev w1 a2 (bodyOf n) (setBody n mkUnreachable :: rev)
+partial def acGoAlts (w1 a2 : Nat) : List N → List N
+  | [] => []
+  | alt :: alts => altSetBody alt (acGoRev w1 a2 (altBody alt) []) :: acGoAlts w1 a2 alts
+end
+
+-- A2: `w1` the unary wrapper, `w2` the worker of two arguments, `ret` the wrapper's result type
+def acChainDecl (id w1 w2 : Nat) (ret : Int) : Decl :=
+  let chain := fun (t r : Nat) =>
+    mkVDecl t ret (mkFap w1 [1, 2]) (mkVDecl r ret (mkFapSame w1 [(t : Int), 3]) (mkRet [(r : Int)]))
+  let wide := mkVDecl 28 ret (mkFapSame w2 [1, 2, 3]) (mkRet [28])
+  let test :=
+    mkVDecl 9 tyI64 (mkPrim primShrW 16 0 [8])
+      (mkVDecl 10 tyI64 (mkPrim primEq 0 0 [6, 9])
+        (mkCase 10 tyI64 [mkAltCtor (lwScalar 1)
+            (mkVDecl 11 tyI64 (mkPrim primMask 65535 0 [8])
+              (mkVDecl 12 tyI64 (mkPrim primSubW 0 0 [11, 6])
+                (mkCase 12 tyI64 [mkAltCtor (lwScalar 1) (chain 20 21), mkAltDefault wide]))),
+          mkAltDefault (chain 22 23)]))
+  let header := mkVDecl 6 tyI64 (mkPrim primOther 0 0 [1])
+    (mkVDecl 7 tyI64 (mkPrim primLd8At 0 0 [1, 6]) (mkVDecl 8 tyI64 (mkPrim primShrW 32 0 [7]) test))
+  let core := mkVDecl 5 tyI64 (mkPrim primTagOf 0 0 [1])
+    (mkCase 5 tyI64 [mkAltCtor (lwScalar cloTag) header, mkAltDefault (chain 24 25)])
+  let body := mkGuard 1 (mkVDecl 4 tyU8 (mkPrim primIsScalar 0 0 [1])
+    (mkCase 4 tyU8 [mkAltCtor (lwScalar 1) (chain 26 27), mkAltDefault core]))
+  { f := id, xs := lwWorkerParams 3, rets := [ret], body := body, ext := false }
+
+-- the arities of the closures' targets, in order (the worker's alternatives)
+def acArities (decls : List Decl) : List Nat :=
+  vsToList ((decls.filter (fun d => d.cloSlot.isSome)).foldl (fun s d => vsInsert s d.xs.length) vsEmpty)
+
+-- `parts`: the lowered declarations and the workers (`lwLowerPartsN`). The step alone, as the gates read it.
+def applyChains (erasedTag : Option Nat) (parts : List Decl × List Decl) : List Decl × List Decl :=
+  match parts.2, parts.2.find? (fun d => d.xs.length == 2) with
+  | first :: _, some w1 =>
+    (match parts.1.find? (acWrapper w1.f) with
+     | none => parts
+     | some wrap =>
+       let a2 := first.f + parts.2.length
+       let w2 : Nat × List Decl := match parts.2.find? (fun d => d.xs.length == 3) with
+         | some w => (w.f, [])
+         | none => (a2 + 1, [{ lwApplyWorker w1.f (acArities parts.1) 2 erasedTag with f := a2 + 1 }])
+       let decls := parts.1.map fun d =>
+         if d.ext || d.f == wrap.f then d else { d with body := acGoRev wrap.f a2 d.body [] }
+       (decls, parts.2 ++ acChainDecl a2 wrap.f w2.1 (wrap.rets.headD tyTObj) :: w2.2))
+  | _, _ => parts
+
+/-! ### Where a body goes for a closure of a given header
+
+The check of A2 does not compare A2 with the text the step writes; it runs A2's tests on every header a closure of
+the program can have. `CsFacts` are the facts of one header: the closure's variable is not a scalar (or is), has
+the tag, the count of fixed arguments in its header, and the packed word behind them. `csReach` passes the
+bindings whose value the facts decide and takes the alternative of every `case` on a decided variable; it stops
+at the first node the facts do not decide. -/
+
+structure CsFacts where
+  clo : Nat
+  iscal : Int
+  tag : Int
+  count : Int
+  packed : Int
+  deriving Inhabited
+
+def csVal (env : List (Nat × Int)) (v : Int) : Option Int :=
+  if v < 0 then none else (env.find? (fun p => p.1 == v.toNat)).map (fun p => p.2)
+
+-- the value of an expression where the facts decide it (the operators the worker's tests are written with)
+def csEval (fs : CsFacts) (env : List (Nat × Int)) (e : N) : Option Int :=
+  if e.op == opLit then some e.a
+  else if e.op != opPrim then none
+  else
+    let p := primOp e
+    let x := csVal env (intAt 0 e.ys)
+    let y := csVal env (intAt 1 e.ys)
+    let onClo := e.ys == [(fs.clo : Int)]
+    if p == primIsScalar then (if onClo then some fs.iscal else none)
+    else if p == primTagOf then (if onClo then some fs.tag else none)
+    else if p == primOther then (if onClo then some fs.count else none)
+    else if p == primLd8At then
+      (if e.ys.length == 2 && intAt 0 e.ys == (fs.clo : Int) && y == some fs.count then some fs.packed else none)
+    else if p == primShrW then
+      (match x with
+       | some v => if v >= 0 && e.b >= 0 then some (v / ((2 ^ e.b.toNat : Nat) : Int)) else none
+       | none => none)
+    else if p == primMask then
+      (match x with
+       | some v =>
+         let m := e.b.toNat
+         if v >= 0 && e.b >= 0 && ((m + 1) &&& m) == 0 then some (v % ((m + 1 : Nat) : Int)) else none
+       | none => none)
+    else if p == primEq then (match x, y with | some a, some b => some (if a == b then 1 else 0) | _, _ => none)
+    else if p == primSubW then (match x, y with | some a, some b => some (a - b) | _, _ => none)
+    else if p == primWAdd then (match x, y with | some a, some b => some (a + b) | _, _ => none)
+    else none
+
+def csPickCtor (v : Int) : List N → Option N
+  | [] => none
+  | alt :: alts => if alt.op == opAltCtor && alt.a == v then some alt else csPickCtor v alts
+
+-- the alternative of the value v: its constructor's, else the default
+def csPick (v : Int) (alts : List N) : Option N :=
+  match csPickCtor v alts with
+  | some alt => some alt
+  | none => alts.find? (fun alt => alt.op == opAltDefault)
+
+-- the node reached, and the values found on the way
+partial def csReachEnv (fs : CsFacts) (env : List (Nat × Int)) (n : N) : N × List (Nat × Int) :=
+  if n.op == opVDecl && n.ys.isEmpty && n.a >= 0 then
+    match csEval fs env (vdeclExpr n) with
+    | some v => csReachEnv fs ((n.a.toNat, v) :: env) (bodyOf n)
+    | none => (n, env)
+  else if n.op == opCase then
+    match csVal env n.a with
+    | some v => (match csPick v (caseAlts n) with | some alt => csReachEnv fs env (altBody alt) | none => (n, env))
+    | none => (n, env)
+  else (n, env)
+
+def csReach (fs : CsFacts) (env : List (Nat × Int)) (n : N) : N := (csReachEnv fs env n).1
+
+/-! ### The check of the pairs
+
+`acAccepts parts out`: `out` is `parts` with pairs of calls of the unary wrapper as calls of A2, and with A2 (and
+the worker of two arguments, where the program had none) behind the workers.
+  * Every declaration's body is walked beside the step's result (the names are the same in both: the step runs
+    before any renumbering). A call of the wrapper that the result does not make at its place is pending. While
+    one is pending, the given body has only nodes that run nothing and do not name the pending result
+    (`acQuiet`), each the same in the result; the next call of the wrapper has the pending result as its
+    function and another variable as its argument, stands one call higher than the first, and is in the result
+    the call of A2 with the first call's function and argument and this argument, at this depth; the pending
+    result is not named after it. Everything else is the same node in both.
+  * A2 has the guard for fuel above 1 and, under every header a closure of the program can have (each arity of a
+    target with each count of fixed arguments below it, a scalar, another tag, a packed word that disagrees with
+    the header), reaches the call of the worker of two arguments at its own fuel where two arguments or more
+    are missing, and else the first call of the wrapper one below and the second at its own fuel (`csReach`).
+  * The workers are as they were; a worker of two arguments that the step wrote is the lowering's generator's.
+The check uses the step's notion of a quiet node and of the wrapper; it shares nothing of the step's walk. -/
+
+mutual
+partial def acSameN (n1 n2 : N) : Bool :=
+  n1.op == n2.op && n1.a == n2.a && n1.b == n2.b && n1.c == n2.c && n1.d == n2.d && n1.ys == n2.ys && n1.s == n2.s
+    && acSameKids n1.kids n2.kids
+partial def acSameKids : List N → List N → Bool
+  | [], [] => true
+  | k1 :: r1, k2 :: r2 => acSameN k1 k2 && acSameKids r1 r2
+  | _, _ => false
+end
+
+-- a node's own fields and, of a binding, its expression
+def acSameHead (x y : N) : Bool :=
+  x.op == y.op && x.a == y.a && x.b == y.b && x.c == y.c && x.d == y.d && x.ys == y.ys && x.s == y.s
+    && (x.op != opVDecl || acSameN (vdeclExpr x) (vdeclExpr y))
+
+structure AcPend where
+  t : Nat
+  f : Int
+  a : Int
+  depth : Nat
+  fresh : List Nat
+  deriving Inhabited
+
+mutual
+-- x: the body as given; y: the step's result
+partial def acChk (w1 a2 : Nat) (pend : Option AcPend) (x y : N) : Bool :=
+  match pend with
+  | some p =>
+    if acUnary w1 x && intAt 0 (vdeclExpr x).ys == (p.t : Int) then
+      let e := vdeclExpr x
+      let e2 := vdeclExpr y
+      let b := intAt 1 e.ys
+      y.op == opVDecl && y.a == x.a && y.b == x.b && y.ys.isEmpty && b != (p.t : Int) && p.depth == fapDepth e + 1
+        && e2.op == opFap && e2.a == (a2 : Int) && e2.b == e.b && e2.c == 0 && e2.d == 0 && e2.s == "" && e2.kids.isEmpty
+        && e2.ys == [p.f, p.a, b] && !hasFreeVar (bodyOf x) p.t
+        && acChk w1 a2 none (bodyOf x) (bodyOf y)
+    else
+      acQuiet p.t p.fresh x && acSameHead x y
+        && acChk w1 a2 (some { p with fresh :=
+              if x.op == opVDecl && (vdeclExpr x).op == opCtor then vdeclVar x :: p.fresh else p.fresh })
+            (bodyOf x) (bodyOf y)
+  | none =>
+    if acUnary w1 x && !(y.op == opVDecl && acSameHead x y) then
+      let e := vdeclExpr x
+      acChk w1 a2 (some { t := vdeclVar x, f := intAt 0 e.ys, a := intAt 1 e.ys, depth := fapDepth e, fresh := [] })
+        (bodyOf x) y
+    else if x.op == opCase then y.op == opCase && skcSameIns x y && acChkAlts w1 a2 (caseAlts x) (caseAlts y)
+    else if x.op == opJDecl then
+      y.op == opJDecl && skcSameIns x y && acChk w1 a2 none (jdeclBody x) (jdeclBody y)
+        && acChk w1 a2 none (bodyOf x) (bodyOf y)
+    else if isTerminal x then acSameN x y
+    else acSameHead x y && acChk w1 a2 none (bodyOf x) (bodyOf y)
+partial def acChkAlts (w1 a2 : Nat) : List N → List N → Bool
+  | [], [] => true
+  | x :: xs, y :: ys => skcSameIns x y && acChk w1 a2 none (altBody x) (altBody y) && acChkAlts w1 a2 xs ys
+  | _, _ => false
+end
+
+def acDeclsOk (w1 a2 : Nat) : List Decl → List Decl → Bool
+  | [], [] => true
+  | d :: ds, d' :: ds' =>
+    d.f == d'.f && d.xs == d'.xs && d.rets == d'.rets && d.ext == d'.ext && d.cloSlot == d'.cloSlot
+      && d.fuelFree == d'.fuelFree && acChk w1 a2 none d.body d'.body && acDeclsOk w1 a2 ds ds'
+  | _, _ => false
+
+def acSameDecls : List Decl → List Decl → Bool
+  | [], [] => true
+  | d :: ds, d' :: ds' =>
+    d.f == d'.f && d.xs == d'.xs && d.rets == d'.rets && d.ext == d'.ext && d.cloSlot == d'.cloSlot
+      && d.fuelFree == d'.fuelFree && acSameN d.body d'.body && acSameDecls ds ds'
+  | _, _ => false
+
+-- n is `x := e; ret x` with a call e that `isCall` accepts
+def acCallRet (isCall : N → Bool) (n : N) : Bool :=
+  n.op == opVDecl && n.ys.isEmpty && isCall (vdeclExpr n) && (bodyOf n).op == opRet && (bodyOf n).ys == [n.a]
+
+-- A2's body under one header: `wide`: two arguments or more are missing
+def acChainAt (inner : N) (w1 w2 : Nat) (ps : List Int) (fs : CsFacts) (wide : Bool) : Bool :=
+  let r := csReach fs [] inner
+  match ps with
+  | [p1, p2, p3] =>
+    if wide then
+      acCallRet (fun e => e.op == opFap && e.a == (w2 : Int) && e.b == -1 && e.c == 0 && e.d == 0 && e.ys == [p1, p2, p3]) r
+    else
+      let e := vdeclExpr r
+      r.op == opVDecl && r.ys.isEmpty && r.a >= 0 && r.a != p3
+        && e.op == opFap && e.a == (w1 : Int) && e.b == 0 && e.c == 0 && e.d == 0 && e.ys == [p1, p2]
+        && acCallRet (fun e2 => e2.op == opFap && e2.a == (w1 : Int) && e2.b == -1 && e2.c == 0 && e2.d == 0
+              && e2.ys == [r.a, p3]) (bodyOf r)
+  | _ => false
+
+-- every count of fixed arguments below the arity a, from `j` down
+def acChainCounts (inner : N) (w1 w2 : Nat) (ps : List Int) (clo a : Nat) : Nat → Bool
+  | 0 => true
+  | j + 1 =>
+    (j >= a || j > 255 ||
+      acChainAt inner w1 w2 ps
+        { clo := clo, iscal := 0, tag := (cloTag : Int), count := (j : Int),
+          packed := ((a * 4294967296 + j * 281474976710656 : Nat) : Int) } (decide (j + 2 <= a)))
+      && acChainCounts inner w1 w2 ps clo a j
+
+def acChainOk (a2d : Decl) (w1 w2 : Nat) (arities : List Nat) : Bool :=
+  let ps := a2d.xs.map (fun p => (p.x : Int))
+  let clo := (a2d.xs.headD { x := 0, borrow := false, ty := tyObj }).x
+  let inner := bodyOf a2d.body
+  a2d.body.op == opMData && a2d.body.a == 1 && a2d.body.b == 1 && a2d.body.c == 0
+    && arities.all (fun a => acChainCounts inner w1 w2 ps clo a (min a 256))
+    -- a scalar, an object of another tag, and a packed word whose count is not the header's
+    && acChainAt inner w1 w2 ps { clo := clo, iscal := 1, tag := 0, count := 0, packed := 0 } false
+    && acChainAt inner w1 w2 ps { clo := clo, iscal := 0, tag := 0, count := 0, packed := 0 } false
+    && acChainAt inner w1 w2 ps
+        { clo := clo, iscal := 0, tag := (cloTag : Int), count := 0,
+          packed := ((3 * 4294967296 + 1 * 281474976710656 : Nat) : Int) } false
+
+def acAccepts (erasedTag : Option Nat) (parts out : List Decl × List Decl) : Bool :=
+  match parts.2, parts.2.find? (fun d => d.xs.length == 2) with
+  | first :: _, some w1 =>
+    (match parts.1.find? (acWrapper w1.f), out.2.drop parts.2.length with
+     | some wrap, a2d :: more =>
+       let a2 := first.f + parts.2.length
+       let w2 : Option Nat := match parts.2.find? (fun d => d.xs.length == 3), more with
+         | some w, [] => some w.f
+         | none, [gen] =>
+           if acSameDecls [gen] [{ lwApplyWorker w1.f (acArities parts.1) 2 erasedTag with f := a2 + 1 }] then some (a2 + 1)
+           else none
+         | _, _ => none
+       (match w2 with
+        | some w2 =>
+          acSameDecls (out.2.take parts.2.length) parts.2
+            && a2d.f == a2 && a2d.xs == lwWorkerParams 3 && a2d.rets == wrap.rets && !a2d.ext && a2d.cloSlot.isNone
+            && !a2d.fuelFree && acChainOk a2d wrap.f w2 (acArities parts.1)
+            && acDeclsOk wrap.f a2 parts.1 out.1
+        | none => false)
+     | _, _ => false)
+  | _, _ => false
+
+-- the pipeline's step: the step's result where the check accepts it, else the parts as they were given
+def applyChainsChecked (erasedTag : Option Nat) (parts : List Decl × List Decl) : List Decl × List Decl :=
+  let out := applyChains erasedTag parts
+  if out.2.length == parts.2.length then parts
+  else if acAccepts erasedTag parts out then out else parts
+
+/-! ## The application that lacks as many arguments as it gets: an entry of the target
+
+`ap x [y]` is a call of the worker of one argument (lib/lrc/Closures.rsd `lwApplyWorker`): one function with an
+arm for every arity and count of fixed arguments, entered with a frame for all of them, that finds its arm and
+calls the target through its slot. Where the closure lacks exactly the arguments it gets, every target gets an
+entry here: a function of the closure and the n arguments (n = 1, and n = 2 for the worker of two arguments that
+a pair of applications calls, "Two applications of one argument in a row" above) with a slot of its own behind
+the targets' slots. Its body is the worker's arm for (arity, arity - n) as the worker's own generator writes it
+(`lwArmN`), with the indirect call of the target as the direct call at the entry's fuel. The worker becomes a
+front: it reads the closure's header as before and, where the packed word agrees with the header and n arguments
+are missing, calls the entry through its slot; every other case goes to the worker as it was, now a declaration
+of its own. The indirect call of the entry takes the unit of fuel that the indirect call of the target took, and
+the entry's call of the target takes none.
+
+The step runs where the workers get their bodies back, after the counting: an entry carries the arm's own
+counts, as the workers do. The new declarations follow all the others: for each front in turn the worker as it
+was and its entries in the order of their slots (the emitter and the link read a slot by the declaration's
+place); the entries of the k-th front have the slots `slot + k * slots`. A worker of two arguments whose arms
+are not the generator's plain ones (a program with its own applications of several arguments has one with shared
+prefix calls) keeps its form. The pipeline takes the step's result only where `aeAccepts` holds ("The check of
+the entries" below). Option 17592186044416 leaves the workers as they are. -/
+
+mutual
+-- the arm with its indirect call of the target (`cind a (funV :: ys)`) as the direct call of f at the same fuel
+partial def aeDirect (funV f a : Nat) (n : N) : N :=
+  if n.op == opVDecl then
+    let e := vdeclExpr n
+    let e2 := if e.op == opCInd && cindArity e == a && cindIdx e == funV then mkFapSame f (cindArgs e) else e
+    { n with kids := [e2, aeDirect funV f a (bodyOf n)] }
+  else if n.op == opJDecl then { n with kids := [aeDirect funV f a (jdeclBody n), aeDirect funV f a (bodyOf n)] }
+  else if n.op == opCase then { n with kids := aeDirectAlts funV f a (caseAlts n) }
+  else if isTerminal n then n
+  else setBody n (aeDirect funV f a (bodyOf n))
+partial def aeDirectAlts (funV f a : Nat) : List N → List N
+  | [] => []
+  | alt :: alts => altSetBody alt (aeDirect funV f a (altBody alt)) :: aeDirectAlts funV f a alts
+end
+
+-- the worker's variable of the target's slot, in the worker of n arguments (`lwApplyWorker`)
+def aeFunV (n : Nat) : Nat := n + 6
+
+-- the generator's arm of the worker of n arguments for a closure of arity a that lacks n (the worker's first
+-- variable of a captured argument is n + 11)
+def aeArm (n a : Nat) : N := lwArmN 0 n a (a - n) (aeFunV n) (n + 11)
+
+-- the entry of the target d for n arguments: function `id`, slot `slot + off`. A target that no closure can lack
+-- n arguments of gets an entry that is never reached, so that the slots stay dense.
+def aeEntry (n id off : Nat) (d : Decl) (slot : Nat) : Decl :=
+  let a := d.xs.length
+  let body := if a < n || a - n > 255 then mkUnreachable else aeDirect (aeFunV n) d.f a (aeArm n a)
+  { f := id, xs := lwWorkerParams (n + 1), rets := [tyObj], body := body, ext := false, cloSlot := some (slot + off) }
+
+def aeEntries (n id off : Nat) : List Decl → List Decl
+  | [] => []
+  | d :: ds =>
+    match d.cloSlot with
+    | some slot => aeEntry n id off d slot :: aeEntries n (id + 1) off ds
+    | none => aeEntries n id off ds
+
+-- the worker of n arguments as a front: `old` is the worker as it was, `off` what an entry's slot is behind its
+-- target's. The front's variables follow the parameters 1 .. n + 1.
+def aeFront (n : Nat) (worker : Decl) (old off : Nat) : Decl :=
+  let b := n + 2
+  let v := fun (k : Nat) => ((b + k : Nat) : Int)
+  let ps : List Int := (List.range (n + 1)).map (fun i => ((i + 1 : Nat) : Int))
+  let gen := fun (r : Nat) => mkVDecl (b + r) tyObj (mkFapSame old ps) (mkRet [v r])
+  let call :=
+    mkVDecl (b + 4) tyI64 (mkPrim primMask 4294967295 0 [v 2])
+      (mkVDecl (b + 10) tyI64 (mkLit (off : Int))
+        (mkVDecl (b + 11) tyI64 (mkPrim primWAdd 0 0 [v 4, v 10])
+          (mkVDecl (b + 12) tyObj (mkCInd (n + 1) (v 11 :: ps)) (mkRet [v 12]))))
+  -- the header's count of fixed arguments is the packed word's, and the arity is n more
+  let test :=
+    mkVDecl (b + 6) tyI64 (mkPrim primShrW 16 0 [v 3])
+      (mkVDecl (b + 7) tyI64 (mkPrim primEq 0 0 [v 1, v 6])
+        (mkCase (b + 7) tyI64 [mkAltCtor (lwScalar 1)
+            (mkVDecl (b + 5) tyI64 (mkPrim primMask 65535 0 [v 3])
+              (mkVDecl (b + 9) tyI64 (mkPrim primSubW 0 0 [v 5, v 1])
+                (mkCase (b + 9) tyI64 [mkAltCtor (lwScalar n) call, mkAltDefault (gen 13)]))),
+          mkAltDefault (gen 14)]))
+  let header := mkVDecl (b + 1) tyI64 (mkPrim primOther 0 0 [1])
+    (mkVDecl (b + 2) tyI64 (mkPrim primLd8At 0 0 [1, v 1]) (mkVDecl (b + 3) tyI64 (mkPrim primShrW 32 0 [v 2]) test))
+  let core := mkVDecl (b + 8) tyI64 (mkPrim primTagOf 0 0 [1])
+    (mkCase (b + 8) tyI64 [mkAltCtor (lwScalar cloTag) header, mkAltDefault (gen 15)])
+  let body := mkVDecl b tyU8 (mkPrim primIsScalar 0 0 [1])
+    (mkCase b tyU8 [mkAltCtor (lwScalar 1) (gen 16), mkAltDefault core])
+  { worker with body := body }
+
+-- the facts of a closure of slot s, arity a, with j fixed arguments
+def aeFacts (clo s a j : Nat) : CsFacts :=
+  { clo := clo, iscal := 0, tag := (cloTag : Int), count := (j : Int),
+    packed := ((s + a * 4294967296 + j * 281474976710656 : Nat) : Int) }
+
+-- a worker of n arguments in its plain form: n + 1 parameters, the scalar test first, and for the first target
+-- that a closure can lack n arguments of its text reaches the generator's arm
+def aePlainWorker (n : Nat) (decls : List Decl) (worker : Decl) : Bool :=
+  let e := vdeclExpr worker.body
+  !worker.ext && worker.cloSlot.isNone && worker.xs.length == n + 1
+    && worker.body.op == opVDecl && e.op == opPrim && primOp e == primIsScalar
+    && (match decls.find? (fun d => d.cloSlot.isSome && d.xs.length >= n && d.xs.length - n <= 255) with
+        | some d =>
+          let clo := (worker.xs.headD { x := 0, borrow := false, ty := tyObj }).x
+          acSameN (csReach (aeFacts clo (d.cloSlot.getD 0) d.xs.length (d.xs.length - n)) [] worker.body)
+            (aeArm n d.xs.length)
+        | none => false)
+
+-- the declaration of the first of `workers` that is a plain worker of n arguments
+def aeWorkerOf (n : Nat) (decls : List Decl) : List Decl → Option Decl
+  | [] => none
+  | w :: ws =>
+    match decls.find? (fun d => d.f == w.f) with
+    | some d => if aePlainWorker n decls d then some d else aeWorkerOf n decls ws
+    | none => aeWorkerOf n decls ws
+
+-- The fronts and the declarations to add (for each n of `ns` that has a plain worker: the worker as it was, then
+-- its entries); none: nothing to do. `workers`: the declarations the closures' lowering added.
+def applyEntriesPartsFor (ns : List Nat) (workers decls : List Decl) : Option (List Decl × List Decl) :=
+  let slots := (decls.filter (fun d => d.cloSlot.isSome)).length
+  if slots == 0 || !declsDense 0 decls then none
+  else
+    let step := fun (acc : List Decl × List Decl) (n : Nat) =>
+      match aeWorkerOf n decls workers with
+      | none => acc
+      | some worker =>
+        let old := decls.length + acc.2.length
+        -- the entries of the k-th front follow those of the fronts before it
+        let off := (acc.1.length + 1) * slots
+        (acc.1 ++ [aeFront n worker old off], acc.2 ++ { worker with f := old } :: aeEntries n (old + 1) off decls)
+    let r := ns.foldl step ([], [])
+    if r.1.isEmpty then none else some r
+
+def applyEntriesParts (workers decls : List Decl) : Option (List Decl × List Decl) :=
+  applyEntriesPartsFor [1, 2] workers decls
+
+def aeWithEntries (fronts added decls : List Decl) : List Decl :=
+  (decls.map fun d => (fronts.find? (fun fr => fr.f == d.f)).getD d) ++ added
+
+-- the step alone, as the gates read it
+def applyEntries (workers decls : List Decl) : List Decl :=
+  match applyEntriesParts workers decls with
+  | some (fronts, added) => aeWithEntries fronts added decls
+  | none => decls
+
+/-! ### The check of the entries
+
+`aeAccepts decls fronts added`: for the k-th front (k from 1), with n one less than its parameters, `worker` the
+declaration of `decls` that has its number and `off` k times the number of slots,
+  * the next of `added` is the worker as it was, under the next free number `old`; then come its entries, one
+    for each slotted declaration of `decls` in the declarations' order, numbered on, each of the worker's
+    parameters and result, with the slot `slot + off`; nothing of `added` is left after the last front's;
+  * each entry's body is the node that the WORKER AS IT WAS reaches for a closure of that target that lacks n
+    arguments (not a scalar, the closure's tag, the count arity - n, the packed word of slot, arity and count:
+    `csReachEnv`), node for node, but the arm's one indirect call of that arity, whose slot variable has the
+    target's slot as its value under those facts, is the direct call of the slot's function at the same fuel;
+  * the front, for each such closure, reaches the indirect call of its own parameters whose slot has the value
+    `slot + off`, and returns its result; and for every other header a closure of the program can have (each
+    arity with each other count below it, a scalar, another tag, a packed word that disagrees with the header)
+    it reaches the call of `old` at its own fuel on its parameters.
+The check reads the worker's text for the arm; it does not call the generator the step writes the entries with. -/
+
+mutual
+-- the arm against the entry's body under the facts' values `env`
+partial def aeArmIs (env : List (Nat × Int)) (slot : Int) (f a : Nat) (arm body : N) : Bool :=
+  if arm.op == opVDecl then
+    let e1 := vdeclExpr arm
+    let e2 := vdeclExpr body
+    body.op == opVDecl && arm.a == body.a && arm.b == body.b && arm.c == body.c && arm.d == body.d && arm.ys == body.ys
+      && (if e1.op == opCInd then
+            cindArity e1 == a && csVal env (intAt 0 e1.ys) == some slot
+              && e2.op == opFap && e2.a == (f : Int) && e2.b == -1 && e2.c == 0 && e2.d == 0 && e2.s == ""
+              && e2.kids.isEmpty && e2.ys == cindArgs e1
+          else acSameN e1 e2)
+      && aeArmIs env slot f a (bodyOf arm) (bodyOf body)
+  else if arm.op == opCase then
+    body.op == opCase && skcSameIns arm body && aeArmAlts env slot f a (caseAlts arm) (caseAlts body)
+  else if arm.op == opJDecl then
+    body.op == opJDecl && skcSameIns arm body && aeArmIs env slot f a (jdeclBody arm) (jdeclBody body)
+      && aeArmIs env slot f a (bodyOf arm) (bodyOf body)
+  else if isTerminal arm then acSameN arm body
+  else body.op == arm.op && skcSameIns arm body && aeArmIs env slot f a (bodyOf arm) (bodyOf body)
+partial def aeArmAlts (env : List (Nat × Int)) (slot : Int) (f a : Nat) : List N → List N → Bool
+  | [], [] => true
+  | x :: xs, y :: ys => skcSameIns x y && aeArmIs env slot f a (altBody x) (altBody y) && aeArmAlts env slot f a xs ys
+  | _, _ => false
+end
+
+-- the front under the facts: the indirect call of slot `want`, else the call of the worker as it was
+def aeFrontAt (front : Decl) (old : Nat) (fs : CsFacts) (want : Option Int) : Bool :=
+  let ps := front.xs.map (fun p => (p.x : Int))
+  let r := csReachEnv fs [] front.body
+  let e := vdeclExpr r.1
+  match want with
+  | some slot =>
+    acCallRet (fun _ => true) r.1 && e.op == opCInd && cindArity e == ps.length && e.b == 0 && e.c == 0 && e.d == 0
+      && csVal r.2 (intAt 0 e.ys) == some slot && e.ys.drop 1 == ps
+  | none =>
+    acCallRet (fun c => c.op == opFap && c.a == (old : Int) && c.b == -1 && c.c == 0 && c.d == 0 && c.ys == ps) r.1
+
+-- the counts below the arity a that are not a - n, from `j` down: the front sends them to the worker as it was
+def aeFrontOthers (n : Nat) (front : Decl) (old clo a : Nat) : Nat → Bool
+  | 0 => true
+  | j + 1 =>
+    (j >= a || j > 255 || j + n == a || aeFrontAt front old (aeFacts clo 0 a j) none)
+      && aeFrontOthers n front old clo a j
+
+-- the targets in the declarations' order against the entries
+def aeEntriesOk (n : Nat) (worker front : Decl) (old off : Nat) : List Decl → List Decl → Nat → Bool
+  | [], [], _ => true
+  | d :: ds, es, id =>
+    (match d.cloSlot, es with
+     | none, _ => aeEntriesOk n worker front old off ds es id
+     | some s, e :: rest =>
+       let a := d.xs.length
+       let clo := (worker.xs.headD { x := 0, borrow := false, ty := tyObj }).x
+       e.f == id && e.xs == worker.xs && e.rets == worker.rets && !e.ext && !e.fuelFree
+         && e.cloSlot == some (s + off)
+         && (if a < n || a - n > 255 then e.body.op == opUnreachable
+             else
+               let r := csReachEnv (aeFacts clo s a (a - n)) [] worker.body
+               aeArmIs r.2 (s : Int) d.f a r.1 e.body
+                 && aeFrontAt front old (aeFacts (front.xs.headD { x := 0, borrow := false, ty := tyObj }).x s a (a - n))
+                      (some ((s + off : Nat) : Int)))
+         && aeEntriesOk n worker front old off ds rest (id + 1)
+     | some _, [] => false)
+  | [], _ :: _, _ => false
+
+-- one front with the worker as it was and its entries
+def aeAcceptsOne (decls : List Decl) (front oldD : Decl) (entries : List Decl) (old off : Nat) : Bool :=
+  let n := front.xs.length - 1
+  match decls.find? (fun d => d.f == front.f) with
+  | some worker =>
+    let clo := (front.xs.headD { x := 0, borrow := false, ty := tyObj }).x
+    !worker.ext && worker.cloSlot.isNone && worker.xs.length == n + 1
+      && acSameDecls [oldD] [{ worker with f := old }]
+      && front.f == worker.f && front.xs == worker.xs && front.rets == worker.rets && !front.ext
+      && front.cloSlot.isNone && front.fuelFree == worker.fuelFree
+      && aeEntriesOk n worker front old off decls entries (old + 1)
+      && (acArities decls).all (fun a => aeFrontOthers n front old clo a (min a 256))
+      && aeFrontAt front old { clo := clo, iscal := 1, tag := 0, count := 0, packed := 0 } none
+      && aeFrontAt front old { clo := clo, iscal := 0, tag := 0, count := 0, packed := 0 } none
+      && aeFrontAt front old
+          { clo := clo, iscal := 0, tag := (cloTag : Int), count := 0,
+            packed := (((n + 1) * 4294967296 + 1 * 281474976710656 : Nat) : Int) } none
+  | none => false
+
+-- the fronts in turn, each against its part of the new declarations: `old` the next free number, k its place
+def aeAcceptsFronts (decls : List Decl) (slots : Nat) : List Decl → List Decl → Nat → Nat → Bool
+  | [], [], _, _ => true
+  | front :: fronts, oldD :: rest, old, k =>
+    aeAcceptsOne decls front oldD (rest.take slots) old (k * slots)
+      && aeAcceptsFronts decls slots fronts (rest.drop slots) (old + 1 + slots) (k + 1)
+  | _, _, _, _ => false
+
+def aeAccepts (decls fronts added : List Decl) : Bool :=
+  let slots := (decls.filter (fun d => d.cloSlot.isSome)).length
+  declsDense 0 decls && aeAcceptsFronts decls slots fronts added decls.length 1
+
+-- the pipeline's step: the step's result where the check accepts it; where it does not, the step for the worker
+-- of one argument alone where the check accepts that; else the declarations as they were given
+def applyEntriesChecked (workers decls : List Decl) : List Decl :=
+  match applyEntriesParts workers decls with
+  | none => decls
+  | some (fronts, added) =>
+    if aeAccepts decls fronts added then aeWithEntries fronts added decls
+    else
+      match applyEntriesPartsFor [1] workers decls with
+      | some (fronts1, added1) =>
+        if aeAccepts decls fronts1 added1 then aeWithEntries fronts1 added1 decls else decls
+      | none => decls
+
 def plInsertResetReuseFields : List Decl → List Decl
   | [] => []
   | d :: ds => (if d.ext || declIsClosed d then d else declInsertResetReuseFields d) :: plInsertResetReuseFields ds
@@ -114,6 +1335,31 @@ def plDeadResults : List Decl → List Decl
   | [] => []
   | d :: ds => (if d.ext || declIsClosed d then d else { d with body := drGo d.body }) :: plDeadResults ds
 
+/-! ### No counting on the way into a refusal
+
+A refusal ends the run (`primFail`, lib/lrc/Prim.rsd; the emitters write it and `unreachable` as the same stop,
+lib/lrc/Emit.rsd `emRefuse`). The counting pass releases at the head of an alternative what the alternative does
+not use (RC.lean `addDecForAlt`), and an alternative that only refuses uses nothing: there every variable in
+sight is counted down, in front of a stop after which no count is read again. The front end closes every `casesOn`
+with such an alternative (semantics/Rsx/LowerLrc.rsd `ctorCaseBody`), so these counts are a large part of all
+counts written: in the 50 functions where the compiler as a guest spends most of its time, 742 of 1,703 `dec`
+(run of 2026-12-07, the final IR).
+
+Here a count on a straight line that ends in a refusal is left out, where nothing on the line can tell. The line
+is the instructions and bindings from the head of a body, of a join point's body, of the code after a join point or
+of an alternative, down to the first `case`, join point or terminal; it ends in a refusal when a binding of
+`primFail` or `unreachable` is reached. Bindings stay as they are (the refusal's own too). A `dec` goes wherever
+the line ends in a refusal: the object it would release stays, and a binding below can only find it shared more
+often. An `inc` goes only where nothing but counts, marks and the refusal follow it (a quiet line): a binding below
+an `inc` may consume the reference it gives (a call that owns its argument, a cell that takes it) and release the
+object, and a later binding of the same line would read a released object. (The first form of this pass, landed
+2026-12-09, left out every `inc` of the line; found when its check was written.) The pass runs once, directly
+after the counts are written.
+
+`plRefusalNoCounts` is defined structurally in `lib/lrc/Cse.rsd` and proved sound once against
+`semantics/Lrc/Sem.rsd` in `lean/nf-rec/NfRec/PlRefusalNoCountsSound.lean`; its per-compile
+check (`plRefusalAccepts` / `plRefusalNoCountsChecked`) is removed. -/
+
 -- IR:33 compileAux. `opts` is a sum. Its part below 4 is the inlining: 0 none, 1 before the passes,
 -- 2 after them (the callee's body then keeps the counting it has as a function: a parameter it
 -- borrows costs nothing in the caller either, and nothing new is reused). 4: a repeated call is not
@@ -122,13 +1368,17 @@ def plDeadResults : List Decl → List Decl
 -- otherwise runs first. 32: no closed constructor terms (lib/lrc/Closed.rsd), which otherwise
 -- run after the range facts. 64: a function called once is not inlined before the
 -- passes (lib/lrc/Inline.rsd `inlineOnce`), which otherwise happens whenever there is inlining at all.
--- 128: the count-ups are not sunk (lib/lrc/SinkInc.rsd). 256 and 512: the form of tail recursion
+-- 128: the count-ups are not sunk (lib/lrc/SinkInc.rsd; under 18014398509481984 `declCountsWait`). 256 and 512: the form of tail recursion
 -- modulo cons is the plain one for every function, or the one with the root for every function
 -- (lib/lrc/Trmc.rsd `trmc`, modes 1 and 2). 1024: no range facts (lib/lrc/Range.rsd).
 -- 4096: no second form for a function that counts a number down (lib/lrc/JoinOnce.rsd `unboxCounters`).
 -- 524288: no second form for an array loop (lib/lrc/Loops.rsd `loopBounds`).
 -- 1048576: no second form for a Nat-indexed array loop (lib/lrc/Loops.rsd `loopNat`).
+-- 2097152: no `insertResetReuse` / `insertResetReuseFields` (lib/lrc/ResetReuse.rsd).
+-- 4194304: no `expandResetReuse` (lib/lrc/ExpandResetReuse.rsd; leaves `opReset` / `opReuse` unexpanded).
 -- 8388608: no append-only array sink (lib/lrc/Sink.rsd `sinkArrays`).
+-- 16777216: no `dropSpec` (lib/lrc/DropSpec.rsd).
+-- 33554432: dead bindings stay until reset and reuse are placed (lib/lrc/ElimDead.rsd `declElimDeadBeforeReset`).
 -- 67108864: no unique in-place array write/swap specialization (lib/lrc/Loops.rsd `loopUniq`, Clause O).
 -- 134217728: no bounded-leaf fuel hoisting (lib/lrc/Loops.rsd `loopFuel`, Clause F).
 -- 268435456: the array loop's second form without the index forms c * p + d (lib/lrc/Loops.rsd, Clause A).
@@ -155,16 +1405,1739 @@ def pipelineTrmcWords (opts : Nat) : Bool := opts / pipelineTrmcWordsBit % 2 == 
 
 def pipelineSinkProjEnabled (opts : Nat) : Bool := opts / pipelineSinkProjBit % 2 == 0
 
+/-! ## QBE-0 Compile-Time Input Quotient Projection (`f = f ∘ σ`, Rule `f7.qbe_input_quotient_proj`)
+
+Inductive SCC parameter read-set fixpoint: an internal pure declaration `d` (`d.f >= nImg + nHelpers`,
+not external, no closure slot, not referenced by `opPap`) may carry parameters that never flow into
+any branch, return value, non-total expression, or demanded callee parameter across the recursive SCC
+(for example `seed` in `buildTree (seed levels : UInt32)`). Projecting out dead parameters before
+borrow inference and RC keeps every call site and fuel budget identical while collapsing calls that
+differ only outside `σ(d)` and letting `plElimDead` + `explicitRC` eliminate dead argument work and
+release caller ownership automatically. A declaration may return several results (lib/lrc/ResultParts.rsd):
+the wrapper binds them all and returns them in their order. -/
+
+private def qbeExprTotal (e : N) : Bool :=
+  e.op == opLit || e.op == opLitStr || e.op == opProj || e.op == opSProj || e.op == opUProj ||
+    e.op == opBox || e.op == opUnbox || e.op == opIsShared || e.op == opCtor || e.op == opPap ||
+    (e.op == opPrim && primTotal (primOp e) && primOp e != primIOHost && primOp e != primArrSink)
+
+private def qbeAddVars : List Int → VSet → VSet
+  | [], s => s
+  | y :: ys, s => qbeAddVars ys (if y >= 0 then vsInsert s y.toNat else s)
+
+private def qbeAnyBindLive (live : VSet) : List Int → Bool
+  | x :: _ :: rest => (x >= 0 && vsContains live x.toNat) || qbeAnyBindLive live rest
+  | _ => false
+
+private def qbeAddExprArgs (e : N) (s : VSet) : VSet :=
+  let s1 := qbeAddVars (exprArgs e) s
+  if e.op == opAp && e.a >= 0 then vsInsert s1 e.a.toNat else s1
+
+private def qbeAddMaskedArgs (mask : Array Bool) : Nat → List Int → VSet → VSet
+  | _, [], s => s
+  | i, y :: ys, s =>
+    let s1 := if mask.getD i true && y >= 0 then vsInsert s y.toNat else s
+    qbeAddMaskedArgs mask (i + 1) ys s1
+
+mutual
+private partial def qbeCollectPapTargets (n : N) (s : VSet) : VSet :=
+  if n.op == opVDecl then
+    let e := vdeclExpr n
+    let s1 := if e.op == opPap then vsInsert s (papFn e) else s
+    qbeCollectPapTargets (bodyOf n) s1
+  else if n.op == opJDecl then
+    qbeCollectPapTargets (bodyOf n) (qbeCollectPapTargets (jdeclBody n) s)
+  else if n.op == opCase then qbeCollectPapAlts (caseAlts n) s
+  else if isTerminal n then s
+  else qbeCollectPapTargets (bodyOf n) s
+
+private partial def qbeCollectPapAlts : List N → VSet → VSet
+  | [], s => s
+  | alt :: alts, s => qbeCollectPapAlts alts (qbeCollectPapTargets (altBody alt) s)
+end
+
+mutual
+private partial def qbeBodyHasIndirect (n : N) : Bool :=
+  if n.op == opVDecl then
+    let e := vdeclExpr n
+    e.op == opCInd || e.op == opAp || qbeBodyHasIndirect (bodyOf n)
+  else if n.op == opJDecl then
+    qbeBodyHasIndirect (jdeclBody n) || qbeBodyHasIndirect (bodyOf n)
+  else if n.op == opCase then qbeAltsHaveIndirect (caseAlts n)
+  else if isTerminal n then false
+  else qbeBodyHasIndirect (bodyOf n)
+
+private partial def qbeAltsHaveIndirect : List N → Bool
+  | [] => false
+  | alt :: alts => qbeBodyHasIndirect (altBody alt) || qbeAltsHaveIndirect alts
+end
+
+mutual
+-- Backward variable demand for `d.body` given current per-function live parameter masks `masks`.
+private partial def qbeDemandGo (isCand : Array Bool) (masks : Array (Array Bool)) (n : N) : VSet :=
+  if n.op == opVDecl then
+    let liveK := qbeDemandGo isCand masks (bodyOf n)
+    let needed := qbeAnyBindLive liveK (vdeclBinds n)
+    let liveAfter := edEraseBinds liveK n
+    let e := vdeclExpr n
+    if e.op == opFap then
+      let g := fapFn e
+      if !fapClosed e && isCand.getD g false then
+        let m := masks.getD g #[]
+        if e.ys.length == m.size then qbeAddMaskedArgs m 0 e.ys liveAfter
+        else qbeAddVars e.ys liveAfter
+      else qbeAddVars e.ys liveAfter
+    else if qbeExprTotal e then
+      if needed then qbeAddExprArgs e liveAfter else liveAfter
+    else
+      qbeAddExprArgs e liveAfter
+  else if n.op == opJDecl then
+    let liveK := qbeDemandGo isCand masks (bodyOf n)
+    let liveJ := qbeDemandGo isCand masks (jdeclBody n)
+    let jFree := if n.ys.isEmpty then liveJ else vsEraseAll liveJ (paramVars (jdeclParams n))
+    vsUnion liveK jFree
+  else if n.op == opCase then
+    let s := qbeDemandAlts isCand masks (caseAlts n) vsEmpty
+    if n.a >= 0 then vsInsert s n.a.toNat else s
+  else if n.op == opRet then
+    qbeAddVars (retArgs n) vsEmpty
+  else if n.op == opJmp then
+    qbeAddVars (jmpArgs n) vsEmpty
+  else if n.op == opUnreachable then
+    vsEmpty
+  else
+    let liveK := qbeDemandGo isCand masks (bodyOf n)
+    qbeAddVars (insUses n) liveK
+
+private partial def qbeDemandAlts (isCand : Array Bool) (masks : Array (Array Bool)) : List N → VSet → VSet
+  | [], acc => acc
+  | alt :: alts, acc => qbeDemandAlts isCand masks alts (vsUnion acc (qbeDemandGo isCand masks (altBody alt)))
+end
+
+private def qbeFilterByMask {α : Type} (mask : Array Bool) : Nat → List α → List α
+  | _, [] => []
+  | i, x :: xs =>
+    if mask.getD i true then x :: qbeFilterByMask mask (i + 1) xs
+    else qbeFilterByMask mask (i + 1) xs
+
+mutual
+private partial def qbeRewriteFaps (workerMap : Array (Option (Nat × Array Bool))) (n : N) : N :=
+  if n.op == opVDecl then
+    let e := vdeclExpr n
+    let e1 :=
+      if e.op == opFap && !fapClosed e then
+        match workerMap.getD (fapFn e) none with
+        | some (wFn, m) =>
+          if e.ys.length == m.size then { e with a := (wFn : Int), ys := qbeFilterByMask m 0 e.ys } else e
+        | none => e
+      else e
+    { n with kids := [e1, qbeRewriteFaps workerMap (bodyOf n)] }
+  else if n.op == opJDecl then
+    { n with kids := [qbeRewriteFaps workerMap (jdeclBody n), qbeRewriteFaps workerMap (bodyOf n)] }
+  else if n.op == opCase then
+    { n with kids := qbeRewriteFapAlts workerMap (caseAlts n) }
+  else if isTerminal n then n
+  else
+    { n with kids := [qbeRewriteFaps workerMap (bodyOf n)] }
+
+private partial def qbeRewriteFapAlts (workerMap : Array (Option (Nat × Array Bool))) : List N → List N
+  | [] => []
+  | alt :: alts => { alt with kids := [qbeRewriteFaps workerMap (altBody alt)] } :: qbeRewriteFapAlts workerMap alts
+end
+
+private def qbeCollectPapDecls : List Decl → VSet → VSet
+  | [], s => s
+  | d :: ds, s => qbeCollectPapDecls ds (if d.ext then s else qbeCollectPapTargets d.body s)
+
+private structure QbeCandInit where
+  isCand : Array Bool
+  masks : Array (Array Bool)
+  anyCand : Bool
+  deriving Inhabited
+
+private def qbeInitCands (nImg : Nat) (papTargets : VSet) : List Decl → QbeCandInit → QbeCandInit
+  | [], st => st
+  | d :: ds, st =>
+    let ok := d.f >= nImg + nHelpers && !d.ext && !declIsClosed d && d.cloSlot.isNone &&
+      !d.rets.isEmpty && d.rets.all (fun ty => !tyIsIrr ty) && d.xs.length >= 2 &&
+      !vsContains papTargets d.f && !qbeBodyHasIndirect d.body
+    let st1 : QbeCandInit :=
+      { isCand := if d.f < st.isCand.size then st.isCand.set! d.f ok else st.isCand,
+        masks := if d.f < st.masks.size then st.masks.set! d.f (arrFill d.xs.length (!ok)) else st.masks,
+        anyCand := st.anyCand || ok }
+    qbeInitCands nImg papTargets ds st1
+
+private def qbeUpdateMask (live : VSet) : Nat → List Param → Array Bool → Bool → Array Bool × Bool
+  | _, [], m, ch => (m, ch)
+  | idx, p :: ps, m, ch =>
+    if !m.getD idx true && vsContains live p.x then
+      qbeUpdateMask live (idx + 1) ps (if idx < m.size then m.set! idx true else m) true
+    else
+      qbeUpdateMask live (idx + 1) ps m ch
+
+private partial def qbeProjRound (arr : Array Decl) (isCand : Array Bool) (i n : Nat)
+    (masks : Array (Array Bool)) (changed : Bool) : Array (Array Bool) × Bool :=
+  if i >= n then (masks, changed)
+  else if !isCand.getD i false then
+    qbeProjRound arr isCand (i + 1) n masks changed
+  else
+    let d := arr.getD i (declNone i)
+    let live := qbeDemandGo isCand masks d.body
+    let upd := qbeUpdateMask live 0 d.xs (masks.getD i #[]) changed
+    qbeProjRound arr isCand (i + 1) n (masks.set! i upd.1) upd.2
+
+private def qbeProjFixpoint (arr : Array Decl) (isCand : Array Bool) (n : Nat) :
+    Nat → Array (Array Bool) → Array (Array Bool)
+  | 0, masks => masks
+  | fuel + 1, masks =>
+    let res := qbeProjRound arr isCand 0 n masks false
+    if res.2 then qbeProjFixpoint arr isCand n fuel res.1 else res.1
+
+private partial def qbeCountMask (m : Array Bool) (i liveCnt deadCnt : Nat) : Nat × Nat :=
+  if i >= m.size then (liveCnt, deadCnt)
+  else if m.getD i false then qbeCountMask m (i + 1) (liveCnt + 1) deadCnt
+  else qbeCountMask m (i + 1) liveCnt (deadCnt + 1)
+
+private partial def qbePinNonEmptyMasks (isCand : Array Bool) (i n : Nat)
+    (masks : Array (Array Bool)) (changed : Bool) : Array (Array Bool) × Bool :=
+  if i >= n then (masks, changed)
+  else if !isCand.getD i false then
+    qbePinNonEmptyMasks isCand (i + 1) n masks changed
+  else
+    let m := masks.getD i #[]
+    let cnt := qbeCountMask m 0 0 0
+    if cnt.1 == 0 && m.size >= 2 then
+      qbePinNonEmptyMasks isCand (i + 1) n (masks.set! i (m.set! 0 true)) true
+    else
+      qbePinNonEmptyMasks isCand (i + 1) n masks changed
+
+private partial def qbeFinalizeMasks (isCand : Array Bool) (masks : Array (Array Bool)) (i n : Nat)
+    (out : Array (Option (Array Bool))) : Array (Option (Array Bool)) :=
+  if i >= n then out
+  else
+    let out1 :=
+      if isCand.getD i false then
+        let m := masks.getD i #[]
+        let cnt := qbeCountMask m 0 0 0
+        if cnt.2 > 0 && cnt.1 > 0 then out.set! i (some m) else out
+      else out
+    qbeFinalizeMasks isCand masks (i + 1) n out1
+
+-- Compute the inductive SCC dead-parameter masks for internal pure candidates.
+-- Returns `none` per declaration unless projecting strictly drops at least one parameter
+-- while preserving at least one live parameter (so recursive declarations never become 0-arity).
+def qbeComputeProjMasks (nImg : Nat) (decls : List Decl) : Array (Option (Array Bool)) :=
+  let n := decls.length
+  if !declsDense 0 decls then arrFill n none
+  else
+    let papTargets := qbeCollectPapDecls decls vsEmpty
+    let init := qbeInitCands nImg papTargets decls
+      { isCand := arrFill n false, masks := arrFill n #[], anyCand := false }
+    if !init.anyCand then arrFill n none
+    else
+      let arr := decls.toArray
+      let masks0 := qbeProjFixpoint arr init.isCand n (n * 4 + 16) init.masks
+      let pinned := qbePinNonEmptyMasks init.isCand 0 n masks0 false
+      let masks := if pinned.2 then qbeProjFixpoint arr init.isCand n (n * 4 + 16) pinned.1 else masks0
+      qbeFinalizeMasks init.isCand masks 0 n (arrFill n none)
+
+-- Per-compile premise checker for rule `f7.qbe_input_quotient_proj`.
+def qbeAcceptsProjPremise (nImg : Nat) (decls : List Decl) (f : Nat) : Bool :=
+  ((qbeComputeProjMasks nImg decls).getD f none).isSome
+
+private partial def qbeAnyMaskSome (arr : Array (Option (Array Bool))) (i : Nat) : Bool :=
+  if i >= arr.size then false
+  else (arr.getD i none).isSome || qbeAnyMaskSome arr (i + 1)
+
+private partial def qbeAssignWorkers (dropMask : Array (Option (Array Bool))) (i n nextFn : Nat)
+    (out : Array (Option (Nat × Array Bool))) : Array (Option (Nat × Array Bool)) :=
+  if i >= n then out
+  else
+    match dropMask.getD i none with
+    | some m => qbeAssignWorkers dropMask (i + 1) n (nextFn + 1) (out.set! i (some (nextFn, m)))
+    | none => qbeAssignWorkers dropMask (i + 1) n nextFn out
+
+private structure QbeProjDeclsR where
+  kept : List Decl
+  workers : List Decl
+  deriving Inhabited
+
+private def qbeProjectDeclsGo (workerMap : Array (Option (Nat × Array Bool))) :
+    List Decl → QbeProjDeclsR
+  | [] => { kept := [], workers := [] }
+  | d :: ds =>
+    let r := qbeProjectDeclsGo workerMap ds
+    if d.ext || declIsClosed d then
+      { kept := d :: r.kept, workers := r.workers }
+    else
+      let body1 := qbeRewriteFaps workerMap d.body
+      match workerMap.getD d.f none with
+      | some (wFn, m) =>
+        if d.xs.length == m.size && !d.rets.isEmpty then
+          let xs1 := qbeFilterByMask m 0 d.xs
+          let liveArgs : List Int := xs1.map (fun p => (p.x : Int))
+          -- one variable for each result (a function may return several: lib/lrc/ResultParts.rsd)
+          let retVar := declMaxIndex d + 1
+          let rets : List (Nat × Int) := (enumL d.rets).map fun (j, ty) => (retVar + j, ty)
+          let more : List Int := (rets.drop 1).foldr (fun (y, ty) acc => (y : Int) :: ty :: acc) []
+          let wrapBody := mkVDecls retVar (intAt 0 d.rets) more { mkFapSame wFn liveArgs with d := 1 }
+            (mkRet (rets.map fun (y, _) => (y : Int)))
+          let wrapper : Decl := { d with body := wrapBody }
+          let worker : Decl := { d with f := wFn, xs := xs1, body := body1 }
+          { kept := wrapper :: r.kept, workers := worker :: r.workers }
+        else
+          { kept := { d with body := body1 } :: r.kept, workers := r.workers }
+      | none =>
+        { kept := { d with body := body1 } :: r.kept, workers := r.workers }
+
+private def qbeDeclScopedOk (d : Decl) : Bool :=
+  if d.ext || declIsClosed d then true
+  else
+    let fv := freeIndices d.body
+    let bnd := vsInsertAll vsEmpty (paramVars d.xs)
+    (vsToList fv).all (fun x => vsContains bnd x)
+
+private def qbeDeclsScopedOk (ds : List Decl) : Bool :=
+  declsDense 0 ds && ds.all qbeDeclScopedOk
+
+def qbeProjectUnreadParams (nImg : Nat) (decls : List Decl) : List Decl :=
+  let dropMask := qbeComputeProjMasks nImg decls
+  if !qbeAnyMaskSome dropMask 0 then decls
+  else
+    let n := decls.length
+    let workerMap := qbeAssignWorkers dropMask 0 n n (arrFill n none)
+    let r := qbeProjectDeclsGo workerMap decls
+    let out := plNormalizeIds (plElimDead (r.kept ++ r.workers))
+    if qbeDeclsScopedOk out then out else decls
+
+def qbeQuotientPre (nImg : Nat) (decls : List Decl) : List Decl :=
+  qbeProjectUnreadParams nImg decls
+
+/-! ## A matched cell is replaced or taken apart where it stands, records included
+
+`{ s with f := v }` on a record that nobody else holds is one store. In front of this file it was: the fields of
+s read and counted, s released with everything it holds, a new cell taken and written. The same for a pair
+that is matched: both components counted, the pair released through its fields, which counts them down again.
+
+The cause is a match that says nothing. The match of a type with one constructor tests nothing, and simpCase takes
+it away (lib/lrc/SimpCase.rsd, SimpCase.lean:50). Lean's expansion of a reset does not ask for it, because Lean's
+`reset n` is trusted to name the cell's layout. The expansion here asks (lib/lrc/ExpandResetReuse.rsd `erWhole`:
+the fields past the mask would stay with a shell that is freed as it stands), and so does the specialization of a
+release (lib/lrc/DropSpec.rsd `dsKnown`). For a record both found nothing and left the slow code for every cell.
+Of the 2,019 resets in the image of Lean4Lean 818 went that way (2026-12-24).
+
+So here the match of a cell stays until the counts are written out (`declCellMatches` instead of `declSimpCase`),
+and `declCellUpdate` does the work of both passes in one walk, in which such a match is a fact about its
+variable and no instruction. Option 18014398509481984 turns the two on.
+
+What is written. The method is Perceus' (Reinking, Xie, de Moura and Leijen, "Perceus: Garbage Free Reference
+Counting with Reuse", PLDI 2021, section 2.4): the test for uniqueness stands at the reset; the unique path gives
+the fields that the code holds to their variables with no count at all and releases the others; the constructor
+then writes only the fields that changed. Only short code after a reset is copied, so a function that updates
+its state twenty times has twenty tests and one body.
+
+  * The reuse follows in a straight line of a few instructions M (`cuWay`): one test,
+
+        jdecl J (z, what M binds and R reads) := R
+        c := isShared y
+        if c then  counts of the held fields; dec y; M; z1 := ctor ..; jmp J z1 ..
+        else       release of the other fields; M; the stores that change something; jmp J y ..
+
+  * The code R behind the reset is short (`cuCopy`): each path has its own, and no path asks anything of a cell
+    again. It is the shape of Lean's two paths (ExpandResetReuse.lean:237).
+  * Otherwise the cell travels as a token, as in ExpandResetReuse's "One copy of the code after a reset": the cell
+    itself, or the boxed zero. A `dec` of the token frees the cell as it stands, and a `reuse` that would write
+    back a field it was read from asks the token once more:
+
+        jdecl K (z) := R
+        if the token is no cell then z1 := ctor ..; jmp K z1  else  the stores that change something; jmp K x
+
+    A `reuse` that changes every field stays the instruction (lib/lrc/Emit.rsd `emReuse` asks the same).
+  * A `dec` behind counted reads of the cell's own fields: DropSpec's two paths, for records as well.
+
+A reset over which the code holds nothing, and whose reuse writes every field, stays the instruction where the code
+behind it is long. The value of a closed declaration is static data: no path would ever find it unshared, so nothing
+is opened over it or over what is read out of it.
+
+The held fields of a cell are those whose counts stand right in front of its reset or its release. So in front of
+all this the counts wait (`declCountsWait`): a count-up goes down to where its variable is given away, or where what
+holds the variable's cell goes, through calls and into the bodies of join points.
+
+Two facts carry the walk. A cell is written only between its reset and its reuse, and the updated cell has a new
+name (z), so a read `v := proj[i] y` stands for the slot i of y wherever y is still named: a store of v there is
+no store. And the variables of a declaration have one binder each (lib/lrc/NormIds.rsd runs before the counting), so
+"some instruction behind reads v" is asked of one growing set. -/
+
+/-! ### The match of a cell stays -/
+
+-- A match of one alternative tests nothing. It stays where live code behind it looks into its cell (a `proj`, an
+-- `sproj` or a `reset`), and it keeps nothing alive itself: a cell that is only matched goes, as it goes when simpCase
+-- has taken the match away. The two questions hang together, so this is one walk from the end of the body to its
+-- start: lib/lrc/ElimDead.rsd `edWalk` (what is dead is the same) with a second set.
+structure CuLive where
+  node : N
+  used : VSet     -- what `node` reads, and the join points it jumps to
+  cells : VSet    -- the cells it looks into, behind a jump as well
+  deriving Inhabited
+
+structure CuLives where
+  alts : List N
+  used : VSet
+  cells : VSet
+  deriving Inhabited
+
+-- the cells that the join point j's body looks into
+def cuJumpCells (j : Int) : List (Int × VSet) → VSet
+  | [] => vsEmpty
+  | (k, s) :: js => if k == j then s else cuJumpCells j js
+
+mutual
+def cuLive (js : List (Int × VSet)) : N → CuLive
+  | ⟨op, a, b, c, d, ys, s, kids⟩ =>
+    let n : N := { op := op, a := a, b := b, c := c, d := d, ys := ys, s := s, kids := kids }
+    if op == opCase then
+      let r := cuLiveAlts js kids
+      let keep : CuLive := { node := { n with kids := r.alts }, used := vsInsertI r.used a, cells := r.cells }
+      match r.alts with
+      | [alt] => if vsContainsI r.cells a then keep else { node := altBody alt, used := r.used, cells := r.cells }
+      | _ => keep
+    else if op == opVDecl then
+      match kids with
+      | e :: k :: _ =>
+        let r := cuLive js k
+        if !(edAnyUsed r.used (bindVars (vdeclBinds n)) || edRefuses e) then r
+        else
+          let looks := e.op == opProj || e.op == opSProj || e.op == opReset
+          { node := { n with kids := [e, r.node] },
+            used := collectFreeIndices (setBody n mkUnreachable) (edEraseBinds r.used n),
+            cells := if looks then vsInsertArgs r.cells e.ys else r.cells }
+      | _ => { node := n, used := vsEmpty, cells := vsEmpty }
+    else if op == opJDecl then
+      match kids with
+      | v :: k :: _ =>
+        let rv := cuLive js v
+        let rk := cuLive ((a, rv.cells) :: js) k
+        if !vsContainsI rk.used a then rk
+        else
+          { node := { n with kids := [rv.node, rk.node] },
+            used := vsUnion (vsErase rk.used a.toNat) (vsEraseAll rv.used (paramVars (jdeclParams n))), cells := rk.cells }
+      | _ => { node := n, used := vsEmpty, cells := vsEmpty }
+    else if op == opJmp then { node := n, used := freeIndices n, cells := cuJumpCells a js }
+    else if isTerminal n then { node := n, used := freeIndices n, cells := vsEmpty }
+    else
+      match kids with
+      | k :: _ =>
+        let r := cuLive js k
+        { r with node := setBody n r.node, used := collectFreeIndices (setBody n mkUnreachable) r.used }
+      | [] => { node := n, used := vsEmpty, cells := vsEmpty }
+def cuLiveAlts (js : List (Int × VSet)) : List N → CuLives
+  | [] => { alts := [], used := vsEmpty, cells := vsEmpty }
+  | ⟨op, a, b, c, d, ys, s, kids⟩ :: alts =>
+    let alt : N := { op := op, a := a, b := b, c := c, d := d, ys := ys, s := s, kids := kids }
+    let r := match kids with
+      | k :: _ => cuLive js k
+      | [] => { node := mkUnreachable, used := vsEmpty, cells := vsEmpty }
+    let rs := cuLiveAlts js alts
+    { alts := altSetBody alt r.node :: rs.alts, used := vsUnion r.used rs.used, cells := vsUnion r.cells rs.cells }
+end
+
+-- `declSimpCase` that keeps the match of a cell which the code behind it looks into
+def declCellMatches (d : Decl) : Decl :=
+  if d.ext then d else { d with body := (cuLive [] (simpCaseKeep d.body)).node }
+
+/-! ### Counts that wait
+
+The counting pass writes `inc z` where a field z is read out of a cell y that the function owns, and `dec z` where z
+is used for the last time. The count is wanted where z is given away, or where y goes. Until then z lives in y's cell:
+while this function holds y, whoever else has the cell sees a second holder and writes nothing into it. The same goes
+for a variable z with a count of its own: a second one is wanted where the first is given away.
+
+So a count-up waits. It goes down every path to the first instruction that takes z over, or that takes over the last
+variable that holds z's cell; at a `dec z` the two vanish, and at a `reset y` or a `dec y` it is written as the read
+that the expansion pairs with the cell (`cuWin`). lib/lrc/SinkInc.rsd `siGo` does this up to the first call and in front
+of every join point, because it does not ask who holds z. This walk does ask, so a count passes the calls that take
+nothing over that matters, and goes into a join point's body where it waits at every jump. It is the borrowing of
+"derived" values that Lean 4.36's count pass has (Lean/Compiler/LCNF/ExplicitRC.lean), for the programs that 4.14's
+rule has counted, with the push-down of a `dup` of Perceus.
+
+A loop whose state is a record is the case that asks for it: the fields are read above the test, the test's two ways
+in share the body as a join point, and the state is reset there. -/
+
+structure CwWait where
+  z : Int                -- the variable that is counted up
+  n : Int
+  check : Int            -- the instruction's flags
+  persistent : Int
+  always : Bool          -- a caller holds z's cell until this function has returned
+  holders : List Int     -- otherwise: variables with a count of their own that hold it, one is enough; none known: []
+  deriving Inhabited
+
+-- a join point in scope, and what is known of the jumps to it that the walk has met
+structure CwJoin where
+  j : Int
+  params : List Param
+  above : LTree          -- the variables bound above it
+  depth : Nat            -- the length of the path's list `spent` there
+  seen : Bool := false
+  waits : List CwWait := []   -- what waits at every jump
+  spent : VSet := vsEmpty     -- the variables whose count some way to a jump has used up
+  deriving Inhabited
+
+-- What a path knows. `vars`: a variable ↦ [kind, cell, field, type]. `kind` 1: it has a count of its own; 2: a caller
+-- holds it; 3: it has none and lives in `cell`; 4: nothing is known. `cell`, `field`: the read that gave it, -1 where
+-- there is none (an array's element has the array and the field -1).
+structure CwPath where
+  vars : LTree
+  waits : List CwWait
+  spent : List Int       -- the variables whose count was used up, the last one first
+  len : Nat              -- the length of `spent`
+  over : Bool            -- behind a refusal: nothing here runs
+
+def cwMost : Nat := 64   -- so many counts wait at a time
+
+def cwOf (v : Int) : List CwWait → Option CwWait
+  | [] => none
+  | w :: ws => if w.z == v then some w else cwOf v ws
+
+-- who holds v's cell when a further count of v is left out
+def cwHolds (vars : LTree) (ws : List CwWait) : Nat → Int → Bool × List Int
+  | 0, _ => (false, [])
+  | k + 1, v =>
+    match ltFind vars v with
+    | [kind, cell, _, _] =>
+      if kind == 1 then (false, [v])
+      else if kind == 2 then (true, [])
+      else if kind == 3 then
+        match cwOf v ws with
+        | some w => (w.always, w.holders)
+        | none => cwHolds vars ws k cell
+      else (false, [])
+    | _ => (false, [])
+
+-- was z read out of y, or out of a cell that was
+def cwUnder (vars : LTree) (y : Int) : Nat → Int → Bool
+  | 0, _ => false
+  | k + 1, z =>
+    match ltFind vars z with
+    | [_, cell, _, _] => cell >= 0 && (cell == y || cwUnder vars y k cell)
+    | _ => false
+
+def cwArgs (takes : Nat → Bool) : Nat → List Int → List Int
+  | _, [] => []
+  | i, y :: ys => if y >= 0 && takes i then y :: cwArgs takes (i + 1) ys else cwArgs takes (i + 1) ys
+
+-- the arguments that an expression takes over, one entry for each place; the counting pass has the same lists
+-- (lib/lrc/RC.rsd `xrProcessVDecl`). `isShared` takes nothing, but it reads the count.
+def cwTakes (tab : DeclTab) (e : N) : List Int :=
+  if e.op == opFap then
+    match dtFind tab (fapFn e) with
+    | some d => cwArgs (fun i => !(xrParamBorrow i d.xs)) 0 e.ys
+    | none => e.ys
+  else if e.op == opPrim then cwArgs (fun i => primConsumes (primOp e) && primOwned (primOp e) i) 0 e.ys
+  else if e.op == opReuse then intAt 0 e.ys :: reuseArgs e
+  else if e.op == opAp then e.a :: e.ys
+  else if e.op == opCtor || e.op == opCInd || e.op == opPap || e.op == opReset || e.op == opIsShared then e.ys
+  else []
+
+-- neither counts nor releases nor calls: a count whose holders are not known passes this much
+def cwQuiet (e : N) : Bool := e.op == opProj || e.op == opSProj || e.op == opLit || siPurePrim e
+
+def cwTimes (v : Int) : List Int → Int
+  | [] => 0
+  | y :: ys => (if y == v then 1 else 0) + cwTimes v ys
+
+-- the variables whose own count an instruction uses up: enough counts wait for the others, and are written in front
+def cwSpends (ws : List CwWait) (all : List Int) : List Int → List Int
+  | [] => []
+  | v :: vs =>
+    let rest := cwSpends ws all vs
+    if v < 0 || rest.contains v then rest
+    else match cwOf v ws with
+      | some w => if w.n >= cwTimes v all then rest else v :: rest
+      | none => v :: rest
+
+def cwInc (z : Int) (w : CwWait) (b : N) : N :=
+  { n0 opInc with a := z, b := w.n, c := w.check, d := w.persistent, kids := [b] }
+
+def cwWrite : List CwWait → N → N
+  | [], b => b
+  | w :: ws, b => cwInc w.z w (cwWrite ws b)
+
+-- the counts in front of a jump to j, each with j's number: `cwDrop` takes it off again
+def cwAtJump (j : Int) : List CwWait → N → N
+  | [], b => b
+  | w :: ws, b => { cwInc w.z w (cwAtJump j ws b) with ys := [j] }
+
+structure CwStep where
+  next : Nat
+  front : List N := []       -- the counts written in front of the instruction, the last one first
+  pairs : List N := []       -- those written as reads of the cell that goes, behind the others
+  fields : List Int := []    -- the fields that have such a read
+  own : List Int := []       -- the variables that have a count of their own from here on
+  waits : List CwWait := []  -- the last one first
+  vars : LTree
+
+def cwOwn (z : Int) (vars : LTree) : LTree :=
+  match ltFind vars z with
+  | _ :: rest => ltPut vars z (1 :: rest)
+  | [] => vars
+
+def cwSpent (vars : LTree) : List Int → LTree
+  | [] => vars
+  | z :: zs =>
+    cwSpent (match ltFind vars z with
+      | _ :: cell :: rest => ltPut vars z ((if cell >= 0 then 3 else 4) :: cell :: rest)
+      | _ => vars) zs
+
+-- One instruction and what waits in front of it. `taken`: what it takes over; `spent`: `cwSpends` of that; `quiet`, or
+-- `stop` for one of which nothing is known. y with the first `room` fields: the cell that a reset or a release lets go.
+def cwStep (quiet stop : Bool) (taken spent : List Int) (y : Int) (room : Int) : List CwWait → CwStep → CwStep
+  | [], r => r
+  | w :: ws, r =>
+    let holders := (w.holders.filter fun v => !(spent.contains v)) ++ (r.own.filter fun v => cwUnder r.vars v 64 w.z)
+    if !stop && !(taken.contains w.z) && (w.always || !holders.isEmpty || quiet) then
+      cwStep quiet stop taken spent y room ws { r with waits := { w with holders := holders } :: r.waits }
+    else
+      -- the counts are written; one that the instruction does not use up is z's own from here on
+      let left := w.n > cwTimes w.z taken
+      let r := if left then { r with vars := cwOwn w.z r.vars, own := w.z :: r.own } else r
+      match ltFind r.vars w.z with
+      | [_, cell, field, ty] =>
+        if y >= 0 && cell == y && field >= 0 && field < room && !(r.fields.contains field) then
+          cwStep quiet stop taken spent y room ws
+            { r with next := r.next + 1, fields := field :: r.fields,
+                     pairs := cwInc r.next w mkUnreachable :: mkVDecl r.next ty (mkProj field.toNat y.toNat) mkUnreachable :: r.pairs }
+        else cwStep quiet stop taken spent y room ws { r with front := cwInc w.z w mkUnreachable :: r.front }
+      | _ => cwStep quiet stop taken spent y room ws { r with front := cwInc w.z w mkUnreachable :: r.front }
+
+-- one count of v less
+def cwLess (v : Int) : List CwWait → List CwWait
+  | [] => []
+  | w :: ws => if w.z == v then (if w.n <= 1 then ws else { w with n := w.n - 1 } :: ws) else w :: cwLess v ws
+
+def cwMore (v n : Int) : List CwWait → List CwWait
+  | [] => []
+  | w :: ws => if w.z == v then { w with n := w.n + n } :: ws else w :: cwMore v n ws
+
+-- what waits at the jumps met before and at this one
+def cwBoth (now : List CwWait) : List CwWait → List CwWait
+  | [] => []
+  | w :: ws =>
+    match cwOf w.z now with
+    | some v =>
+      if v.check == w.check && v.persistent == w.persistent then
+        { w with n := if v.n < w.n then v.n else w.n, always := w.always && v.always,
+                 holders := if w.always then v.holders else if v.always then w.holders else w.holders.filter (v.holders.contains ·) }
+          :: cwBoth now ws
+      else cwBoth now ws
+    | none => cwBoth now ws
+
+def cwJoinOf (j : Int) : List CwJoin → Option CwJoin
+  | [] => none
+  | k :: ks => if k.j == j then some k else cwJoinOf j ks
+
+def cwJoinPut (j : CwJoin) : List CwJoin → List CwJoin
+  | [] => []
+  | k :: ks => if k.j == j.j then j :: ks else k :: cwJoinPut j ks
+
+def cwBind (e : N) : List Int → LTree → LTree
+  | x :: ty :: rest, vars =>
+    cwBind e rest (ltPut vars x (
+      if e.op == opProj then [3, intAt 0 e.ys, e.a, ty]
+      else if bwIsObjRead e then [1, intAt 0 e.ys, -1, ty]
+      else [if tyIsObj ty then 1 else 4, -1, -1, ty]))
+  | _, vars => vars
+
+-- parameters: a declaration's borrowed one is held by the caller; of a join point's nothing is known
+def cwParams (lent : Int) : List Param → LTree → LTree
+  | [], vars => vars
+  | p :: ps, vars => cwParams lent ps (ltPut vars p.x [if p.borrow then lent else 1, -1, -1, p.ty])
+
+-- The variables above a join point as its body finds them. Of the counts that waited above it at least so many wait at
+-- every jump: then nothing is known of a written one. Otherwise some were written, on each way that did not leave them
+-- out, and one is the variable's own unless some way has used it up.
+def cwEnter (waits : List CwWait) (spent : VSet) : List CwWait → LTree → LTree
+  | [], vars => vars
+  | w :: ws, vars =>
+    let kept := match cwOf w.z waits with
+      | some v => v.n >= w.n
+      | none => false
+    cwEnter waits spent ws (if kept || vsContainsI spent w.z then vars else cwOwn w.z vars)
+
+def cwKeys : List CwWait → List Int
+  | [] => []
+  | w :: ws => w.z :: w.n :: cwKeys ws
+
+structure CwR where
+  next : Nat
+  joins : List CwJoin
+  moved : LTree         -- a join point ↦ the counts (variable, number) that its body has now instead of the jumps; -1:
+                        -- counts stand in front of some jump
+  body : N
+  deriving Inhabited
+
+structure CwRs where
+  next : Nat
+  joins : List CwJoin
+  moved : LTree
+  alts : List N
+  deriving Inhabited
+
+mutual
+-- At a jump everything that waits is written; `cwDrop` takes out again what the join point's body has taken over, which
+-- is known when the walk has met every jump.
+def cwGo (tab : DeclTab) (p : CwPath) (joins : List CwJoin) (moved : LTree) (next : Nat) : N → CwR
+  | ⟨op, a, b, c, d, ys, s, kids⟩ =>
+    let n : N := { op := op, a := a, b := b, c := c, d := d, ys := ys, s := s, kids := kids }
+    let done (body : N) : CwR := { next := next, joins := joins, moved := moved, body := body }
+    if op == opVDecl then
+      match kids with
+      | [e, k] =>
+        let over := p.over || (e.op == opPrim && primOp e == primFail)
+        let p := if over then { p with waits := [], over := true } else p
+        let taken := cwTakes tab e
+        let spent := cwSpends p.waits taken taken
+        let goes := e.op == opReset
+        let r := cwStep (cwQuiet e) false taken spent (if goes then intAt 0 e.ys else -1) (if goes then e.a else 0) p.waits
+          { next := next, vars := p.vars }
+        let path : CwPath :=
+          { p with vars := cwBind e (vdeclBinds n) (cwSpent r.vars spent), waits := r.waits.reverse,
+                   spent := spent ++ p.spent, len := p.len + spent.length }
+        let q := cwGo tab path joins moved r.next k
+        { q with body := reshapeRev (r.pairs ++ r.front) { n with kids := [e, q.body] } }
+      | _ => done (cwWrite p.waits n)
+    else if op == opInc then
+      match kids with
+      | [k] =>
+        if p.over then cwGo tab p joins moved next k
+        else match cwOf a p.waits with
+          | some w =>
+            if w.check == c && w.persistent == d then cwGo tab { p with waits := cwMore a b p.waits } joins moved next k
+            else
+              let q := cwGo tab { p with vars := cwOwn a p.vars } joins moved next k
+              { q with body := { n with kids := [q.body] } }
+          | none =>
+            if p.waits.length < cwMost then
+              let h := cwHolds p.vars p.waits 64 a
+              let w : CwWait := { z := a, n := b, check := c, persistent := d, always := h.1, holders := h.2 }
+              cwGo tab { p with waits := p.waits ++ [w] } joins moved next k
+            else
+              let q := cwGo tab { p with vars := cwOwn a p.vars } joins moved next k
+              { q with body := { n with kids := [q.body] } }
+      | _ => done (cwWrite p.waits n)
+    else if op == opDec && b == 1 && (match cwOf a p.waits with
+        | some w => w.check == c && w.persistent == d
+        | none => false) then
+      match kids with
+      | [k] =>
+        -- the two vanish: a variable without a count of its own stays without one
+        let own := match ltFind p.vars a with
+          | kind :: _ => kind == 1
+          | [] => false
+        let p1 := { p with waits := cwLess a p.waits }
+        cwGo tab (if own then p1 else { p1 with spent := a :: p.spent, len := p.len + 1 }) joins moved next k
+      | _ => done (cwWrite p.waits n)
+    else if op == opCase then
+      let r := cwAlts tab p a joins moved next kids
+      { next := r.next, joins := r.joins, moved := r.moved, body := { n with kids := r.alts } }
+    else if op == opJDecl then
+      match kids with
+      | [v, k] =>
+        let ps := jdeclParams n
+        let q := cwGo tab p ({ j := a, params := ps, above := p.vars, depth := p.len } :: joins) moved next k
+        let j := match q.joins with
+          | j :: _ => j
+          | [] => default
+        let spent := (vsToList j.spent).map Int.ofNat
+        let path : CwPath :=
+          { vars := cwParams 4 ps (cwEnter j.waits j.spent p.waits (cwSpent p.vars spent)), waits := j.waits,
+            spent := spent ++ p.spent, len := p.len + spent.length, over := false }
+        let r := cwGo tab path (q.joins.drop 1) (if j.waits.isEmpty then q.moved else ltPut q.moved a (cwKeys j.waits)) q.next v
+        { r with body := { n with kids := [r.body, q.body] } }
+      | _ => done (cwWrite p.waits n)
+    else if op == opJmp then
+      if p.over then done n
+      else match cwJoinOf a joins with
+        | none => done (cwWrite p.waits n)
+        | some j =>
+          let taken := cwArgs (fun i => !(xrParamBorrow i j.params)) 0 ys
+          let spent := cwSpends p.waits taken taken
+          let r := cwStep true false taken spent (-1) 0 p.waits { next := next, vars := p.vars }
+          let waits := r.waits.reverse
+          let here := waits.filter fun w => !(ltFind j.above w.z).isEmpty
+          let way := spent ++ p.spent.take (p.len - j.depth)
+          let j := { j with seen := true, waits := if j.seen then cwBoth here j.waits else here, spent := vsInsertArgs j.spent way }
+          { next := r.next, joins := cwJoinPut j joins, moved := if waits.isEmpty then moved else ltPut moved (-1) [1],
+            body := reshapeRev r.front (cwAtJump a waits n) }
+    else if op == opUnreachable then done n
+    else if op == opRet then done (cwWrite p.waits n)
+    else
+      match kids with
+      | [k] =>
+        -- a scalar store into a new cell and a fuel guard pass everything; of the others only a release is looked into
+        if op == opSSet || (op == opMData && a == 1) then
+          let q := cwGo tab p joins moved next k
+          { q with body := { n with kids := [q.body] } }
+        else
+          let release := op == opDec && b == 1
+          let taken := if release then [a] else if op == opMData then [] else a :: ys
+          let spent := cwSpends p.waits taken taken
+          let r := cwStep false (!release) taken spent (if release then a else -1) (siAnyField : Int) p.waits
+            { next := next, vars := p.vars }
+          let path : CwPath :=
+            { p with vars := cwSpent r.vars spent, waits := r.waits.reverse, spent := spent ++ p.spent, len := p.len + spent.length }
+          let q := cwGo tab path joins moved r.next k
+          { q with body := reshapeRev (r.pairs ++ r.front) { n with kids := [q.body] } }
+      | _ => done (cwWrite p.waits n)
+def cwAlts (tab : DeclTab) (p : CwPath) (x : Int) (joins : List CwJoin) (moved : LTree) (next : Nat) : List N → CwRs
+  | [] => { next := next, joins := joins, moved := moved, alts := [] }
+  | ⟨op, a, b, c, d, ys, s, kids⟩ :: alts =>
+    let alt : N := { op := op, a := a, b := b, c := c, d := d, ys := ys, s := s, kids := kids }
+    -- where x is a constructor without fields it is no cell, and has no count
+    let p1 := if op == opAltCtor && (infoOf alt).isScalar && (cwOf x p.waits).isSome then
+        { p with waits := p.waits.filter fun w => w.z != x } else p
+    let r : CwR := match kids with
+      | k :: _ => cwGo tab p1 joins moved next k
+      | [] => { next := next, joins := joins, moved := moved, body := mkUnreachable }
+    let rest := cwAlts tab p x r.joins r.moved r.next alts
+    { rest with alts := altSetBody alt r.body :: rest.alts }
+end
+
+def cwNumber (z : Int) : List Int → Int
+  | v :: n :: rest => if v == z then n else cwNumber z rest
+  | _ => 0
+
+mutual
+def cwDrop (moved : LTree) : N → N
+  | ⟨op, a, b, c, d, ys, s, kids⟩ =>
+    if op == opInc then
+      match kids with
+      | [k] =>
+        let m := match ys with
+          | [j] => cwNumber a (ltFind moved j)
+          | _ => 0
+        if m >= b then cwDrop moved k
+        else { op := op, a := a, b := b - m, c := c, d := d, ys := [], s := s, kids := [cwDrop moved k] }
+      | _ => { op := op, a := a, b := b, c := c, d := d, ys := ys, s := s, kids := kids }
+    else { op := op, a := a, b := b, c := c, d := d, ys := ys, s := s, kids := cwDropAll moved kids }
+def cwDropAll (moved : LTree) : List N → List N
+  | [] => []
+  | k :: ks => cwDrop moved k :: cwDropAll moved ks
+end
+
+mutual
+def cwHasInc : N → Bool
+  | ⟨op, _, _, _, _, _, _, kids⟩ => op == opInc || cwHasIncs kids
+def cwHasIncs : List N → Bool
+  | [] => false
+  | k :: ks => cwHasInc k || cwHasIncs ks
+end
+
+-- The counts of a declaration wait. `tab`: the declarations, for what a call takes over. `refusals`: what stands on the
+-- way into a refusal only is left out first (lib/lrc/Cse.rsd `rfHead`), so that nothing waits for it.
+def declCountsWait (refusals : Bool) (tab : DeclTab) (d : Decl) : Decl :=
+  if d.ext || declIsClosed d then d
+  else
+    let body := if refusals then rfHead d.body else d.body
+    if !cwHasInc body then { d with body := body }
+    else
+      let r := cwGo tab { vars := cwParams 2 d.xs lt0, waits := [], spent := [], len := 0, over := false } [] lt0
+        (declMaxIndex d + 1) body
+      { d with body := if r.moved.tag == 0 then r.body else cwDrop r.moved r.body }
+
+/-! ### What a variable was read from -/
+
+-- is v the value of a closed declaration, or read out of one (`cuReads` keeps it under the key -1 - v)
+def cuStatic (m : LTree) (v : Int) : Bool := v >= 0 && !(ltFind m (-1 - v)).isEmpty
+
+-- v ↦ [0, i, x, 0] for `v := proj[i] x`, [n + 1, offset, x, width] for `v := sproj[n, offset] x`
+mutual
+def cuReads : N → LTree → LTree
+  | ⟨op, a, _, _, _, ys, _, kids⟩, m =>
+    let m := if op == opVDecl && ys.isEmpty then
+        match kids with
+        | e :: _ =>
+          let m := if fapClosed e || (e.op == opProj && cuStatic m (intAt 0 e.ys)) then ltPut m (-1 - a) [1] else m
+          if e.op == opProj then ltPut m a [0, e.a, intAt 0 e.ys, 0]
+          else if e.op == opSProj then ltPut m a [e.a + 1, e.b, intAt 0 e.ys, (sprojWidth e : Int)]
+          else m
+        | [] => m
+      else m
+    cuReadsAll kids m
+def cuReadsAll : List N → LTree → LTree
+  | [], m => m
+  | k :: ks, m => cuReadsAll ks (cuReads k m)
+end
+
+-- is v the value of y's object field i
+def cuIsField (m : LTree) (y i : Nat) (v : Int) : Bool :=
+  if v < 0 then false
+  else match ltFind m v with
+    | [k, j, x, _] => k == 0 && j == (i : Int) && x == (y : Int)
+    | _ => false
+
+-- does the scalar store n write what y holds there
+def cuIsScalar (m : LTree) (y : Nat) (n : N) : Bool :=
+  match ltFind m (ssetArg n : Int) with
+  | [k, off, x, w] => k == n.b + 1 && off == n.c && x == (y : Int) && w == (tyWidth n.d : Int)
+  | _ => false
+
+def cuAnyField (m : LTree) (y : Nat) : Nat → List Int → Bool
+  | _, [] => false
+  | i, v :: vs => cuIsField m y i v || cuAnyField m y (i + 1) vs
+
+-- the stores of `vs` into the cell c, which was y: the ones that change something
+def cuStores (m : LTree) (y c : Nat) : Nat → List Int → N → N
+  | _, [], b => b
+  | i, v :: vs, b => if cuIsField m y i v then cuStores m y c (i + 1) vs b else mkSet c i v (cuStores m y c (i + 1) vs b)
+
+-- the scalar stores behind a constructor, on the cell c instead; `m`, `y`: without the ones that change nothing
+def cuScalarsNew (c : Nat) : List N → N → N
+  | [], b => b
+  | n :: ns, b => { n with a := (c : Int), kids := [cuScalarsNew c ns b] }
+def cuScalarsKept (m : LTree) (y c : Nat) : List N → N → N
+  | [], b => b
+  | n :: ns, b =>
+    if cuIsScalar m y n then cuScalarsKept m y c ns b
+    else { n with a := (c : Int), kids := [cuScalarsKept m y c ns b] }
+
+structure CuPeel where
+  stores : List N
+  rest : N
+  deriving Inhabited
+
+-- the scalar stores into z at the head of a body, in order, and the code behind them
+def cuPeel (z : Int) : N → List N → CuPeel
+  | ⟨op, a, b, c, d, ys, s, k :: ks⟩, acc =>
+    let n : N := { op := op, a := a, b := b, c := c, d := d, ys := ys, s := s, kids := k :: ks }
+    if op == opSSet && a == z then cuPeel z k (n :: acc) else { stores := acc.reverse, rest := n }
+  | n, acc => { stores := acc.reverse, rest := n }
+
+/-! ### The window in front of a reset or a release -/
+
+structure CuWin where
+  front : List N    -- the instructions above the window, the last one first
+  keep : List N     -- the window's reads, in order
+  mask : List Int   -- for each field the variable whose count was taken out, -1 for a field the code does not hold
+  deriving Inhabited
+
+-- ExpandResetReuse:54 `eraseProjIncForAux` (lib/lrc/ExpandResetReuse.rsd `erEraseAux`, whose rules these are): an
+-- `inc z` over `z := proj[i] y` goes out, once for a field. The line above the window is left as it is.
+def cuWinGo (y : Nat) : List N → List Int → List N → CuWin
+  | h :: h2 :: rest, mask, keep =>
+    if h.op == opInc && rcN h != 0 && h.a >= 0 then
+      let v2 := vdeclExpr h2
+      if h2.op == opVDecl && h2.ys.isEmpty && v2.op == opProj && h2.a == h.a && projVar v2 == y
+          && projIdx v2 < mask.length && erMaskAt mask (projIdx v2) < 0 then
+        cuWinGo y rest (erMaskSet mask (projIdx v2) h.a)
+          (if rcN h == 1 then h2 :: keep
+           else h2 :: mkInc (rcVar h) (rcN h - 1) (rcCheck h) (rcPersistent h) mkUnreachable :: keep)
+      else { front := h :: h2 :: rest, keep := keep, mask := mask }
+    else if h.op == opVDecl && (vdeclExpr h).op == opSProj then cuWinGo y (h2 :: rest) mask (h :: keep)
+    else { front := h :: h2 :: rest, keep := keep, mask := mask }
+  | bs, mask, keep => { front := bs, keep := keep, mask := mask }
+
+def cuWin (y n : Nat) (bsRev : List N) : CuWin := cuWinGo y bsRev (erMaskNone n) []
+
+/-! ### The way to the reuse -/
+
+def cuSmall : Nat := 8     -- so many instructions are written on both paths
+def cuCalls : Nat := 24    -- and so many where one of them calls the function itself: that call is a jump behind
+                           -- lib/lrc/Trmc.rsd when the constructor follows it with no test between
+def cuCopy : Nat := 32     -- code of at most so many instructions behind a reset stands on both paths
+
+mutual
+-- what is left of `room` instructions behind the body, 0 where they do not suffice
+def cuRoom : N → Nat → Nat
+  | ⟨op, _, _, _, _, _, _, kids⟩, room =>
+    if room == 0 then 0
+    else if op == opVDecl then match kids with
+      | _ :: k :: _ => cuRoom k (room - 1)
+      | _ => 0
+    else cuRoomAll kids (room - 1)
+def cuRoomAll : List N → Nat → Nat
+  | [], room => room
+  | k :: ks, room => cuRoomAll ks (cuRoom k room)
+end
+
+def cuShort (n : N) : Bool := cuRoom n (cuCopy + 1) != 0
+
+-- Is the reuse of x reached in a straight line of at most `cuSmall` instructions that are nobody else's business: no
+-- other reset or reuse, no release that this pass would open. A match of one alternative is no instruction.
+-- `k`: how far to look; `len`: the instructions passed; `calls`: one of them called `self`.
+def cuWay (known : List Int) (self x : Nat) : Nat → N → Nat → Bool → Bool
+  | 0, _, _, _ => false
+  | k + 1, n, len, calls =>
+    if n.op == opVDecl then
+      let e := vdeclExpr n
+      if e.op == opReuse then reuseVar e == x && (len <= cuSmall || calls)
+      else e.op != opReset && cuWay known self x k (bodyOf n) (len + 1) (calls || (e.op == opFap && fapFn e == self))
+    else if n.op == opCase then
+      match caseAlts n with
+      | [alt] => cuWay known self x k (altBody alt) len calls
+      | _ => false
+    else if n.op == opDec then
+      rcVar n != x && dsKnown (rcVar n) known <= 0 && cuWay known self x k (bodyOf n) (len + 1) calls
+    else (n.op == opInc || n.op == opMData || n.op == opSet || n.op == opSSet || n.op == opSetTag)
+      && cuWay known self x k (bodyOf n) (len + 1) calls
+
+mutual
+-- Does a reuse of the token x write back a field of y, on some path? A path is left where it consumes x.
+def cuSaves (m : LTree) (x y : Nat) : N → Bool
+  | ⟨op, a, _, _, _, _, _, kids⟩ =>
+    if op == opVDecl then
+      match kids with
+      | e :: k :: _ =>
+        if e.op == opReuse && reuseVar e == x then
+          cuAnyField m y 0 (reuseArgs e) || (cuPeel a k []).stores.any (cuIsScalar m y)
+        else cuSaves m x y k
+      | _ => false
+    else if op == opDec && a == (x : Int) then false
+    else cuSavesAny m x y kids
+def cuSavesAny (m : LTree) (x y : Nat) : List N → Bool
+  | [] => false
+  | k :: ks => cuSaves m x y k || cuSavesAny m x y ks
+end
+
+/-! ### The token -/
+
+mutual
+-- The code behind a reset of y whose token is x: a `dec x` frees the cell as it stands (its fields were given away
+-- or released at the reset), and a reuse that writes back a field of y is written for its two cases. `call`: the
+-- function `self` was called with no test, call or release since, and a reuse whose cell is returned at once stays the
+-- instruction (lib/lrc/Trmc.rsd makes that call a jump). A path is left where it consumes x.
+def cuToken (m : LTree) (self x y : Nat) (call : Bool) : N → Nat → ErR
+  | ⟨op, a, b, c, d, ys, s, kids⟩, next =>
+    let n : N := { op := op, a := a, b := b, c := c, d := d, ys := ys, s := s, kids := kids }
+    if op == opDec && a == (x : Int) then
+      { next := next + 2,
+        body := mkJDecl next [] (bodyOf n)
+          (mkVDecl (next + 1) tyI64 (mkPrim primIsScalar 0 0 [(x : Int)])
+            (mkIfW (next + 1) (mkJmp next []) (mkDel x (mkJmp next [])))) }
+    else if op == opVDecl then
+      match kids with
+      | e :: k :: _ =>
+        if e.op == opReuse && reuseVar e == x then
+          let p := cuPeel a k []
+          if (cuAnyField m y 0 (reuseArgs e) || p.stores.any (cuIsScalar m y)) && !(call && p.rest.op == opRet) then
+            let z1 := next + 2
+            let made := mkVDecl z1 b (mkCtor (infoOf e) (reuseArgs e)) (cuScalarsNew z1 p.stores (mkJmp next [(z1 : Int)]))
+            let kept := cuStores m y x 0 (reuseArgs e) (cuScalarsKept m y x p.stores (mkJmp next [(x : Int)]))
+            let kept := if reuseUpdt e then mkSetTag x (infoOf e).cidx kept else kept
+            { next := next + 3,
+              body := mkJDecl next [{ x := a.toNat, borrow := false, ty := b }] p.rest
+                (mkVDecl (next + 1) tyI64 (mkPrim primIsScalar 0 0 [(x : Int)]) (mkIfW (next + 1) made kept)) }
+          else { next := next, body := n }
+        else
+          let r := cuToken m self x y (if e.op == opFap then fapFn e == self else e.op != opAp && call) k next
+          { next := r.next, body := { n with kids := [e, r.body] } }
+      | _ => { next := next, body := n }
+    else
+      let r := cuTokenAll m self x y (call && op != opCase && op != opJDecl && op != opDec && op != opDel) kids next
+      { next := r.next, body := { n with kids := r.alts } }
+def cuTokenAll (m : LTree) (self x y : Nat) (call : Bool) : List N → Nat → ErA
+  | [], next => { next := next, alts := [] }
+  | k :: ks, next =>
+    let r := cuToken m self x y call k next
+    let rest := cuTokenAll m self x y call ks r.next
+    { next := rest.next, alts := r.body :: rest.alts }
+end
+
+/-! ### A path's own code -/
+
+mutual
+-- the code behind a reset of y whose token is x, where the token is the cell: a `dec x` frees it as it stands, a reuse
+-- is the stores that change something, and the cell keeps its name
+def cuOwn (m : LTree) (x y : Nat) : N → N
+  | ⟨op, a, b, c, d, ys, s, kids⟩ =>
+    let n : N := { op := op, a := a, b := b, c := c, d := d, ys := ys, s := s, kids := kids }
+    if op == opDec && a == (x : Int) then mkDel y (bodyOf n)
+    else if op == opVDecl then
+      match kids with
+      | e :: k :: _ =>
+        if e.op == opReuse && reuseVar e == x then
+          let p := cuPeel a k []
+          let kept := cuStores m y y 0 (reuseArgs e) (cuScalarsKept m y y p.stores (replaceVar a.toNat y p.rest))
+          if reuseUpdt e then mkSetTag y (infoOf e).cidx kept else kept
+        else { n with kids := [e, cuOwn m x y k] }
+      | _ => n
+    else { n with kids := cuOwnAll m x y kids }
+def cuOwnAll (m : LTree) (x y : Nat) : List N → List N
+  | [] => []
+  | k :: ks => cuOwn m x y k :: cuOwnAll m x y ks
+end
+
+mutual
+-- the same code where the token is no cell: a reuse is a constructor
+def cuNoCell (x : Nat) : N → N
+  | ⟨op, a, b, c, d, ys, s, kids⟩ =>
+    let n : N := { op := op, a := a, b := b, c := c, d := d, ys := ys, s := s, kids := kids }
+    if op == opDec && a == (x : Int) then bodyOf n
+    else if op == opVDecl then
+      match kids with
+      | e :: k :: _ =>
+        if e.op == opReuse && reuseVar e == x then { n with kids := [mkCtor (infoOf e) (reuseArgs e), k] }
+        else { n with kids := [e, cuNoCell x k] }
+      | _ => n
+    else { n with kids := cuNoCellAll x kids }
+def cuNoCellAll (x : Nat) : List N → List N
+  | [] => []
+  | k :: ks => cuNoCell x k :: cuNoCellAll x ks
+end
+
+/-! ### The walk -/
+
+structure CuCx where
+  reads : LTree          -- `cuReads` of the declaration
+  self : Nat             -- the declaration's number
+  intern : List Nat      -- the types whose cells are shared by content: nothing is written into them
+  resets : Bool
+  drops : Bool
+
+structure CuR where
+  next : Nat
+  used : VSet    -- the variables that some instruction of the body reads, or of the code walked before it (`cuGo`)
+  body : N
+
+structure CuRs where
+  next : Nat
+  used : VSet
+  alts : List N
+
+-- a reset whose reuse follows in a straight line: the walk between the two
+structure CuOpen where
+  win : CuWin
+  x : Nat
+  y : Nat
+  mid : List N := []             -- the instructions between, the last one first
+  made : Option (Int × Int × N) := none   -- the cell's new name, its type, the reuse
+  stores : List N := []          -- the scalar stores behind the reuse, the last one first
+
+-- what an instruction reads, into the set; a join point's body is in it already (`cuGo`)
+def cuUses (h : N) (used : VSet) : VSet :=
+  if h.op == opJDecl then used
+  else if h.op == opVDecl then vsInsertArgs used (exprArgs (vdeclExpr h))
+  else if h.op == opMData then used
+  else vsInsertArgs (if h.a >= 0 then vsInsertI used h.a else used) h.ys
+
+-- instructions in front of a body, the last one first
+def cuPut : List N → CuR → CuR
+  | [], r => r
+  | h :: hs, r => cuPut hs { r with used := cuUses h r.used, body := setBody h r.body }
+
+structure CuSplit where
+  used : VSet
+  stay : List N    -- the last one first
+  move : List N    -- in order
+  deriving Inhabited
+
+-- The reads of y among the instructions in front of a test, taken from the last one up, that nothing outside the
+-- shared path reads: they go to that path. y is not written in front of its reset, so they read the same there.
+def cuSlow (y : Nat) : List N → VSet → List N → List N → CuSplit
+  | [], used, stay, move => { used := used, stay := stay.reverse, move := move }
+  | h :: rest, used, stay, move =>
+    let e := vdeclExpr h
+    if h.op == opVDecl && h.ys.isEmpty && (e.op == opProj || e.op == opSProj) && intAt 0 e.ys == (y : Int)
+        && !vsContainsI used h.a then
+      cuSlow y rest used stay (h :: move)
+    else cuSlow y rest (cuUses h used) (h :: stay) move
+
+-- the two paths behind `front` and `keep`: the test on y, the shared path behind the reads that only it needs
+def cuPaths (win : CuWin) (y c : Nat) (decl : N → N) (shared unique : N) (next : Nat) (used : VSet) : CuR :=
+  let sp := cuSlow y (win.keep.reverse ++ win.front) (collectFreeIndices unique used) [] []
+  { next := next, used := collectFreeIndices shared sp.used,
+    body := reshapeRev sp.stay (decl (mkVDecl c tyU8 (mkIsShared y) (mkIf c (reshape sp.move shared) unique))) }
+
+-- the pairs of variable and type that instructions bind and `used` holds
+def cuBinds (used : VSet) : List Int → List Param
+  | v :: ty :: rest =>
+    if vsContainsI used v then { x := v.toNat, borrow := false, ty := ty } :: cuBinds used rest else cuBinds used rest
+  | _ => []
+def cuOuts (used : VSet) : List N → List Param
+  | [] => []
+  | h :: hs => (if h.op == opVDecl then cuBinds used (vdeclBinds h) else []) ++ cuOuts used hs
+
+def cuVars : List Param → List Int
+  | [] => []
+  | p :: ps => (p.x : Int) :: cuVars ps
+
+-- the straight form: `r` is the code behind the reuse and its scalar stores
+def cuClose (cx : CuCx) (o : CuOpen) (r : CuR) : CuR :=
+  match o.made with
+  | none => r
+  | some (z, zty, e) =>
+    let j := r.next
+    let c := j + 1
+    let z1 := j + 2
+    let mid := o.mid.reverse
+    let stores := o.stores.reverse
+    let outs := cuOuts r.used mid
+    let unique := cuStores cx.reads o.y o.y 0 (reuseArgs e)
+      (cuScalarsKept cx.reads o.y o.y stores (mkJmp j ((o.y : Int) :: cuVars outs)))
+    let unique := if reuseUpdt e then mkSetTag o.y (infoOf e).cidx unique else unique
+    let u := erReleaseGo o.y o.win.mask 0 (reshape mid unique) (j + 3)
+    let shared := erIncs o.win.mask (mkDec o.y 1 true false (reshape mid
+      (mkVDecl z1 zty (mkCtor (infoOf e) (reuseArgs e)) (cuScalarsNew z1 stores (mkJmp j ((z1 : Int) :: cuVars outs))))))
+    cuPaths o.win o.y c (mkJDecl j ({ x := z.toNat, borrow := false, ty := zty } :: outs) r.body) shared u.body u.next r.used
+
+-- was h read out of y, or out of a cell that was
+def cuOutOf (m : LTree) (y : Nat) : Nat → Int → Bool
+  | 0, _ => false
+  | k + 1, h =>
+    if h < 0 then false
+    else match ltFind m h with
+      | [kind, _, x, _] => kind == 0 && (x == (y : Int) || cuOutOf m y k x)
+      | _ => false
+
+-- What was read out of a shared cell y is shared too, since y keeps it. So in the copy of the code that stands on y's
+-- shared path a test of it is decided, and a record in a record has not twice the code for each level. The shared path of
+-- a test is right whatever the count is: only size and speed hang on this.
+mutual
+def cuShared (m : LTree) (y : Nat) : N → N
+  | ⟨op, a, b, c, d, ys, s, kids⟩ =>
+    let n : N := { op := op, a := a, b := b, c := c, d := d, ys := ys, s := s, kids := cuSharedAll m y kids }
+    if op == opVDecl then
+      match n.kids with
+      | [e, k] =>
+        if e.op == opIsShared && k.op == opCase && k.a == a && cuOutOf m y 64 (intAt 0 e.ys) then
+          match k.kids with
+          | [_, alt] => if alt.op == opAltCtor && (infoOf alt).cidx == 1 then altBody alt else n
+          | _ => n
+        else n
+      | _ => n
+    else n
+def cuSharedAll (m : LTree) (y : Nat) : List N → List N
+  | [] => []
+  | k :: ks => cuShared m y k :: cuSharedAll m y ks
+end
+
+-- the form with two copies: `r` is the code behind the reset, `used` what the code outside of it reads: that code's own
+-- reads are asked for once more, in the two copies
+def cuBoth (cx : CuCx) (win : CuWin) (x y : Nat) (used : VSet) (r : CuR) : CuR :=
+  let u := erReleaseGo y win.mask 0 (cuOwn cx.reads x y r.body) (r.next + 1)
+  let shared := erIncs win.mask (mkDec y 1 true false (cuNoCell x (cuShared cx.reads y r.body)))
+  cuPaths win y r.next (fun n => n) shared u.body u.next used
+
+-- the token's form: `r` is the code behind the reset
+def cuShare (cx : CuCx) (win : CuWin) (x y : Nat) (r : CuR) : CuR :=
+  let t := cuToken cx.reads cx.self x y false r.body r.next
+  let j := t.next
+  let c := j + 1
+  let zw := j + 2
+  let zb := j + 3
+  let u := erReleaseGo y win.mask 0 (mkJmp j [(y : Int)]) (j + 4)
+  let shared := erIncs win.mask (mkDec y 1 true false
+    (mkVDecl zw tyI64 (mkLit 0) (mkVDecl zb tyObj (mkPrim primBox 0 0 [(zw : Int)]) (mkJmp j [(zb : Int)]))))
+  cuPaths win y c (mkJDecl j [{ x := x, borrow := false, ty := tyObj }] t.body) shared u.body u.next r.used
+
+-- a release of y behind counted reads of its fields (lib/lrc/DropSpec.rsd `dsJoin`); `r`: the code behind it
+def cuDrop (win : CuWin) (y : Nat) (n : N) (r : CuR) : CuR :=
+  let j := r.next
+  let u := erReleaseGo y win.mask 0 (mkDel y (mkJmp j [])) (j + 2)
+  let shared := erIncs win.mask (mkDec y 1 (rcCheck n) (rcPersistent n) (mkJmp j []))
+  cuPaths win y (j + 1) (mkJDecl j [] r.body) shared u.body u.next r.used
+
+-- does the alternative say how many object fields its cell has, and may the cell be written
+def cuFixes (intern : List Nat) (alt : N) : Bool :=
+  let i := infoOf alt
+  alt.op == opAltCtor && !i.isScalar && !i.sizeOpen && (intern.isEmpty || !dsNatMem i.tid intern)
+
+-- the one alternative of a match that tests nothing
+def cuLone : List N → Bool
+  | [alt] => match alt.kids with
+    | [_] => true
+    | _ => false
+  | _ => false
+
+mutual
+-- `known`: the cells whose layout a match on the path fixed (pairs variable, object fields). `o`: the walk is between
+-- a reset and its reuse. `bsRev`: the instructions of the straight line above, the last one first. `used`: what the code
+-- walked before this body reads, which a variable bound above both may stand in: the alternatives in front of this one,
+-- the bodies of the join points above.
+def cuGo (cx : CuCx) (known : List Int) (o : Option CuOpen) (bsRev : List N) (next : Nat) (used : VSet) : N → CuR
+  | ⟨op, a, b, c, d, ys, s, kids⟩ =>
+    let n : N := { op := op, a := a, b := b, c := c, d := d, ys := ys, s := s, kids := kids }
+    let stop (bsRev : List N) (used : VSet) (n : N) : CuR := cuPut bsRev { next := next, used := used, body := n }
+    let plain (bsRev : List N) : CuR :=
+      if op == opVDecl then
+        match kids with
+        | e :: k :: _ =>
+          if e.op == opReset && cx.resets && cuStatic cx.reads (intAt 0 e.ys) then
+            -- static data is nobody's cell and has no count
+            let r := cuGo cx known none [] next used k
+            cuPut bsRev { r with body := cuNoCell a.toNat r.body }
+          else if e.op == opReset && cx.resets && intAt 0 e.ys >= 0 && dsKnown (resetVar e) known == e.a then
+            let y := resetVar e
+            let m := cuWin y (resetN e) bsRev
+            if cuWay known cx.self a.toNat (cuCalls + 1) k 0 false then
+              cuGo cx known (some { win := m, x := a.toNat, y := y }) [] next used k
+            else
+              let r := cuGo cx known none [] next used k
+              if cuShort r.body then cuBoth cx m a.toNat y used r
+              else if !dsAny m.mask && !cuSaves cx.reads a.toNat y k then cuPut (n :: bsRev) r
+              else cuShare cx m a.toNat y r
+          else cuGo cx known none (n :: bsRev) next used k
+        | _ => stop bsRev used n
+      else if op == opJDecl then
+        match kids with
+        | v :: k :: _ =>
+          let rv := cuGo cx known none [] next used v
+          cuGo cx known none ({ n with kids := [rv.body, mkUnreachable] } :: bsRev) rv.next rv.used k
+        | _ => stop bsRev used n
+      else if op == opCase then
+        let r := cuAlts cx known a next used kids
+        cuPut bsRev { next := r.next, used := vsInsertArgs r.used [a], body := { n with kids := r.alts } }
+      else if op == opRet || op == opJmp || op == opUnreachable then stop bsRev (vsInsertArgs used ys) n
+      else
+        match kids with
+        | k :: _ =>
+          if op == opDec && cx.drops && a >= 0 && rcN n == 1 && dsKnown a.toNat known > 0 then
+            let m := cuWin a.toNat (dsKnown a.toNat known).toNat bsRev
+            if dsAny m.mask then cuDrop m a.toNat n (cuGo cx known none [] next used k)
+            else cuGo cx known none (n :: bsRev) next used k
+          else cuGo cx known none (n :: bsRev) next used k
+        | [] => stop bsRev used n
+    -- static data has no count
+    if (op == opInc || op == opDec) && cuStatic cx.reads a then
+      match kids with
+      | [k] => cuGo cx known o bsRev next used k
+      | _ => plain bsRev
+    -- a match of one alternative is a fact and no instruction, on the way to a reuse too
+    else if op == opCase && cuLone kids then
+      match kids with
+      | [⟨op1, a1, b1, c1, d1, ys1, s1, [k]⟩] =>
+        let alt : N := { op := op1, a := a1, b := b1, c := c1, d := d1, ys := ys1, s := s1, kids := [] }
+        cuGo cx (if cuFixes cx.intern alt && !cuStatic cx.reads a then a :: ((infoOf alt).size : Int) :: known else known)
+          o bsRev next used k
+      | _ => plain bsRev
+    else match o with
+      | none => plain bsRev
+      | some p =>
+        match p.made with
+        | some (z, _, _) =>
+          if op == opSSet && a == z then
+            match kids with
+            | [k] => cuGo cx known (some { p with stores := n :: p.stores }) [] next used k
+            | _ => cuClose cx p (plain [])
+          else cuClose cx p (plain [])
+        | none =>
+          if op == opVDecl then
+            match kids with
+            | [e, k] =>
+              if e.op == opReuse && reuseVar e == p.x then cuGo cx known (some { p with made := some (a, b, e) }) [] next used k
+              else cuGo cx known (some { p with mid := n :: p.mid }) [] next used k
+            | _ => plain []
+          else
+            match kids with
+            | [k] => cuGo cx known (some { p with mid := n :: p.mid }) [] next used k
+            | _ => plain []
+def cuAlts (cx : CuCx) (known : List Int) (x : Int) (next : Nat) (used : VSet) : List N → CuRs
+  | [] => { next := next, used := used, alts := [] }
+  | ⟨op, a, b, c, d, ys, s, kids⟩ :: alts =>
+    let alt : N := { op := op, a := a, b := b, c := c, d := d, ys := ys, s := s, kids := kids }
+    let known1 := if cuFixes cx.intern alt && !cuStatic cx.reads x then x :: ((infoOf alt).size : Int) :: known else known
+    let r : CuR := match kids with
+      | k :: _ => cuGo cx known1 none [] next used k
+      | [] => { next := next, used := used, body := mkUnreachable }
+    let rest := cuAlts cx known x r.next r.used alts
+    { next := rest.next, used := rest.used, alts := altSetBody alt r.body :: rest.alts }
+end
+
+-- lib/lrc/Pipeline.rsd: the step in the place of `declExpandResetReuseWith` and `declDropSpec`; `resets`, `drops`:
+-- which of the two it does. The matches that `declCellMatches` kept are gone behind it.
+def declCellUpdate (resets drops : Bool) (internTys : List Nat) (d : Decl) : Decl :=
+  if d.ext then d
+  else
+    let cx : CuCx := { reads := cuReads d.body lt0, self := d.f, intern := internTys, resets := resets, drops := drops }
+    declNormalizeIds { d with body := (cuGo cx [] none [] (declMaxIndex d + 1) vsEmpty d.body).body }
+
+
 -- `callerLimit`: a bound on a function's size after inlining, for a target that limits a function's body.
 -- `roots`: the functions that can be called from outside the declarations, where the declarations are a whole
+-- Pure per-declaration pass super-blocks shared between cold `pipelineWithRoots`
+-- and MST-NF Layer-3 incremental pipeline memoization (`Lib.Incr.LrcPipeline`).
+
+def plMapDeclGo (f : Decl → Decl) : List Decl → List Decl → List Decl
+  | [], acc => acc.reverse
+  | d :: ds, acc => plMapDeclGo f ds (f d :: acc)
+
+def plMapDecl (f : Decl → Decl) (ds : List Decl) : List Decl :=
+  plMapDeclGo f ds []
+
+def plStepPreRcGuard (opts nImg : Nat) (d : Decl) : Decl :=
+  let d1 := declGuardElim nImg d
+  if opts / 2251799813685248 % 2 == 0 then guardProofDecl d1 else d1
+
+def plStepPreRcMainWith (opts : Nat) (internTys : List Nat) (d : Decl) : Decl :=
+  let d := if d.ext || declIsClosed d then d else declPushProj d
+  let d := if pipelineSinkProjEnabled opts then
+      if d.ext || declIsClosed d then d else declNormalizeIds { d with body := sinkProjBody (sjGo d.body) }
+    else d
+  let d := if opts / 4398046511104 % 2 == 0 then declSinkCtorChecked d else d
+  let d := if opts / 1125899906842624 % 2 == 0 then
+      if d.ext || declIsClosed d then d
+      else
+        let cand := tvUntrustedOptimizeDecl d
+        match tvValidateDecl d cand with
+        | Except.ok () => cand
+        | Except.error _ => d
+    else d
+  -- Dead bindings go before the reset is placed (option 33554432 leaves them until after it, as Lean's order of
+  -- passes has it: IR.lean runs elimDead behind insertResetReuse, on code whose dead bindings the compiler's
+  -- earlier phases have removed). The reset of an object is written behind the last instruction that names it
+  -- (lib/lrc/ResetReuse.rsd `rrDMain`), and a binding that nothing reads names it like any other. The simplifier
+  -- in front of this pipeline leaves such bindings: every alternative of a `case` it inlines binds all fields of
+  -- its constructor. One of them, a read of a field of y left in the body of a join point, put the reset of y
+  -- into that body, behind the code that jumps there. Where that code took a field of y apart and put it back (a
+  -- push onto an array y holds), y still held the field, the array had two holders, and the push copied it: the
+  -- table of con-leche's reader, one push for each index of its input, each copying the table and releasing the
+  -- old one (the function at wasm 3280 of image db5b66d2d970: 17,781 samples in the push and 14,486 in the
+  -- release of 143,446 on good/init-prelude, run of 2026-12-20). With the dead read gone,
+  -- y is last named in front of the push and is released there.
+  let d := declElimDeadBeforeReset opts d
+  let d := if opts / 2097152 % 2 == 0 then
+      if opts / 65536 % 2 == 0 then
+        if d.ext || declIsClosed d then d else declInsertResetReuseFields d internTys
+      else
+        if d.ext || declIsClosed d then d else declInsertResetReuse d internTys
+    else d
+  let d := if d.ext || declIsClosed d then d else declElimDeadKeep d
+  -- (option 18014398509481984: the match of a cell stays until the counts are written out, `declCellMatches`)
+  let d := if d.ext || declIsClosed d then d
+    else if opts / 18014398509481984 % 2 == 1 then declCellMatches d else declSimpCase d
+  let d := if opts / 2199023255552 % 2 == 0 then declLinearizeArrayUpdates d else d
+  let d := if d.ext || declIsClosed d then d else declElimDeadKeep d
+  if d.ext || declIsClosed d then d else declNormalizeIds d
+
+def plStepPreRcMain (opts : Nat) (d : Decl) : Decl :=
+  plStepPreRcMainWith opts [] d
+
+partial def plCollectFapIds (pending : List (List N)) (seen : VSet) : VSet :=
+  match pending with
+  | [] => seen
+  | [] :: rest => plCollectFapIds rest seen
+  | (n :: ns) :: rest =>
+    let seen1 := if n.op == opFap then vsInsert seen (fapFn n) else seen
+    plCollectFapIds (n.kids :: ns :: rest) seen1
+
+def plParamBorrowBits : List Param → List Int
+  | [] => []
+  | p :: ps => (if p.borrow then (1 : Int) else 0) :: plParamBorrowBits ps
+
+def plRcBorrowsGo (tab : DeclTab) : List Nat → List Int → List Int
+  | [], acc => acc
+  | fid :: rest, acc =>
+    let entry := match dtFind tab fid with
+      | none => [-1, Int.ofNat fid, -1]
+      | some cd => (-1) :: Int.ofNat fid :: Int.ofNat cd.xs.length :: plParamBorrowBits cd.xs
+    plRcBorrowsGo tab rest (acc ++ entry)
+
+-- Exact read-set of `xrVisitDecl` (`lib/lrc/RC.rsd:253`): parameter borrow flags
+-- of every `opFap` callee referenced by `d.body`, in sorted callee-id order.
+def plRcCalleeBorrows (tab : DeclTab) (d : Decl) : List Int :=
+  if d.ext then []
+  else plRcBorrowsGo tab (vsToList (plCollectFapIds [[d.body]] vsEmpty)) []
+
+def plStepExplicitRcDead (tab : DeclTab) (d : Decl) : Decl :=
+  let d1 := xrVisitDecl tab d
+  if d1.ext || declIsClosed d1 then d1 else { d1 with body := drGo d1.body }
+
+-- the same step with the count pass's rule for an element read from an array that is not owned (lib/lrc/RC.rsd);
+-- option 2305843009213693952 leaves the rule out
+def plStepExplicitRcDeadWith (opts : Nat) (tab : DeclTab) (d : Decl) : Decl :=
+  let d := if opts / 2305843009213693952 % 2 == 1 then plStepExplicitRcDead tab d
+    else
+      let d1 := xrVisitDeclWith true tab d
+      if d1.ext || declIsClosed d1 then d1 else { d1 with body := drGo d1.body }
+  -- under option 18014398509481984 the counts wait from here on (`declCountsWait`)
+  if opts / 18014398509481984 % 2 == 1 && opts / 128 % 2 == 0 then declCountsWait (opts / 8796093022208 % 2 == 0) tab d
+  else d
+
+-- The bound of a short form for the inlining behind the counting (lib/lrc/Inline.rsd `ilRun`, `leafMax`): a function
+-- of at most so many instructions that makes no warm call goes to every one of its calls, whatever its caller's
+-- size. The bound is the size up to which a function goes to a call at all (`ilLimit`); with a bound of 16 a
+-- tenth of the effect was left (2026-12-23: the two checker images executed 0.40 % and 0.07 % fewer instructions,
+-- with `ilLimit` 4.10 % and 0.83 %). Option 144115188075855872: no such rule.
+def plLeafMax (opts : Nat) : Nat :=
+  if opts / 144115188075855872 % 2 == 1 then 0 else ilLimit
+
+/-! ### The way of a number that is not small is cold
+
+A short form tests whether its numbers are small, computes on their words where they are, and calls the library where one
+is not; lean.h has these functions `static inline`. That call carries the cold mark (lib/lrc/FromWire.rsd), and the mark
+makes the function one that goes to every call (`plLeafMax`, lib/lrc/Inline.rsd `ilWarm`). The mark is its writer's: a row
+of a stage library that came without it stays a call in every large caller, and a loop on words makes two boxes for that
+call. The equality of two natural numbers in the W11 library is such a row; their order has the mark, and no final text
+holds a call of the order.
+
+So the mark is read off the shape. A function of at most `ilLimit` instructions begins with tests of its own parameters
+for a small number, with conjunctions of such tests, and with the case on the last of them; its way for 1 makes no
+call that may run often, and its way for 0 does not call the function itself (that would be a loop over the number,
+and no short form). Then the ordinary calls on its way for 0 are cold. The reference reads no cold mark
+(semantics/Lrc/Sem.rsd), so the program is the same program; what changes is where the inliner puts the function. The W11
+route runs the step in front of the pipeline, under the region's switch `limbWaysCold` (semantics/Rsx/CompileWasm.rsd). -/
+
+mutual
+-- a body with every ordinary call marked cold; a call that has a mark keeps it (a constant's address, `fapClosed`)
+def nsCold : N → N
+  | ⟨op, a, b, c, d, ys, s, kids⟩ =>
+    if op == opCase then ⟨op, a, b, c, d, ys, s, nsColdAlts kids⟩
+    else
+      match kids with
+      | e :: k :: rest =>
+        if op == opVDecl then
+          ⟨op, a, b, c, d, ys, s, (if e.op == opFap && e.d == 0 then { e with d := 1 } else e) :: nsCold k :: rest⟩
+        else ⟨op, a, b, c, d, ys, s, nsCold e :: nsCold k :: rest⟩
+      | [k] => ⟨op, a, b, c, d, ys, s, [nsCold k]⟩
+      | [] => ⟨op, a, b, c, d, ys, s, []⟩
+def nsColdAlts : List N → List N
+  | [] => []
+  | ⟨op, a, b, c, d, ys, s, kids⟩ :: alts =>
+    (match kids with
+      | k :: rest => ⟨op, a, b, c, d, ys, s, nsCold k :: rest⟩
+      | [] => ⟨op, a, b, c, d, ys, s, []⟩) :: nsColdAlts alts
+end
+
+-- the two ways of a test of function `self`: the way for 0 with its ordinary calls marked and the way for 1, in the
+-- order they stood
+def nsWays (self : Nat) (alts : List N) : Option (List N) :=
+  let is (v : Nat) (alt : N) : Bool := alt.op == opAltCtor && infoOf alt == boolInfo v
+  let ok (small big : N) : Bool := !ilWarm (altBody small) && !ubCalls self (altBody big)
+  match alts with
+  | [x, y] =>
+    if is 0 x && is 1 y && ok y x then some [altSetBody x (nsCold (altBody x)), y]
+    else if is 1 x && is 0 y && ok x y then some [x, altSetBody y (nsCold (altBody y))]
+    else none
+  | _ => none
+
+-- the head of function `self` with the parameters `ps`: tests of them for a small number, conjunctions of such
+-- tests, and the case on the last of them; `tests` are the head's variables so far, the last one first
+def nsHead (self : Nat) (ps : List Nat) : List Nat → N → Option N
+  | tests, ⟨op, a, b, c, d, ys, s, kids⟩ =>
+    if op == opVDecl then
+      match kids with
+      | [e, k] =>
+        let small := e.op == opPrim && primOp e == primIsScalar &&
+          (match e.ys with
+           | [p] => p >= 0 && ps.contains p.toNat
+           | _ => false)
+        let both := e.op == opPrim && primOp e == primAnd && e.ys.length == 2 &&
+          e.ys.all fun y => y >= 0 && tests.contains y.toNat
+        if small || both then
+          match nsHead self ps (a.toNat :: tests) k with
+          | some k => some ⟨op, a, b, c, d, ys, s, [e, k]⟩
+          | none => none
+        else none
+      | _ => none
+    else if op == opCase && tests.head? == some a.toNat then
+      match nsWays self kids with
+      | some alts => some ⟨op, a, b, c, d, ys, s, alts⟩
+      | none => none
+    else none
+
+def limbWayCold (d : Decl) : Decl :=
+  if d.ext || declIsClosed d || ilSizeUpTo ilLimit 0 [d.body] > ilLimit then d
+  else match nsHead d.f (d.xs.map fun p => p.x) [] d.body with
+    | some body => { d with body := body }
+    | none => d
+
+def limbWaysCold (decls : List Decl) : List Decl := decls.map limbWayCold
+
+def plStepDropSpecWith (internTys : List Nat) (d : Decl) : Decl :=
+  if declIsClosed d then d else declDropSpec d internTys
+
+def plStepPostRcPerceusWith (opts : Nat) (internTys : List Nat) (d : Decl) : Decl :=
+  let d := if opts / 8796093022208 % 2 == 0 then
+      if d.ext then d else { d with body := rfHead d.body }
+    else d
+  let d := if opts / 128 % 2 == 0 then
+      if d.ext || declIsClosed d || !siHasInc d.body then d
+      else { d with body := (siGo imEmpty imEmpty imEmpty [] d.body (declMaxIndex d + 1)).node }
+    else d
+  let lim := if opts / 16384 % 2 == 1 then 0 else if opts / 32768 % 2 == 1 then 1 else erShareLimit
+  let d := if opts / 4194304 % 2 == 0 then
+      if d.ext || declIsClosed d then d else declExpandResetReuseWith lim d
+    else d
+  let d := if opts / 16777216 % 2 == 0 then
+      plStepDropSpecWith internTys d
+    else d
+  if pipelineSinkProjEnabled opts then
+    if d.ext || declIsClosed d then d else declNormalizeIds { d with body := sinkProjBody (sjGo d.body) }
+  else d
+
+def plStepPostRcPerceus (opts : Nat) (d : Decl) : Decl :=
+  plStepPostRcPerceusWith opts [] d
+
+-- The step under option 18014398509481984: the cells are written where they stand (`declCellUpdate`). One walk
+-- does the work of the expansion and of the specialized releases, each under its own option as above, and takes the
+-- matches that `declCellMatches` kept. The counts stand where they are wanted since they were written
+-- (`plStepExplicitRcDeadWith`).
+def plStepPostRcCells (opts : Nat) (internTys : List Nat) (d : Decl) : Decl :=
+  if d.ext then d
+  else
+    let d := if opts / 8796093022208 % 2 == 0 then { d with body := rfHead d.body } else d
+    if declIsClosed d then d
+    else
+      let d := declCellUpdate (opts / 4194304 % 2 == 0) (opts / 16777216 % 2 == 0) internTys d
+      if pipelineSinkProjEnabled opts then declNormalizeIds { d with body := sinkProjBody (sjGo d.body) } else d
+
+def plCellMatches : List Decl → List Decl
+  | [] => []
+  | d :: ds => (if d.ext || declIsClosed d then d else declCellMatches d) :: plCellMatches ds
+
+def plCellUpdate (resets drops : Bool) : List Decl → List Decl
+  | [] => []
+  | d :: ds => (if d.ext || declIsClosed d then d else declCellUpdate resets drops [] d) :: plCellUpdate resets drops ds
+
+def plCountsWait (refusals : Bool) (ds : List Decl) : List Decl := plMapDecl (declCountsWait refusals (dtOfList ds)) ds
+
+-- the counting's last step for a declaration, as the options say
+def plStepPostRc (opts : Nat) (internTys : List Nat) : Decl → Decl :=
+  if opts / 18014398509481984 % 2 == 1 then plStepPostRcCells opts internTys
+  else plStepPostRcPerceusWith opts internTys
+
+-- One round of the fold behind the inlining: a small join point at its jumps, the jumps that know which alternative
+-- of a join point's test they take (`jk`: lib/lrc/JoinOnce.rsd `joinKnown`), what is known folded, and a join point
+-- with one jump put there.
+def plFoldRound (jk : Bool) (d : Decl) : Decl :=
+  declJoinOnce (declFoldKnown (if jk then declJoinKnown (declJoinSmall d) else declJoinSmall d))
+
+def plStepPostInlineFold (opts nImg : Nat) (d : Decl) : Decl :=
+  -- option 36028797018963968 leaves `joinKnown` out
+  let jk := opts / 36028797018963968 % 2 == 0
+  let d := plFoldRound jk d
+  let d := plFoldRound jk d
+  let d := plFoldRound jk d
+  -- a cell the inliner left built and taken apart in one line (lib/lrc/JoinOnce.rsd `freshApart`), under the
+  -- step's check: a declaration whose output the check refuses stays as it was
+  let d := declFreshApartChecked d
+  let d := declGuardElim nImg d
+  if opts / 281474976710656 % 2 == 0 then
+    let d1 := declProvedRewrites d
+    if prAcceptsDecl d d1 then d1 else d
+  else d
+
+-- The rounds once more, last of the steps that write tests and literals: the passes behind the fold (the loops'
+-- forms, the counters, the stores, the fuel's guards) leave a test of a word that is a literal, and a jump with a
+-- literal to a join point that tests it; `condDown` behind this step then finds each test at its case. Option
+-- 72057594037927936 leaves the step out; option 36028797018963968 leaves `joinKnown` out of its rounds too.
+def plStepLastFold (opts : Nat) (d : Decl) : Decl :=
+  if opts / 72057594037927936 % 2 == 0 then
+    let jk := opts / 36028797018963968 % 2 == 0
+    plFoldRound jk (plFoldRound jk (plFoldRound jk d))
+  else d
+
+def plStepPostInlineMem (opts : Nat) (d : Decl) : Decl :=
+  let d := if opts / 274877906944 % 2 == 0 then declHoistBorrowedReads d else d
+  let d := if opts / 2147483648 % 2 == 0 then
+      if d.ext then d else { d with body := (suGo vsEmpty d.body []).n }
+    else d
+  if opts / 8589934592 % 2 == 0 then aeDecl d else d
+
+def plStepCondStructuralFuel (d : Decl) : Decl :=
+  let d1 := if d.ext || declIsClosed d then d else { d with body := cdGo (cdGo (cdGo d.body)) }
+  if !d1.ext && sfObserverOk d1 then { d1 with fuelFree := true } else d1
+
+-- Reuse the first read of a record field in the final constructor. Keep
+-- both projections until ordinary dead-let elimination: a missing field
+-- must still be checked at the original point. The earlier use lets the
+-- ownership pass release the record before an update to a nested array.
+namespace RecordReads
+
+structure Seen where
+  base : Int
+  field : Int
+  value : Int
+
+def rebound (x : Int) : List Int → Bool
+  | [] => false
+  | a :: _ :: bs => x.toNat == a.toNat || rebound x bs
+  | _ => true
+
+def keep (bs : List Int) (p : Seen) : Bool :=
+  !rebound p.base bs && !rebound p.value bs
+
+def addRead (n e : N) : Option Seen :=
+  if e.op == opProj && e.a >= 0 && n.b == tyTObj && n.ys.isEmpty && n.a >= 0 then
+    match e.ys with
+    | [x] => if x >= 0 && x != n.a then some ⟨x, e.a, n.a⟩ else none
+    | _ => none
+  else none
+
+def record (avail : List Seen) (n e : N) : List Seen :=
+  let clean := avail.filter (keep (vdeclBinds n))
+  match addRead n e with
+  | some p => p :: clean
+  | none => clean
+
+def previous (base field : Int) : List Seen → Int → Int
+  | [], v => v
+  | p :: ps, v =>
+    previous base field ps (if p.base == base && p.field == field then p.value else v)
+
+def earliest (avail : List Seen) (arg : Int) : Int :=
+  match avail.find? (fun r => r.value == arg) with
+  | some r => previous r.base r.field avail arg
+  | none => arg
+
+mutual
+def visit : Nat → List Seen → N → N
+  | 0, _, n => n
+  | fuel + 1, avail, n =>
+    if n.op == opVDecl && n.kids.length == 2 then
+      let e := vdeclExpr n
+      let k := bodyOf n
+      if e.op == opCtor && k.op == opRet && k.ys == [n.a] && e.ys.length >= 2 then
+        { n with kids := [{ e with ys := e.ys.map (earliest avail) }, k] }
+      else
+        let next := if e.op == opProj || e.op == opFap || e.op == opCtor || e.op == opLit
+          then record avail n e else []
+        { n with kids := [e, visit fuel next k] }
+    else if n.op == opCase then { n with kids := arms fuel avail n.kids }
+    else if (n.op == opSSet || n.op == opMData) && n.kids.length == 1 then
+      setBody n (visit fuel avail (bodyOf n))
+    else n
+def arms (fuel : Nat) (avail : List Seen) : List N → List N
+  | [] => []
+  | a :: as' =>
+    let a := if (a.op == opAltCtor || a.op == opAltDefault) && a.kids.length == 1 then
+      altSetBody a (visit fuel avail (altBody a)) else a
+    a :: arms fuel avail as'
+end
+
+-- Whole-image condition, including callees and indirect calls. Object
+-- fields are separate from scalar payloads and indexed array elements.
+-- Do not infer stability from the call's argument list: aliases can escape.
+def stableNode : Nat → N → Bool
+  | 0, _ => false
+  | fuel + 1, n =>
+    !(n.op == opSet || n.op == opSetTag || n.op == opReset || n.op == opReuse ||
+      n.op == opInc || n.op == opDec || n.op == opDel || n.op == opIsShared ||
+      (n.op == opPrim && (primOp n == primIOHost || primOp n == primArrSetWUniq || primOp n == primArrSwapUniq))) &&
+    n.kids.all (stableNode fuel)
+
+def schedule (d : Decl) : Decl :=
+  if d.ext || declIsClosed d then d
+  else { d with body := visit 192 [] d.body }
+
+def run (ds : List Decl) : List Decl :=
+  if ds.all (fun d => d.ext || stableNode 4096 d.body) then ds.map schedule else ds
+
+end RecordReads
+
 -- program (a standalone program has its entries and their boundary functions); empty: the callers are not known.
 def pipelineWithRoots (opts : Nat) (nImg : Nat) (decls : List Decl)
-    (callerLimit : Option Nat) (roots : List Int) : List Decl :=
+    (callerLimit : Option Nat) (roots : List Int) (erasedTag : Option Nat := none)
+    (internTys : List Nat := [])
+    (recordReads : Bool := false) : List Decl :=
   let inl := opts % 4
   -- the six r2 forms become r1 forms before anything reads them (lib/lrc/Closures.rsd); an r1 program is unchanged.
   -- Option 2048: the module's object fields are four bytes (rsc's layer `narrow`), which is another box for a
   -- scalar of 32 bits here; no other pass reads the option.
-  let lowered := lwLowerPartsN (opts / 2048 % 2 == 1) decls
+  let lowered := lwLowerPartsN (opts / 2048 % 2 == 1) decls erasedTag
+  -- two applications of one argument in a row are one call ("Two applications of one argument in a row" above),
+  -- where the step's check accepts; option 35184372088832 leaves them
+  let lowered := if opts / 35184372088832 % 2 == 0 then applyChainsChecked erasedTag lowered else lowered
   let decls := lwWorkerSignatures lowered.2 (lwLinkWorkers lowered)
   -- the stage's own append in its recursive form where tail recursion modulo cons runs below and makes it a loop
   -- (lib/lrc/FromWire.rsd `declAppRec`); without that pass it stays the two reversals
@@ -175,49 +3148,67 @@ def pipelineWithRoots (opts : Nat) (nImg : Nat) (decls : List Decl)
   let decls := if opts / 16 % 2 == 0 then packScalars decls else decls
   -- range facts (lib/lrc/Range.rsd) on the declarations as translated: every scalar still goes
   -- into a fresh `ctor`; before the constant cells, whose scalars no store shows
+  -- A function that one other function calls, each time as its last step, is a join point of that function
+  -- (lib/lrc/Inline.rsd `contifyWith`). In front of the once-called rule: with the caller's body in the caller's
+  -- own caller those calls are no last steps any more. Option 576460752303423488 leaves that out.
+  let decls := if inl == 2 && opts / 576460752303423488 % 2 == 0 then contifyWith nImg decls callerLimit else decls
   -- A function called once goes into its caller first: a clone made below would give it a second call.
   let decls := if inl != 0 && opts / 64 % 2 == 0 then inlineOnceWith nImg decls callerLimit else decls
   -- Then the small functions with only scalar parameters go into their callers (the facts are
   -- then those of each call); after the facts a join point with one jump left is put in its place.
   let decls := if opts / 1024 % 2 == 0 && inl != 0 then joinOnce (rangeFacts nImg (inlineScalarWith nImg decls callerLimit))
                else if opts / 1024 % 2 == 0 then rangeFacts nImg decls else decls
-  let decls := if opts / 32 % 2 == 0 then closedCellsWith (opts / 2048 % 2 == 1) nImg decls else decls
+  -- P10 kernel-proved algebraic, mask, shift, word-ring & boolean normalization, admitted per declaration by
+  -- `prAcceptsDecl` (`lib/lrc/JoinOnce.rsd` `provedRewritesChecked`, `lib/lrc/RewriteProofs.rsd`).
+  -- Option 281474976710656 leaves that out.
+  let decls := if opts / 281474976710656 % 2 == 0 then provedRewritesChecked decls else decls
+  -- Imported `@[csimp]` replacements (lib/lrc/Ir.rsd `applyImportedCsimp`). The table is empty
+  -- until a compile passes the rules the Lean-rules tool wrote; empty is the identity.
+  let (decls, _) := applyImportedCsimp [] decls
+  -- A call whose arguments are cells built in sight is a call of the function's form for those cells
+  -- (lib/lrc/JoinOnce.rsd `cellCalls`): the form takes the cells' fields, and a loop runs without the cell it
+  -- handed to itself. In front of the constant cells (a range of literals is a constructor in sight here) and
+  -- of the counts. Option 1152921504606846976 leaves that out.
+  let decls := if inl == 2 && opts / 1152921504606846976 % 2 == 0 then cellCalls nImg decls else decls
+  let decls := if opts / 32 % 2 == 0 then closedCellsWith (opts / 2048 % 2 == 1) nImg decls (opts / 288230376151711744 % 2 == 0) else decls
   let ds := decls
   let ds := if inl == 1 then inlineDeclsWith nImg ds callerLimit else ds
-  let ds := cseBeforeRC (opts / 4 % 2 == 0) ds
-  let ds := guardElim nImg ds
-  let ds := elimDeadBranches ds
-  let ds := plPushProj ds
-  -- The reads go on past the literal and the comparison of a test (lib/lrc/SinkProj.rsd) here too,
-  -- before anything is counted. A match on a nested pattern reads the inner cell's fields and then
-  -- tests its colour or tag; left above the test, every field that some branch consumes is counted
-  -- up there and counted down again in each branch that does not take it (rbtree's balance: two
-  -- such pairs and five loads on the path that rebuilds nothing; a profile of the native route
-  -- has 39 percent of rbtree's time in that function).
-  let ds := if pipelineSinkProjEnabled opts then sinkProj ds else ds
-  let ds := if opts / 65536 % 2 == 0 then plInsertResetReuseFields ds else plInsertResetReuse ds
-  let ds := plElimDead ds
-  let ds := plSimpCase ds
-  -- Once more after simpCase, which Lean does not do. simpCase replaces a case whose alternatives
-  -- are all the same by that one body; when the case's subject was a projection, the projection
-  -- is then dead. Lean's counting pass assumes no dead variable: it counts the projection of an
-  -- owned object up (RC.lean:187) and nothing ever counts it down. Lean's own input does not
-  -- have such a case; here the guards' removal and the rebuilt-constructor rule (lib/lrc/Cse.rsd)
-  -- make alternatives equal (deriv's mulAux under `val 1, f => f`: three cells stayed live).
-  let ds := plElimDead ds
-  let ds := plNormalizeIds ds
-  let ds := inferBorrow ds
+  let ds := if inl != 0 && opts / 4503599627370496 % 2 == 0 then tvUntrustedSimpPass nImg ds else ds
+  -- Where no code of the whole image writes a cell, the fields of a record that are wanted behind a call go in front
+  -- of it (lib/lrc/SinkProj.rsd "One match on a cell", "The fields of a record in front of a call"), and a read behind
+  -- a call is the read in front of it. Records in records take a round for each depth.
+  let still := recordReads && opts / 4 % 2 == 0 && cseStill ds
+  let ds := if still then cseWholeWith true recordFieldsStep 6 ds
+    else cseBeforeRC (opts / 4 % 2 == 0) ds
+  -- Per-declaration pre-RC guard elimination & P1 guards-by-proof (`guardElim` + `guardProof`).
+  let ds := plMapDecl (plStepPreRcGuard opts nImg) ds
+  -- (the rewrite where the check of its assignment accepts: lib/lrc/ElimDeadBranches.rsd `edbCertBad`)
+  let ds := elimDeadBranchesChecked ds
+  -- The W11 full-width path can reuse record reads before projection sinking
+  -- and reset insertion. The general pipeline and CSE-off path stay unchanged.
+  let ds := if recordReads && opts / 4 % 2 == 0 then RecordReads.run ds else ds
+  -- Per-declaration pre-RC super-block: pushProj, sinkProj, sinkCtorChecked, tvUntrustedPass, elimDead,
+  -- resetReuse, elimDead, simpCase, linearizeArrayUpdates, elimDead, normalizeIds.
+  let ds := plMapDecl (plStepPreRcMainWith opts internTys) ds
+  -- QBE-0 (`f7.qbe_input_quotient_proj`): project unread SCC parameters (`f = f ∘ σ`) before borrow/RC.
+  -- Option 562949953421312 leaves that out.
+  let ds := if opts / 562949953421312 % 2 == 0 then qbeQuotientPre nImg ds else ds
+  -- (option 137438953472: the borrow inference walks the whole program in rounds, as before its work list;
+  -- option 9007199254740992: a call that is the last thing its function does keeps that place where the callee
+  -- stands on one loop of such calls with the caller, lib/lrc/Borrow.rsd "Tail calls inside a component" and "A loop of
+  -- tail calls that goes through a closure")
+  let ds := inferBorrowBy (opts / 137438953472 % 2 == 1) ds (opts / 9007199254740992 % 2 == 1)
+    (opts / 2305843009213693952 % 2 == 0)
   -- The apply workers already implement the ownership transfers of lean_apply_n.
   -- Their callers have now been counted against the workers' owned signatures.
-  let ds := lwRestoreWorkers lowered.2 (plDeadResults (explicitRC ds))
-  -- a count-up goes down to the reset it pairs with (lib/lrc/SinkInc.rsd), so that the expansion
-  -- below erases the pair on the unique path
-  let ds := if opts / 128 % 2 == 0 then sinkInc ds else ds
-  let ds := plExpandResetReuseWith
-    (if opts / 16384 % 2 == 1 then 0 else if opts / 32768 % 2 == 1 then 1 else erShareLimit) ds
-  let ds := plDropSpec ds
-  -- Lean's second pushProj, going on past literals and operators (lib/lrc/SinkProj.rsd)
-  let ds := if pipelineSinkProjEnabled opts then sinkProj ds else ds
+  let ds := lwRestoreWorkers lowered.2 (plMapDecl (plStepExplicitRcDeadWith opts (dtOfList ds)) ds)
+  -- an application that lacks as many arguments as it gets goes through the target's entry ("The application
+  -- that lacks as many arguments as it gets" above), where the step's check accepts; option 17592186044416
+  -- leaves the workers as they are
+  let ds := if opts / 17592186044416 % 2 == 0 then applyEntriesChecked lowered.2 ds else ds
+  -- Per-declaration post-RC Perceus super-block: plRefusalNoCounts, sinkInc, expandResetReuse,
+  -- plDropSpec, and second sinkProj.
+  let ds := plMapDecl (plStepPostRc opts internTys) ds
   -- after the inlining the reads go down once more: into the code that followed an inlined call. Before that
   -- a small join point goes to each of its jumps and what a jump knows is folded (lib/lrc/JoinOnce.rsd
   -- `joinSmall`, `foldKnown`): the short form of an integer operation jumps with a box.
@@ -225,12 +3216,11 @@ def pipelineWithRoots (opts : Nat) (nImg : Nat) (decls : List Decl)
   -- enough for its jumps only when the inner one has gone to its own (nqueens-kk's `safe`: the jump that
   -- carries `false` then returns at once, and the other jump is the last, so the test it carries is read
   -- by a case directly below it).
-  -- First of all, once the short forms are in their callers: a function that counts a natural number down gets a
-  -- second form that takes the number itself (lib/lrc/JoinOnce.rsd `unboxCounters`). Option 4096 leaves that out.
   -- Before the second forms: a call that names a literal calls the form of its function for that literal, and
   -- the form goes where it is called (lib/lrc/JoinOnce.rsd `literalCalls`; with no form made the declarations
   -- stay as they are). Option 262144 leaves that out.
-  let ds := if inl == 2 then inlineDeclsWith nImg ds callerLimit else ds
+  let ds := if inl == 2 && opts / 1099511627776 % 2 == 0 then splitColdJoins nImg ds else ds
+  let ds := if inl == 2 then inlineDeclsLeaf nImg ds callerLimit (plLeafMax opts) else ds
   -- Where the declarations are a whole program (`roots` named), the length of an array is a literal wherever every
   -- array that reaches a variable has the same one (lib/lrc/JoinOnce.rsd `sizesKnown`); before the forms for
   -- literals, whose tests against a length are then tests of two literals. Option 1073741824 leaves that out.
@@ -240,33 +3230,43 @@ def pipelineWithRoots (opts : Nat) (nImg : Nat) (decls : List Decl)
   let ds := if inl == 2 && opts / 1073741824 % 2 == 0 && !roots.isEmpty then
       sizesKnown roots (guardElim nImg (joinOnce (foldKnown (joinSmall ds))))
     else ds
+  let escTargets :=
+    if inl == 2 && opts / 524288 % 2 == 0 && opts / 67108864 % 2 == 0 && opts / 134217728 % 2 == 0 && opts / 68719476736 % 2 == 0 && ds.length >= nImg + nHelpers then
+      escapeAnalyze nImg ds
+    else []
   let lit := if inl == 2 && opts / 262144 % 2 == 0 then literalCalls nImg ilLimit ds else ds
-  let ds := if lit.length == ds.length then ds else inlineDeclsWith nImg lit callerLimit
+  let ds := if lit.length == ds.length then ds else inlineDeclsLeaf nImg lit callerLimit (plLeafMax opts)
   -- A loop called with literals that decide its test is the chain of its rounds (lib/lrc/JoinOnce.rsd
   -- `unrollLits`), and a small round goes where it is called; before the second forms, which then find no loop
   -- to make a form of. Option 536870912 leaves that out.
-  let unr := if inl == 2 && opts / 536870912 % 2 == 0 then unrollLits nImg ilLimit ds else ds
+  let unr :=
+    if inl == 2 && opts / 536870912 % 2 == 0 then
+      if escTargets.isEmpty then unrollLits nImg ilLimit ds
+      else unrollLitsWith nImg ilLimit (escapeKeepSet escTargets vsEmpty) ds
+    else ds
   -- a form that one call names goes where it is called whatever its size (the rounds of a chain are one function:
   -- lib/lrc/Inline.rsd `inlineOnceFromWith`), then the small ones by their size
   let lo := ds.length
   let ds := if unr.length == ds.length then ds
-    else inlineDeclsWith nImg (inlineOnceFromWith nImg ds.length unr callerLimit) callerLimit
+    else inlineDeclsLeaf nImg (inlineOnceFromWith nImg ds.length unr callerLimit) callerLimit (plLeafMax opts)
   -- and a form that several calls name goes to each of them while its caller stays within the bound of a function
   -- with forms (lib/lrc/Inline.rsd `inlineFormsWith`): the rounds of a nest of loops are the rounds of one loop
   let ds := if unr.length == lo then ds else inlineFormsWith nImg lo ulBodyMax ds callerLimit
-  let ds := if inl == 2 && opts / 4096 % 2 == 0 then unboxCounters nImg ds else ds
   let ds := if inl == 2 && opts / 524288 % 2 == 0 then loopBounds nImg ds (opts / 268435456 % 2 == 0) else ds
   let ds := if inl == 2 && opts / 1048576 % 2 == 0 then loopNat nImg ds else ds
   let ds := if inl == 2 && opts / 67108864 % 2 == 0 then loopUniq nImg ds else ds
+  let ds := if inl == 2 && opts / 140737488355328 % 2 == 0 then unboxSelectiveNat nImg ds else ds
   let firstFuelForm := ds.length
   let ds := if inl == 2 && opts / 134217728 % 2 == 0 then loopFuel nImg ds else ds
   -- the lengths once more: a second form reads every array's length where it is entered (lib/lrc/Loops.rsd
   -- `lnEntryReadSizes`), and where the length is known that read is the literal and the entry's test of it against
   -- the loop's limit is folded below
   let ds := if inl == 2 && opts / 1073741824 % 2 == 0 && !roots.isEmpty then sizesKnown roots ds else ds
-  let ds := if inl == 2 then
-      guardElim nImg (joinOnce (foldKnown (joinSmall (joinOnce (foldKnown (joinSmall ds))))))
-    else ds
+  -- Per-declaration post-inline folding & P10 proved rewrites.
+  let ds := if inl == 2 then plMapDecl (plStepPostInlineFold opts nImg) ds else ds
+  -- The worker/wrapper separation of a counter (`unboxCounters`) runs after the loop and cleanup passes and before
+  -- TRMC and the memory/fuel passes that optimize its workers. Option 4096 leaves the separation out.
+  let ds := if inl == 2 && opts / 4096 % 2 == 0 then unboxCounters nImg ds else ds
   let ds := if inl == 2 && pipelineSinkProjEnabled opts then sinkProj ds else ds
   let ds := if inl == 2 && opts / 8388608 % 2 == 0 then sinkArrays nImg ds else ds
   -- Folding the bounds and sinking the writes can expose a linear array in a new
@@ -275,27 +3275,36 @@ def pipelineWithRoots (opts : Nat) (nImg : Nat) (decls : List Decl)
       let r := luDecls nImg ds.length (ds.drop firstFuelForm)
       if r.added.isEmpty then ds else ds.take firstFuelForm ++ r.decls ++ r.added
     else ds
-  let ds := if opts / 8 % 2 == 0 then trmcWith nImg (opts / 256 % 4) ds callerLimit (pipelineTrmcWords opts) else ds
-  -- a store into an array that a store, `mkArray` or a push of the same function made, with no second reference
-  -- taken in between, is clause O's store (lib/lrc/JoinOnce.rsd `storesAfter`). Option 2147483648 leaves that out.
-  let ds := if inl == 2 && opts / 2147483648 % 2 == 0 then storesAfter ds else ds
-  -- the elements of a scalar array as values: a read after a store is the stored value, and the stores of a run are
-  -- written together where the array is next needed (lib/lrc/JoinOnce.rsd `arrayElems`). Option 8589934592 leaves
-  -- that out.
-  let ds := if inl == 2 && opts / 8589934592 % 2 == 0 then arrayElems ds else ds
+  let ds := if inl == 2 && opts / 8388608 % 2 == 0 && opts / 134217728 % 2 == 0 then streamArrays nImg ds else ds
+  let ds := if opts / 8 % 2 == 0 then trmcWith nImg (opts / 256 % 4) ds callerLimit (pipelineTrmcWords opts) internTys else ds
+  -- Per-declaration post-inline memory/array passes: hoistBorrowedReads, storesAfter, arrayElems.
+  let ds := if inl == 2 then plMapDecl (plStepPostInlineMem opts) ds else ds
   -- last: where the fuel is known to be above 1, a self tail call need not test it; and a test stands
   -- directly before the case that reads it (lib/lrc/JoinOnce.rsd `condDown`)
-  let ds := plStructuralFuel (condDown (fuelKnown nImg ds))
+  let ds := fuelKnown nImg ds
+  let ds := if opts / 549755813888 % 2 == 0 then coalesceFuelGuards nImg ds else ds
+  let ds := if inl == 2 then plMapDecl (plStepLastFold opts) ds else ds
+  let ds := plMapDecl plStepCondStructuralFuel ds
   -- last of all, when nothing is inlined any more: in a function that calls itself, a large part that makes no
   -- such call is a function of its own, so that a frame of the recursion holds what the recursion needs
   -- (lib/lrc/Inline.rsd "Splitting"). Option 131072 leaves it out.
-  if inl == 2 && opts / 131072 % 2 == 0 then split ds else ds
+  let ds := if inl == 2 && opts / 131072 % 2 == 0 then split ds else ds
+  let ds := if escTargets.isEmpty then ds else escapeRewrite nImg escTargets ds
+  -- when the marks are final: a self tail call that `fuelKnown` or `coalesceFuelGuards` left without its test on
+  -- the word of a callee keeps the mark only where that callee still tests (lib/lrc/GuardElim.rsd
+  -- `fuelKnownChecked`; `plStructuralFuel` above takes the test from some). Option 70368744177664 leaves the
+  -- check out.
+  if opts / 70368744177664 % 2 == 0 then fuelKnownChecked nImg ds else ds
 
 -- The options the stage runs with unless a layer bit says otherwise: inlining after the passes.
 -- Measured on one VM on the native route: rbtree 2973 ms without it, 2651
 -- with it; no row slower. Inlining before the passes stays an option: it made rbtree slower
 -- (a borrowed parameter's projections become counted ones).
 def pipelineDefault : Nat := 2
+
+-- The mode that the routes ask for: rsc/LrcAssembly.rsd `lrcPipelineOptions`, rsdc/EmitLrc.rsd `pipelineOpts`.
+-- A cell that nobody else holds is updated and taken apart where it stands (`declCellUpdate`).
+def pipelineCells : Nat := 18014398509481984
 
 -- Single table of off-switch and mode option words tested by the full host check
 -- (instruments/lrc-host/CheckImage.rsd). Every pass that reads an option bit adds its line here
@@ -305,6 +3314,7 @@ def pipelineOffBits : List Nat :=
   , 8        -- no TRMC
   , 16       -- no scalar packing
   , 32       -- no closed constructor terms
+  , 288230376151711744 -- no flat arrays of literals among them, and a constant that is such a term stays a call
   , 64       -- no single-use inlining (`inlineOnce`)
   , 128      -- no count-up sinking (`sinkInc`)
   , 256      -- TRMC mode 1 (plain)
@@ -319,7 +3329,11 @@ def pipelineOffBits : List Nat :=
   , 262144   -- no `literalCalls`
   , 524288   -- no `loopBounds` (Clauses B+S, Shape 1 / literal bound / Shape 2 hiDec)
   , 1048576  -- no `loopNat` (Clause N)
+  , 2097152  -- no `insertResetReuse` / `insertResetReuseFields` (`ResetReuse`)
+  , 4194304  -- no `expandResetReuse` (`ExpandResetReuse`, unexpanded `opReset`/`opReuse`)
   , 8388608  -- disable `sinkArrays`
+  , 16777216 -- no `dropSpec` (`DropSpec`)
+  , 33554432 -- dead bindings stay until reset and reuse are placed (lib/lrc/ElimDead.rsd `declElimDeadBeforeReset`)
   , 67108864  -- no `loopUniq` (Clause O)
   , 134217728 -- no `loopFuel` (Clause F)
   , 268435456 -- `loopBounds` without the index forms c * p + d (Clause A)
@@ -327,8 +3341,35 @@ def pipelineOffBits : List Nat :=
   , 1073741824 -- no `sizesKnown` (array lengths of a whole program; it runs only where roots are named)
   , 2147483648 -- no `storesAfter` (a store into an array the function's own store made keeps its test)
   , 8589934592 -- no `arrayElems` (every read of an element is a load, every store is written where it stands)
+  , 274877906944 -- no borrowed array-size read hoisting (`hoistBorrowedReads`)
+  , 549755813888 -- no post-RC fuel guard coalescing (`coalesceFuelGuards`)
+  , 1099511627776 -- no cold slow-path join outlining (`splitColdJoins`)
+  , 2199023255552 -- no pre-RC array take-modify-putback linearization (`linearizeArrayUpdates`)
   , 4294967296 -- no projection sinking (`sinkProj`, all three sites)
   , 17179869184 -- TRMC mode: word operators in the context (`trmc`, lib/lrc/Trmc.rsd `tcWordOp`)
+  -- 34359738368 is taken and no pass reads it: until 2026-12-25 it left out two fusions that each knew one program
+  -- (`lfFuseMultiFreq`, `lfFuseLftSpigot`). A word that holds it still compiles as it did; no new pass takes this bit.
+  , 68719476736 -- no multi-lane escape-time recurrence scalar promotion and row deforestation (`escapeAnalyze`, `escapeRewrite`)
+  , 137438953472 -- the borrow inference by rounds over the whole program (lib/lrc/Borrow.rsd `bwWhileModifing`), not by its work list
+  , 4398046511104 -- no constructor sinking in front of a `case` (`sinkCtor`)
+  , 8796093022208 -- the counts on the way into a refusal stay (`plRefusalNoCounts`)
+  , 17592186044416 -- no entries for the application that lacks as many arguments as it gets (`applyEntries`)
+  , 35184372088832 -- two applications of one argument in a row stay two calls (`applyChains`)
+  , 70368744177664 -- the marks of self tail calls are not checked against the functions that test (`fuelKnownChecked`)
+  , 140737488355328 -- no multi-return / selective tail-loop small-Nat worker/wrapper unboxing (`unboxSelectiveNat`)
+  , 281474976710656 -- no P10 kernel-proved algebraic, mask, shift, word-ring & boolean normalization (`provedRewritesChecked`)
+  , 562949953421312 -- no QBE input-quotient parameter projection (`qbeQuotientPre`, Rule `f7.qbe_input_quotient_proj`)
+  , 1125899906842624 -- no untrusted pass admitted through `open.tv_validator` (`tvUntrustedPass`)
+  , 2251799813685248 -- no P1 guards-by-proof bounds & array-size folding (`guardProof`)
+  , 4503599627370496 -- no untrusted simplifier pass admitted through `open.tv_validator` (`tvUntrustedSimpPass`)
+  , 9007199254740992 -- tail calls on a loop keep their place (lib/lrc/Borrow.rsd `bwSameComp`, `bwSameLoop`; a mode, off unless a route asks)
+  , 18014398509481984 -- a matched cell is replaced or taken apart where it stands (`declCellUpdate`; a mode, off unless a route asks: `pipelineCells`)
+  , 36028797018963968 -- no jump that goes to the alternative its argument decides (lib/lrc/JoinOnce.rsd `joinKnown`)
+  , 72057594037927936 -- no rounds of the fold behind the last passes (`plStepLastFold`)
+  , 144115188075855872 -- a short form goes to a call only within the caller's bound (lib/lrc/Inline.rsd `ilRun`, `leafMax`)
+  , 576460752303423488 -- a function that one other function calls, each time as its last step, stays a function (lib/lrc/Inline.rsd `contifyWith`)
+  , 1152921504606846976 -- no form of a function for the cells its caller built (lib/lrc/JoinOnce.rsd `cellCalls`)
+  , 2305843009213693952 -- an element read from an array that is not owned is counted as every read is (lib/lrc/RC.rsd `xrLentRead`, lib/lrc/Borrow.rsd `bwIsObjRead`)
   ]
 
 def pipelineAddDefault : List Nat → List Nat
@@ -340,12 +3381,13 @@ def pipelineVariants : List Nat :=
 
 -- The callers of declarations outside a whole program are not all known.
 def pipelineWithLimit (opts : Nat) (nImg : Nat) (decls : List Decl)
-    (callerLimit : Option Nat) : List Decl :=
-  pipelineWithRoots opts nImg decls callerLimit []
+    (callerLimit : Option Nat) (erasedTag : Option Nat := none) (internTys : List Nat := [])
+    (recordReads : Bool := false) : List Decl :=
+  pipelineWithRoots opts nImg decls callerLimit [] erasedTag internTys recordReads
 
 -- the pipeline with no bound on a function's size
-def pipelineWith (opts : Nat) (nImg : Nat) (decls : List Decl) : List Decl :=
-  pipelineWithLimit opts nImg decls none
+def pipelineWith (opts : Nat) (nImg : Nat) (decls : List Decl) (internTys : List Nat := []) : List Decl :=
+  pipelineWithLimit opts nImg decls none none internTys
 
 def pipeline (nImg : Nat) (decls : List Decl) : List Decl := pipelineWith pipelineDefault nImg decls
 

@@ -1,0 +1,252 @@
+#!/bin/sh
+# provenance: ours (searched: reports/frontend-boot/direct-native-tools.recipe,
+# reports/rsx-totality/checked-replay.recipe: W11 closure export and checked binding).
+# Run from the W11 worktree after w11.recipe with the rebuilt hop-runner
+# and RSX_REPLAY_INPUT_DIR pointing to the prepared checked replay inputs.
+set -eu
+case "$(uname -s)" in Darwin) SHASUM="shasum -a 256" ;; *) SHASUM=sha256sum ;; esac
+stage=out/rsx-lrc/w11
+export_stage=${W11_EXPORT_STAGE:-$stage/export436}
+exact=0
+phase=all
+if [ "${1:-}" = --exact-stage ]; then
+  test "$#" -eq 4
+  exact=1
+  phase=$2
+  hop=$3
+  out=$4
+  case "$phase" in execution|equations|bind) ;; *) exit 2 ;; esac
+elif [ "${1:-}" = --exact ]; then
+  test "$#" -eq 3
+  exact=1
+  hop=$2
+  out=$3
+else
+  test "$#" -eq 4
+  hop=$1
+  census=$2
+  w2=$3
+  nat=$4
+  out=$stage
+fi
+case "$phase" in
+  all|bind) : "${RSX_REPLAY_INPUT_DIR:?set to the prepared checked replay bundle directory}" ;;
+esac
+src=reports/rsx-lrc
+root='["Rsx","LowerCode","compileRsxWasm"]'
+# The pin table of this root's unsafe execution members (route (B) design v3: one committed table an image
+# root). The checked replay writes no receipt row for an unsafe member; the hop takes such a member only where it
+# matches its pin, and refuses a table that is not exact for the cone. The table is generated from this recipe's
+# self-exec directory by reports/rcic-l1d/l4l/whole-stream/bindings/unsafe-pins.recipe. This recipe reads the
+# committed file and nothing else.
+pins=$src/UNSAFE-PINS-self.tsv
+export ELAN_TOOLCHAIN=leanprover/lean4:v4.14.0
+export LEAN_PATH="$stage"
+export LC_ALL=C
+tc=$(lean --print-prefix)
+if [ "$(uname -s)" = Darwin ]; then
+  export DYLD_LIBRARY_PATH="$tc/lib/lean"
+fi
+mkdir -p "$out"
+
+build_execution() {
+  cp reports/frontend-boot/ExportMarks436.lean "$out/Census.lean"
+  (
+    export ELAN_TOOLCHAIN=leanprover/lean4:v4.36.0 LEAN_PATH="$export_stage"
+    lean --run "$src/W11Imports.lean" > "$out/imports.raw"
+    sort -u "$out/imports.raw" > "$out/imports.txt"
+    printf '%s\n' 'import RsxCompileWasm' '#print axioms Rsx.LowerCode.compileRsxWasm' > "$out/Axioms.lean"
+    lean "$out/Axioms.lean" > "$out/axioms.txt"
+
+    # The definition map of the compiler's own route (W11-SELF-SPEC-MAP.tsv): a runtime extern of Lean that W11 has
+    # no link for in a 4.36 cone, bound to a pure definition of W11SelfSpecs.lean (compiled here, beside the stage)
+    # or of Lean (the opaque `String.Internal.append` to `String.append`, whose body runs: W11's string link for it
+    # takes the wire string runtime, which a W11 module does not link), as route (B) binds the checkers'
+    # (reports/rcic-images/main-checkers.recipe).
+    mkdir -p "$out/self-specs"
+    lean -o "$out/self-specs/W11SelfSpecs.olean" "$src/W11SelfSpecs.lean"
+    LEAN_PATH="$export_stage:$out/self-specs" lean --tstack=262144 --run reports/frontend-boot/ExportMarks436.lean \
+      --preserve-kernel --spec-map "$src/W11-SELF-SPEC-MAP.tsv" census-exec "$out/self-exec" "$out/self.census.tsv" \
+      RsxCompileWasm,W11SelfSpecs Rsx.LowerCode.compileRsxWasm > "$out/export.stdout" 2> "$out/export.stderr"
+    cat "$out/export.stderr"
+  )
+  grep -q '^execution_bindings=[1-9][0-9]* skipped=[0-9][0-9]* kernel_members=[1-9][0-9]* execution_members=[1-9][0-9]* execution_unresolved_edges=0 ' "$out/export.stderr"
+}
+
+export_equations() {
+  (
+    export ELAN_TOOLCHAIN=leanprover/lean4:v4.36.0 LEAN_PATH="$export_stage:$out/self-specs"
+    lean --tstack=262144 --run reports/rcic-l1d/l4l/Export436.lean \
+      equations-specs "$out/self-eq" RsxCompileWasm,W11SelfSpecs "$out/self.census.tsv" \
+      > "$out/equations.stdout" 2> "$out/equations.stderr"
+    cat "$out/equations.stderr"
+  )
+}
+
+
+eq="$out/self-eq-hop/lower.rsxb2"
+bundle="$out/self-hop/lower.rsxb2"
+exec="$out/self-hop/execution.rows"
+bind_closure() {
+  kernel="$out/self-exec/lower.liexport"
+  mkdir -p "$out/self-hop" "$out/self-eq-hop"
+  fulladm="$out/self-hop/admission-full.tsv"
+  adm="$out/self-hop/admission.tsv"
+  execmem="$out/self-exec/execution-members.keys"
+  prov="$out/self-hop/admission-projection.tsv"
+  sh reports/rsx-totality/checked-replay.recipe --kernel-wire "$kernel" "$fulladm"
+python3 - "$fulladm" "$execmem" "$adm" "$prov" <<'PY'
+import hashlib, pathlib, sys
+full_path, keys_path, out_path, prov_path = map(pathlib.Path, sys.argv[1:])
+full = full_path.read_text().splitlines()
+keys = set(keys_path.read_text().splitlines())
+header, rows = full[0], full[1:]
+admitted = {r.split('\t', 1)[0]: r for r in rows if r}
+unadmitted = sorted(k for k in keys if k and k not in admitted)
+projected = [r for r in rows if r and r.split('\t', 1)[0] in keys]
+out_path.write_text('\n'.join([header] + projected) + '\n')
+def sha(p):
+    return hashlib.sha256(p.read_bytes()).hexdigest()
+exec_dir = keys_path.parent
+lines = [
+    'artifact\tsha256\trows',
+    f'original_receipt\t{sha(full_path)}\t{len(rows)}',
+    f'execution_members\t{sha(keys_path)}\t{len(keys)}',
+    f'unadmitted_execution_members\t-\t{len(unadmitted)}',
+    f'projected_receipt\t{sha(out_path)}\t{len(projected)}',
+]
+for extra in ['execution-equations.tsv', 'execution-remaining.tsv', 'bindings.tsv']:
+    path = exec_dir / extra
+    if path.exists():
+        lines.append(f'{extra}\t{sha(path)}\t{len(path.read_text().splitlines()) - 1}')
+bindings = sorted(exec_dir.glob('*.binding'))
+for path in bindings:
+    lines.append(f'{path.name}\t{sha(path)}\t1')
+lines.append(f'binding_files\t-\t{len(bindings)}')
+prov_path.write_text('\n'.join(lines) + '\n')
+PY
+  cp "$out/self-eq/unfold.liexport" "$out/self-eq-hop/lower.liexport"
+  sh reports/rsx-totality/checked-replay.recipe --kernel-wire "$out/self-eq-hop/lower.liexport" "$out/self-eq-hop/admission.tsv"
+  # The equations are read by their members alone. With the projections of every wire expression, also of the open
+  # ones under the empty context, this pass took 6,208 s for the same bytes (2026-12-25: 22,296 members, 159 s here).
+  FRONTEND_BOOT_HOP_DIR="$out/self-eq-hop" FRONTEND_BOOT_HOP_SCOPE=member-roots "$hop/hop-runner"
+  test -s "$eq"
+  execution_kernel="$out/self-exec/execution-kernel.liexport"
+  cat "$execution_kernel" "$out/self-exec/execution.liexport" > "$out/self-hop/lower.liexport"
+  test -s "$pins"
+  FRONTEND_BOOT_HOP_DIR="$out/self-hop" FRONTEND_BOOT_HOP_SCOPE=all-expressions \
+    FRONTEND_BOOT_KERNEL_WIRE="$execution_kernel" FRONTEND_BOOT_EXECUTION_BINDINGS_DIR="$out/self-exec" \
+    FRONTEND_BOOT_CHECKED_BLOCKS="$out/self-hop/admission.tsv" FRONTEND_BOOT_UNSAFE_PINS="$pins" "$hop/hop-runner" \
+    --w11-bind "$root" 3 "$out/self" \
+    --macro-inline "$out/self-exec/macro-inline.keys" "$out/self-exec/macro-matchers.keys" "$eq"
+}
+
+exact_products() {
+  $SHASUM "$out/self.census.tsv" "$bundle" "$out/self/n_stripped.rsxb2" \
+    "$out/self/n_bindings.rsxb2" "$out/self/w11.receipt" \
+    "$out/self-exec/execution-kernel.liexport" "$out/self-exec/macro-inline.keys" "$out/self-exec/macro-matchers.keys" \
+    "$out/self-exec/execution-members.keys" "$out/self-exec/execution-declines.tsv" \
+    "$out/self-exec/execution-equations.tsv" "$out/self-exec/execution-remaining.tsv" \
+    "$out/self-hop/admission.tsv" "$out/self-hop/admission-projection.tsv" \
+    "$out/self-eq/equations.tsv" "$out/self-eq/unfold.liexport" "$out/self-eq-hop/admission.tsv" \
+    "$out/imports.txt" "$out/axioms.txt" "$pins" \
+    "$out/self-exec/lower.liexport" "$out/self-hop/admission-full.tsv" \
+    "$out/self-exec/implementations.tsv" "$out/self-exec/csimp-replacements.tsv"
+}
+
+lean_inputs() {
+  tc436=$(ELAN_TOOLCHAIN=leanprover/lean4:v4.36.0 lean --print-prefix)
+  lean --version
+  ELAN_TOOLCHAIN=leanprover/lean4:v4.36.0 lean --version
+  $SHASUM "$tc/bin/lean" "$tc436/bin/lean" "$src/W11Imports.lean" \
+    reports/frontend-boot/ExportMarks436.lean reports/rcic-l1d/l4l/Export436.lean
+  find "$export_stage" -type f -name '*.olean' -print | sort | while IFS= read -r module; do
+    $SHASUM "$module" || exit
+  done
+}
+
+case "$phase" in
+  execution)
+    rm -f "$out/execution.sha256" "$out/equations.sha256"
+    lean_inputs > "$out/lean-inputs.txt"
+    build_execution
+    (
+      cd "$out"
+      $SHASUM lean-inputs.txt Census.lean self.census.tsv \
+        self-exec/lower.liexport self-exec/execution-kernel.liexport self-exec/execution.liexport self-exec/bindings.tsv \
+        self-exec/macro-inline.keys self-exec/macro-matchers.keys self-exec/execution-members.keys \
+        self-exec/execution-declines.tsv self-exec/execution-equations.tsv self-exec/execution-remaining.tsv imports.txt axioms.txt \
+        self-exec/implementations.tsv self-exec/csimp-replacements.tsv
+      for fragment in self-exec/*.binding; do
+        if [ -f "$fragment" ]; then $SHASUM "$fragment"; fi
+      done
+    ) > "$out/execution.sha256.tmp"
+    mv "$out/execution.sha256.tmp" "$out/execution.sha256"
+    exit 0 ;;
+  equations)
+    rm -f "$out/equations.sha256"
+    (cd "$out" && $SHASUM -c execution.sha256)
+    lean_inputs > "$out/lean-inputs.current"
+    cmp "$out/lean-inputs.txt" "$out/lean-inputs.current"
+    export_equations
+    (cd "$out" && $SHASUM execution.sha256 self-eq/unfold.liexport self-eq/equations.tsv > equations.sha256.tmp)
+    mv "$out/equations.sha256.tmp" "$out/equations.sha256"
+    exit 0 ;;
+  bind)
+    (cd "$out" && $SHASUM -c execution.sha256 && $SHASUM -c equations.sha256)
+    bind_closure
+    exact_products
+    exit 0 ;;
+esac
+
+build_execution
+export_equations
+bind_closure
+if [ "$exact" -eq 1 ]; then
+  exact_products
+  exit 0
+fi
+mkdir -p "$out/self-policy" "$out/self-size"
+"$census/census-e4-policy" "$bundle" "$exec" "$root" 3 "$out/self-policy" "$eq"
+
+pin=80f4477b0573955cacc62af50a7774105529763b
+for f in BuiltinMetadata.lean static-uses.awk BUILTINS.tsv; do
+  git -C "$w2" show "$pin:$src/$f" > "$out/$f"
+done
+lean --run "$out/BuiltinMetadata.lean" "$out/self.census.tsv" "$tc/include/lean/lean.h" "$tc" RsxCompileWasm \
+  > "$out/native-metadata.tsv"
+awk -v metadata="$out/native-metadata.tsv" -f "$out/static-uses.awk" \
+  "$out/self.census.tsv" "$out/self-exec/bindings.tsv" "$out/self-exec/execution-kernel.liexport" \
+  "$out/self-exec/execution.liexport" > "$out/native-uses.tsv"
+{
+  printf 'static_uses\tlean_constant\tname_key\tw2_status\tw11_route\n'
+  awk -F '\t' -v OFS='\t' '
+    FILENAME == ARGV[1] && FNR > 1 {
+      if ($1 == "boot" || !($2 in status)) status[$2] = $17
+    }
+    FILENAME == ARGV[2] && FNR > 1 { names[$1] = $2 }
+    FILENAME == ARGV[3] && $2 > 0 {
+      name = names[$1]
+      route = "unbound"
+      if (name ~ /^Nat\.(add|sub|mul|pow|gcd|mod|div|xor|beq|ble)$/) route = "W2_image"
+      if (name ~ /^(mixHash|String\.hash|System\.Platform\.getNumBits)$/) route = "W1_primitive"
+      print $2, name, $1, ($1 in status ? status[$1] : "unlisted"), route
+    }
+  ' "$out/BUILTINS.tsv" "$out/native-metadata.tsv" "$out/native-uses.tsv" |
+    sort -t "$(printf '\t')" -k1,1nr -k2,2
+} > "$out/natives.tsv"
+$SHASUM "$out/self.census.tsv" "$bundle" "$out/self/n_stripped.rsxb2" \
+  "$out/self/n_bindings.rsxb2" "$out/imports.txt" "$out/axioms.txt" "$out/natives.tsv"
+
+# The off measurement is a full-body size projection even if the pass pipeline
+# exceeds this probe's wall. Preserve the log and the exact exit status.
+size_rc=0
+timeout -k 5 180 "$census/census-e4-size" "$bundle" "$exec" "$root" 3 "$nat" \
+  "$out/self-size" 0 "$eq" > "$out/self-size/stages.log" 2>&1 || size_rc=$?
+cat "$out/self-size/stages.log"
+printf 'size_rc=%s\n' "$size_rc"
+if [ "$size_rc" -eq 124 ]; then
+  grep -q '^stage=size_off ' "$out/self-size/stages.log"
+else
+  test "$size_rc" -eq 0
+fi

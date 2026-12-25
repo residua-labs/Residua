@@ -49,10 +49,10 @@ abbrev EnvV := List Val
 mutual
 /-- Structural value equality (nested inductive: hand-written, derive fails). -/
 def valEq : Val → Val → Bool
-  | .int a, .int b => a == b
+  | .int a, .int b => decide (a = b)
   | .bool a, .bool b => a == b
-  | .str a, .str b => a == b
-  | .bytes a, .bytes b => a == b
+  | .str a, .str b => decide (a = b)
+  | .bytes a, .bytes b => decide (a = b)
   | .list xs, .list ys => valEqList xs ys
   | .pair a b, .pair c d => valEq a c && valEq b d
   | .inj i v, .inj j w => i == j && valEq v w
@@ -60,7 +60,7 @@ def valEq : Val → Val → Bool
   | .someV a, .someV b => valEq a b
   | .noneV, .noneV => true
   | .ok a, .ok b => valEq a b
-  | .res a, .res b => a == b
+  | .res a, .res b => decide (a = b)
   | _, _ => false
 def valEqList : List Val → List Val → Bool
   | [], [] => true
@@ -68,7 +68,7 @@ def valEqList : List Val → List Val → Bool
   | _, _ => false
 def valEqFields : List (String × Val) → List (String × Val) → Bool
   | [], [] => true
-  | (n, x) :: xs, (m, y) :: ys => n == m && valEq x y && valEqFields xs ys
+  | (n, x) :: xs, (m, y) :: ys => decide (n = m) && valEq x y && valEqFields xs ys
   | _, _ => false
 end
 
@@ -120,7 +120,7 @@ def lawNeg (x : Int) : Option Int :=
     SlotSemanticsCore/interp.py: lo = max(0,min(a,n)), hi = max(0,min(b,n)),
     empty when lo ≥ hi). -/
 def strSub (s : String) (a b : Int) : String :=
-  let cs := s.toList
+  let cs := String.toList s
   let n : Int := cs.length
   let lo := max 0 (min a n)
   let hi := max 0 (min b n)
@@ -136,7 +136,7 @@ def strToIntI (s : String) : Option Int :=
       some (ds.foldl (fun acc c => acc * 10 + ((c.toNat - '0'.toNat : Nat) : Int)) 0)
     else none
   let r :=
-    match s.toList with
+    match String.toList s with
     | '-' :: rest => (core rest).map (fun n => -n)
     | cs => core cs
   match r with
@@ -171,7 +171,7 @@ theorem bootExprSizePos {S : SigTable} {G : Ctx} {t : BootTy}
   case call f a => rw [BootExpr.call.sizeOf_spec]; omega
   case inj i a => rw [BootExpr.inj.sizeOf_spec]; omega
   case matchE a bs => rw [BootExpr.matchE.sizeOf_spec]; omega
-  all_goals simp_arith
+  all_goals simp (config := { arith := true, decide := true })
 
 set_option maxHeartbeats 1600000 in
 mutual

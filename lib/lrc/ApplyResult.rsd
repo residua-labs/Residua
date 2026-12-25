@@ -1,0 +1,196 @@
+-- provenance: ours (searched: lib/lrc/KnownApply.rsd, lib/lrc/TypeIndex.rsd, Lean.Compiler.IR.Checker, semantics/Lrc/Sem.rsd)
+import Lib.Lrc.TypeIndex
+
+namespace Lrc.ApplyResult
+
+/-- A known function with its captured values retains both its residual arity
+    and the information needed to interpret its result at saturation. -/
+private inductive Rep where
+  | unknown
+  | scalar
+  | immediate
+  | pap (fn : Nat) (fixed : List Rep)
+  deriving Inhabited
+
+private abbrev Env := List (Nat × Rep)
+private abbrev Calls := Nat → List Rep → List Rep
+
+private def arg (env : Env) (a : Int) : Rep :=
+  if argIsVar a then (env.lookup a.toNat).getD .unknown else .unknown
+
+private def bind (env : Env) : List Nat → List Rep → Env
+  | [], _ => env
+  | x :: xs, vs => (x, vs.headD .unknown) :: bind env xs (vs.drop 1)
+
+private def Rep.isScalar : Rep → Bool
+  | .scalar | .immediate => true
+  | _ => false
+
+mutual
+private def same : Rep → Rep → Bool
+  | .unknown, .unknown | .scalar, .scalar | .immediate, .immediate => true
+  | .pap f xs, .pap g ys => f == g && sameList xs ys
+  | _, _ => false
+private def sameList : List Rep → List Rep → Bool
+  | [], [] => true
+  | x :: xs, y :: ys => same x y && sameList xs ys
+  | _, _ => false
+end
+
+mutual
+private def mergeRep : Rep → Rep → Rep
+  | .immediate, .immediate => .immediate
+  | .scalar, .scalar | .immediate, .scalar | .scalar, .immediate => .scalar
+  | .pap f xs, .pap g ys =>
+    if f == g && xs.length == ys.length then .pap f (merge xs ys) else .unknown
+  | _, _ => .unknown
+private def merge : List Rep → List Rep → List Rep
+  | x :: xs, y :: ys => mergeRep x y :: merge xs ys
+  | _, _ => []
+end
+
+private def mergePaths : Option (List Rep) → Option (List Rep) → Option (List Rep)
+  | none, b => b
+  | a, none => a
+  | some a, some b => some (merge a b)
+
+private structure Flow where
+  returned : Option (List Rep) := none
+  jumps : List (Nat × List Rep) := []
+  ok : Bool := true
+  deriving Inhabited
+
+private def Flow.union (a b : Flow) : Flow :=
+  ⟨mergePaths a.returned b.returned, a.jumps ++ b.jumps, a.ok && b.ok⟩
+
+private def incoming (j : Nat) (xs : List (Nat × List Rep)) : Option (List Rep) :=
+  xs.foldl (fun a (target, vs) => if j == target then mergePaths a (some vs) else a) none
+
+private def outside (j : Nat) (f : Flow) : Flow :=
+  { f with jumps := f.jumps.filter fun p => p.1 != j }
+
+/-- Every further over-application consumes a positive number of arguments.
+    Nullary application preserves a value on all paths that return. -/
+private def applyArgs (tab : DeclTab) (call : Calls) : Nat → Rep → List Rep → Rep
+  | _, head, [] => head
+  | 0, _, _ => .unknown
+  | k+1, .pap f fixed, xs => Id.run do
+    let some d := dtFind tab f | return .unknown
+    let need := d.xs.length - fixed.length
+    if need == 0 then return .unknown
+    if xs.length < need then return .pap f (fixed ++ xs)
+    let [out] := call f (fixed ++ xs.take need) | return .unknown
+    return applyArgs tab call k out (xs.drop need)
+  | _+1, .immediate, _ => .immediate
+  | _+1, _, _ => .unknown
+
+private def scalarPrim (op : Nat) : Bool :=
+  (primAdd <= op && op <= primNot) || (primWAdd <= op && op <= primFBits && op != primWMod) ||
+  [primTagOf, primStrEq, primAddW, primSubW, primMulW, primMask, primIsScalar,
+   primUnbox, primUnboxS, primShrW, primDivU, primRemU, primIsArr, primArrSize].contains op
+
+private def expr (tab : DeclTab) (call : Calls) (env : Env) (e : N) : List Rep :=
+  if e.op == opPap then [.pap (papFn e) ((papArgs e).map (arg env))]
+  else if e.op == opFap then call (fapFn e) ((fapArgs e).map (arg env))
+  else if e.op == opAp then
+    let xs := (apArgs e).map (arg env)
+    [applyArgs tab call xs.length ((env.lookup (apVar e)).getD .unknown) xs]
+  else if e.op == opLit then [if e.a % 2 == 1 then .immediate else .scalar]
+  else if e.op == opPrim && (primOp e == primBox || primOp e == primBoxS) then [.immediate]
+  else if e.op == opUnbox || e.op == opIsShared ||
+      e.op == opSProj || e.op == opUProj || (e.op == opPrim && scalarPrim (primOp e)) then [.scalar]
+  else if e.op == opBox && !lwBoxInObj (boxTy e) then [.immediate]
+  else if e.op == opCtor && (infoOf e).isScalar && ctorUsize e == 0 then [.immediate]
+  else [.unknown]
+
+/-- Missing abstract results are unknown, including erased or external calls. -/
+private def scalarBindings : List Int → List Rep → Bool
+  | _ :: ty :: rest, vs =>
+    (!tyIsScalar ty || (vs.headD .unknown).isScalar) && scalarBindings rest (vs.drop 1)
+  | [], _ => true
+  | [_], _ => false
+
+private def hasScalarBinder : List Int → Bool
+  | _ :: ty :: rest => tyIsScalar ty || hasScalarBinder rest
+  | _ => false
+
+mutual
+def hasScalarAp : N → Bool
+  | ⟨op, _, ty, _, _, extra, _, kids⟩ =>
+    (op == opVDecl && hasScalarBinder (0 :: ty :: extra) &&
+      (kids.headD (n0 opUnreachable)).op == opAp) || childrenHaveScalarAp kids
+def childrenHaveScalarAp : List N → Bool
+  | [] => false
+  | x :: xs => hasScalarAp x || childrenHaveScalarAp xs
+end
+
+mutual
+private def walk (tab : DeclTab) (call : Calls) (env : Env) : N → Flow
+  | ⟨op, a, b, c, d, ys, str, kids⟩ => Id.run do
+    let n : N := ⟨op, a, b, c, d, ys, str, kids⟩
+    if op == opRet then return { returned := some ((retArgs n).map (arg env)) }
+    if op == opJmp then return { jumps := [(jmpId n, (jmpArgs n).map (arg env))] }
+    if op == opUnreachable then return {}
+    if op == opCase then return walkAlts tab call env kids
+    if op == opVDecl then
+      let [e, k] := kids | return { ok := false }
+      let vs := expr tab call env e
+      let binders := vdeclBinds n
+      let next := walk tab call (bind env (bindVars binders) vs) k
+      return { next with ok := (e.op != opAp || scalarBindings binders vs) && next.ok }
+    if op == opJDecl then
+      let [j, k] := kids | return { ok := false }
+      let id := jdeclId n
+      let cont := walk tab call env k
+      let some first := incoming id cont.jumps | return cont
+      let params := paramVars (jdeclParams n)
+      let runJoin := fun values => walk tab call (bind env params values) j
+      let firstPass := runJoin first
+      -- A back-edge that changes a known argument invalidates that invariant.
+      -- Starting the body with unknowns then covers every subsequent visit.
+      let body := match incoming id firstPass.jumps with
+        | some back => if sameList (merge first back) first then firstPass else runJoin []
+        | none => firstPass
+      return outside id (cont.union body)
+    let [k] := kids | return { ok := false }
+    return walk tab call env k
+private def walkAlts (tab : DeclTab) (call : Calls) (env : Env) : List N → Flow
+  | [] => {}
+  | ⟨_, _, _, _, _, _, _, kids⟩ :: rest =>
+    match kids with
+    | [k] => (walk tab call env k).union (walkAlts tab call env rest)
+    | _ => { ok := false }
+end
+
+/-- A recursive or external call with no inferred return shape supplies no
+    evidence for a scalar result. Distinct active callees bound the search. -/
+private def infer (tab : DeclTab) : Nat → List Nat → Calls
+  | 0, _, _, _ => []
+  | k+1, active, f, xs => Id.run do
+    if active.contains f then return []
+    let some d := dtFind tab f | return []
+    if d.ext then return []
+    let env := bind [] (paramVars d.xs) xs
+    return (walk tab (infer tab k (f :: active)) env d.body).returned.getD []
+
+/-- Every declaration may be an entry. Only scalar-bound dynamic applications
+    require a known scalar result; object-bound results retain any known shape. -/
+def check (ds : List Decl) : Bool :=
+  let tab := dtOfList ds
+  ds.all fun d => d.ext || !hasScalarAp d.body || Id.run do
+    let args := d.xs.map fun p => if tyIsScalar p.ty then Rep.scalar else .unknown
+    return (walk tab (infer tab ds.length [d.f]) (bind [] (paramVars d.xs) args) d.body).ok
+
+def cloSlotsClear (ds : List Decl) : Bool :=
+  ds.all fun d => d.cloSlot.isNone
+
+def validate (idx : TypeIndex.Index) (ds : List Decl) : Except String (List Decl) := do
+  let mid ← TypeIndex.validate idx ds
+  if !cloSlotsClear mid then throw "rsx_lrc:pre_slotted_closure"
+  else if check ds then return mid
+  else throw "rsx_lrc:apply_result"
+
+def lower (idx : TypeIndex.Index) (ds : List Decl) : Option (List Decl) :=
+  (validate idx ds).toOption.map lowerR2
+
+end Lrc.ApplyResult

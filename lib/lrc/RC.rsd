@@ -32,6 +32,9 @@ structure XrCtx where
   varMap : IMap
   jpLiveVarMap : List JPLive
   localCtx : List JP
+  -- "An element read from an array that is not owned" below: is the rule on, and the variables it leaves alone
+  reads : Bool := false
+  keep : VSet := vsEmpty
   deriving Inhabited
 
 -- RC:33 getDecl
@@ -185,6 +188,52 @@ def xrAddDecForDeadParams (ctx : XrCtx) : List Param → N → VSet → N
 def xrIsPersistent (e : N) : Bool :=
   fapClosed e
 
+/-! ## An element read from an array that is not owned
+
+Lean 4.36's count pass (`Lean/Compiler/LCNF/ExplicitRC.lean`, "derived borrows") leaves a value uncounted that is read
+out of a borrowed one, an array's element as a constructor's field: "we know the borrowed value is not going to be
+mutated and will thus keep its projectee alive". The pass here is the port of 4.14's, which has that rule for a field
+only (`consumeExpr` below). This is the rule for an element, in 4.14's frame.
+
+The read `z := a[i]` of an object (lib/lrc/Prim.rsd `primArrGetW` at width 0) counts the element once more
+(semantics/Lrc/Sem.rsd `aGetOp`). Where `a` is not consumed here (a borrowed parameter, or a value read out of one), the
+element lives as long as the function runs: the caller holds `a` until the function has returned, a call of the
+function itself in tail position included, and nobody writes into a cell that has a second holder. So z is a borrowed
+variable, as a field read out of such a value is: a `dec z` right behind the read gives the count back, no `dec` is
+written where z dies, and a use that needs a holder counts z itself (the rules below for a variable that is not
+consumed, as they are). Every count is still an instruction, so the reference runs the result as it runs any counted
+program; the emitter writes the read and the `dec` behind it as the load alone (lib/lrc/Emit.rsd `emBody`).
+
+One use takes a cell over without a count: `reset`. A variable that a `reset` names, and each variable that such a one
+was read out of as a field, keeps its read as it was (`xrKeepGo`; 4.36 `collectResetTargets`). Names are compared, so a
+name bound twice keeps both reads. -/
+
+mutual
+-- the variables that a `reset` under n names, and each variable that such a one is a field of, added to s
+partial def xrKeepGo (n : N) (s : VSet) : VSet :=
+  if n.op == opVDecl then
+    let e := vdeclExpr n
+    let s := xrKeepGo (bodyOf n) s
+    if e.op == opReset then vsInsert s (resetVar e)
+    else if e.op == opProj && vsContains s (vdeclVar n) then vsInsert s (projVar e)
+    else s
+  else if n.op == opJDecl then xrKeepGo (bodyOf n) (xrKeepGo (jdeclBody n) s)
+  else if n.op == opCase then xrKeepAlts (caseAlts n) s
+  else if n.op == opRet || n.op == opJmp || n.op == opUnreachable || n.kids.isEmpty then s
+  else xrKeepGo (bodyOf n) s
+
+partial def xrKeepAlts : List N → VSet → VSet
+  | [], s => s
+  | alt :: alts, s => xrKeepAlts alts (xrKeepGo (altBody alt) s)
+end
+
+-- is the read v, bound to z alone, one whose element stays uncounted: the array is not consumed here, and no `reset`
+-- takes z's cell or a cell read out of it
+def xrLentRead (ctx : XrCtx) (z : Nat) (v : N) : Bool :=
+  ctx.reads && bwIsObjRead v && !vsContains ctx.keep z &&
+    (let info := itFind ctx.varMap.m (intAt 0 v.ys)
+     info >= 0 && info < 4)
+
 -- RC:157 consumeExpr
 def xrConsumeExpr (m : IMap) (v : N) : Bool :=
   if v.op == opProj then
@@ -202,10 +251,10 @@ def xrIsScalarBoxedInTaggedPtr (v : N) : Bool :=
   else false
 
 -- RC:171 updateVarInfo
-def xrUpdateVarInfo (ctx : XrCtx) (x : Nat) (t : Int) (v : N) : XrCtx :=
+def xrUpdateVarInfo (ctx : XrCtx) (x : Nat) (t : Int) (v : N) (lent : Bool := false) : XrCtx :=
   let bits : Int := (if tyIsObj t && !(xrIsScalarBoxedInTaggedPtr v) then 1 else 0)
     + (if xrIsPersistent v then 2 else 0)
-    + (if xrConsumeExpr ctx.varMap v then 4 else 0)
+    + (if xrConsumeExpr ctx.varMap v && !lent then 4 else 0)
   { ctx with varMap := { m := itPut ctx.varMap.m (x : Int) bits } }
 
 def xrUpdateVarInfoBinds (ctx : XrCtx) (v : N) : List Int → XrCtx
@@ -234,6 +283,9 @@ def xrProcessVDecl (ctx : XrCtx) (n : N) (b : N) (bLiveVars : VSet) : XrBodyR :=
   let b := if (vdeclExtra n).isEmpty then b else xrAddDecForDeadBinds ctx (bindVars (vdeclBinds n)) b bLiveVars
   let b1 :=
     if v.op == opCtor then xrAddIncBeforeConsumeAll ctx (ctorArgs v) (setBody n b) bLiveVars
+    -- IR/RC.lean's Expr.ap consumes the closure and each argument, including repeated uses.
+    else if v.op == opAp then
+      xrAddIncBeforeConsumeAll ctx (apArgs v ++ [(apVar v : Int)]) (setBody n b) bLiveVars
     else if v.op == opReuse then xrAddIncBeforeConsumeAll ctx (reuseArgs v) (setBody n b) bLiveVars
     else if v.op == opProj then
       let x := projVar v
@@ -251,6 +303,10 @@ def xrProcessVDecl (ctx : XrCtx) (n : N) (b : N) (bLiveVars : VSet) : XrBodyR :=
                 else if v.op == opCInd then cindParams v.ys.length
                 else primParams (primOp v) v.ys.length
       let ys := v.ys
+      -- "An element read from an array that is not owned": the variable of such a read is the one result of a
+      -- primitive that is not consumed (`xrVisitFnBody`); the count that the read takes is given back at once
+      let b := if ctx.reads && (vdeclExtra n).isEmpty && bwIsObjRead v && !(xrGetVarInfo ctx z).consume
+               then xrAddDec ctx z b else b
       let b := xrAddDecAfterFullApp ctx ys ps b bLiveVars
       let b := setBody n b
       xrAddIncBefore ctx ys ps b bLiveVars
@@ -283,7 +339,8 @@ mutual
 partial def xrVisitFnBody (n : N) (ctx : XrCtx) : XrBodyR :=
   if n.op == opVDecl then
     let v := vdeclExpr n
-    let ctx := if n.ys.isEmpty then xrUpdateVarInfo ctx n.a.toNat n.b v else xrUpdateVarInfoBinds ctx v (vdeclBinds n)
+    let ctx := if n.ys.isEmpty then xrUpdateVarInfo ctx n.a.toNat n.b v (xrLentRead ctx n.a.toNat v)
+               else xrUpdateVarInfoBinds ctx v (vdeclBinds n)
     let r := xrVisitFnBody (bodyOf n) ctx
     xrProcessVDecl ctx n r.body r.live
   else if n.op == opJDecl then
@@ -305,7 +362,7 @@ partial def xrVisitFnBody (n : N) (ctx : XrCtx) : XrBodyR :=
     { body := mkJDecl j xs v rb.body, live := rb.live }
   else if n.op == opSSet then
     let rb := xrVisitFnBody (bodyOf n) ctx
-    { body := setBody n rb.body, live := vsInsert rb.live (ssetVar n) }
+    { body := setBody n (xrAddDecIfNeeded ctx (ssetVar n) rb.body rb.live), live := vsInsert rb.live (ssetVar n) }
   else if n.op == opMData then
     let rb := xrVisitFnBody (bodyOf n) ctx
     { body := setBody n rb.body, live := rb.live }
@@ -346,15 +403,18 @@ partial def xrVisitAlts (x : Nat) (ctx : XrCtx) : List N → List XrBodyR
     xrVisitFnBody (altBody alt) ctx1 :: xrVisitAlts x ctx alts
 end
 
--- RC:269 visitDecl
-def xrVisitDecl (decls : DeclTab) (d : Decl) : Decl :=
+-- RC:269 visitDecl; `reads`: with "An element read from an array that is not owned"
+def xrVisitDeclWith (reads : Bool) (decls : DeclTab) (d : Decl) : Decl :=
   if d.ext then d
   else
-    let ctx : XrCtx := { decls := decls, varMap := imEmpty, jpLiveVarMap := [], localCtx := [] }
+    let ctx : XrCtx := { decls := decls, varMap := imEmpty, jpLiveVarMap := [], localCtx := [],
+                         reads := reads, keep := if reads then xrKeepGo d.body vsEmpty else vsEmpty }
     let ctx := xrUpdateVarInfoWithParams ctx d.xs
     let r := xrVisitFnBody d.body ctx
     let b := xrAddDecForDeadParams ctx d.xs r.body r.live
     { d with body := b }
+
+def xrVisitDecl (decls : DeclTab) (d : Decl) : Decl := xrVisitDeclWith false decls d
 
 def xrVisitDecls (decls : DeclTab) : List Decl → List Decl
   | [] => []
@@ -363,5 +423,13 @@ def xrVisitDecls (decls : DeclTab) : List Decl → List Decl
 -- RC:281 explicitRC
 def explicitRC (decls : List Decl) : List Decl :=
   xrVisitDecls (dtOfList decls) decls
+
+def xrVisitDeclsWith (reads : Bool) (decls : DeclTab) : List Decl → List Decl
+  | [] => []
+  | d :: ds => xrVisitDeclWith reads decls d :: xrVisitDeclsWith reads decls ds
+
+-- `explicitRC` with "An element read from an array that is not owned" where `reads` is set
+def explicitRCWith (reads : Bool) (decls : List Decl) : List Decl :=
+  xrVisitDeclsWith reads (dtOfList decls) decls
 
 end Lrc

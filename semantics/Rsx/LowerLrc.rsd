@@ -1,0 +1,2305 @@
+-- provenance: ours (searched: Lean 4.14 LCNF LambdaLifting and CertiRocq LambdaANF)
+-- RSX-LRC-0: closure-converted RSX to lambda-RC declarations.
+-- closure_claim = 0.
+-- Flat parameters (captures followed by the argument) follow Lean 4.14
+-- Lean/Compiler/LCNF/LambdaLifting.lean, mkAuxDecl. As in CertiRocq's
+-- LambdaBox_to_LambdaANF, the producer binds evaluated operands before their use.
+-- DExpr keeps argument-first de Bruijn slots. The local environment below
+-- handles that permutation without allocating an environment in the image.
+import Semantics.Rsx.Lower
+import Lib.Lrc.Prim
+import Lib.Lrc.TypeIndex
+
+namespace Rsx.LowerLrc
+
+open Rsx.Lower
+
+structure CtorShape where
+  family : Nat
+  params : Nat
+  fields : Nat
+
+-- A computed UInt64 is physically in the scalar area, after the ordinary
+-- object fields (OBJECT-ABI revision 2). The source implementation exposes
+-- it as an extra argument; the public constructor does not. Both views
+-- name the same physical family and tag. The original override computes it.
+structure CtorCache where
+  family : Nat
+  objects : Nat
+  field : Option Nat := none
+
+structure CtorLayout where
+  ref : Nat
+  family : Nat
+  tag : Nat
+  keep : List Bool
+  cache : Option CtorCache := none
+
+-- One closed nested inductive of the rose-tree form: a single node constructor has
+-- recursive fields of type `node` and at least one field of type `List node`, and
+-- Lean's nested recursor pair shares the node, List.nil and List.cons minors.
+-- `recFields` carries the recursive node fields, counted after constructor parameters,
+-- in the same left-to-right order as Lean's induction hypotheses.
+inductive NestedFieldKind where
+  | directRec
+  | nestedList
+  deriving BEq
+
+structure NestedRecField where
+  index : Nat
+  kind : NestedFieldKind
+
+structure NestedListRec where
+  mainRaw : Nat
+  auxRaw : Nat
+  mainRule : CasesRule
+  auxRule : CasesRule
+  node : CasesCtorRule
+  nil : CasesCtorRule
+  cons : CasesCtorRule
+  recFields : List NestedRecField
+
+-- One hypothesis corresponds to one constructor field and one motive.
+-- A family name alone does not distinguish List A from List (B × A).
+structure FoldMinor where
+  ctor : CasesCtorRule
+  motive : Nat
+  hypotheses : List (Nat × Nat)
+
+structure NestedFold where
+  raw : Nat
+  major : Nat
+  arity : Nat
+  families : List Nat
+  minors : List FoldMinor
+
+-- A structure whose value is its one kept field (`oneFieldFamilies`): the family, its constructor, how many of the
+-- constructor's binders are the family's parameters, how many binders there are, and the kept one's place among them.
+structure OneField where
+  family : Nat
+  ctor : Nat
+  params : Nat
+  arity : Nat
+  field : Nat
+
+/-- Where the values that the roots take and give hold Strings, for a program that carries a String in a form of its own
+(reports/rsx-lrc/LowerLrcStringLinks.rsd `textCell`) while its host writes and reads the cell of `String.mk` over the list
+of characters: each root's entry goes from one to the other (`rootTextDecls`). `string`: the family and its constructor.
+`rows`: the types whose values hold Strings, each by its constructors, the member and for every binder of its type the row
+of that argument's type (`none`: no String in it). Row 0 is String itself and lists nothing; a row names only rows in
+front of it. `roots`: for each root, in order, the rows of its parameters and of its result. -/
+structure RootText where
+  string : Nat × Nat
+  rows : List (List (Nat × List (Option Nat)))
+  roots : List (List (Option Nat) × Option Nat)
+
+/-- The String literals of a program whose Strings have a form of their own. A literal reaches the lowering as `String.mk`
+over the list of its characters, each `Char.ofNat` of its number, and written out so it would be built at every
+evaluation. Each different literal is one declaration without parameters instead, `body` of the numbers of its characters,
+and its places call that (`textConstants`). `stringMk`, `nil`, `cons`, `char`: the members of the term. -/
+structure TextLiterals where
+  stringMk : Nat
+  nil : Nat
+  cons : Nat
+  char : Nat
+  body : List Nat → Lrc.N
+
+structure Layout where
+  ctors : List CtorLayout := []
+  cases : List (Nat × CasesRule) := []
+  lit : Option LitRefs := none
+  platformBits : Option (Nat × Nat × Nat) := none
+  mixHash : Option (Nat × Nat × Nat × Nat) := none
+  stringHash : Option (Nat × ExternRefs) := none
+  listCtors : Option (Nat × Nat) := none
+  rawRecs : List Nat := []
+  nestedListRecs : List NestedListRec := []
+  nestedFolds : List NestedFold := []
+  carrierCases : List Nat := []
+  cacheWord : Option (Nat × Nat × Nat) := none
+  typeIndex : Lrc.TypeIndex.Index := {}
+  -- A fixed-width integer (UInt8 .. UInt64, USize) and a Char as one word and not as the constructor tower
+  -- X { BitVec { w, Fin { 2^w, n } } }: the boxed word when its top bit is clear (always so for 8, 16 and 32 bits
+  -- and for a Char), one cell with the raw word in its scalar area otherwise (`wordCell`). The caller that sets it
+  -- links every constructor of these families to a native and lists the families in `carrierCases`; false keeps
+  -- the towers, which is what a host reads that takes such a value apart.
+  words : Bool := false
+  -- (wordOf, wordBox), the two workers of that layout: `lowerEntries` sets it for the natives callback.
+  wordFns : Option (Nat × Nat) := none
+  -- The apply worker's number, for a native that applies a closure it is handed: `lowerEntries` sets it for the
+  -- natives callback. A native writes no `ap` of its own: the lowered program has that form only inside the apply
+  -- worker, and the direct phase's passes rename no other one (lib/lrc/NormIds.rsd `renExpr` reads `ys` only).
+  applyFn : Option Nat := none
+  -- An Int whose Nat payload is an immediate is itself an immediate: Int.ofNat n is n's own box and Int.negSucc n
+  -- the box of -n-1 as a signed word (lib/lrc/Prim.rsd `primBoxS`); an Int with a bignum payload keeps its
+  -- constructor cell. The pair is (Int.ofNat, Int.negSucc), the member refs: `lowerEntries` then makes both
+  -- constructors natives and reads every case of the family through the layout's workers. none keeps a cell for
+  -- every Int, which is what a host reads that takes an Int apart.
+  ints : Option (Nat × Nat) := none
+  -- (intOfNat, intNegSucc, intTag, intMag), the four workers of that layout: `lowerEntries` sets it for the
+  -- natives callback.
+  intFns : Option (Nat × Nat × Nat × Nat) := none
+  -- Checked per-reference Nat-indexed variants. The builder uses the same
+  -- complete source mask for the worker choice and the erased-call adapter.
+  natArrayMasks : List (Nat × List Bool) := []
+  -- The structures whose value is their one kept field and no cell (`oneFieldFamilies`). The caller that sets it
+  -- links each of their constructors to the function that gives the kept argument back, links the family to the
+  -- identity and lists it in `carrierCases`: its `case` then hands its scrutinee on as that field. Empty: every
+  -- structure has a cell.
+  oneField : List OneField := []
+  -- A String in a form of its own, and what the entries convert. The caller that sets it links the constructor and the
+  -- family to the two crossings and lists the family in `carrierCases`. none: a String is the cell of its constructor.
+  rootText : Option RootText := none
+  -- With such a form, where a Char is the box of its number: what the literals become. none: they stay lists.
+  textLiterals : Option TextLiterals := none
+
+-- Reuse the stage's checked and limb workers. The host supplies their
+-- admitted declarations and the typed roots, including the stage's
+-- original helper boundary. Source code is numbered after this library.
+structure NatLibrary where
+  decls : List Lrc.Decl
+  imageFns : Nat
+  ops : List (NatBinOp × Nat)
+  preds : List (NatBinPred × Nat) := []
+  wordDigits : Option Nat := none
+  -- Lean 4.36 stores a Decidable as `intro b h`. Zero keeps the 4.14
+  -- nullary `isFalse` / `isTrue` constructors.
+  decidableIntro : Nat := 0
+  decidableFalse : Nat := 0
+  decidableTrue : Nat := 0
+
+private def fieldMask (E : Rsx.ResolvedEnv) (r2 : R2Env) (levels : Nat) :
+    Nat → Rsx.LCtx → List (Rsx.Expr Nat) → List Bool
+  | _, _, [] => []
+  | params, ctx, dom :: doms =>
+    let ctx := .assumption dom :: ctx
+    (params == 0 && !irrelevantR2 E r2 levels ctx (.bvar 0)) ::
+      fieldMask E r2 levels (params - 1) ctx doms
+
+def parameterMask (E : Rsx.ResolvedEnv) (r2 : R2Env) (levels : Nat) :
+    Rsx.LCtx → List (Rsx.Expr Nat) → List Bool :=
+  fieldMask E r2 levels 0
+
+private structure CtorLayoutScan where
+  seen : Std.HashMap Nat Unit := {}
+  counts : Std.HashMap Nat Nat := {}
+  paramCounts : Std.HashMap Nat Nat := {}
+  ctors : List CtorLayout := []
+
+private def ctorLayoutFields (E : Rsx.ResolvedEnv) (r2 : R2Env)
+    (shapes : Option (Nat → Option CtorShape)) (counts : Std.HashMap Nat Nat) (ref : Nat) :
+    Except String (Nat × Nat × Nat × List Bool) := do
+  let some m := E.members ref | throw s!"rsx_lrc:constructor:{ref}"
+  unless m.mclass = .constructorM do throw s!"rsx_lrc:constructor:{ref}"
+  let (doms, result) := peelAllPis m.mtype
+  let .const family _ := (Rsx.appsSpine result).1 | throw s!"rsx_lrc:constructor_family:{ref}"
+  let tag := counts.getD family 0
+  let params ← match shapes with
+    | none => pure 0
+    | some shapeOf => do
+      let some shape := shapeOf ref | throw s!"rsx_lrc:constructor_shape_missing:{ref}"
+      unless shape.family == family && shape.params + shape.fields == doms.length do
+        throw s!"rsx_lrc:constructor_shape:{ref}"
+      pure shape.params
+  -- The mask retains the full telescope for PAP saturation and fuel.
+  return (family, tag, params, fieldMask E r2 m.arity params [] doms)
+
+private def collectCtorLayout (E : Rsx.ResolvedEnv) (r2 : R2Env)
+    (shapes : Option (Nat → Option CtorShape)) (scan : CtorLayoutScan) (ref : Nat) :
+    Except String CtorLayoutScan :=
+  if scan.seen.contains ref then .ok scan
+  else
+    match ctorLayoutFields E r2 shapes scan.counts ref with
+    | .error msg => .error msg
+    | .ok (family, tag, params, keep) =>
+      .ok {
+        seen := scan.seen.insert ref ()
+        counts := scan.counts.insert family (tag + 1)
+        paramCounts := scan.paramCounts.insert ref params
+        ctors := { ref, family, tag, keep } :: scan.ctors
+      }
+
+-- Provenance: Residua Labs; Lean 4.14 Lean/Compiler/IR/Basic.lean
+-- (CtorInfo) and Lean/Compiler/IR/EmitC.lean (emitCtor).
+private def layoutCtorRefs (layout : Layout) : List Nat :=
+  (layout.cases.flatMap fun (_, rule) => rule.ctors.map (·.ctorRef)) ++
+  (layout.lit.toList.flatMap fun l => if l.preds.isEmpty then [] else [l.falseRef, l.trueRef]) ++
+  (layout.platformBits.toList.map fun (_, ctor, _) => ctor) ++
+  (layout.mixHash.toList.flatMap fun (_, u64, bv, fin) => [u64, bv, fin]) ++
+  (layout.stringHash.toList.flatMap fun (_, e) => [e.uint64MkRef, e.bitVecOfFinRef, e.finMkRef,
+    e.stringMkRef, e.listNilRef, e.listConsRef, e.charMkRef, e.uint32MkRef]) ++
+  (layout.ints.toList.flatMap fun (pos, neg) => [pos, neg])
+
+private structure NestedShape where
+  node : CasesCtorRule
+  nil : CasesCtorRule
+  cons : CasesCtorRule
+
+private structure NestedCandidate where
+  ref : Nat
+  rule : CasesRule
+  shape : NestedShape
+
+private def ctorFamilyOf (E : Rsx.ResolvedEnv) (ref : Nat) : Option Nat :=
+  match E.members ref with
+  | none => none
+  | some m =>
+    if m.mclass != .constructorM then none
+    else
+      let (_, result) := peelAllPis m.mtype
+      match (Rsx.appsSpine result).1 with
+      | .const family _ => some family
+      | _ => none
+
+private def typeIsListOf (listFam elemFam : Nat) (e : Rsx.Expr Nat) : Bool :=
+  match Rsx.appsSpine e with
+  | (.const listRef _, (.const elemRef _) :: _) => listRef == listFam && elemRef == elemFam
+  | _ => false
+
+private def typeIsFamily (fam : Nat) (e : Rsx.Expr Nat) : Bool :=
+  match Rsx.appsSpine e with
+  | (.const r _, _) => r == fam
+  | _ => false
+
+private def nestedFieldKind (listFam elemFam : Nat) (e : Rsx.Expr Nat) : Option NestedFieldKind :=
+  if typeIsListOf listFam elemFam e then some .nestedList
+  else if typeIsFamily elemFam e then some .directRec
+  else none
+
+private def recursiveNestedFields (E : Rsx.ResolvedEnv) (listFam elemFam ctorRef params expected : Nat) :
+    Option (List NestedRecField) :=
+  match E.members ctorRef with
+  | none => none
+  | some m =>
+    if m.mclass != .constructorM then none
+    else
+      let (doms, _) := peelAllPis m.mtype
+      let found := (doms.drop params).enum.filterMap fun (ix, ty) =>
+        (nestedFieldKind listFam elemFam ty).map fun kind => ({ index := ix, kind } : NestedRecField)
+      if found.length == expected && found.any (fun f => f.kind == .nestedList) then some found else none
+
+private def nestedRuleShape (r : CasesRule) : Option NestedShape :=
+  let nodes := r.ctors.filter fun c => c.ctorParamCount == 0 && c.nfields != 0 && c.nihs != 0
+  let nils := r.ctors.filter fun c => c.ctorParamCount == 1 && c.nfields == 0 && c.nihs == 0
+  let conses := r.ctors.filter fun c => c.ctorParamCount == 1 && c.nfields == 2 && c.nihs == 2
+  match nodes, nils, conses with
+  | [node], [nil], [cons] =>
+    if r.ctors.length == 3 && node.minorIdx != nil.minorIdx && node.minorIdx != cons.minorIdx &&
+        nil.minorIdx != cons.minorIdx && node.minorIdx + 1 < r.arity &&
+        nil.minorIdx + 1 < r.arity && cons.minorIdx + 1 < r.arity then
+      some { node, nil, cons }
+    else none
+  | _, _, _ => none
+
+private def orientNestedListRec (E : Rsx.ResolvedEnv) (mainRef auxRef : Nat)
+    (mainRule auxRule : CasesRule) (shape : NestedShape) : Option NestedListRec :=
+  match ctorFamilyOf E shape.node.ctorRef, ctorFamilyOf E shape.nil.ctorRef,
+      ctorFamilyOf E shape.cons.ctorRef with
+  | some nodeFam, some nilFam, some consFam =>
+    if nodeFam == mainRule.famRef && nilFam == auxRule.famRef && consFam == auxRule.famRef &&
+        mainRule.arity == auxRule.arity && mainRule.ctors == auxRule.ctors then
+      match recursiveNestedFields E auxRule.famRef mainRule.famRef shape.node.ctorRef
+        shape.node.ctorParamCount shape.node.nihs with
+      | some recFields => some {
+          mainRaw := mainRef - recTagStride
+          auxRaw := auxRef - recTagStride
+          mainRule, auxRule
+          node := shape.node
+          nil := shape.nil
+          cons := shape.cons
+          recFields }
+      | none => none
+    else none
+  | _, _, _ => none
+
+private def nestedPairOf (E : Rsx.ResolvedEnv) (a b : NestedCandidate) : Option NestedListRec :=
+  match orientNestedListRec E a.ref b.ref a.rule b.rule a.shape with
+  | some rec => some rec
+  | none => orientNestedListRec E b.ref a.ref b.rule a.rule b.shape
+
+private def collectNestedListRecs (E : Rsx.ResolvedEnv) (rules : List (Nat × CasesRule)) :
+    List NestedListRec :=
+  let candidates := rules.filterMap fun (ref, rule) =>
+    (nestedRuleShape rule).map fun shape => ({ ref, rule, shape } : NestedCandidate)
+  candidates.foldl (fun acc a =>
+    candidates.foldl (fun acc b =>
+      if a.ref == b.ref then acc
+      else
+        match nestedPairOf E a b with
+        | some rec =>
+          if acc.any (fun old => old.mainRaw == rec.mainRaw && old.auxRaw == rec.auxRaw) then acc
+          else acc ++ [rec]
+        | none => acc) acc) []
+
+-- First-order, parameter-free recursors with one major per motive.
+-- Read motives and field indices from the checked telescope. This also
+-- works when an auxiliary recursor is absent from the execution cone.
+private def foldApplication (depth motives : Nat) (e : Rsx.Expr Nat) : Option (Nat × Rsx.Expr Nat) :=
+  match e with
+  | .app (.bvar i) arg =>
+    if i < depth && depth - i - 1 < motives then some (depth - i - 1, arg) else none
+  | _ => none
+
+private def foldMinor (E : Rsx.ResolvedEnv) (doms types : List (Rsx.Expr Nat)) (families : List Nat)
+    (c : CasesCtorRule) : Option FoldMinor := do
+  let dom ← doms.get? c.minorIdx
+  let (fields, result) := peelAllPis dom
+  let count := c.nfields + c.nihs
+  if fields.length != count then none else
+    let (motive, target) ← foldApplication (c.minorIdx + count) types.length result
+    let family ← families.get? motive
+    let motiveType ← types.get? motive
+    let params := (Rsx.appsSpine motiveType).2
+    let actual ← ctorFamilyOf E c.ctorRef
+    let (.const ctor _, args) := Rsx.appsSpine target | none
+    if actual != family || ctor != c.ctorRef || args.length != c.ctorParamCount + c.nfields ||
+        params.length != c.ctorParamCount || args.take c.ctorParamCount != params then none else
+      let ordered := (args.drop c.ctorParamCount).enum.all fun (i, x) =>
+        match x with
+        | .bvar j => j + i + 1 == count
+        | _ => false
+      if !ordered then none else
+        let hypotheses ← (fields.drop c.nfields).enum.mapM fun (i, h) => do
+          let pos := c.nfields + i
+          let (other, .bvar j) ← foldApplication (c.minorIdx + pos) types.length h | none
+          if j >= pos || pos - j - 1 >= c.nfields then none else
+            let field := pos - j - 1
+            let ft ← fields.get? field
+            let mt ← types.get? other
+            if ft == mt then some (field, other) else none
+        return { ctor := c, motive, hypotheses }
+
+private def nestedFoldOf (E : Rsx.ResolvedEnv) (raw : Nat) (r : CasesRule) : Option NestedFold := do
+  let first :: _ := r.ctors | none
+  let n := first.minorIdx
+  let indices := r.ctors.map (·.minorIdx)
+  if n < 2 || r.arity != n + r.ctors.length + 1 ||
+      !(List.range r.ctors.length).all (fun i => indices.contains (n + i)) then none else
+    let m ← E.members raw
+    let (doms, result) := peelAllPis m.mtype
+    let (major, .bvar 0) ← foldApplication r.arity n result | none
+    let motives ← (doms.take n).mapM fun dom =>
+      match dom with
+      | .pi x (.sort _) =>
+        match (Rsx.appsSpine x).1 with
+        | .const fam _ => if Rsx.exprClosedAt 0 x then some (x, fam) else none
+        | _ => none
+      | _ => none
+    let types := motives.map Prod.fst
+    let families := motives.map Prod.snd
+    let actual ← doms.get? (r.arity - 1)
+    let expected ← types.get? major
+    let family ← families.get? major
+    if doms.length != r.arity || actual != expected || family != r.famRef then none else
+      let minors ← r.ctors.mapM (foldMinor E doms types families)
+      if !(List.range n).all (fun i => minors.any fun c => c.motive == i) then none else
+        return { raw, major, arity := r.arity, families, minors }
+
+private def collectNestedFolds (E : Rsx.ResolvedEnv) (cases : List (Nat × CasesRule))
+    (rawRecs : List Nat) (lists : List NestedListRec) : List NestedFold :=
+  cases.filterMap fun (ref, rule) =>
+    let raw := ref - recTagStride
+    if ref == rule.recRef && recTagStride ≤ ref && rawRecs.contains raw &&
+        !(lists.any fun l => l.mainRaw == raw || l.auxRaw == raw) then
+      nestedFoldOf E raw rule
+    else none
+
+private def selectCaseRules (rules : List (Nat × CasesRule)) (rigids : List Nat)
+    (liveCasesOnly : Bool) : List (Nat × CasesRule) :=
+  if liveCasesOnly then
+    let live := rigids.foldl Std.HashSet.insert ({} : Std.HashSet Nat)
+    rules.filter fun (ref, _) => live.contains ref || live.contains (ref - recTagStride)
+  else rules
+
+-- A constructor is numbered within its family, as in Lean's IR.
+-- A live case may need constructors that the program never allocates.
+-- An erased rigid leaf also records a case passed as a value.
+def layoutOf (E : Rsx.ResolvedEnv) (r2 : R2Env) (refs : List Nat)
+    (rigids : List Nat := []) (shapes : Option (Nat → Option CtorShape) := none)
+    (liveCasesOnly : Bool := false) (ints : Option (Nat × Nat) := none) : Except String Layout := do
+  let cases := selectCaseRules r2.casesRules rigids liveCasesOnly
+  let platformBits := r2.extern.bind fun e =>
+    e.platformBitsRef.map fun ref => (ref, e.subtypeMkRef, e.platformBits)
+  let mixHash := r2.extern.bind fun e =>
+    (e.mixHashRef.filter rigids.contains).map fun ref =>
+      (ref, e.uint64MkRef, e.bitVecOfFinRef, e.finMkRef)
+  let stringHash := r2.extern.bind fun e =>
+    (e.stringHashRef.filter rigids.contains).map fun ref => (ref, e)
+  let listCtors := r2.extern.map fun e => (e.listNilRef, e.listConsRef)
+  let rawRecs := cases.filterMap fun (ref, _) =>
+    let raw := ref - recTagStride
+    if rigids.contains raw then some raw else none
+  let nestedListRecs := collectNestedListRecs E r2.casesRules
+  let nestedFolds := collectNestedFolds E cases rawRecs nestedListRecs
+  let layout : Layout := { cases, lit := r2.lit, platformBits, mixHash, stringHash, listCtors, rawRecs, nestedListRecs, nestedFolds, ints }
+  let scanned ← (refs ++ layoutCtorRefs layout).foldlM (collectCtorLayout E r2 shapes) {}
+  if shapes.isSome then
+    for c in cases.flatMap (fun (_, rule) => rule.ctors) do
+      unless scanned.paramCounts.getD c.ctorRef 0 == c.ctorParamCount do
+        throw s!"rsx_lrc:constructor_case_params:{c.ctorRef}"
+  return { layout with ctors := scanned.ctors.reverse }
+
+/-- The structures of a layout that are represented by their one kept field. The rule is Lean's (Lean 4.36
+    src/lean/Lean/Compiler/LCNF/Irrelevant.lean `computeHasTrivialStructure?`): one constructor, a family that is
+    not recursive, and exactly one field that erasure keeps; a parameter of the family is no field. Every live
+    `case` on the family has to say so (`ctorParamCount`, `nihs`), and a family without one is left as it is: no
+    code takes its values apart. `cells` names the families whose cells the runtime's layout, a native or a host
+    reads or builds, each by its own member or by one of its constructors; they keep them. `none`: all do. -/
+def oneFieldFamilies (layout : Layout) : Option (List Nat) → List OneField
+  | none => []
+  | some cells =>
+    let ctors : Std.HashMap Nat CtorLayout := layout.ctors.foldl (fun m c => m.insert c.ref c) {}
+    let cells : Std.HashSet Nat := cells.foldl Std.HashSet.insert {}
+    let folded := layout.nestedFolds.flatMap (·.families) ++
+      layout.nestedListRecs.flatMap fun n => [n.mainRule.famRef, n.auxRule.famRef]
+    let fits := fun (r : CasesRule) => match r.propSingleton, r.ctors with
+      | none, [c] => match ctors[c.ctorRef]? with
+        | some l =>
+          let fields := l.keep.drop c.ctorParamCount
+          if c.nihs == 0 && l.cache.isNone && l.family == r.famRef && fields.length == c.nfields &&
+              fields.count true == 1 && !cells.contains r.famRef && !cells.contains c.ctorRef &&
+              !folded.contains r.famRef then
+            some { family := r.famRef, ctor := c.ctorRef, params := c.ctorParamCount, arity := l.keep.length,
+                   field := c.ctorParamCount + (fields.takeWhile (fun k => !k)).length : OneField }
+          else none
+        | none => none
+      | _, _ => none
+    -- a family with a `case` that does not fit is out before the others are taken, one structure a family
+    let out := layout.cases.foldl (fun s (_, r) => if (fits r).isNone then s.insert r.famRef else s) {}
+    (layout.cases.foldl (fun (seen, rev) (_, r) =>
+      if seen.contains r.famRef then (seen, rev)
+      else match fits r with
+        | some f => (seen.insert r.famRef, f :: rev)
+        | none => (seen, rev)) ((out, []) : Std.HashSet Nat × List OneField)).2.reverse
+
+-- whether an expression under `cut` more binders names one of the `n` innermost binders around it
+private def namesInner (n : Nat) : Nat → Rsx.Expr Nat → Bool
+  | cut, .bvar i => cut ≤ i && i < cut + n
+  | cut, .app f x => namesInner n cut f || namesInner n cut x
+  | cut, .lam a b => namesInner n cut a || namesInner n (cut + 1) b
+  | cut, .pi a b => namesInner n cut a || namesInner n (cut + 1) b
+  | cut, .letE a v b => namesInner n cut a || namesInner n cut v || namesInner n (cut + 1) b
+  | _, _ => false
+
+-- The family of a structure represented by its field, as a member that unfolds to the field's type: a function of
+-- the family's parameters (and of its indices, which a constructor's result fixes). A field whose type names an
+-- erased field in front of it has no such type; its family then unfolds to nothing and says nothing.
+private def oneFieldView (E : Rsx.ResolvedEnv) (s : OneField) : Option Rsx.CheckedMember := do
+  let family ← E.members s.family
+  let c ← E.members s.ctor
+  let ty ← (peelAllPis c.mtype).1.get? s.field
+  let before := s.field - s.params
+  let under := fun (n : Nat) (e : Rsx.Expr Nat) => (List.range n).foldl (fun e _ => .lam (.sort .zero) e) e
+  if namesInner before 0 ty then return { family with mclass := .opaqueM, body := none }
+  let ty := (List.range before).foldl (fun e _ => Rsx.instantiate0 (.sort .zero) e) ty
+  let indices := (peelAllPis family.mtype).1.length - s.params
+  return { family with mclass := .definitionM, body := some (under s.params (under indices (Rsx.lift 0 indices ty))) }
+
+/-- The environment in which a type says how its values are represented: a structure of `Layout.oneField` is the
+    type of its kept field. What reads the head of a type to know the cells of its values reads it here
+    (`Layout.entryKinds`, `Layout.fieldFamilies`). -/
+def Layout.viewEnv (layout : Layout) (E : Rsx.ResolvedEnv) : Rsx.ResolvedEnv :=
+  if layout.oneField.isEmpty then E
+  else
+    let views : Std.HashMap Nat Rsx.CheckedMember := layout.oneField.foldl (fun m s =>
+      match oneFieldView E s with
+      | some v => m.insert s.family v
+      | none => m) {}
+    ⟨fun r => match views[r]? with
+      | some v => some v
+      | none => E.members r⟩
+
+private structure CtorEntry where
+  layout : CtorLayout
+  fn : Nat
+
+private def numberCtorEntries (ctors : List CtorLayout) (first : Nat) : List CtorEntry × Nat :=
+  let (rev, next) := ctors.foldl (fun (rev, next) c =>
+    let entry : CtorEntry := { layout := c, fn := next }
+    (entry :: rev, if c.keep.isEmpty then next else next + 1)) ([], first)
+  (rev.reverse, next)
+
+private def indexCtorEntries (ctors : List CtorEntry) : Std.HashMap Nat CtorEntry :=
+  ctors.foldl (fun m c => m.insert c.layout.ref c) {}
+
+private def requireCtor (table : Std.HashMap Nat CtorEntry) (ref : Nat)
+    (label : String := "constructor") : Except String CtorEntry :=
+  match table[ref]? with
+  | some entry => .ok entry
+  | none => .error s!"rsx_lrc:{label}:{ref}"
+
+private structure CaseEntry where
+  rule : CasesRule
+  fn : Nat
+
+private structure NestedRecEntry where
+  nested : NestedListRec
+  mainFn : Nat
+  auxFn : Nat
+
+private def numberCaseEntries (layout : Layout) (sub : Option Nat) (firstCase : Nat) :
+    List (Nat × CaseEntry) :=
+  -- Only the casesOn-tagged form reaches this table. Erasure has already
+  -- removed unused recursive hypotheses from its minors.
+  let cases := layout.cases.filter fun (_, r) =>
+    sub.isSome || !layout.lit.any (fun l => l.natRef == r.famRef)
+  cases.enum.map fun (i, (ref, r)) => (ref, { rule := r, fn := firstCase + i : CaseEntry })
+
+private structure NativeEntry where
+  fn : Nat
+  arity : Nat
+
+-- Families that need more tags than the ordinary Lean object header provides.
+def wideCtorFamilies (ctors : List CtorLayout) : Std.HashSet Nat :=
+  ctors.foldl (fun families c =>
+    if c.tag ≥ Lrc.cloTag then families.insert c.family else families) {}
+
+private structure Context where
+  wideFamilies : Std.HashSet Nat := {}
+  code : Array Code
+  globals : Nat
+  base : Nat
+  applyFn : Nat
+  groupedApps : Bool
+  ctors : Std.HashMap Nat CtorEntry
+  cases : Std.HashMap Nat CaseEntry
+  lit : Option LitRefs
+  rigidFns : Std.HashMap Nat Nat
+  carrierCases : List Nat
+  nativeFns : Std.HashMap Nat NativeEntry
+  cacheWord : Option (Nat × Nat) := none
+  -- (wordOf, wordBox) under `Layout.words`
+  words : Option (Nat × Nat) := none
+  -- under `Layout.ints`: the family, the two constructors' rules' refs and tags, and the readers intTag, intMag
+  ints : Option (Nat × Nat × Nat × Nat × Nat × Nat) := none
+  natSucc : Option Nat
+  natSub : Option Nat
+  -- the Nat library's own equality (`NatLibrary.preds`, `.beq`): the zero test of a Nat case on a limb cell
+  natBeq : Option Nat := none
+
+-- Instructions run in reverse order of construction. The continuation is
+-- filled exactly once, after the body has a result variable.
+private structure Block where
+  next : Nat
+  rev : List Lrc.N := []
+
+private def bind (ty : Int) (rhs : Lrc.N) (st : Block) : Nat × Block :=
+  (st.next, { st with next := st.next + 1
+                      rev := Lrc.mkVDecl st.next ty rhs Lrc.mkUnreachable :: st.rev })
+
+private def obj (rhs : Lrc.N) (st : Block) : Nat × Block :=
+  bind Lrc.tyTObj rhs st
+
+private def guard (depth : Nat) (st : Block) : Block :=
+  { st with rev := Lrc.mkGuard depth Lrc.mkUnreachable :: st.rev }
+
+-- The full-width stage uses 56-bit magnitude immediates. The first
+-- unused magnitude immediate distinguishes erased application from
+-- application of the number zero (or any other Nat).
+def natImmediateLimit : Nat := 72057594037927936
+
+private def erased : Lrc.CtorInfo :=
+  { cidx := natImmediateLimit, size := 0, ssize := 0, tid := 0 }
+
+private def CtorLayout.info (c : CtorLayout) : Lrc.CtorInfo :=
+  match c.cache with
+  | none => { cidx := c.tag, size := (c.keep.filter id).length, ssize := 0, tid := c.family + 16 }
+  | some cache => { cidx := c.tag, size := cache.objects, ssize := 8, tid := cache.family + 16 }
+
+private def CtorLayout.args (c : CtorLayout) (args : List Nat) : List Nat :=
+  (c.keep.zip args).filterMap fun (keep, x) => if keep then some x else none
+
+private def CtorLayout.alloc (c : CtorLayout) (args : List Nat) : Lrc.N :=
+  let kept := c.args args
+  let objects := match c.cache.bind (·.field) with
+    | none => kept
+    | some field => kept.enum.filterMap fun (i, x) => if i == field then none else some x
+  Lrc.mkCtor c.info (objects.map Int.ofNat)
+
+-- A constructor is left pending while still in head position. A saturated
+-- spine constructs the object directly. A constructor used as a value, with
+-- any number of arguments short of saturation, becomes a PAP.
+private inductive Operand where
+  | local : Nat → Operand
+  | ctor : CtorEntry → List Nat → Nat → Operand
+
+private def materialize (st : Block) : Operand → Nat × Block
+  | .local x => (x, st)
+  | .ctor c rev _ => obj (Lrc.mkPap c.fn (rev.reverse.map Int.ofNat)) st
+
+private def localObj (rhs : Lrc.N) (st : Block) : Operand × Block :=
+  let (x, st) := obj rhs st
+  (.local x, st)
+
+private def slot (env : List Nat) (i : Nat) : Except String Nat :=
+  match env.get? i with
+  | some x => .ok x
+  | none => .error s!"rsx_lrc:slot:{i}"
+
+-- Full-width stage magnitude cells, from FromWire's nilInfo, consInfo
+-- lsScalar and declDigitsGo (OBJECT-ABI, Numbers at a public entry).
+private def limbNil : Lrc.CtorInfo := { cidx := 0, size := 0, ssize := 0, tid := 2 }
+private def limbCons : Lrc.CtorInfo := { cidx := 1, size := 1, ssize := 8, tid := 2 }
+
+private def highLimbs : Nat → Nat → List Nat → List Nat
+  | 0, _, acc => acc
+  | k + 1, n, acc =>
+    if n == 0 then acc else highLimbs k (n / 256) (n % 256 :: acc)
+
+private def natHexDigit (n : Nat) : Char :=
+  Char.ofNat (if n < 10 then 48 + n else 87 + n)
+
+/-- The hexadecimal payload of the runtime Nat literal primitive. -/
+def natHexString (n : Nat) : String :=
+  let hex := (highLimbs (n.log2 / 8 + 1) n []).flatMap fun d =>
+    [natHexDigit (d / 16), natHexDigit (d % 16)]
+  let trimmed := hex.dropWhile (fun c => c == '0')
+  if trimmed.isEmpty then "0" else String.mk trimmed
+
+private def literal (n : Nat) (st : Block) : Nat × Block :=
+  if n < natImmediateLimit then
+    let (x, st) := bind Lrc.tyI64 (Lrc.mkLit (Int.ofNat n)) st
+    obj (Lrc.mkPrim Lrc.primBox 0 0 [Int.ofNat x]) st
+  else
+    let e := { Lrc.mkPrim Lrc.primNatLit 0 0 [] with s := natHexString n }
+    obj e st
+
+private def readClosureCode (code : Array Code) (label : Nat) : Except String Code :=
+  match code[label]? with
+  | some row => .ok row
+  | none => .error s!"rsx_lrc:code:{label}"
+
+private def closure (cx : Context) (env : List Nat) (f : Nat) (slots : List Nat)
+    (st : Block) : Except String (Nat × Block) := do
+  let c ← readClosureCode cx.code f
+  if f < cx.globals || slots.length != c.ncap then throw s!"rsx_lrc:capture_arity:{f}"
+  let caps ← slots.mapM (slot env)
+  return obj (Lrc.mkPap (cx.base + f) (caps.map Int.ofNat)) st
+
+-- Within a large family the final ordinary tag points to a binary path.
+-- Its terminal cell points to the original payload, including any scalar cache.
+def wideCtor (families : Std.HashSet Nat) (c : CtorLayout) : Bool :=
+  c.tag ≥ Lrc.cloTag || (c.tag == Lrc.cloTag - 1 && families.contains c.family)
+
+private def wideInfo (family : Nat) : Lrc.CtorInfo :=
+  { cidx := Lrc.cloTag - 1, size := 1, ssize := 0, tid := family + 16 }
+
+-- The type id each family's constructors are written with (`CtorLayout.info`, and `wideInfo` for a constructor
+-- that `wideCtor` takes for wide): `some t` where they all carry t, `none` where they differ (a constructor with a
+-- cache is written with its cache's family). A family of which the layout has no constructor is not in the map.
+private def familyTypeIds (layout : Layout) : Std.HashMap Nat (Option Nat) :=
+  let wide := wideCtorFamilies layout.ctors
+  layout.ctors.foldl (fun m c =>
+    let tid := (if wideCtor wide c then wideInfo c.family else c.info).tid
+    match m[c.family]? with
+    | none => m.insert c.family (some tid)
+    | some (some t) => if t == tid then m else m.insert c.family none
+    | some none => m) {}
+
+-- For lib/lrc/TotalCases.rsd: every constructor of the layout as the pair (type id, tag) that a case alternative
+-- for it is written with (`caseAlt`, `ctorCaseBody` below): the type id and tag of `CtorLayout.info`, and for a
+-- constructor that `wideCtor` takes for wide those of the outer cell (`wideInfo`). The pairs of one type id are
+-- every tag a `case` on that type has to name before its fallback can be dead. A constructor without fields that
+-- no program builds is among them; the constructor nodes of a lowered program cannot say that. A family whose
+-- constructors are written with more than one type id is left out: the tags under one of its type ids are not
+-- all of its constructors, and a `case` on a type id the table lacks keeps its fallback.
+def Layout.caseTable (layout : Layout) : List (Nat × Nat) :=
+  let wide := wideCtorFamilies layout.ctors
+  let tids := familyTypeIds layout
+  layout.ctors.filterMap fun c =>
+    match tids[c.family]? with
+    | some (some _) =>
+      let info := if wideCtor wide c then wideInfo c.family else c.info
+      some (info.tid, info.cidx)
+    | _ => none
+
+-- The two kinds of `Layout.entryKinds` (below) that are not a type id.
+def entryKindUnknown : Nat := 0
+def entryKindUncased : Nat := 1
+
+-- What the entry of a root may be handed for one parameter, read off the parameter's type; `ctx` holds the
+-- parameters before it. `familyKind`: a family's kind (below). Uncased for a parameter the lowering erases, a
+-- function, a type variable or a sort; unknown where the head of the type in weak head normal form is none of
+-- these and not an inductive family.
+private def entryKindsGo (E : Rsx.ResolvedEnv) (r2 : R2Env) (levels : Nat) (familyKind : Nat → Nat) :
+    Rsx.LCtx → List (Rsx.Expr Nat) → List Nat
+  | _, [] => []
+  | ctx, dom :: doms =>
+    let here := .assumption dom :: ctx
+    let kind :=
+      if irrelevantR2 E r2 levels here (.bvar 0) then entryKindUncased
+      else match (Rsx.appsSpine (whnfCtx E ctx 48 dom)).1 with
+        | .const c _ =>
+          match E.members c with
+          | some m => if m.mclass = .inductiveM then familyKind c else entryKindUnknown
+          | none => entryKindUnknown
+        | .pi _ _ => entryKindUncased
+        | .bvar _ => entryKindUncased
+        | .sort _ => entryKindUncased
+        | _ => entryKindUnknown
+    kind :: entryKindsGo E r2 levels familyKind here doms
+
+-- For lib/lrc/TotalCases.rsd: what each root's entry may be handed, one number for each of the root's inputs in
+-- order, read off the root's type. `roots`: the binding table's pairs (member, inputs); the entry of a root
+-- applies the member to its parameters in order (semantics/Rsx/LowerCode.rsd `lowerEnvRootsCore`), so the k-th
+-- parameter has the type of the k-th binder.
+--   t >= 16  the type id that the constructors of the inductive family at the head of the parameter's type are
+--            written with. The value is one of them, or the entry has to refuse it: a `case` on that type id
+--            that has lost its fallback takes any other value for its last constructor.
+--   1        (`entryKindUncased`) no `case` takes the value apart by a family's constructors: the parameter is
+--            erased, a function, of a type that is a variable, or of a family of which the layout has no
+--            constructor (a live `case` on a family puts every constructor of it into the layout,
+--            `layoutCtorRefs`).
+--   0        (`entryKindUnknown`) the type does not say: its head is a definition that `whnfCtx` did not unfold,
+--            an opaque constant or an axiom, the family's constructors are written with more than one type id,
+--            or the type has fewer binders than the root has inputs. lib/lrc/TotalCases.rsd then rewrites
+--            nothing.
+def Layout.entryKinds (layout : Layout) (E : Rsx.ResolvedEnv) (r2 : R2Env) (roots : List (Nat × Nat)) :
+    List (List Nat) :=
+  let tids := familyTypeIds layout
+  let familyKind := fun family =>
+    match tids[family]? with
+    | none => entryKindUncased
+    | some (some tid) => tid
+    | some none => entryKindUnknown
+  roots.map fun (ref, inputs) =>
+    match E.members ref with
+    | none => List.replicate inputs entryKindUnknown
+    | some m =>
+      let kinds := entryKindsGo E r2 m.arity familyKind [] ((peelAllPis m.mtype).1.take inputs)
+      kinds ++ List.replicate (inputs - kinds.length) entryKindUnknown
+
+/-- For lib/lrc/ScalarFields.rsd: one constructor of the layout with, for each field it keeps (`CtorLayout.keep`,
+    in order: the object fields of the cell `CtorLayout.alloc` writes), the inductive family at the head of the
+    field's type in weak head normal form. `none`: the head is no inductive family (a variable, a function, a
+    sort, a definition `whnfCtx` did not unfold). `ref`: the constructor's member; `tid`, `cidx`: the type id and
+    tag `CtorLayout.info` writes it with. -/
+structure FieldRow where
+  ref : Nat
+  family : Nat
+  tid : Nat
+  cidx : Nat
+  heads : List (Option Nat)
+
+-- the heads of the kept binders' types; `ctx` holds the binders before
+private def fieldHeadsGo (E : Rsx.ResolvedEnv) : Rsx.LCtx → List Bool → List (Rsx.Expr Nat) → List (Option Nat)
+  | _, _, [] => []
+  | ctx, keep, dom :: doms =>
+    let rest := fieldHeadsGo E (.assumption dom :: ctx) (keep.drop 1) doms
+    if keep.headD false then
+      (match (Rsx.appsSpine (whnfCtx E ctx 48 dom)).1 with
+        | .const c _ =>
+          (match E.members c with
+            | some m => if m.mclass = .inductiveM then some c else none
+            | none => none)
+        | _ => none) :: rest
+    else rest
+
+/-- For lib/lrc/ScalarFields.rsd: the constructors of the layout that are written as one cell of their own family
+    with every kept field an object field (`CtorLayout.alloc` without a cache), each with the heads of its kept
+    fields' types. Left out: a constructor with a cache (its cell has a scalar area already), and every
+    constructor of a family that `wideCtor` takes for wide (such a cell is written with tag 0 under a path, and
+    its fields are read without a `case` on it), and the constructor of a structure without a cell
+    (`Layout.oneField`). -/
+def Layout.fieldFamilies (layout : Layout) (E : Rsx.ResolvedEnv) : List FieldRow :=
+  let wide := wideCtorFamilies layout.ctors
+  let ones := layout.oneField.foldl (fun m s => m.insert s.family) ({} : Std.HashSet Nat)
+  layout.ctors.filterMap fun c =>
+    if c.cache.isSome || wide.contains c.family || wideCtor wide c || ones.contains c.family then none
+    else match E.members c.ref with
+      | none => none
+      | some m =>
+        let info := c.info
+        some { ref := c.ref, family := c.family, tid := info.tid, cidx := info.cidx,
+               heads := fieldHeadsGo E [] c.keep (peelAllPis m.mtype).1 }
+
+/-- What lib/lrc/TotalCases.rsd reads of a layout and its roots: `Layout.caseTable` and `Layout.entryKinds`; and
+    what lib/lrc/ScalarFields.rsd reads of it: `fields` (`Layout.fieldFamilies`), and two things the caller that
+    has the names writes (reports/frontend-boot/LowerLrcNative.lean `scalarFacts`): `scalarBytes`, the bytes of
+    a fixed-width family by its member (empty where nobody wrote it, and then no field is a scalar), and
+    `nodeFamilies`, the families that are the implementation type of a type with computed fields. -/
+structure CaseFacts where
+  table : List (Nat × Nat) := []
+  entries : List (List Nat) := []
+  fields : List FieldRow := []
+  scalarBytes : List (Nat × Nat) := []
+  nodeFamilies : List Nat := []
+
+def Layout.caseFacts (layout : Layout) (E : Rsx.ResolvedEnv) (r2 : R2Env) (roots : List (Nat × Nat)) : CaseFacts :=
+  let E := layout.viewEnv E
+  { table := layout.caseTable, entries := layout.entryKinds E r2 roots, fields := layout.fieldFamilies E }
+
+/-! ### The Strings in a root's type -/
+
+-- The walk over the types of the roots: the rows so far, the last first; the types that are done, each with its row; the
+-- types around the present one, and those of them that were met again inside themselves. `left` bounds the types looked at.
+private structure TextWalk where
+  rows : List (List (Nat × List (Option Nat))) := [[]]
+  done : List (Rsx.Expr Nat × Option Nat) := []
+  around : List (Rsx.Expr Nat) := []
+  again : List (Rsx.Expr Nat) := []
+  left : Nat := 1000
+
+-- A type under one more argument, where nothing is known of the argument: a variable that no context has stands for it.
+-- So a value whose type is that argument has a type that does not say, and no kind of its own either.
+private def typeBehind (body : Rsx.Expr Nat) : Rsx.Expr Nat := Rsx.instantiate0 (.bvar 1000000) body
+
+-- The row of a closed type's values, `some none` where they hold no String. `none`: the type does not say, or it holds a
+-- String behind a function or inside a type that is met again within itself (a list of Strings): a walk over such a value
+-- at the root would call a closure's other side, or copy a shared graph as a tree.
+private def textTypeRow (E : Rsx.ResolvedEnv) (r2 : R2Env) (string : Nat) :
+    Nat → Rsx.Expr Nat → TextWalk → Option (Option Nat × TextWalk)
+  | 0, _, _ => none
+  | depth + 1, ty, w =>
+    let ty := whnfCtx E [] 48 ty
+    if let some (_, row) := w.done.find? (fun (seen, _) => seen == ty) then some (row, w)
+    else if w.around.contains ty then some (none, { w with again := ty :: w.again })
+    else if w.left == 0 then none
+    else
+      let w := { w with left := w.left - 1 }
+      match Rsx.appsSpine ty with
+      | (.sort _, []) => some (none, w)
+      | (.pi dom body, []) => do
+        let (x, w) ← textTypeRow E r2 string depth dom w
+        let (y, w) ← textTypeRow E r2 string depth (typeBehind body) w
+        if x.isSome || y.isSome then none else some (none, w)
+      | (.const c _, args) =>
+        if c == string then some (some 0, w)
+        else do
+          let m ← E.members c
+          let (_, rule) ← r2.casesRules.find? fun (_, rule) => rule.famRef == c
+          if m.mclass != .inductiveM then none
+          else
+            let outer := w.around
+            let (rev, w) ← rule.ctors.foldlM (fun (rev, w) k => do
+              let ctor ← E.members k.ctorRef
+              let ty ← (args.take k.ctorParamCount).foldlM (fun ty arg => match ty with
+                | .pi _ body => some (Rsx.instantiate0 arg body)
+                | _ => none) ctor.mtype
+              let (_, fields, w) ← (List.range k.nfields).foldlM (fun (ty, fields, w) _ => match ty with
+                | .pi dom body => do
+                  let (row, w) ← if irrelevantR2 E r2 m.arity [.assumption dom] (.bvar 0) then some (none, w)
+                    else textTypeRow E r2 string depth dom w
+                  some (typeBehind body, row :: fields, w)
+                | _ => none) (ty, [], w)
+              some ((k.ctorRef, List.replicate k.ctorParamCount none ++ fields.reverse) :: rev, w))
+              (([], { w with around := ty :: outer }) : List (Nat × List (Option Nat)) × TextWalk)
+            let w := { w with around := outer }
+            if rev.all fun (_, fields) => fields.all (·.isNone) then
+              some (none, { w with done := (ty, none) :: w.done })
+            else if w.again.contains ty then none
+            else some (some w.rows.length, { w with rows := rev.reverse :: w.rows, done := (ty, some w.rows.length) :: w.done })
+      | _ => none
+
+/-- `RootText` for the given roots (each a member and its number of inputs), read off their types; `string` is the family
+String and its constructor. `none`: the type of a root does not say where all its Strings are, or holds one where an entry
+does not convert it (`textTypeRow`). -/
+def rootText? (E : Rsx.ResolvedEnv) (r2 : R2Env) (string : Nat × Nat) (roots : List (Nat × Nat)) : Option RootText := do
+  let (rev, w) ← roots.foldlM (fun (rev, w) (ref, inputs) => do
+    let m ← E.members ref
+    let (ty, params, w) ← (List.range inputs).foldlM (fun (ty, params, w) _ =>
+      match whnfCtx E [] 48 ty with
+      | .pi dom body => do
+        let (row, w) ← if irrelevantR2 E r2 m.arity [.assumption dom] (.bvar 0) then some (none, w)
+          else textTypeRow E r2 string.1 64 dom w
+        some (typeBehind body, row :: params, w)
+      | _ => none) ((m.mtype, [], w) : Rsx.Expr Nat × List (Option Nat) × TextWalk)
+    let (result, w) ← textTypeRow E r2 string.1 64 ty w
+    some ((params.reverse, result) :: rev, w)) (([], {}) : List (List (Option Nat) × Option Nat) × TextWalk)
+  return { string, rows := w.rows.reverse, roots := rev.reverse }
+
+-- Bijective binary. Zero is the empty path and each positive ordinal
+-- contributes one branch. Every path cell uses a single object slot.
+private def ordinalPath : Nat → List Bool
+  | 0 => []
+  | n + 1 => (n % 2 == 1) :: ordinalPath (n / 2)
+termination_by n => n
+decreasing_by omega
+
+private def pathInfo (tag : Nat) : Lrc.CtorInfo :=
+  { cidx := tag, size := 1, ssize := 0, tid := 15 }
+
+private def wrapPath (path : List Bool) (payload : Nat) (st : Block) : Nat × Block :=
+  path.foldr (fun bit (child, st) =>
+    obj (Lrc.mkCtor (pathInfo (if bit then 2 else 1)) [Int.ofNat child]) st)
+    (obj (Lrc.mkCtor (pathInfo 0) [Int.ofNat payload]) st)
+
+private def allocPayload (cx : Context) (c : CtorLayout) (args : List Nat) (st : Block) :
+    Except String (Operand × Block) := do
+  match c.cache with
+  | none => return localObj (c.alloc args) st
+  | some cache =>
+    let some field := cache.field | throw s!"rsx_lrc:cache_producer:{c.ref}"
+    let some value := (c.args args)[field]? | throw s!"rsx_lrc:cache_field:{c.ref}"
+    let some (read, _) := cx.cacheWord | throw "rsx_lrc:cache_word"
+    let (raw, st) := bind Lrc.tyI64 (Lrc.mkFap read [Int.ofNat value]) st
+    let (value, st) := obj (c.alloc args) st
+    let st := { st with rev := Lrc.mkSSet value cache.objects 0 raw Lrc.tyI64 Lrc.mkUnreachable :: st.rev }
+    return (.local value, st)
+
+private def alloc (cx : Context) (c : CtorLayout) (args : List Nat) (st : Block) :
+    Except String (Operand × Block) := do
+  unless wideCtor cx.wideFamilies c do return ← allocPayload cx c args st
+  let (operand, st) ← allocPayload cx { c with tag := 0 } args st
+  let (payload, st) := materialize st operand
+  let (root, st) := wrapPath (ordinalPath (c.tag - (Lrc.cloTag - 1))) payload st
+  return localObj (Lrc.mkCtor (wideInfo c.family) [Int.ofNat root]) st
+
+private def emit (cx : Context) (env : List Nat) (depth : Nat) (st : Block) :
+    DExpr → Except String (Operand × Block)
+  | .var i => (slot env i).map (fun x => (.local x, st))
+  | .box => .ok (localObj (Lrc.mkCtor erased []) st)
+  | .lit n =>
+    let (x, st) := literal n st
+    .ok (.local x, st)
+  | .ctor r => do
+    if cx.lit.any (fun l => l.zeroRef == r) then
+      let (x, st) := literal 0 st
+      return (.local x, st)
+    if cx.lit.any (fun l => l.succRef == r) then
+      let some fn := cx.natSucc | throw "rsx_lrc:nat_succ"
+      return localObj (Lrc.mkPap fn []) st
+    let c ← requireCtor cx.ctors r
+    -- A native representation must be produced by its linked constructor,
+    -- including when the constructor is stored before saturation.
+    if let some n := cx.nativeFns[r]? then
+      if n.arity == 0 then return localObj (Lrc.mkFapAt depth n.fn []) st
+      return localObj (Lrc.mkPap n.fn []) st
+    if c.layout.keep.isEmpty then return ← alloc cx c.layout [] st
+    return (.ctor c [] c.layout.keep.length, st)
+  | .rigid r => do
+    if let some n := cx.nativeFns[r]? then
+      if n.arity == 0 then return localObj (Lrc.mkFapAt depth n.fn []) st
+    if let some fn := cx.rigidFns[r]? then return localObj (Lrc.mkPap fn []) st
+    let some c := cx.cases[r]? | throw "[canonical_exec_computable]"
+    return localObj (Lrc.mkPap c.fn []) st
+  | .clo f slots => (closure cx env f slots st).map fun (x, st) => (.local x, st)
+  | .apply g a => do
+    let (g, st) ← emit cx env (depth + 1) st g
+    let (a, st) ← emit cx env (depth + 1) st a
+    let (a, st) := materialize st a
+    match g with
+    | .ctor c rev left =>
+      let st := guard (depth + 1) st
+      let rev := a :: rev
+      if left == 1 then return ← alloc cx c.layout rev.reverse st
+      return (.ctor c rev (left - 1), st)
+    | .local g => return localObj (Lrc.mkFapAt depth cx.applyFn [Int.ofNat g, Int.ofNat a]) st
+  | .letE val body => do
+    let (x, st) ← emit cx env (depth + 1) st val
+    let (x, st) := materialize st x
+    emit cx (x :: env) (depth + 1) st body
+  | .glob f =>
+    if f < cx.globals then .ok (localObj (Lrc.mkFapAt depth (cx.base + f) []) st)
+    else .error s!"rsx_lrc:global:{f}"
+
+/-- Rigid leaves embedded in an executable direct term.  These are exactly
+    the leaves whose implementation route must exist before emission. -/
+private def dexprRigidRefs : DExpr → List Nat
+  | .rigid r => [r]
+  | .apply f a => dexprRigidRefs f ++ dexprRigidRefs a
+  | .letE v b => dexprRigidRefs v ++ dexprRigidRefs b
+  | _ => []
+
+/-- The concrete emitter route of one rigid reference.  This boolean is the
+    computational form of the `RigidRouteBound` proof predicate: a saturated
+    native entry, a generated rigid worker, or a case worker. -/
+private def rigidRouteAvailable (cx : Context) (r : Nat) : Bool :=
+  (match cx.nativeFns[r]? with
+    | some n => n.arity == 0
+    | none => false) || cx.rigidFns.contains r || cx.cases.contains r
+
+private def validateRigidRefs (cx : Context) : List Nat → Except String Unit
+  | [] => .ok ()
+  | r :: rest =>
+    if rigidRouteAvailable cx r then validateRigidRefs cx rest
+    else .error s!"rsx_lrc:rigid:{r}"
+
+/-- Canonical execution clause 5 at the concrete execution boundary.  The
+    check runs after the implementation tables have been constructed and
+    before any body is emitted, so an input without a real route is excluded
+    as canonical-incomputable rather than reaching the rigid-leaf refusal. -/
+private def validateExecutableRigidRoutes (cx : Context) (code : List Code)
+    (root : DExpr) (rest : List (Nat × DExpr)) : Except String Unit :=
+  validateRigidRefs cx
+    (dexprRigidRefs root ++ ((rest.flatMap fun row => dexprRigidRefs row.2) ++
+      (code.flatMap fun row => dexprRigidRefs row.body)))
+
+private def param (i : Nat) : Lrc.Param := { x := i, ty := Lrc.tyTObj, borrow := false }
+
+private def mkDecl (f : Nat) (xs : List Nat) (body : Lrc.N) : Lrc.Decl :=
+  { f := f, xs := xs.map param, rets := [Lrc.tyTObj], body := body, ext := false }
+
+private def failBody (next : Nat) : Lrc.N :=
+  Lrc.mkVDecl next Lrc.tyTObj (Lrc.mkPrim Lrc.primFail 0 0 []) (Lrc.mkRet [Int.ofNat next])
+
+private def parameters (arity : Nat) : List Nat := (List.range arity).map (· + 1)
+
+-- The apply worker is entered via a fuel-consuming fap, including applications
+-- whose head is erased or whose PAP is undersaturated. lowerR2 replaces the ap
+-- with an apply worker. Its indirect call of the target still consumes fuel.
+private def applyDecl (f width : Nat) : Lrc.Decl :=
+  let xs := parameters (width + 1)
+  let tag := width + 2
+  let scalar := tag + 1
+  let result := scalar + 1
+  let ap := Lrc.mkVDecl result Lrc.tyTObj (Lrc.mkAp 1 (xs.drop 1 |>.map Int.ofNat))
+    (Lrc.mkRet [Int.ofNat result])
+  -- A Nat immediate can equal the closure tag, so check the low bit
+  -- before the apply worker reads the closure's fields.
+  let clo := Lrc.mkVDecl scalar Lrc.tyU8 (Lrc.mkPrim Lrc.primIsScalar 0 0 [1])
+    (Lrc.mkIfW scalar (failBody result) ap)
+  -- Inspect the tag, since lowerR2 gives different layouts to different
+  -- capture counts.
+  mkDecl f xs (Lrc.mkVDecl tag Lrc.tyI64 (Lrc.mkPrim Lrc.primTagOf 0 0 [1])
+    (Lrc.mkCase tag Lrc.tyI64
+    [Lrc.mkAltCtor (Lrc.lwScalar Lrc.lwCloTag) clo,
+     Lrc.mkAltCtor erased (Lrc.mkRet [1]),
+     Lrc.mkAltDefault (failBody scalar)]))
+
+private def ret (st : Block) (value : Nat) : Lrc.N :=
+  Lrc.reshapeRev st.rev (Lrc.mkRet [Int.ofNat value])
+
+private def ctorDecl (cx : Context) (entry : CtorEntry) : Except String Lrc.Decl := do
+  let xs := parameters entry.layout.keep.length
+  let st : Block := { next := xs.length + 1 }
+  let (value, st) ← match cx.nativeFns[entry.layout.ref]? with
+    | some native => pure (localObj (Lrc.mkFap native.fn (xs.map Int.ofNat)) st)
+    | none => alloc cx entry.layout xs st
+  let (value, st) := materialize st value
+  return mkDecl entry.fn xs (ret st value)
+
+private def callMinor (cx : Context) (firstWideApply minor : Nat) (args : List Nat) (st : Block) : Lrc.N :=
+  if firstWideApply == 0 then
+    let (value, st) := args.foldl (fun (fn, st) arg =>
+      obj (Lrc.mkFap cx.applyFn [Int.ofNat fn, Int.ofNat arg]) st) (minor, st)
+    ret st value
+  else
+    match args with
+    | [] => ret st minor
+    | _ =>
+      let width := args.length
+      let fn := if width == 1 then cx.applyFn else firstWideApply + (width - 2)
+      let (value, st) := obj (Lrc.mkFap fn ((minor :: args).map Int.ofNat)) st
+      ret st value
+
+private def recallErased (st : Block) : Nat × Block := obj (Lrc.mkCtor erased []) st
+
+private def caseField (cx : Context) (layout : CtorLayout) (ix major : Nat) (st : Block) :
+    Except String (Nat × Block) := do
+  if let some cache := layout.cache then
+    if cache.field == some ix then
+      let some (_, box) := cx.cacheWord | throw "rsx_lrc:cache_word"
+      let (raw, st) := bind Lrc.tyI64 (Lrc.mkSProj cache.objects 0 major) st
+      return obj (Lrc.mkFap box [Int.ofNat raw]) st
+    let ix := if cache.field.any (· < ix) then ix - 1 else ix
+    return obj (Lrc.mkProj ix major) st
+  return obj (Lrc.mkProj ix major) st
+
+private def caseFields (cx : Context) (layout : CtorLayout) (ctor : CasesCtorRule)
+    (major : Nat) (st : Block) : Except String (List Nat × Block) := do
+  let mut ix := (layout.keep.take ctor.ctorParamCount).count true
+  let mut st := st
+  let mut rev := []
+  for keep in layout.keep.drop ctor.ctorParamCount do
+    let (field, next) ← if keep then caseField cx layout ix major st else pure (recallErased st)
+    rev := field :: rev
+    st := next
+    if keep then ix := ix + 1
+  if ctor.nfields == 0 then
+    let (field, finalSt) := recallErased st
+    return ([field], finalSt)
+  return (rev.reverse, st)
+
+private inductive CtorAlt where
+  | direct (alt : Lrc.N) (width : Nat)
+  | wide (layout : CtorLayout) (ctor : CasesCtorRule)
+
+private def caseAlt (cx : Context) (firstWideApply : Nat) (rule : CasesRule) (ctor : CasesCtorRule) :
+    Except String (Option CtorAlt) := do
+  let entry ← requireCtor cx.ctors ctor.ctorRef
+  let layout := entry.layout
+  -- Mutual recursors take minors for all families. Constructor tags are local
+  -- to the family of the major argument.
+  if layout.family != rule.famRef then return none
+  unless layout.keep.length == ctor.ctorParamCount + ctor.nfields &&
+      ctor.minorIdx + 1 < rule.arity do
+    throw s!"rsx_lrc:case_layout:{rule.recRef}:{ctor.ctorRef}"
+  if wideCtor cx.wideFamilies layout then return some (.wide layout ctor)
+  let (xs, st) ← caseFields cx layout ctor rule.arity { next := rule.arity + 1 }
+  return some (.direct (Lrc.mkAltCtor layout.info
+    (callMinor cx firstWideApply (ctor.minorIdx + 1) xs st)) xs.length)
+
+private inductive WideCases where
+  | empty
+  | node (terminal : Option (CtorLayout × CasesCtorRule)) (left right : WideCases)
+
+private def WideCases.insert (tree : WideCases) (item : CtorLayout × CasesCtorRule) :
+    List Bool → WideCases
+  | [] => match tree with
+    | .empty => .node (some item) .empty .empty
+    | .node _ l r => .node (some item) l r
+  | bit :: rest =>
+    let (endAlt, l, r) : Option (CtorLayout × CasesCtorRule) × WideCases × WideCases := match tree with
+      | .empty => (none, .empty, .empty)
+      | .node e l r => (e, l, r)
+    if bit then .node endAlt l (WideCases.insert r item rest)
+    else .node endAlt (WideCases.insert l item rest) r
+
+private def wideCaseBody (cx : Context) (firstWideApply major next : Nat) : WideCases → Except String Lrc.N
+  | .empty => pure (failBody next)
+  | .node terminal left right => do
+    let (child, st) := obj (Lrc.mkProj 0 major) { next }
+    let branch (tag : Nat) (body : Lrc.N) :=
+      Lrc.mkAltCtor (pathInfo tag) (Lrc.reshapeRev st.rev body)
+    let terminalAlts ← match terminal with
+      | none => pure []
+      | some (layout, ctor) => do
+        let (fields, body) ← caseFields cx layout ctor child { next := st.next }
+        pure [branch 0 (callMinor cx firstWideApply (ctor.minorIdx + 1) fields body)]
+    let leftAlts ← match left with
+      | .empty => pure []
+      | l@(.node ..) => do pure [branch 1 (← wideCaseBody cx firstWideApply child st.next l)]
+    let rightAlts ← match right with
+      | .empty => pure []
+      | r@(.node ..) => do pure [branch 2 (← wideCaseBody cx firstWideApply child st.next r)]
+    return Lrc.mkCase major Lrc.tyTObj
+      (terminalAlts ++ leftAlts ++ rightAlts ++ [Lrc.mkAltDefault (failBody next)])
+
+private def ctorCaseBody (cx : Context) (firstWideApply : Nat) (r : CasesRule) (alts : List CtorAlt) :
+    Except String Lrc.N := do
+  let direct := alts.filterMap fun | .direct alt _ => some alt | .wide .. => none
+  let wide := alts.foldl (fun (t : WideCases) a => match a with
+    | .direct .. => t
+    | .wide layout ctor => t.insert (layout, ctor) (ordinalPath (layout.tag - (Lrc.cloTag - 1)))) .empty
+  let fallback := Lrc.mkAltDefault (failBody (r.arity + 1))
+  match wide with
+  | .empty => return Lrc.mkCase r.arity Lrc.tyTObj (direct ++ [fallback])
+  | tree@(.node ..) =>
+    let (child, st) := obj (Lrc.mkProj 0 r.arity) { next := r.arity + 1 }
+    let body ← wideCaseBody cx firstWideApply child st.next tree
+    let overflow := Lrc.mkAltCtor (wideInfo r.famRef) (Lrc.reshapeRev st.rev body)
+    return Lrc.mkCase r.arity Lrc.tyTObj (direct ++ [overflow, fallback])
+
+private def changeOne (op x : Nat) (st : Block) : Nat × Block :=
+  let (one, st) := literal 1 st
+  obj (Lrc.mkFap op [Int.ofNat x, Int.ofNat one]) st
+
+-- The zero test of a Nat case on `x`, then `zero` or `succ` (each given its own block; `succ`'s Bool says whether
+-- the number primitives serve there). The W11 Nat layout has zero as a canonical immediate and a Nat of 2^56 or
+-- more as a limb cell, and its module links no number runtime: `primNatDecEq` or `primNatSub` on a cell takes the
+-- emitter's linked big path (lib/lrc/Emit.rsd `emNumBigPath`) and refuses at run time (runtime status 4: `Nat.repr`
+-- of 2^56 counts its digits with the fuel n + 1, 2026-12-14). So with the Nat library's own equality
+-- (`natBeq`) an immediate is tested by the primitive and a cell by that equality; without it the primitive stands
+-- alone, as it always did.
+private def natZeroPrimSplit (zeroBox x : Nat) (st : Block) (zero : Block → Lrc.N)
+    (succ : Bool → Block → Lrc.N) : Lrc.N :=
+  let (isZero, st) := bind Lrc.tyI64
+    (Lrc.mkPrim Lrc.primNatDecEq 0 0 [Int.ofNat x, Int.ofNat zeroBox]) st
+  let branch : Block := { next := st.next }
+  Lrc.reshapeRev st.rev (Lrc.mkCase isZero Lrc.tyI64
+    [Lrc.mkAltCtor (Lrc.boolInfo 1) (zero branch), Lrc.mkAltDefault (succ true branch)])
+
+private def natZeroSplit (cx : Context) (x : Nat) (st : Block) (zero : Block → Lrc.N)
+    (succ : Bool → Block → Lrc.N) : Lrc.N :=
+  let (zeroBox, st) := literal 0 st
+  match cx.natBeq with
+  | none => natZeroPrimSplit zeroBox x st zero succ
+  | some beq =>
+    let (scalar, st) := bind Lrc.tyU8 (Lrc.mkPrim Lrc.primIsScalar 0 0 [Int.ofNat x]) st
+    let side : Block := { next := st.next }
+    let (isZero, cs) := bind Lrc.tyU8 (Lrc.mkFap beq [Int.ofNat x, Int.ofNat zeroBox]) side
+    let branch : Block := { next := cs.next }
+    Lrc.reshapeRev st.rev (Lrc.mkIfW scalar (natZeroPrimSplit zeroBox x side zero succ)
+      (Lrc.reshapeRev cs.rev (Lrc.mkIfW isZero (zero branch) (succ false branch))))
+
+private def natCaseBody (cx : Context) (firstWideApply : Nat) (l : LitRefs) (r : CasesRule) : Except String Lrc.N := do
+  let some z := r.ctors.find? (fun c => c.ctorRef == l.zeroRef) | throw "rsx_lrc:nat_case_zero"
+  let some s := r.ctors.find? (fun c => c.ctorRef == l.succRef) | throw "rsx_lrc:nat_case_succ"
+  unless z.nfields == 0 && s.nfields == 1 && z.minorIdx + 1 < r.arity &&
+      s.minorIdx + 1 < r.arity && z.minorIdx != s.minorIdx do
+    throw "rsx_lrc:nat_case_minors"
+  -- Lean 4.14's generated Nat case uses equality with zero and subtraction
+  -- by one. The W11 Nat layout uses a canonical immediate for zero.
+  let some sub := cx.natSub | throw "rsx_lrc:nat_case_sub"
+  let zero := fun (branch : Block) =>
+    let (erasedArg, zs) := recallErased branch
+    callMinor cx firstWideApply (z.minorIdx + 1) [erasedArg] zs
+  let succ := fun (_ : Bool) (branch : Block) =>
+    let (pred, ss) := changeOne sub r.arity branch
+    callMinor cx firstWideApply (s.minorIdx + 1) [pred] ss
+  return natZeroSplit cx r.arity { next := r.arity + 1 } zero succ
+
+private def natRecPred (cx : Context) (prim : Bool) (x : Nat) (st : Block) : Nat × Block :=
+  match prim, cx.natSub with
+  | false, some sub => changeOne sub x st
+  | _, _ =>
+    let (one, ss) := literal 1 st
+    obj (Lrc.mkPrim Lrc.primNatSub 0 0 [Int.ofNat x, Int.ofNat one]) ss
+
+private def natRecBody (cx : Context) (firstWideApply : Nat) (l : LitRefs) (r : CasesRule) (self : Nat) :
+    Except String Lrc.N := do
+  let some z := r.ctors.find? (fun c => c.ctorRef == l.zeroRef) | throw "rsx_lrc:nat_rec_zero"
+  let some s := r.ctors.find? (fun c => c.ctorRef == l.succRef) | throw "rsx_lrc:nat_rec_succ"
+  unless z.nfields == 0 && z.nihs == 0 && s.nfields == 1 && s.nihs == 1 &&
+      z.minorIdx + 1 < r.arity && s.minorIdx + 1 < r.arity && z.minorIdx != s.minorIdx do
+    throw "rsx_lrc:nat_rec_minors"
+  let zero := fun (_ : Block) => Lrc.mkRet [Int.ofNat (z.minorIdx + 1)]
+  let succ := fun (prim : Bool) (branch : Block) =>
+    -- on a cell the predecessor is the Nat library's subtraction (`natZeroSplit`)
+    let (pred, ss) := natRecPred cx prim r.arity branch
+    let preMajor := (List.range (r.arity - 1)).map (· + 1)
+    let (recursiveResult, ss) := obj (Lrc.mkFap self ((preMajor ++ [pred]).map Int.ofNat)) ss
+    callMinor cx firstWideApply (s.minorIdx + 1) [pred, recursiveResult] ss
+  return natZeroSplit cx r.arity { next := r.arity + 1 } zero succ
+
+private def natRecDecl (cx : Context) (firstWideApply : Nat) (c : CaseEntry) : Except String (Lrc.Decl × Nat) := do
+  let r := c.rule
+  if r.arity == 0 then throw s!"rsx_lrc:nat_rec_arity:{r.recRef}"
+  let some l := cx.lit | throw "rsx_lrc:nat_rec_literals"
+  unless l.natRef == r.famRef do throw s!"rsx_lrc:nat_rec_family:{r.recRef}"
+  return (mkDecl c.fn (parameters r.arity) (← natRecBody cx firstWideApply l r c.fn), 2)
+
+private def listRecMinors (nilRef consRef : Nat) (r : CasesRule) : Option (CasesCtorRule × CasesCtorRule) :=
+  match r.ctors.find? (fun c => c.ctorRef == nilRef), r.ctors.find? (fun c => c.ctorRef == consRef) with
+  | some z, some s =>
+    if z.nfields == 0 && z.nihs == 0 && z.ctorParamCount == 1 &&
+        s.nfields == 2 && s.nihs == 1 && s.ctorParamCount == 1 &&
+        z.minorIdx + 1 < r.arity && s.minorIdx + 1 < r.arity && z.minorIdx != s.minorIdx then
+      some (z, s)
+    else none
+  | _, _ => none
+
+private def listRecBody (cx : Context) (firstWideApply nilRef consRef : Nat) (r : CasesRule) (self : Nat) :
+    Except String Lrc.N := do
+  let some (z, s) := listRecMinors nilRef consRef r | throw "rsx_lrc:list_rec_minors"
+  let nilEntry ← requireCtor cx.ctors nilRef "list_rec_nil"
+  let consEntry ← requireCtor cx.ctors consRef "list_rec_cons"
+  unless nilEntry.layout.family == r.famRef && consEntry.layout.family == r.famRef do
+    throw s!"rsx_lrc:list_rec_family:{r.recRef}"
+  if wideCtor cx.wideFamilies nilEntry.layout || wideCtor cx.wideFamilies consEntry.layout then
+    throw s!"rsx_lrc:list_rec_wide:{r.recRef}"
+  let (fields, st) ← caseFields cx consEntry.layout s r.arity { next := r.arity + 1 }
+  let [head, tail] := fields | throw "rsx_lrc:list_rec_fields"
+  let preMajor := (List.range (r.arity - 1)).map (· + 1)
+  let (recursiveResult, st) := obj (Lrc.mkFap self ((preMajor ++ [tail]).map Int.ofNat)) st
+  let consBody := callMinor cx firstWideApply (s.minorIdx + 1) [head, tail, recursiveResult] st
+  return Lrc.mkCase r.arity Lrc.tyTObj
+    [Lrc.mkAltCtor nilEntry.layout.info (Lrc.mkRet [Int.ofNat (z.minorIdx + 1)]),
+     Lrc.mkAltCtor consEntry.layout.info consBody,
+     Lrc.mkAltDefault (failBody (r.arity + 1))]
+
+private def listRecDecl (cx : Context) (firstWideApply nilRef consRef : Nat) (c : CaseEntry) :
+    Except String (Lrc.Decl × Nat) := do
+  let r := c.rule
+  if r.arity == 0 then throw s!"rsx_lrc:list_rec_arity:{r.recRef}"
+  return (mkDecl c.fn (parameters r.arity) (← listRecBody cx firstWideApply nilRef consRef r c.fn), 3)
+
+private def emitListRecRows (cx : Context) (firstWideApply : Nat) (layout : Layout)
+    (listRecs : List CaseEntry) : Except String (List (Lrc.Decl × Nat)) :=
+  match layout.listCtors with
+  | some (nilRef, consRef) => listRecs.mapM fun c => listRecDecl cx firstWideApply nilRef consRef c
+  | none => pure []
+
+-- Lean's nested recursor pair for a closed rose-tree shape has the same
+-- prefix in both workers: two motives, the node minor, the List.nil minor,
+-- the List.cons minor, then the major. The main worker recurses through the
+-- auxiliary list worker; the list worker calls the main worker on each head
+-- and itself on each tail. As in natRecBody, the unchanged prefix slots are
+-- copied into each recursive call.
+private def nestedMainRecBody (cx : Context) (firstWideApply : Nat) (n : NestedListRec)
+    (self aux : Nat) : Except String Lrc.N := do
+  let r := n.mainRule
+  if r.arity == 0 then throw s!"rsx_lrc:nested_rec_arity:{r.recRef}"
+  let nodeEntry ← requireCtor cx.ctors n.node.ctorRef "nested_rec_node"
+  unless nodeEntry.layout.family == r.famRef do
+    throw s!"rsx_lrc:nested_rec_family:{r.recRef}"
+  if wideCtor cx.wideFamilies nodeEntry.layout then
+    throw s!"rsx_lrc:nested_rec_wide:{r.recRef}"
+  for rf in n.recFields do
+    let some kept := nodeEntry.layout.keep.get? (n.node.ctorParamCount + rf.index) |
+      throw s!"rsx_lrc:nested_rec_field:{r.recRef}"
+    unless kept do throw s!"rsx_lrc:nested_rec_erased:{r.recRef}"
+  let (fields, st) ← caseFields cx nodeEntry.layout n.node r.arity { next := r.arity + 1 }
+  let preMajor := (List.range (r.arity - 1)).map (· + 1)
+  let scan ← n.recFields.foldlM (fun acc rf => do
+    let (hyps, st) := acc
+    let some field := fields.get? rf.index | throw s!"rsx_lrc:nested_rec_field:{r.recRef}"
+    let callee := match rf.kind with
+      | .directRec => self
+      | .nestedList => aux
+    let (hyp, stNext) := obj (Lrc.mkFap callee ((preMajor ++ [field]).map Int.ofNat)) st
+    pure (hyps ++ [hyp], stNext)) (([], st) : List Nat × Block)
+  let (hyps, st) := scan
+  let nodeBody := callMinor cx firstWideApply (n.node.minorIdx + 1) (fields ++ hyps) st
+  return Lrc.mkCase r.arity Lrc.tyTObj
+    [Lrc.mkAltCtor nodeEntry.layout.info nodeBody,
+     Lrc.mkAltDefault (failBody (r.arity + 1))]
+
+private def nestedAuxRecBody (cx : Context) (firstWideApply : Nat) (n : NestedListRec)
+    (mainFn self : Nat) : Except String Lrc.N := do
+  let r := n.auxRule
+  if r.arity == 0 then throw s!"rsx_lrc:nested_rec_arity:{r.recRef}"
+  let nilEntry ← requireCtor cx.ctors n.nil.ctorRef "nested_rec_nil"
+  let consEntry ← requireCtor cx.ctors n.cons.ctorRef "nested_rec_cons"
+  unless nilEntry.layout.family == r.famRef && consEntry.layout.family == r.famRef do
+    throw s!"rsx_lrc:nested_rec_family:{r.recRef}"
+  if wideCtor cx.wideFamilies nilEntry.layout || wideCtor cx.wideFamilies consEntry.layout then
+    throw s!"rsx_lrc:nested_rec_wide:{r.recRef}"
+  let (fields, st) ← caseFields cx consEntry.layout n.cons r.arity { next := r.arity + 1 }
+  let [head, tail] := fields | throw "rsx_lrc:nested_rec_fields"
+  let preMajor := (List.range (r.arity - 1)).map (· + 1)
+  let (headHyp, st) := obj (Lrc.mkFap mainFn ((preMajor ++ [head]).map Int.ofNat)) st
+  let (tailHyp, st) := obj (Lrc.mkFap self ((preMajor ++ [tail]).map Int.ofNat)) st
+  let consBody := callMinor cx firstWideApply (n.cons.minorIdx + 1) [head, tail, headHyp, tailHyp] st
+  return Lrc.mkCase r.arity Lrc.tyTObj
+    [Lrc.mkAltCtor nilEntry.layout.info (Lrc.mkRet [Int.ofNat (n.nil.minorIdx + 1)]),
+     Lrc.mkAltCtor consEntry.layout.info consBody,
+     Lrc.mkAltDefault (failBody (r.arity + 1))]
+
+private def nestedMainRecDecl (cx : Context) (firstWideApply : Nat) (e : NestedRecEntry) :
+    Except String Lrc.Decl := do
+  let r := e.nested.mainRule
+  return mkDecl e.mainFn (parameters r.arity) (← nestedMainRecBody cx firstWideApply e.nested e.mainFn e.auxFn)
+
+private def nestedAuxRecDecl (cx : Context) (firstWideApply : Nat) (e : NestedRecEntry) :
+    Except String Lrc.Decl := do
+  let r := e.nested.auxRule
+  return mkDecl e.auxFn (parameters r.arity) (← nestedAuxRecBody cx firstWideApply e.nested e.mainFn e.auxFn)
+
+-- Use the same prefix (all motives and minors) at each recursive call.
+-- A nullary minor already is the result. Unlike casesOn it takes no
+-- synthetic erased argument.
+private def foldAlt (cx : Context) (firstWideApply start arity family : Nat) (m : FoldMinor) :
+    Except String Lrc.N := do
+  let c := m.ctor
+  let entry ← requireCtor cx.ctors c.ctorRef "fold"
+  let layout := entry.layout
+  unless layout.family == family && layout.keep.length == c.ctorParamCount + c.nfields &&
+      c.minorIdx + 1 < arity && !wideCtor cx.wideFamilies layout do
+    throw s!"rsx_lrc:fold_layout:{c.ctorRef}"
+  if c.nfields == 0 then
+    return Lrc.mkAltCtor layout.info (Lrc.mkRet [Int.ofNat (c.minorIdx + 1)])
+  let (fields, st) ← caseFields cx layout c arity { next := arity + 1 }
+  let args := (List.range (arity - 1)).map fun i => Int.ofNat (i + 1)
+  let (hyps, st) ← m.hypotheses.foldlM (fun acc h => do
+    let (rev, st) := acc
+    let some field := fields.get? h.1 | throw s!"rsx_lrc:fold_field:{c.ctorRef}:{h.1}"
+    unless layout.keep.get? (c.ctorParamCount + h.1) == some true do
+      throw s!"rsx_lrc:fold_erased:{c.ctorRef}:{h.1}"
+    let (hyp, st) := obj (Lrc.mkFap (start + h.2) (args ++ [Int.ofNat field])) st
+    pure (hyp :: rev, st)) (([], st) : List Nat × Block)
+  return Lrc.mkAltCtor layout.info
+    (callMinor cx firstWideApply (c.minorIdx + 1) (fields ++ hyps.reverse) st)
+
+private def foldDecls (cx : Context) (firstWideApply start : Nat) (rec : NestedFold) :
+    Except String (List Lrc.Decl) := do
+  rec.families.enum.mapM fun (i, family) => do
+    let selected := rec.minors.filter fun c => c.motive == i
+    let ctors := selected.map fun m => m.ctor.ctorRef
+    if selected.isEmpty || ctors.eraseDups.length != ctors.length ||
+        cx.carrierCases.contains family || cx.lit.any (fun l => l.natRef == family) ||
+        cx.ints.any (fun t => t.1 == family) then
+      throw s!"rsx_lrc:fold_family:{rec.raw}:{i}"
+    let alts ← selected.mapM (foldAlt cx firstWideApply start rec.arity family)
+    let body := Lrc.mkCase rec.arity Lrc.tyTObj (alts ++ [Lrc.mkAltDefault (failBody (rec.arity + 1))])
+    return mkDecl (start + i) (parameters rec.arity) body
+
+private def checkCaseArity (r : CasesRule) : Except String Unit := do
+  if r.arity == 0 then throw s!"rsx_lrc:case_arity:{r.recRef}"
+
+private def checkDefaultMinor (r : CasesRule) (minor : Nat) : Except String Unit := do
+  if minor + 1 >= r.arity then throw s!"rsx_lrc:case_minor:{r.recRef}"
+
+private def caseDecl (cx : Context) (firstWideApply : Nat) (c : CaseEntry) : Except String (Lrc.Decl × Nat) := do
+  let r := c.rule
+  checkCaseArity r
+  if let some l := cx.lit then
+    if l.natRef == r.famRef then
+      return (mkDecl c.fn (parameters r.arity) (← natCaseBody cx firstWideApply l r), 1)
+  if let some (family, posRef, negRef, negTag, tagFn, magFn) := cx.ints then
+    if family == r.famRef then
+      -- `Layout.ints`: the constructor and its Nat come from the two readers, immediate or cell.
+      let some p := r.ctors.find? (fun c => c.ctorRef == posRef) | throw s!"rsx_lrc:int_case:{r.recRef}"
+      let some n := r.ctors.find? (fun c => c.ctorRef == negRef) | throw s!"rsx_lrc:int_case:{r.recRef}"
+      unless p.nfields == 1 && n.nfields == 1 && p.ctorParamCount == 0 && n.ctorParamCount == 0 &&
+          p.minorIdx + 1 < r.arity && n.minorIdx + 1 < r.arity && p.minorIdx != n.minorIdx do
+        throw s!"rsx_lrc:int_case:{r.recRef}"
+      let (tag, st) := bind Lrc.tyI64 (Lrc.mkFap tagFn [Int.ofNat r.arity]) { next := r.arity + 1 }
+      let (mag, st) := obj (Lrc.mkFap magFn [Int.ofNat r.arity]) st
+      let (neg, st) := bind Lrc.tyI64 (Lrc.mkLit (Int.ofNat negTag)) st
+      let (isNeg, st) := bind Lrc.tyU8 (Lrc.mkPrim Lrc.primEq 0 0 [Int.ofNat tag, Int.ofNat neg]) st
+      let branch : Block := { next := st.next }
+      let body := Lrc.reshapeRev st.rev (Lrc.mkIfW isNeg
+        (callMinor cx firstWideApply (n.minorIdx + 1) [mag] branch)
+        (callMinor cx firstWideApply (p.minorIdx + 1) [mag] branch))
+      return (mkDecl c.fn (parameters r.arity) body, 1)
+  if cx.carrierCases.contains r.famRef then
+    let some crossing := cx.rigidFns[r.famRef]? | throw s!"rsx_lrc:carrier_crossing:{r.recRef}"
+    let [ctor] := r.ctors | throw s!"rsx_lrc:carrier_case:{r.recRef}"
+    let entry ← requireCtor cx.ctors ctor.ctorRef
+    -- One field holds the carried value. A field that erasure removed (the proof of Char.mk) reaches the minor
+    -- as the erased value, as in an ordinary case.
+    let kept := entry.layout.keep.drop ctor.ctorParamCount
+    unless kept.length == ctor.nfields && kept.count true == 1 && ctor.minorIdx + 1 < r.arity &&
+        entry.layout.family == r.famRef do
+      throw s!"rsx_lrc:carrier_case:{r.recRef}"
+    let (field, st) := obj (Lrc.mkFap crossing [Int.ofNat r.arity]) { next := r.arity + 1 }
+    let (rev, st) := kept.foldl (fun (rev, st) keep =>
+      if keep then (field :: rev, st)
+      else
+        let (x, st) := recallErased st
+        (x :: rev, st)) (([] : List Nat), st)
+    let body := callMinor cx firstWideApply (ctor.minorIdx + 1) rev.reverse st
+    return (mkDecl c.fn (parameters r.arity) body, kept.length)
+  let (body, width) ← match r.propSingleton with
+    | some (minor, nfields) => do
+      checkDefaultMinor r minor
+      let (x, st) := recallErased { next := r.arity + 1 }
+      let width := max 1 nfields
+      pure (callMinor cx firstWideApply (minor + 1) (List.replicate width x) st, width)
+    | none => do
+      let alts ← r.ctors.mapM (caseAlt cx firstWideApply r)
+      let alts := alts.filterMap id
+      let width := alts.foldl (fun width alt => match alt with
+        | .direct _ n => max width n
+        | .wide _ ctor => max width (max 1 ctor.nfields)) 1
+      pure (← ctorCaseBody cx firstWideApply r alts, width)
+  return (mkDecl c.fn (parameters r.arity) body, width)
+
+private def emitBody (cx : Context) (f : Nat) (xs env : List Nat) (arity : Nat)
+    (body : DExpr) : Except String Lrc.Decl := do
+  let (res, st) ← emit cx env 0 { next := arity + 1 } body
+  let (res, st) := materialize st res
+  return mkDecl f xs (ret st res)
+
+-- `emitBody` for a root whose parameters or result hold Strings in the host's form (`Layout.rootText`): every such value
+-- goes through its row's function, which `rootTextDecls` numbers from `firstText`.
+private def emitRoot (cx : Context) (f firstText : Nat) (rows : List (Option Nat) × Option Nat) (arity : Nat)
+    (body : DExpr) : Except String Lrc.Decl := do
+  let xs := parameters arity
+  let (rev, st) := xs.enum.foldl (fun (rev, st) (i, x) => match (rows.1.get? i).join with
+    | some row =>
+      let (y, st) := obj (Lrc.mkFap (firstText + 2 * row) [Int.ofNat x]) st
+      (y :: rev, st)
+    | none => (x :: rev, st)) (([], { next := arity + 1 }) : List Nat × Block)
+  let (res, st) ← emit cx rev.reverse 0 st body
+  let (res, st) := materialize st res
+  match rows.2 with
+  | some row =>
+    let (out, st) := obj (Lrc.mkFap (firstText + 2 * row + 1) [Int.ofNat res]) st
+    return mkDecl f xs (ret st out)
+  | none => return mkDecl f xs (ret st res)
+
+-- A value of the type of one row of `RootText` with its Strings converted by the functions `convert`. A constructor that
+-- the layout does not have is one that the program neither makes nor reads.
+private def rootTextBody (cx : Context) (oneField : List OneField) (convert : Nat → Nat)
+    (ctors : List (Nat × List (Option Nat))) : Except String Lrc.N := do
+  let whole := Lrc.mkRet [1]
+  if let some (one, fields) := ctors.findSome? fun (ref, fields) => (oneField.find? (·.ctor == ref)).map (·, fields) then
+    match (fields.get? one.field).join with
+    | some row =>
+      let (x, st) := obj (Lrc.mkFap (convert row) [1]) { next := 2 }
+      return ret st x
+    | none => return whole
+  let alts ← ctors.filterMapM fun (ref, fields) => do
+    let some entry := cx.ctors[ref]? | return none
+    let c := entry.layout
+    let kept := (c.keep.zip fields).filterMap fun (keep, row) => if keep then some row else none
+    if kept.all (·.isNone) then return none
+    unless c.cache.isNone && !wideCtor cx.wideFamilies c && fields.length == c.keep.length do
+      throw s!"rsx_lrc:root_text:{ref}"
+    let (rev, st) := kept.enum.foldl (fun (rev, st) (i, row) =>
+      let (x, st) := obj (Lrc.mkProj i 1) st
+      match row with
+      | some row =>
+        let (y, st) := obj (Lrc.mkFap (convert row) [Int.ofNat x]) st
+        (y :: rev, st)
+      | none => (x :: rev, st)) (([], { next := 2 }) : List Nat × Block)
+    let (out, st) := obj (Lrc.mkCtor c.info (rev.reverse.map Int.ofNat)) st
+    return some (Lrc.mkAltCtor c.info (ret st out))
+  return if alts.isEmpty then whole else Lrc.mkCase 1 Lrc.tyTObj (alts ++ [Lrc.mkAltDefault whole])
+
+-- Two functions for each row, from `first` on: the one that takes the host's form and gives the program's, then the one
+-- that goes back. For String itself they are the two crossings around the cell of `String.mk`.
+private def rootTextDecls (cx : Context) (oneField : List OneField) (text : RootText) (first : Nat) :
+    Except String (List Lrc.Decl) := do
+  let host := (← requireCtor cx.ctors text.string.2 "root_text").layout.info
+  let crossing := fun ref => match cx.nativeFns[ref]? with
+    | some native => .ok native.fn
+    | none => .error s!"rsx_lrc:root_text:{ref}"
+  let make ← crossing text.string.2
+  let list ← crossing text.string.1
+  let rows ← text.rows.enum.mapM fun (row, ctors) => do
+    let f := first + 2 * row
+    if row == 0 then
+      let (chars, st) := obj (Lrc.mkProj 0 1) { next := 2 }
+      let (s, st) := obj (Lrc.mkFap make [Int.ofNat chars]) st
+      let (out, st') := obj (Lrc.mkFap list [1]) { next := 2 }
+      let (cell, st') := obj (Lrc.mkCtor host [Int.ofNat out]) st'
+      return [mkDecl f [1] (ret st s), mkDecl (f + 1) [1] (ret st' cell)]
+    else
+      let make ← rootTextBody cx oneField (fun row => first + 2 * row) ctors
+      let give ← rootTextBody cx oneField (fun row => first + 2 * row + 1) ctors
+      return [mkDecl f [1] make, mkDecl (f + 1) [1] give]
+  return rows.flatten
+
+-- Lean 4.14 LCNF.ToLCNF.visitLambda collects adjacent lambda binders for one
+-- function. Each inner Code here projects its captures from the outer
+-- environment, with its own argument in slot zero.
+private def collectLambdas (cx : Context) :
+    Nat → Nat → List Nat → List Nat → DExpr → Except String (List Nat × List Nat × DExpr)
+  | remaining + 1, parent, xs, env, .clo child slots => do
+    if child < cx.globals || child >= parent then return (xs, env, .clo child slots)
+    let code ← readClosureCode cx.code child
+    unless slots.length == code.ncap do throw s!"rsx_lrc:capture_arity:{child}"
+    let captures ← slots.mapM (slot env)
+    let arg := xs.length + 1
+    collectLambdas cx remaining child (xs ++ [arg]) (arg :: captures) code.body
+  | _, _, xs, env, body => pure (xs, env, body)
+
+private def emitCode (cx : Context) (f : Nat) (c : Code) : Except String Lrc.Decl :=
+  if f < cx.globals then
+    if c.ncap == 0 then emitBody cx (cx.base + f) [] [] 0 c.body
+    else .error s!"rsx_lrc:global_capture:{f}"
+  else do
+    let caps := parameters c.ncap
+    let arg := c.ncap + 1
+    let maxExtra := if cx.groupedApps then min 24 (Lrc.lwCodeMul - 1 - arg) else 0
+    let (xs, env, body) ← collectLambdas cx maxExtra f (caps ++ [arg]) (arg :: caps) c.body
+    emitBody cx (cx.base + f) xs env xs.length body
+
+private def platformBitsDecl (cx : Context) (fn ctor bits : Nat) : Except String Lrc.Decl := do
+  let c ← requireCtor cx.ctors ctor
+  unless c.layout.keep == [false, false, true, false] do
+    throw "rsx_lrc:platform_bits_layout"
+  let (value, st) := literal bits { next := 2 }
+  let (result, st) := obj (c.layout.alloc [0, 0, value, 0]) st
+  return mkDecl fn [1] (ret st result)
+
+private def word (rhs : Lrc.N) (st : Block) : Nat × Block := bind Lrc.tyI64 rhs st
+
+private def wlit (n : Int) (st : Block) : Nat × Block := word (Lrc.mkLit n) st
+
+private def wprim (op a b : Nat) (st : Block) : Nat × Block :=
+  word (Lrc.mkPrim op 0 0 [Int.ofNat a, Int.ofNat b]) st
+
+private def wlt (a b : Nat) (st : Block) : Nat × Block :=
+  bind Lrc.tyU8 (Lrc.mkPrim Lrc.primWLt 0 0 [Int.ofNat a, Int.ofNat b]) st
+
+private def call (fn : Nat) (xs : List Nat) : Lrc.N := Lrc.mkFap fn (xs.map Int.ofNat)
+
+private def wordParam (i : Nat) : Lrc.Param := { x := i, ty := Lrc.tyI64, borrow := false }
+
+private def wordFn (f : Nat) (xs : List Lrc.Param) (body : Lrc.N) : Lrc.Decl :=
+  { f, xs, rets := [Lrc.tyI64], ext := false, body }
+
+-- Limbs are least significant first. Word shifts truncate modulo 2^64.
+private def limbWordDecl (fn : Nat) : Lrc.Decl :=
+  let (tail, st) := obj (Lrc.mkProj 0 1) { next := 2 }
+  let (high, st) := word (Lrc.mkFap fn [Int.ofNat tail]) st
+  let (shift, st) := word (Lrc.mkLit 8) st
+  let (high, st) := word (Lrc.mkPrim Lrc.primWShl 0 0 [Int.ofNat high, Int.ofNat shift]) st
+  let (low, st) := word (Lrc.mkSProj 1 0 1) st
+  let (res, st) := word (Lrc.mkPrim Lrc.primWOr 0 0 [Int.ofNat high, Int.ofNat low]) st
+  let zero := Lrc.mkVDecl 2 Lrc.tyI64 (Lrc.mkLit 0) (Lrc.mkRet [2])
+  { f := fn, xs := [param 1], rets := [Lrc.tyI64], ext := false
+    body := Lrc.mkCase 1 Lrc.tyTObj [Lrc.mkAltCtor limbNil zero, Lrc.mkAltCtor limbCons (ret st res)] }
+
+private def natWordDecl (fn limbsFn : Nat) : Lrc.Decl :=
+  let small := Lrc.mkVDecl 3 Lrc.tyI64 (Lrc.mkPrim Lrc.primUnbox 0 0 [1]) (Lrc.mkRet [3])
+  -- The historical image carries large Nats as a limb list; the refreshed
+  -- image can pass a runtime MPZ (lean.h tag 250) to the same bridge.
+  let limbs := Lrc.mkVDecl 6 Lrc.tyI64 (Lrc.mkFap limbsFn [1]) (Lrc.mkRet [6])
+  let mpz := Lrc.mkVDecl 6 Lrc.tyI64 (Lrc.mkPrim Lrc.primNatToWord 0 0 [1]) (Lrc.mkRet [6])
+  let large := Lrc.mkVDecl 3 Lrc.tyI64 (Lrc.mkPrim Lrc.primTagOf 0 0 [1])
+    (Lrc.mkVDecl 4 Lrc.tyI64 (Lrc.mkLit 250)
+      (Lrc.mkVDecl 5 Lrc.tyU8 (Lrc.mkPrim Lrc.primEq 0 0 [3, 4])
+        (Lrc.mkIfW 5 mpz limbs)))
+  { f := fn, xs := [param 1], rets := [Lrc.tyI64], ext := false
+    body := Lrc.mkVDecl 2 Lrc.tyU8 (Lrc.mkPrim Lrc.primIsScalar 0 0 [1]) (Lrc.mkIfW 2 small large) }
+
+-- The native scalar bundle and the hash library each emit their own
+-- Nat reader. A custom native provider may put something else in those
+-- slots. Compare both workers with the constructors above before folding.
+private def workerNode : Nat → Lrc.N → Lrc.N → Bool
+  | 0, _, _ => false
+  | n + 1, x, y =>
+    x.op == y.op && x.a == y.a && x.b == y.b && x.c == y.c && x.d == y.d &&
+    x.ys == y.ys && x.s == y.s && x.kids.length == y.kids.length &&
+    (x.kids.zip y.kids).all fun (a, b) => workerNode n a b
+
+private def sameWorker (x y : Lrc.Decl) : Bool :=
+  x.f == y.f && x.xs == y.xs && x.rets == y.rets && x.ext == y.ext &&
+  x.cloSlot == y.cloSlot && x.fuelFree == y.fuelFree && workerNode 32 x.body y.body
+
+def scalarNatWord? (first : Nat) (ds : List Lrc.Decl) : Option Nat :=
+  match ds with
+  | limbs :: reader :: _ =>
+    if sameWorker limbs (limbWordDecl first) && sameWorker reader (natWordDecl (first + 1) first)
+    then some (first + 1) else none
+  | _ => none
+
+private def wordNatDecl (fn digitsFn : Nat) : Lrc.Decl :=
+  let small := Lrc.mkVDecl 4 Lrc.tyTObj (Lrc.mkPrim Lrc.primBox 0 0 [1]) (Lrc.mkRet [4])
+  -- Pass a positive suffix to the stage's magnitude worker. One logical
+  -- shift puts the suffix in range even when the input's top bit is set.
+  let (shift, st) := word (Lrc.mkLit 8) { next := 4 }
+  let (high, st) := word (Lrc.mkPrim Lrc.primWShr 0 0 [1, Int.ofNat shift]) st
+  let (tail, st) := obj (Lrc.mkFap digitsFn [Int.ofNat high]) st
+  let (low, st) := word (Lrc.mkPrim Lrc.primMask 255 0 [1]) st
+  let (head, st) := obj (Lrc.mkCtor limbCons [Int.ofNat tail]) st
+  let large := ret { st with rev := Lrc.mkSSet head 1 0 low Lrc.tyI64 Lrc.mkUnreachable :: st.rev } head
+  { f := fn, xs := [{ x := 1, ty := Lrc.tyI64, borrow := false }], rets := [Lrc.tyTObj], ext := false
+    body := Lrc.mkVDecl 2 Lrc.tyI64 (Lrc.mkLit (Int.ofNat natImmediateLimit))
+      (Lrc.mkVDecl 3 Lrc.tyU8 (Lrc.mkPrim Lrc.primWLt 0 0 [1, 2]) (Lrc.mkIfW 3 small large)) }
+
+-- The layout `Layout.words`. A word whose top bit is clear is its box; any other word is one cell whose scalar
+-- area holds it (lean.h `lean_box_uint64`: a constructor object with no fields and eight scalar bytes).
+def wordCell : Lrc.CtorInfo := { cidx := 0, size := 0, ssize := 8, tid := 4 }
+
+-- wordOf x: the word of a fixed-width value. x is borrowed.
+def wordOfDecl (fn : Nat) : Lrc.Decl :=
+  let small := Lrc.mkVDecl 3 Lrc.tyI64 (Lrc.mkPrim Lrc.primUnbox 0 0 [1]) (Lrc.mkRet [3])
+  let large := Lrc.mkVDecl 3 Lrc.tyI64 (Lrc.mkSProj 0 0 1) (Lrc.mkRet [3])
+  { f := fn, xs := [{ x := 1, ty := Lrc.tyTObj, borrow := true }], rets := [Lrc.tyI64], ext := false
+    body := Lrc.mkVDecl 2 Lrc.tyU8 (Lrc.mkPrim Lrc.primIsScalar 0 0 [1]) (Lrc.mkIfW 2 small large) }
+
+-- wordBox w: the fixed-width value of a word. primLt compares with the sign: below zero is the top bit.
+def wordBoxDecl (fn : Nat) : Lrc.Decl :=
+  let small := Lrc.mkVDecl 4 Lrc.tyTObj (Lrc.mkPrim Lrc.primBox 0 0 [1]) (Lrc.mkRet [4])
+  let large := Lrc.mkVDecl 4 Lrc.tyTObj (Lrc.mkCtor wordCell [])
+    (Lrc.mkSSet 4 0 0 1 Lrc.tyI64 (Lrc.mkRet [4]))
+  { f := fn, xs := [wordParam 1], rets := [Lrc.tyTObj], ext := false
+    body := Lrc.mkVDecl 2 Lrc.tyI64 (Lrc.mkLit 0)
+      (Lrc.mkVDecl 3 Lrc.tyU8 (Lrc.mkPrim Lrc.primLt 0 0 [1, 2]) (Lrc.mkIfW 3 large small)) }
+
+-- The layout `Layout.ints`: the four workers. An immediate Int is the box of its value as a signed word; the value
+-- of Int.negSucc n is -n-1, the complement of n.
+def intOfNatDecl (fn : Nat) (pos : Lrc.CtorInfo) : Lrc.Decl :=
+  let cell := Lrc.mkVDecl 3 Lrc.tyTObj (Lrc.mkCtor pos [1]) (Lrc.mkRet [3])
+  { f := fn, xs := [param 1], rets := [Lrc.tyTObj], ext := false
+    body := Lrc.mkVDecl 2 Lrc.tyU8 (Lrc.mkPrim Lrc.primIsScalar 0 0 [1]) (Lrc.mkIfW 2 (Lrc.mkRet [1]) cell) }
+
+def intNegSuccDecl (fn : Nat) (neg : Lrc.CtorInfo) : Lrc.Decl :=
+  let imm := Lrc.mkVDecl 3 Lrc.tyI64 (Lrc.mkPrim Lrc.primUnbox 0 0 [1])
+    (Lrc.mkVDecl 4 Lrc.tyI64 (Lrc.mkPrim Lrc.primWNot 0 0 [3])
+      (Lrc.mkVDecl 5 Lrc.tyTObj (Lrc.mkPrim Lrc.primBoxS 0 0 [4]) (Lrc.mkRet [5])))
+  let cell := Lrc.mkVDecl 6 Lrc.tyTObj (Lrc.mkCtor neg [1]) (Lrc.mkRet [6])
+  { f := fn, xs := [param 1], rets := [Lrc.tyTObj], ext := false
+    body := Lrc.mkVDecl 2 Lrc.tyU8 (Lrc.mkPrim Lrc.primIsScalar 0 0 [1]) (Lrc.mkIfW 2 imm cell) }
+
+-- intTag x: the tag of x's constructor. x is borrowed.
+def intTagDecl (fn posTag negTag : Nat) : Lrc.Decl :=
+  let tag := fun (slot n : Nat) => Lrc.mkVDecl slot Lrc.tyI64 (Lrc.mkLit (Int.ofNat n)) (Lrc.mkRet [Int.ofNat slot])
+  let imm := Lrc.mkVDecl 3 Lrc.tyI64 (Lrc.mkPrim Lrc.primUnboxS 0 0 [1])
+    (Lrc.mkVDecl 4 Lrc.tyI64 (Lrc.mkLit 0)
+      (Lrc.mkVDecl 5 Lrc.tyU8 (Lrc.mkPrim Lrc.primLt 0 0 [3, 4]) (Lrc.mkIfW 5 (tag 6 negTag) (tag 7 posTag))))
+  let cell := Lrc.mkVDecl 8 Lrc.tyI64 (Lrc.mkPrim Lrc.primTagOf 0 0 [1]) (Lrc.mkRet [8])
+  { f := fn, xs := [{ x := 1, ty := Lrc.tyTObj, borrow := true }], rets := [Lrc.tyI64], ext := false
+    body := Lrc.mkVDecl 2 Lrc.tyU8 (Lrc.mkPrim Lrc.primIsScalar 0 0 [1]) (Lrc.mkIfW 2 imm cell) }
+
+-- intMag x: the Nat in x's constructor (n of Int.ofNat n and of Int.negSucc n). x is borrowed.
+def intMagDecl (fn : Nat) : Lrc.Decl :=
+  let box := fun (slot word : Nat) =>
+    Lrc.mkVDecl slot Lrc.tyTObj (Lrc.mkPrim Lrc.primBox 0 0 [Int.ofNat word]) (Lrc.mkRet [Int.ofNat slot])
+  let imm := Lrc.mkVDecl 3 Lrc.tyI64 (Lrc.mkPrim Lrc.primUnboxS 0 0 [1])
+    (Lrc.mkVDecl 4 Lrc.tyI64 (Lrc.mkLit 0)
+      (Lrc.mkVDecl 5 Lrc.tyU8 (Lrc.mkPrim Lrc.primLt 0 0 [3, 4])
+        (Lrc.mkIfW 5 (Lrc.mkVDecl 6 Lrc.tyI64 (Lrc.mkPrim Lrc.primWNot 0 0 [3]) (box 7 6)) (box 8 3))))
+  let cell := Lrc.mkVDecl 9 Lrc.tyTObj (Lrc.mkProj 0 1) (Lrc.mkRet [9])
+  { f := fn, xs := [{ x := 1, ty := Lrc.tyTObj, borrow := true }], rets := [Lrc.tyTObj], ext := false
+    body := Lrc.mkVDecl 2 Lrc.tyU8 (Lrc.mkPrim Lrc.primIsScalar 0 0 [1]) (Lrc.mkIfW 2 imm cell) }
+
+private def checkedCtor (cx : Context) (label : String) (ref : Nat) (mask : List Bool)
+    (compact : Option (List Bool)) : Except String CtorLayout := do
+  let entry ← requireCtor cx.ctors ref
+  unless entry.layout.keep == mask || compact == some entry.layout.keep do throw s!"rsx_lrc:{label}:{ref}"
+  return entry.layout
+
+private structure WordLayout where
+  uint : CtorLayout
+  bv : CtorLayout
+  fin : CtorLayout
+  -- (wordOf, wordBox) under `Layout.words`: the value is the word, there is no tower to read or build
+  words : Option (Nat × Nat) := none
+
+private def wordLayout (cx : Context) (uint bv fin : Nat) : Except String WordLayout := do
+  let ctor := checkedCtor cx "uint64_layout"
+  return { uint := ← ctor uint [true] none
+           bv := ← ctor bv [true, true] (some [false, true])
+           fin := ← ctor fin [true, true, false] (some [false, true, false])
+           words := cx.words }
+
+private def WordLayout.bvField (layout : WordLayout) : Nat :=
+  if layout.bv.keep.headD false then 1 else 0
+
+private def WordLayout.finField (layout : WordLayout) : Nat :=
+  if layout.fin.keep.headD false then 1 else 0
+
+private def readBoxedWord (layout : WordLayout) (natWord x : Nat) (st : Block) : Nat × Block :=
+  match layout.words with
+  | some (wordOf, _) => word (call wordOf [x]) st
+  | none =>
+    let (b, st) := obj (Lrc.mkProj 0 x) st
+    let (f, st) := obj (Lrc.mkProj layout.bvField b) st
+    let (n, st) := obj (Lrc.mkProj layout.finField f) st
+    word (call natWord [n]) st
+
+private def boxUInt64 (layout : WordLayout) (wordNat value : Nat) (st : Block) : Nat × Block :=
+  match layout.words with
+  | some (_, wordBox) => obj (call wordBox [value]) st
+  | none =>
+    let (n, st) := obj (call wordNat [value]) st
+    let (modulus, st) := if layout.finField == 0 then (0, st) else literal 18446744073709551616 st
+    let (width, st) := if layout.bvField == 0 then (0, st) else literal 64 st
+    let (f, st) := obj (layout.fin.alloc [modulus, n, 0]) st
+    let (b, st) := obj (layout.bv.alloc [width, f]) st
+    obj (layout.uint.alloc [b]) st
+
+private def cacheWordDecls (cx : Context) (read box natWord wordNat uint bv fin : Nat) :
+    Except String (List Lrc.Decl) := do
+  let layout ← wordLayout cx uint bv fin
+  let (raw, rs) := readBoxedWord layout natWord 1 { next := 2 }
+  let (value, bs) := boxUInt64 layout wordNat 1 { next := 2 }
+  return [wordFn read [param 1] (ret rs raw),
+    { f := box, xs := [wordParam 1], rets := [Lrc.tyTObj], ext := false, body := ret bs value }]
+
+private def murmurConstant : Int := -4132994306676758123
+
+private def murmurShiftXor (w : Nat) (st : Block) : Nat × Block :=
+  let (shift, st) := wlit 47 st
+  let (top, st) := wprim Lrc.primWShr w shift st
+  wprim Lrc.primWXor w top st
+
+private def mixHashDecl (cx : Context) (fn natWord wordNat u64 bv fin : Nat) : Except String Lrc.Decl := do
+  let layout ← wordLayout cx u64 bv fin
+  let (h, st) := readBoxedWord layout natWord 1 { next := 3 }
+  let (value, st) := readBoxedWord layout natWord 2 st
+  -- Lean 4.14 mixHash uses XOR at the second step of mixing.
+  let (m, st) := wlit murmurConstant st
+  let (k, st) := wprim Lrc.primWMul value m st
+  let (k, st) := murmurShiftXor k st
+  let (k, st) := wprim Lrc.primWXor k m st
+  let (k, st) := wprim Lrc.primWXor h k st
+  let (hash, st) := wprim Lrc.primWMul k m st
+  let (result, st) := boxUInt64 layout wordNat hash st
+  return mkDecl fn [1, 2] (ret st result)
+
+-- Test the three UTF-8 width thresholds in ascending order. Both callers
+-- return one machine word (byte count or little-endian packed bytes).
+private def utf8ByWidth (cp next : Nat) (body : Nat → Block → Nat × Block) : Lrc.N :=
+  let result := fun width st =>
+    let (value, st) := body width st
+    ret st value
+  [(128, 1), (2048, 2), (65536, 3)].foldr (fun (limit, width) rest =>
+    let (limit, st) := wlit limit { next }
+    let (small, st) := wlt cp limit st
+    Lrc.reshapeRev st.rev (Lrc.mkIfW small (result width { next := st.next }) rest))
+    (result 4 { next })
+
+private def utf8Packed (cp width : Nat) (st : Block) : Nat × Block :=
+  if width == 1 then (cp, st)
+  else
+    let (shift, st) := wlit (Int.ofNat (6 * (width - 1))) st
+    let (head, st) := wprim Lrc.primWShr cp shift st
+    let lead := if width == 2 then 192 else if width == 3 then 224 else 240
+    let (lead, st) := wlit lead st
+    let initial := wprim Lrc.primWOr head lead st
+    (List.range (width - 1)).foldl (fun (packed, st) i =>
+      let (shift, st) := wlit (Int.ofNat (6 * (width - 2 - i))) st
+      let (b, st) := wprim Lrc.primWShr cp shift st
+      let (b, st) := word (Lrc.mkPrim Lrc.primMask 63 0 [Int.ofNat b]) st
+      let (leadBits, st) := wlit 128 st
+      let (b, st) := wprim Lrc.primWOr b leadBits st
+      let (shift, st) := wlit (Int.ofNat (8 * (i + 1))) st
+      let (b, st) := wprim Lrc.primWShl b shift st
+      wprim Lrc.primWOr packed b st) initial
+
+private def readChar (layout : WordLayout) (natWord xs : Nat) (st : Block) : Nat × Block :=
+  let (ch, st) := obj (Lrc.mkProj 0 xs) st
+  -- under `Layout.words` a Char is the box of its code point
+  if layout.words.isSome then word (Lrc.mkPrim Lrc.primUnbox 0 0 [Int.ofNat ch]) st
+  else
+    let (u32, st) := obj (Lrc.mkProj 0 ch) st
+    readBoxedWord layout natWord u32 st
+
+private def charsCase (nil cons : CtorLayout) (done more : Lrc.N) (next : Nat) : Lrc.N :=
+  Lrc.mkCase 1 Lrc.tyTObj
+    [Lrc.mkAltCtor nil.info done, Lrc.mkAltCtor cons.info more, Lrc.mkAltDefault (failBody next)]
+
+private def utf8LenDecl (layout : WordLayout) (fn natWord widthFn : Nat) (nil cons : CtorLayout) : Lrc.Decl :=
+  let (cp, st) := readChar layout natWord 1 { next := 3 }
+  let (width, st) := word (call widthFn [cp]) st
+  let (len, st) := wprim Lrc.primWAdd 2 width st
+  let (tail, st) := obj (Lrc.mkProj 1 1) st
+  let (res, st) := word (call fn [tail, len]) st
+  wordFn fn [param 1, wordParam 2] (charsCase nil cons (Lrc.mkRet [2]) (ret st res) 3)
+
+private def murmurFinish (h : Nat) (st : Block) : Lrc.N :=
+  let (h, st) := murmurShiftXor h st
+  let (m, st) := wlit murmurConstant st
+  let (h, st) := wprim Lrc.primWMul h m st
+  let (h, st) := murmurShiftXor h st
+  ret st h
+
+private def utf8HashDecl (layout : WordLayout) (fn natWord widthFn packedFn : Nat) (nil cons : CtorLayout) : Lrc.Decl :=
+  let args := [param 1, wordParam 2, wordParam 3, wordParam 4]
+  let (one, st) := wlit 1 { next := 5 }
+  let (empty, st) := wlt 4 one st
+  let (m, tailSt) := wlit murmurConstant { next := st.next }
+  let (tail, tailSt) := wprim Lrc.primWXor 2 3 tailSt
+  let (tail, tailSt) := wprim Lrc.primWMul tail m tailSt
+  let done := Lrc.reshapeRev st.rev (Lrc.mkIfW empty
+    (murmurFinish 2 { next := st.next }) (murmurFinish tail tailSt))
+  let (cp, st) := readChar layout natWord 1 { next := 5 }
+  let (width, st) := word (call widthFn [cp]) st
+  let (packed, st) := word (call packedFn [cp]) st
+  let (eight, st) := wlit 8 st
+  let (bits, st) := wprim Lrc.primWMul width eight st
+  let (bits, st) := wprim Lrc.primWAdd 4 bits st
+  let (low, st) := wprim Lrc.primWShl packed 4 st
+  let (block, st) := wprim Lrc.primWOr 3 low st
+  let (tail, st) := obj (Lrc.mkProj 1 1) st
+  let (sixtyFour, st) := wlit 64 st
+  let (partialBlock, st) := wlt bits sixtyFour st
+  let (res, partialSt) := word (call fn [tail, 2, block, bits]) { next := st.next }
+  let (m, fullSt) := wlit murmurConstant { next := st.next }
+  let (k, fullSt) := wprim Lrc.primWMul block m fullSt
+  let (k, fullSt) := murmurShiftXor k fullSt
+  let (k, fullSt) := wprim Lrc.primWMul k m fullSt
+  let (h, fullSt) := wprim Lrc.primWXor 2 k fullSt
+  let (h, fullSt) := wprim Lrc.primWMul h m fullSt
+  -- A UTF-8 character contributes at most 32 bits; a flush starts with
+  -- at least 32 buffered bits, so the carry shift is always in 8..32.
+  let (shift, fullSt) := wprim Lrc.primWSub sixtyFour 4 fullSt
+  let (carry, fullSt) := wprim Lrc.primWShr packed shift fullSt
+  let (bits, fullSt) := wprim Lrc.primWSub bits sixtyFour fullSt
+  let (value, fullSt) := word (call fn [tail, h, carry, bits]) fullSt
+  let more := Lrc.reshapeRev st.rev (Lrc.mkIfW partialBlock (ret partialSt res) (ret fullSt value))
+  wordFn fn args (charsCase nil cons done more 5)
+
+private def stringHashDecls (cx : Context) (fn natWord wordNat : Nat) (e : ExternRefs) :
+    Except String (List Lrc.Decl) := do
+  let layout ← wordLayout cx e.uint64MkRef e.bitVecOfFinRef e.finMkRef
+  let ctor := checkedCtor cx "string_hash_layout"
+  let _ ← ctor e.stringMkRef [true] none
+  let nil ← ctor e.listNilRef [false] none
+  let cons ← ctor e.listConsRef [false, true, true] none
+  let _ ← ctor e.charMkRef [true, false] none
+  let _ ← ctor e.uint32MkRef [true] none
+  unless nil.family == cons.family && nil.tag != cons.tag do throw "rsx_lrc:string_hash_list"
+  let widthFn := fn + 1
+  let packedFn := fn + 2
+  let lenFn := fn + 3
+  let hashFn := fn + 4
+  let (chars, st) := obj (Lrc.mkProj 0 1) { next := 2 }
+  let (emptyWord, st) := wlit 0 st
+  let (len, st) := word (call lenFn [chars, emptyWord]) st
+  let (m, st) := wlit murmurConstant st
+  let (h, st) := wprim Lrc.primWMul len m st
+  let (seed, st) := wlit 11 st
+  let (h, st) := wprim Lrc.primWXor seed h st
+  let (hash, st) := word (call hashFn [chars, h, emptyWord, emptyWord]) st
+  let (result, st) := boxUInt64 layout wordNat hash st
+  return [mkDecl fn [1] (ret st result),
+    wordFn widthFn [wordParam 1] (utf8ByWidth 1 2 fun n st => wlit (Int.ofNat n) st),
+    wordFn packedFn [wordParam 1] (utf8ByWidth 1 2 (utf8Packed 1)),
+    utf8LenDecl layout lenFn natWord widthFn nil cons, utf8HashDecl layout hashFn natWord widthFn packedFn nil cons]
+
+private def requireNatPredRefs : Option LitRefs → Except String LitRefs
+  | some l => .ok l
+  | none => .error "rsx_lrc:nat_pred_refs"
+
+private def natPredDecl (cx : Context) (fn target : Nat) : Except String Lrc.Decl := do
+  let l ← requireNatPredRefs cx.lit
+  let mkBranch := fun ref => do
+    let entry ← requireCtor cx.ctors ref
+    unless entry.layout.family == l.boolRef && entry.layout.keep.isEmpty do
+      throw s!"rsx_lrc:nat_pred_layout:{ref}"
+    return Lrc.mkVDecl 4 Lrc.tyTObj (entry.layout.alloc []) (Lrc.mkRet [4])
+  let yes ← mkBranch l.trueRef
+  let no ← mkBranch l.falseRef
+  return mkDecl fn [1, 2] (Lrc.mkVDecl 3 Lrc.tyU8 (Lrc.mkFap target [1, 2]) (Lrc.mkIfW 3 yes no))
+
+structure Program where
+  decls : List Lrc.Decl
+  typeIndex : Lrc.TypeIndex.Index := {}
+  entry : Nat
+  moreEntries : List Nat := []
+  imageFns : Nat := 0
+  globalFns : Nat := 0
+  directBase : Nat := 0
+  applyFn : Nat := 0
+  firstWideApply : Nat := 0
+  endWideApply : Nat := 0
+  firstCase : Nat := 0
+  endCase : Nat := 0
+  -- The Nat library's functions by operation and the generated successor function (`natDefs` below): the calls
+  -- the simplifier may evaluate on literal operands (lib/lrc/KnownApply.rsd `NatFoldOps`).
+  natOps : List (NatBinOp × Nat) := []
+  -- The library's equality and order by predicate (lib/lrc/LocalWords.rsd `NatFns`).
+  natPreds : List (NatBinPred × Nat) := []
+  natSucc : Option Nat := none
+  -- (wordOf, wordBox) under `Layout.words`: wordOf (wordBox w) is w (lib/lrc/KnownApply.rsd `boxUnboxPairs`).
+  wordFns : Option (Nat × Nat) := none
+  -- The generated scalar Nat → UInt64 reader, falling back to the hash library.
+  natWordFn : Option Nat := none
+  -- RSX references and their selected LRC functions before Wasm optimization.
+  rigidTargets : Std.HashMap Nat Nat := {}
+
+private def layoutNatPredLinks (refs : Option LitRefs) (preds : Std.HashMap NatBinPred Nat) :
+    List (Nat × Nat) :=
+  ((refs.map (·.preds)).getD []).filterMap fun (ref, p) =>
+    (preds[p]?).map fun fn => (ref, fn)
+
+private def natLinks (lib : NatLibrary) (refs : Option LitRefs) :
+    Except String (Std.HashMap Nat Nat × Option Nat × Option Nat × List (Nat × Nat)) := do
+  let decls := lib.decls.foldl (fun m d => m.insert d.f d)
+    ({} : Std.HashMap Nat Lrc.Decl)
+  let check := fun fn result => do
+    let some d := decls[fn]? | throw s!"rsx_lrc:nat_library:{fn}"
+    unless fn < lib.imageFns && !d.ext && d.xs.map (·.ty) == [Lrc.tyTObj, Lrc.tyTObj] && d.rets == [result] do
+      throw s!"rsx_lrc:nat_library:{fn}"
+  let mut roots : Std.HashMap NatBinOp Nat := {}
+  for (op, fn) in lib.ops do
+    check fn Lrc.tyTObj
+    if roots.contains op then throw s!"rsx_lrc:nat_library:{fn}"
+    roots := roots.insert op fn
+  let mut preds : Std.HashMap NatBinPred Nat := {}
+  for (pred, fn) in lib.preds do
+    check fn Lrc.tyU8
+    if preds.contains pred then throw s!"rsx_lrc:nat_library:{fn}"
+    preds := preds.insert pred fn
+  let links : Std.HashMap Nat Nat := ((refs.map (·.ops)).getD []).foldl (fun m (ref, op) =>
+    match roots[op]? with
+    | some fn => m.insert ref fn
+    | none => m) {}
+  return (links, roots[NatBinOp.add]?, roots[NatBinOp.sub]?, layoutNatPredLinks refs preds)
+
+-- The dense prefix of Code consists of closed globals. Every subsequent
+-- code object denotes a lambda, including those with no captured slots.
+-- The callback's public edges are boxed functions. Retain their arities so
+-- a nullary edge is called, not returned as an unsaturated closure. The
+-- constructor edge takes the full telescope, including erased parameters,
+-- exactly as an ordinary constructor PAP does.
+private def nativeEntriesGo (ds : Std.HashMap Nat Lrc.Decl) (ctors : Std.HashMap Nat CtorEntry)
+    (links : List (Nat × Nat)) (entries : Std.HashMap Nat NativeEntry) :
+    Except String (Std.HashMap Nat NativeEntry) :=
+  match links with
+  | [] => pure entries
+  | (ref, fn) :: rest => do
+      if entries.contains ref then throw s!"rsx_lrc:native_duplicate:{ref}"
+      let some d := ds[fn]? | throw s!"rsx_lrc:native_target:{ref}:{fn}"
+      unless !d.ext && d.xs.all (fun p => p.ty == Lrc.tyTObj) && d.rets == [Lrc.tyTObj] do
+        throw s!"rsx_lrc:native_signature:{ref}:{fn}"
+      if let some c := ctors[ref]? then
+        unless d.xs.length == c.layout.keep.length do
+          throw s!"rsx_lrc:native_constructor_arity:{ref}:{fn}"
+      nativeEntriesGo ds ctors rest (entries.insert ref { fn, arity := d.xs.length })
+  termination_by links.length
+  decreasing_by simp_wf
+
+private def nativeEntries (decls : List Lrc.Decl) (links : List (Nat × Nat))
+    (ctors : Std.HashMap Nat CtorEntry) : Except String (Std.HashMap Nat NativeEntry) :=
+  nativeEntriesGo (decls.foldl (fun m d => m.insert d.f d) {}) ctors links {}
+
+-- Cache validation is a separate optional pass after ordinary constructor
+-- metadata has been built, as in Lean 4.14 Lean/Compiler/IR/Basic.lean (CtorInfo).
+private def checkCtorCache (layout : Layout) (natives : Std.HashMap Nat NativeEntry)
+    (families : Std.HashMap (Nat × Nat) (Nat × Nat)) (ctor : CtorLayout) :
+    Except String (Std.HashMap (Nat × Nat) (Nat × Nat)) := do
+  if let some cache := ctor.cache then
+    unless layout.cacheWord.isSome do throw "rsx_lrc:cache_word"
+    let kept := ctor.keep.count true
+    unless cache.objects < 256 do throw s!"rsx_lrc:cache_capacity:{ctor.ref}"
+    match cache.field with
+    | some field =>
+      unless kept == cache.objects + 1 && field < kept do
+        throw s!"rsx_lrc:cache_field:{ctor.ref}"
+    | none =>
+      unless kept == cache.objects do throw s!"rsx_lrc:cache_field:{ctor.ref}"
+      unless natives.contains ctor.ref do throw s!"rsx_lrc:cache_producer:{ctor.ref}"
+    let key := (cache.family, ctor.tag)
+    if let some (objects, ref) := families[key]? then
+      unless cache.objects == objects do throw s!"rsx_lrc:cache_alias:{ctor.ref}:{ref}"
+    else return families.insert key (cache.objects, ctor.ref)
+  return families
+
+private def checkCaches (layout : Layout) (natives : Std.HashMap Nat NativeEntry) : Except String Unit := do
+  let _ ← layout.ctors.foldlM (checkCtorCache layout natives) {}
+  return ()
+
+private def needsHashWords (layout : Layout) : Bool :=
+  layout.mixHash.isSome || layout.stringHash.isSome || layout.cacheWord.isSome
+
+private def nativeHashCount (layout : Layout) : Nat :=
+  (if layout.mixHash.isSome then 1 else 0) + (if layout.stringHash.isSome then 5 else 0) +
+    (if needsHashWords layout then 3 else 0) + (if layout.cacheWord.isSome then 2 else 0)
+
+private def selectedHashDecls (binding : Option α) (emit : α → Except String (List Lrc.Decl)) :
+    Except String (List Lrc.Decl) :=
+  match binding with
+  | some value => emit value
+  | none => pure []
+
+private def nativeHashDecls (layout : Layout) (cx : Context) (nat : Option NatLibrary)
+    (runtime : List Lrc.Decl) (mixFn stringFn afterHash : Nat) : Except String (List Lrc.Decl) :=
+  if needsHashWords layout then do
+    let some digitsFn := nat.bind (·.wordDigits) | throw "rsx_lrc:word_digits"
+    unless runtime.any (fun d =>
+        d.f == digitsFn && !d.ext && d.xs.map (·.ty) == [Lrc.tyI64] && d.rets == [Lrc.tyTObj]) do
+      throw "rsx_lrc:word_digits"
+    let natWord := afterHash + 1
+    let wordNat := afterHash + 2
+    let mix ← selectedHashDecls layout.mixHash fun (_, u64, bv, fin) => do
+      return [← mixHashDecl cx mixFn natWord wordNat u64 bv fin]
+    let strings ← selectedHashDecls layout.stringHash fun (_, e) =>
+      stringHashDecls cx stringFn natWord wordNat e
+    let caches ← selectedHashDecls layout.cacheWord fun (u64, bv, fin) =>
+      cacheWordDecls cx (afterHash + 3) (afterHash + 4) natWord wordNat u64 bv fin
+    pure (mix ++ strings ++ [limbWordDecl afterHash, natWordDecl natWord afterHash,
+      wordNatDecl wordNat digitsFn] ++ caches)
+  else pure []
+
+private def checkNativeHashSlots (count : Nat) (decls : List Lrc.Decl) : Except String Unit := do
+  unless decls.length == count do throw "rsx_lrc:native_slot"
+
+/-! ### String literals -/
+
+-- the literals met so far, each by the numbers of its characters: their places, and themselves, the last first
+private structure TextTable where
+  places : Std.HashMap (List Nat) Nat := {}
+  rev : List (List Nat) := []
+
+-- The member that the terms have for literal i: above every member of an input and the tag of one
+-- (semantics/Rsx/Lower.rsd `casesOnTag`).
+private def textMember (i : Nat) : Nat := 2 * recTagStride + i
+
+-- the numbers of the characters of a literal's list, behind `rev`, the last first
+private def TextLiterals.chars (t : TextLiterals) : List Nat → DExpr → Option (List Nat)
+  | rev, .apply (.ctor r) _ => if r == t.nil then some rev.reverse else none
+  | rev, .apply (.apply (.apply (.ctor r) _) (.apply (.rigid c) (.lit n))) rest =>
+    if r == t.cons && c == t.char && decide n.isValidChar then t.chars (n :: rev) rest else none
+  | _, _ => none
+
+-- A term with its literals replaced, and the characters written in it, each by its number. `none`: it has neither, and
+-- stays the object that other terms share.
+private def TextLiterals.replace (t : TextLiterals) : DExpr → StateM TextTable (Option DExpr)
+  | .apply g a => do
+    let whole : Option DExpr ← match g, a with
+      | .ctor r, _ => match (if r == t.stringMk then t.chars [] a else none) with
+        | none => pure none
+        | some cs => fun table => match table.places[cs]? with
+          | some i => (some (.rigid (textMember i)), table)
+          | none =>
+            let i := table.places.size
+            (some (.rigid (textMember i)), { places := table.places.insert cs i, rev := cs :: table.rev })
+      | .rigid r, .lit n => pure (if r == t.char && decide n.isValidChar then some a else none)
+      | _, _ => pure none
+    if whole.isSome then return whole
+    let g' ← t.replace g
+    let a' ← t.replace a
+    return if g'.isNone && a'.isNone then none else some (.apply (g'.getD g) (a'.getD a))
+  | .letE val body => do
+    let val' ← t.replace val
+    let body' ← t.replace body
+    return if val'.isNone && body'.isNone then none else some (.letE (val'.getD val) (body'.getD body))
+  | _ => return none
+
+-- The program's terms with the literals replaced, and the bodies of the literals' declarations.
+private def textConstants (literals : Option TextLiterals) (code : List Code) (root : DExpr) (rest : List (Nat × DExpr)) :
+    List Code × DExpr × List (Nat × DExpr) × List Lrc.N :=
+  match literals with
+  | none => (code, root, rest, [])
+  | some t =>
+    let term : DExpr → StateM TextTable DExpr := fun e => return (← t.replace e).getD e
+    let all : StateM TextTable (List Code × DExpr × List (Nat × DExpr)) := do
+      let code ← code.mapM fun (c : Code) => do return { c with body := ← term c.body }
+      let root ← term root
+      let rest ← rest.mapM fun ((arity, e) : Nat × DExpr) => do return (arity, ← term e)
+      return (code, root, rest)
+    let ((code, root, rest), table) := all {}
+    (code, root, rest, table.rev.reverse.map t.body)
+
+-- The literals' declarations, the first of them `first`, each with its member. The members are the lowering's own: they
+-- are routes of these terms, and no reference of the input that a native stands for (`Program.rigidTargets`).
+private def textDecls (first : Nat) (texts : List Lrc.N) : List Lrc.Decl × List (Nat × Nat) :=
+  (texts.enum.map fun (i, body) => mkDecl (first + i) [] body, texts.enum.map fun (i, _) => (textMember i, first + i))
+
+set_option maxHeartbeats 2000000 in
+def lowerEntries (globals : Nat) (code : List Code) (inputs : Nat)
+    (root : DExpr) (rest : List (Nat × DExpr))
+    (layout : Layout := {}) (nat : Option NatLibrary := none)
+    (natives : Nat → Layout → Except String (List Lrc.Decl × List (Nat × Nat)) :=
+      fun _ _ => pure ([], [])) (groupedApps : Bool := false)
+    (checkRigidRoutes : Bool := false) :
+    Except String Program := do
+  let (code, root, rest, texts) := textConstants layout.textLiterals code root rest
+  let len := code.length
+  if globals > len then throw "rsx_lrc:global_count"
+  let (base, imageFns, runtime, natOps, add, sub, preds) ← match nat with
+    | none => pure (0, 0, [], {}, none, none, [])
+    | some lib => do
+      let base := lib.decls.foldl (fun n d => max n (d.f + 1)) (lib.imageFns + Lrc.nHelpers)
+      let (links, add, sub, preds) ← natLinks lib layout.lit
+      pure (base, lib.imageFns, lib.decls, links, add, sub, preds)
+  -- the library's own equality (`natLinks` above checked its signature and that it is listed once)
+  let natBeqFn := nat.bind fun lib => (lib.preds.find? fun (p, _) => p == NatBinPred.beq).map Prod.snd
+  let applyFn := base + len
+  let (ctors, firstCase) := numberCtorEntries layout.ctors (applyFn + 1)
+  let cases := numberCaseEntries layout sub firstCase
+  let firstNatRec := firstCase + cases.length
+  let natRecs := (cases.filter fun (_, c) =>
+    layout.rawRecs.contains (c.rule.recRef - recTagStride) &&
+    layout.lit.any fun l => l.natRef == c.rule.famRef).enum.map
+    fun (i, (_, c)) => ({ rule := c.rule, fn := firstNatRec + i : CaseEntry })
+  let firstListRec := firstNatRec + natRecs.length
+  let listRecs := (layout.listCtors.toList.flatMap fun (nilRef, consRef) =>
+    cases.filter fun (_, c) =>
+      layout.rawRecs.contains (c.rule.recRef - recTagStride) &&
+      (listRecMinors nilRef consRef c.rule).isSome).enum.map
+    fun (i, (_, c)) => ({ rule := c.rule, fn := firstListRec + i : CaseEntry })
+  let firstNestedRec := firstListRec + listRecs.length
+  let nestedRecs := layout.nestedListRecs.filter fun n =>
+    layout.rawRecs.contains n.mainRaw || layout.rawRecs.contains n.auxRaw
+  let nestedRecEntries : List NestedRecEntry := nestedRecs.enum.map fun (i, n) =>
+    { nested := n, mainFn := firstNestedRec + 2 * i, auxFn := firstNestedRec + 2 * i + 1 }
+  let firstFold := firstNestedRec + 2 * nestedRecEntries.length
+  let (firstExtern, revFolds) := layout.nestedFolds.foldl (fun (start, rev) f =>
+    (start + f.families.length, (start, f) :: rev)) (firstFold, [])
+  let folds := revFolds.reverse
+  let natSucc := add.map fun _ => firstExtern
+  let firstPred := firstExtern + (if natSucc.isSome then 1 else 0)
+  let rigidFns := preds.enum.foldl (fun m (i, (ref, _)) => m.insert ref (firstPred + i)) natOps
+  let platformFn := firstPred + preds.length
+  let rigidFns := layout.platformBits.elim rigidFns fun (ref, _, _) => rigidFns.insert ref platformFn
+  let mixFn := platformFn + (if layout.platformBits.isSome then 1 else 0)
+  let rigidFns := layout.mixHash.elim rigidFns fun (ref, _, _, _) => rigidFns.insert ref mixFn
+  let stringFn := mixFn + (if layout.mixHash.isSome then 1 else 0)
+  let rigidFns := layout.stringHash.elim rigidFns fun (ref, _) => rigidFns.insert ref stringFn
+  let afterHash := stringFn + (if layout.stringHash.isSome then 5 else 0)
+  -- The native library's decls begin where the entry would have stood: the fn
+  -- index after every table above, computed from the sizes before cx exists.
+  let hashCount := nativeHashCount layout
+  -- The two workers of `Layout.words` stand after the hash workers, before the native library.
+  let words := if layout.words then some (mixFn + hashCount, mixFn + hashCount + 1) else none
+  let wordsEnd := mixFn + hashCount + (if layout.words then 2 else 0)
+  let ctorTable := indexCtorEntries ctors
+  -- The four workers of `Layout.ints` stand after those, before the native library; the two constructors are
+  -- linked to the first two as natives.
+  let intWorkers ← match layout.ints with
+    | none => pure none
+    | some (posRef, negRef) => do
+      let p ← requireCtor ctorTable posRef "int_layout"
+      let n ← requireCtor ctorTable negRef "int_layout"
+      unless p.layout.keep == [true] && n.layout.keep == [true] && p.layout.cache.isNone && n.layout.cache.isNone &&
+          p.layout.family == n.layout.family && p.layout.tag != n.layout.tag do
+        throw "rsx_lrc:int_layout"
+      pure (some (p.layout, n.layout))
+  let firstFree := wordsEnd + (if intWorkers.isSome then 4 else 0)
+  let intFns := intWorkers.map fun _ => (wordsEnd, wordsEnd + 1, wordsEnd + 2, wordsEnd + 3)
+  let intDecls := match intWorkers with
+    | some (p, n) => [intOfNatDecl wordsEnd p.info, intNegSuccDecl (wordsEnd + 1) n.info,
+        intTagDecl (wordsEnd + 2) p.tag n.tag, intMagDecl (wordsEnd + 3)]
+    | none => []
+  let (nativeDecls, nativeLinks) ← natives firstFree { layout with wordFns := words, intFns, applyFn := some applyFn }
+  let (literalDecls, literalLinks) := textDecls (firstFree + nativeDecls.length) texts
+  let nativeDecls := nativeDecls ++ literalDecls
+  let nativeLinks := nativeLinks ++ (match intWorkers with
+    | some (p, n) => [(p.ref, wordsEnd), (n.ref, wordsEnd + 1)]
+    | none => [])
+  let rigidFns := nativeLinks.foldl (fun m (ref, fn) => m.insert ref fn) rigidFns
+  -- A case worker hands a minor the constructor's fields but never its
+  -- induction hypotheses: link it for a recursor only when no constructor
+  -- carries any. Recursors with hypotheses are refused as unbound rigids
+  -- unless a shaped worker (nat, list, nested, fold) overrides the raw key.
+  let rigidFns := cases.foldl (fun m (_, c) =>
+    let raw := c.rule.recRef - recTagStride
+    if layout.rawRecs.contains raw && c.rule.ctors.all (·.nihs == 0) then m.insert raw c.fn else m) rigidFns
+  let rigidFns := natRecs.foldl (fun m c => m.insert (c.rule.recRef - recTagStride) c.fn) rigidFns
+  let rigidFns := listRecs.foldl (fun m c => m.insert (c.rule.recRef - recTagStride) c.fn) rigidFns
+  let rigidFns := nestedRecEntries.foldl (fun m e =>
+    (m.insert e.nested.mainRaw e.mainFn).insert e.nested.auxRaw e.auxFn) rigidFns
+  let rigidFns := folds.foldl (fun m (start, f) => m.insert f.raw (start + f.major)) rigidFns
+  let nativeFns ← nativeEntries (runtime ++ nativeDecls ++ intDecls) nativeLinks ctorTable
+  -- the literals' entries behind those of the natives, by the same checks
+  let nativeFns ← nativeEntriesGo (literalDecls.foldl (fun m d => m.insert d.f d) {}) ctorTable literalLinks nativeFns
+  checkCaches layout nativeFns
+  let cx : Context := { code := code.toArray, globals, base, applyFn, groupedApps, lit := layout.lit, rigidFns
+                        wideFamilies := wideCtorFamilies layout.ctors
+                        nativeFns
+                        cacheWord := layout.cacheWord.map fun _ => (afterHash + 3, afterHash + 4)
+                        words
+                        ints := intWorkers.map fun (p, n) =>
+                          (p.family, p.ref, n.ref, n.tag, wordsEnd + 2, wordsEnd + 3)
+                        natSucc, natSub := sub, natBeq := natBeqFn, carrierCases := layout.carrierCases
+                        ctors := ctorTable
+                        cases := cases.foldl (fun m (r, c) => m.insert r c) {} }
+  let _ ← if checkRigidRoutes then
+    validateExecutableRigidRoutes cx code root rest
+  else
+    .ok ()
+  let defs ← code.enum.mapM (fun (f, c) => emitCode cx f c)
+  let entry := firstFree + nativeDecls.length
+  let firstWideApply := if groupedApps then entry + rest.length + 1 else 0
+  let caseRows ← cases.mapM fun (_, c) => caseDecl cx firstWideApply c
+  let natRecRows ← natRecs.mapM fun c => natRecDecl cx firstWideApply c
+  let listRecRows ← emitListRecRows cx firstWideApply layout listRecs
+  let nestedRecRows ← nestedRecEntries.mapM fun e => do
+    let mainDecl ← nestedMainRecDecl cx firstWideApply e
+    let auxDecl ← nestedAuxRecDecl cx firstWideApply e
+    pure [mainDecl, auxDecl]
+  let foldRows ← folds.mapM fun (start, f) => foldDecls cx firstWideApply start f
+  let foldWidth := layout.nestedFolds.foldl (fun width f =>
+    f.minors.foldl (fun n m => max n (m.ctor.nfields + m.ctor.nihs)) width) 1
+  let nestedWidth := nestedRecEntries.foldl (fun width e =>
+    max width (max (e.nested.node.nfields + e.nested.node.nihs) (e.nested.cons.nfields + e.nested.cons.nihs))) foldWidth
+  let maxWidth := if groupedApps then
+    max nestedWidth ((caseRows ++ natRecRows ++ listRecRows).foldl (fun width (_, n) => max width n) 1)
+  else 1
+  let wideDefs := (List.range (maxWidth - 1)).map (fun i => applyDecl (firstWideApply + i) (i + 2))
+  let caseDefs := caseRows.map (·.1)
+  let natRecDefs := natRecRows.map (·.1)
+  let listRecDefs := listRecRows.map (·.1)
+  let nestedRecDefs := nestedRecRows.flatten
+  let ctorDefs ← (ctors.filter fun c => !c.layout.keep.isEmpty).mapM (ctorDecl cx)
+  let natDefs := (add.map fun op =>
+    let (value, st) := changeOne op 1 { next := 2 }
+    mkDecl firstExtern [1] (ret st value)).toList
+  let predDefs ← preds.enum.mapM fun (i, (_, target)) => natPredDecl cx (firstPred + i) target
+  let externDefs ← match layout.platformBits with
+    | some (_, ctor, bits) => do pure [← platformBitsDecl cx platformFn ctor bits]
+    | none => pure []
+  let hashDefs ← nativeHashDecls layout cx nat runtime mixFn stringFn afterHash
+  checkNativeHashSlots hashCount hashDefs
+  let hashDefs := hashDefs ++ (match words with
+    | some (wordOf, wordBox) => [wordOfDecl wordOf, wordBoxDecl wordBox]
+    | none => []) ++ intDecls
+  let firstText := entry + rest.length + 1 + wideDefs.length
+  let entries ← ((inputs, root) :: rest).enum.mapM fun (i, (arity, body)) => do
+    let xs := parameters arity
+    match layout.rootText.bind (·.roots.get? i) with
+    | some rows => emitRoot cx (entry + i) firstText rows arity body
+    | none => emitBody cx (entry + i) xs xs arity body
+  let textDefs ← match layout.rootText with
+    | some text => rootTextDecls cx layout.oneField text firstText
+    | none => pure []
+  return { decls := runtime ++ defs ++ [applyDecl applyFn 1] ++ ctorDefs ++ caseDefs ++ natRecDefs ++ listRecDefs ++ nestedRecDefs ++ foldRows.flatten ++ natDefs ++
+             predDefs ++ externDefs ++ hashDefs ++ nativeDecls ++ entries ++ wideDefs ++ textDefs,
+           typeIndex := layout.typeIndex, entry, moreEntries := entries.drop 1 |>.map (·.f), imageFns, globalFns := globals
+           directBase := base, applyFn, firstCase, endCase := firstExtern,
+           firstWideApply, endWideApply := firstWideApply + wideDefs.length,
+           natOps := (nat.map (·.ops)).getD [], natPreds := (nat.map (·.preds)).getD [], natSucc, wordFns := words,
+           natWordFn := scalarNatWord? firstFree nativeDecls <|>
+             (if needsHashWords layout then some (afterHash + 1) else none),
+           rigidTargets := rigidFns }
+
+def lower (globals : Nat) (code : List Code) (inputs : Nat)
+    (root : DExpr) (layout : Layout := {}) (nat : Option NatLibrary := none)
+    (natives : Nat → Layout → Except String (List Lrc.Decl × List (Nat × Nat)) :=
+      fun _ _ => pure ([], [])) :
+    Except String Program :=
+  lowerEntries globals code inputs root [] layout nat natives
+
+end Rsx.LowerLrc

@@ -999,35 +999,3 @@ end Necessity
 
 end NfCompose.Rec
 
-#print axioms NfCompose.Rec.TreeSig.induction
-#print axioms NfCompose.Rec.TreeSig.fold_eq
-#print axioms NfCompose.Rec.TreeSig.eq_fold
-#print axioms NfCompose.Rec.TreeSig.fold_fusion
-#print axioms NfCompose.Rec.recModel_profile
-#print axioms NfCompose.Rec.recModel_rho_none_iff
-#print axioms NfCompose.Rec.recModel_rho_path
-#print axioms NfCompose.Rec.hopCorrect_of_rel
-#print axioms NfCompose.Rec.hopCorrect_of_localSquares
-#print axioms NfCompose.Rec.hopCorrect_of_fusion
-#print axioms NfCompose.Rec.TreeSig.step_induction
-#print axioms NfCompose.Rec.clockHopCorrect_of_stepRel
-#print axioms NfCompose.Rec.Necessity.step_loc_needed
-#print axioms NfCompose.Rec.Necessity.step_loc_fails
-#print axioms NfCompose.Rec.Necessity.step_rp_needed
-#print axioms NfCompose.Rec.Necessity.step_root_needed
-#print axioms NfCompose.Rec.Necessity.step_eq_needed
-#print axioms NfCompose.Rec.Necessity.correct_hop
-#print axioms NfCompose.Rec.Necessity.ok_profile
-#print axioms NfCompose.Rec.Necessity.sq_needed
-#print axioms NfCompose.Rec.Necessity.admB_needed
-#print axioms NfCompose.Rec.Necessity.rp_needed
-#print axioms NfCompose.Rec.Necessity.rep_needed
-#print axioms NfCompose.Rec.Necessity.eq_needed
-#print axioms NfCompose.Rec.Necessity.semA_needed
-#print axioms NfCompose.Rec.Necessity.evalB_needed
-#print axioms NfCompose.Rec.Necessity.qkids_needed
-#print axioms NfCompose.Rec.Necessity.qf_needed
-#print axioms NfCompose.Rec.Necessity.as_needed
-#print axioms NfCompose.Rec.Necessity.rt_needed
-#print axioms NfCompose.Rec.Necessity.rp_needed'
-#print axioms NfCompose.Rec.Necessity.path_rho

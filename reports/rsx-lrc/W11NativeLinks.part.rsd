@@ -1,0 +1,397 @@
+-- provenance: ours (searched: lib/rt and semantics/Rsx: the available arithmetic workers need erased argument positions and W11 fast-path keys)
+namespace Rsx.LowerCode
+
+open Rsx.LowerLrc
+
+-- These boxed word rows have a Lean and Wasmtime differential.
+private def wordKeys : List (List String) :=
+  [["UInt64", "ofNat"], ["UInt64", "toNat"], ["UInt64", "toUSize"], ["UInt64", "toBitVec"],
+   ["UInt64", "add"], ["UInt64", "mul"], ["UInt64", "div"], ["UInt64", "mod"],
+   ["UInt64", "land"], ["UInt64", "xor"], ["UInt64", "shiftRight"],
+   ["USize", "land"], ["USize", "sub"], ["USize", "toBitVec"],
+   ["UInt32", "ofNat"], ["UInt32", "toNat"], ["UInt32", "toBitVec"],
+   ["UInt32", "lor"], ["UInt32", "mod"], ["UInt32", "shiftLeft"], ["UInt32", "toUInt8"],
+   ["UInt8", "ofNat"], ["UInt8", "toUInt32"], ["UInt8", "land"], ["UInt8", "toBitVec"]]
+
+-- The constructor of a fixed-width family is `mk` in Lean 4.14 and `ofBitVec` in Lean 4.36 (that toolchain's
+-- Init/Prelude.lean: `structure UInt8 where ofBitVec :: toBitVec : BitVec 8`). The environment says which:
+-- `ofBitVec` where it has that name and no `mk`, `mk` everywhere else. The layout checks what the name resolves
+-- to as a constructor of that tower (reports/rsx-lrc `builtinWordCtors`).
+private def wordCtorName (pick : List String → Option Nat) (family : String) : List String :=
+  if (pick [family, "mk"]).isNone && (pick [family, "ofBitVec"]).isSome then [family, "ofBitVec"]
+  else [family, "mk"]
+
+private def wordCtor (pick : List String → Option Nat) : ScalarKind → Option (List String)
+  | .u8 => some (wordCtorName pick "UInt8")
+  | .u16 => some (wordCtorName pick "UInt16")
+  | .u32 => some (wordCtorName pick "UInt32")
+  | .u64 => some (wordCtorName pick "UInt64")
+  | .usize => some (wordCtorName pick "USize")
+  | _ => none
+
+
+-- IO-0: direct host callbacks for the four W11 IO externs. The callback
+-- owns construction of the whole IO result object; these declarations only
+-- forward the runtime arguments through the exported `rsd_io` table.
+private def ioHostDecl (f arity slot : Nat) : Lrc.Decl :=
+  let xs := (List.range arity).map fun i => { x := i + 1, ty := Lrc.tyTObj, borrow := false : Lrc.Param }
+  let result := arity + 1
+  { f, xs, rets := [Lrc.tyTObj], ext := false,
+    body := Lrc.mkVDecl result Lrc.tyTObj
+      (Lrc.mkPrim Lrc.primIOHost slot 0 ((List.range arity).map fun i => Int.ofNat (i + 1)))
+      (Lrc.mkRet [Int.ofNat result]) }
+
+private def ioHostLinks (first : Nat) (binds : List (Nat × Nat × Nat)) : List Lrc.Decl × List (Nat × Nat) :=
+  (binds.enum.map fun (i, spec) =>
+    let (ref, slot, arity) := spec
+    ioHostDecl (first + i) arity slot,
+   binds.enum.map fun (i, spec) => (spec.1, first + i))
+
+private def ioHostKeys : List (List String × Nat × Nat) :=
+  [(["IO", "Process", "spawn"], 0, 2),
+   (["IO", "Process", "Child", "wait"], 1, 3),
+   (["IO", "FS", "Handle", "mk"], 2, 3),
+   (["IO", "FS", "Handle", "read"], 3, 3)]
+
+
+-- Identity reads. Lean's `withPtrEq a b k h` (`h : a = b → k () = true`) and `withPtrAddr a k h`
+-- (`h : ∀ u₁ u₂, k u₁ = k u₂`, Init/Util.lean) have the bodies `k ()` and `k 0`; Lean's compiler puts a test of the
+-- two pointers in front of the first and hands the second the object's address. Each call carries the proof that
+-- the continuation's value does not depend on the answer. The two natives below are those compiled forms
+-- (lib/lrc/Prim.rsd `sameWordBody`, `wordOfBody`); semantics/NF/LrcIdentityReads.lean states what they rest on.
+-- A checker's equality and its memo tables go through these two: with the bodies alone every address is 0, and
+-- con-leche's equality then compares two structures in full at every node (ConLeche/Kernel/Expr.lean `enterBeq`).
+-- `withPtrEq` is right only at a type whose values hold no types or type formers, which Lean's compiler checks at
+-- every use (Lean.Compiler.LCNF.checkWithPtrEqType); the exporter makes the same check and leaves a use that fails
+-- it with the definition's body (reports/frontend-boot/ExportMarks436.lean `identityReadsChecked`).
+-- The masks are the telescopes: the type arguments and the proof are not kept.
+private def ptrEqKeys : List (List String) := [["withPtrEq"]]
+private def ptrAddrKeys : List (List String) := [["withPtrAddr"]]
+private def ptrMasks : List (List String × List Bool) :=
+  ptrEqKeys.map (fun key => (key, [false, true, true, true, false])) ++
+    ptrAddrKeys.map (fun key => (key, [false, false, true, true, false]))
+
+-- a and b are read; k is applied through the apply worker
+private def ptrEqDecl (f applyFn : Nat) (yes : Lrc.CtorInfo) : Lrc.Decl :=
+  { f, xs := [{ x := 1, ty := Lrc.tyTObj, borrow := true }, { x := 2, ty := Lrc.tyTObj, borrow := true },
+              { x := 3, ty := Lrc.tyTObj, borrow := false }],
+    rets := [Lrc.tyTObj], ext := false, body := Lrc.sameWordBody applyFn yes }
+
+-- a is read; k is applied through the apply worker
+private def ptrAddrDecl (f applyFn wordBox : Nat) : Lrc.Decl :=
+  { f, xs := [{ x := 1, ty := Lrc.tyTObj, borrow := true }, { x := 2, ty := Lrc.tyTObj, borrow := false }],
+    rets := [Lrc.tyTObj], ext := false, body := Lrc.wordOfBody applyFn wordBox }
+
+private def ptrLinks (eqRefs addrRefs : List Nat) (trueRef : Nat) : NativeBuilder := fun first layout => do
+  if eqRefs.isEmpty && addrRefs.isEmpty then return ([], [])
+  let some applyFn := layout.applyFn | throw "rsx_lrc:ptr_apply_worker"
+  let eqDecls ← if eqRefs.isEmpty then pure [] else do
+    let yes ← builtinCtor layout trueRef []
+    pure [ptrEqDecl first applyFn yes]
+  let addrFn := first + eqDecls.length
+  let addrDecls ← if addrRefs.isEmpty then pure [] else
+    match layout.wordFns with
+    | some (_, wordBox) => pure [ptrAddrDecl addrFn applyFn wordBox]
+    | none => throw "rsx_lrc:ptr_addr_word_layout"
+  return (eqDecls ++ addrDecls, eqRefs.map (fun ref => (ref, first)) ++ addrRefs.map (fun ref => (ref, addrFn)))
+
+-- The string leaf table has one dotted name. Keep that keying explicit and computable:
+-- the kernel can evaluate this finite branch, unlike the well-founded `String.splitOn` scan.
+private def stringLeafKey (leaf : String) : List String :=
+  if leaf == "Internal.append" then ["String", "Internal", "append"] else ["String", leaf]
+
+-- Lean's functions on Strings that its runtime implements, each with a native for a String that is its UTF-8 bytes
+-- (reports/rsx-lrc/LowerLrcStringLinks.rsd `textNative`), and the function that a literal's characters are written with.
+private def textKeys : List (List String) :=
+  ["length", "utf8ByteSize", "toUTF8", "fromUTF8", "push", "append", "get", "get!", "get'", "get?", "next", "next'", "prev",
+   "atEnd", "extract", "set", "decEq", "decLt", "hash", "getUtf8Byte"].map (["String", ·]) ++
+    [["String", "Pos", "isValid"], ["Char", "ofNat"]]
+
+-- The fixed-width families of the word layout (semantics/Rsx/LowerLrc.rsd `Layout.words`).
+private def wordTypes : List (String × ScalarKind) :=
+  [("UInt8", .u8), ("UInt16", .u16), ("UInt32", .u32), ("UInt64", .u64), ("USize", .usize)]
+
+-- Under the word layout a comparison is a native: its source body takes both BitVecs apart, which that layout
+-- would first have to build.
+private def wordCompareKeys : List (List String) :=
+  wordTypes.flatMap fun (t, _) => [[t, "decEq"], [t, "decLt"], [t, "decLe"]]
+
+-- Under the word layout every row the scalar table has for the fixed-width integers is bound
+-- (semantics/Rsx/LowerLrcScalars.rsd `scalarRows`, at the source edge reports/rsx-lrc/LowerLrcScalarLinks.rsd
+-- `sourceScalarRows`): `first`, the keys the route has always bound, in their order, then the families' other
+-- rows in the table's order. An operation left unbound runs its source body, which takes the word apart into the
+-- tower X { BitVec { w, Fin { 2^w, n } } } and builds one again. Not rows here:
+-- a family's constructor (`mk`, `ofBitVec`): the layout's carrier is its native (`ScalarLib.carriers`);
+-- a constant with a proof parameter (`ofNatCore`, `ofNatLT`): its call passes the erased proof, for which the
+-- table's row has no parameter, and its source body is the route's written choice
+-- (reports/rsx-lrc/W11-NATIVE-BODIES.tsv);
+-- the table's rows of Char, Bool, Nat and Int, which stay as they were.
+private def wordRowKeys (first : List (List String)) : List (List String) :=
+  let families := wordTypes.map Prod.fst
+  let unbound := ["mk", "ofBitVec", "ofNatCore", "ofNatLT"]
+  first ++ (sourceScalarRows.map (·.key)).filter fun key =>
+    !first.contains key && families.contains (key.headD "") && !unbound.contains (key.getLastD "")
+
+private def w11ScalarKeys (wordLayout allRows : Bool) : List (List String) :=
+  let keys := wordKeys ++ [["USize", "ofNat"]] ++ (if wordLayout then wordCompareKeys else [])
+  if wordLayout && allRows then wordRowKeys keys else keys
+
+-- The types that Lean's runtime represents in its own way (Lean 4.36 src/lean/Lean/Compiler/LCNF/Util.lean
+-- `builtinRuntimeTypes`), and the four whose values this route's natives read as words or digits. A structure among
+-- them, and one whose cells a host reads (`hostBuiltCtors`), is not represented by its one field.
+private def cellKeys : List (List String) :=
+  [["String"], ["UInt8"], ["UInt16"], ["UInt32"], ["UInt64"], ["USize"], ["Float"], ["Float32"], ["Thunk"], ["Task"],
+   ["Array"], ["ByteArray"], ["FloatArray"], ["Nat"], ["Int"], ["Char"], ["Fin"], ["BitVec"]] ++ hostBuiltCtors
+
+-- The two structures of numbers among them, each with its constructor: `bareNumbers` takes them out of the list.
+private def numberKeys : List (List String) := [["Fin"], ["BitVec"], ["Fin", "mk"], ["BitVec", "ofFin"]]
+
+-- The array natives of Lean 4.14 take a Fin for their index and read its value out of the cell; those of Lean 4.36
+-- take the number. Where the layout represents a Fin by its value the first kind of index is the second.
+private def bareIndexArrays (layout : Layout) (finMk : Option Nat) (arrays : BoxedArraySelection) : BoxedArraySelection :=
+  if layout.oneField.any (fun s => finMk == some s.ctor) then { arrays with abi := .lean436 } else arrays
+
+-- The functions of the structures represented by their one kept field (semantics/Rsx/LowerLrc.rsd
+-- `Layout.oneField`): one for each number of arguments and place of the kept one, linked as the constructor, and the
+-- identity, linked as the family's crossing. Each is a return of a parameter, which the simplifier puts in the
+-- place of every call. `System.Platform.getNumBits` gives a Subtype, built by the layout's own worker
+-- (`platformBitsDecl`): where that structure is its field, the constant is the number.
+private def keptArgDecl (f arity kept : Nat) : Lrc.Decl :=
+  { f, xs := (List.range arity).map fun i => { x := i + 1, ty := Lrc.tyTObj, borrow := false : Lrc.Param }
+    rets := [Lrc.tyTObj], ext := false, body := Lrc.mkRet [Int.ofNat (kept + 1)] }
+
+private def oneFieldLinks (first : Nat) (layout : Layout) : List Lrc.Decl × List (Nat × Nat) :=
+  if layout.oneField.isEmpty then ([], [])
+  else
+    let shapes := ((1, 0) :: layout.oneField.map fun s => (s.arity, s.field)).eraseDups
+    let fnOf := fun (shape : Nat × Nat) => first + (shapes.takeWhile (· != shape)).length
+    let decls := shapes.enum.map fun (i, (arity, kept)) => keptArgDecl (first + i) arity kept
+    let links := layout.oneField.flatMap fun s => [(s.ctor, fnOf (s.arity, s.field)), (s.family, first)]
+    match layout.platformBits with
+    | some (ref, ctor, bits) =>
+      if layout.oneField.any (·.ctor == ctor) then
+        let f := first + decls.length
+        (decls ++ [{ f, xs := [{ x := 1, ty := Lrc.tyTObj, borrow := false }], rets := [Lrc.tyTObj], ext := false,
+                     body := Lrc.mkVDecl 2 Lrc.tyI64 (Lrc.mkLit (Int.ofNat bits))
+                       (Lrc.mkVDecl 3 Lrc.tyTObj (Lrc.mkPrim Lrc.primBox 0 0 [2]) (Lrc.mkRet [3])) }],
+          links ++ [(ref, f)])
+      else (decls, links)
+    | none => (decls, links)
+
+private def requiredNativePair (needed : Bool) (required : List String → Except String Nat)
+    (first second : List String) : Except String (List Nat) :=
+  if needed then
+    do pure [← required first, ← required second]
+  else pure []
+
+/-- `words` is the word layout of the fixed-width integers and Char; false keeps their constructor towers. `ints` is
+the immediate layout of Int (semantics/Rsx/LowerLrc.rsd `Layout.ints`); false keeps a constructor cell for every
+Int. `allRows`: under the word layout every row the scalar table has for the fixed-width integers is bound
+(`wordRowKeys`); false binds the fixed list `wordKeys` and the comparisons only. `bareNumbers`: under the word layout
+Fin and BitVec are structures like every other one, so the rule of one kept field (semantics/Rsx/LowerLrc.rsd
+`oneFieldFamilies`) makes a Fin its value and a BitVec its number, as in Lean's own compiler. A cell also held what
+only the type needs, the bound or the width, and every constructor computed it: one step of `List.get` ran the length
+of the tail. false keeps the cells. `text`: under the word layout a String is its UTF-8 bytes with the number of its
+characters, as in Lean's own runtime, and a `String.Pos` is its number (reports/rsx-lrc/LowerLrcStringLinks.rsd). It
+holds where String is the structure over the list of characters (Lean 4.14), for a program without the IO natives, whose
+host builds and reads Strings of its own, and with roots whose Strings the entries can convert
+(`NativeSelection.forRoots`). false keeps the list. -/
+def w11NativeSelectionWith (words : Bool) (lib : NatLibrary) (resolve : RsxName → Option Nat)
+    (ints : Bool := true) (allRows : Bool := true) (bareNumbers : Bool := false) (text : Bool := false) : NativeSelection :=
+  let wordLayout := words
+  let pick := fun key : List String => resolve (key.foldl RsxName.str .anon)
+  let textString := if wordLayout && text && (pick ["String", "ofByteArray"]).isNone &&
+      ioHostKeys.all (fun (key, _, _) => (pick key).isNone) then
+      (pick ["String"]).bind fun family => (pick ["String", "mk"]).map fun mk => (family, mk)
+    else none
+  let natKeys := ["Nat", "modCore"] :: natBitwiseRoots.map (fun (name, _, _) => ["Nat", name])
+  -- The order `<`, the order `≤` and the difference are natives too: unbound, each ran its source body, which is
+  -- built from the others (Lean 4.14 Init/Data/Int/Basic.lean: `decLt a b` is `decNonneg (b - (a + 1))` and
+  -- `b - x` is `b + -x`), so one comparison of two immediates was two calls of the sum, one of the negation and a
+  -- test of the sign, where the comparison's own link compares two words
+  -- (reports/rsx-lrc/LowerLrcIntLinks.rsd `intCompareLinks`).
+  let intCompareKeys := [["Int", "decEq"], ["Int", "decLt"], ["Int", "decLe"]]
+  let intKeys := [["Int", "natAbs"], ["Int", "neg"], ["Int", "add"], ["Int", "sub"], ["Int", "mul"]] ++ intCompareKeys
+  let utf8Key := ["String", "validateUTF8"]
+  let wordKeys := w11ScalarKeys wordLayout allRows
+  let arrayKeys := (w11ArrayTable pick).map Prod.fst
+  let ioKeys := ioHostKeys.map Prod.fst
+  let required := fun key => match pick key with
+    | some ref => .ok ref
+    | none => .error s!"rsx_lrc:native_ctor:{String.intercalate "." key}"
+  -- the identity reads are natives under the word layout (the address is a USize word)
+  let ptrKeys := if wordLayout then ptrEqKeys ++ ptrAddrKeys else []
+  let masks := ((w11ArrayTable pick) ++ (if wordLayout then ptrMasks else [])).filterMap
+    fun (key, mask) => (pick key).map fun ref => (ref, mask)
+  let prepare := fun (textString : Option (Nat × Nat)) (rigids : List Nat) => (do
+      let live := fun key => (pick key).filter rigids.contains
+      let textLive := fun key => textString.bind fun _ => live key
+      let caseFor := fun family => do
+        let recRef ← pick [family, "rec"]
+        if rigids.contains (Rsx.Lower.casesOnTag recRef) then pick [family] else none
+      let arrayCase := caseFor "Array"
+      let byteCase := caseFor "ByteArray"
+      let listCrossing := arrayCase.isSome || byteCase.isSome ||
+        ([["Array", "mk"], ["Array", "toList"], ["ByteArray", "mk"], ["ByteArray", "data"]].any
+          fun k => (live k).isSome)
+      let rawListRec := (pick ["List", "rec"]).any fun ref => rigids.contains ref
+      let needsStringList := textString.isSome || [["String", "ofList"], ["String", "mk"]].any fun k => (live k).isSome
+      let listCtors ← requiredNativePair (listCrossing || rawListRec || needsStringList)
+        required ["List", "nil"] ["List", "cons"]
+      let words := wordKeys.filterMap fun key => (live key).map fun ref => (ref, key)
+      let needsSize := [["Array", "usize"], ["ByteArray", "usize"]].any fun k => (live k).isSome
+      let needsByteWords := byteCase.isSome ||
+        (["get", "get!", "uget", "set", "set!", "uset", "push", "mk", "data"].any
+          fun k => (live ["ByteArray", k]).isSome)
+      let needsUSize := [["Array", "uget"], ["Array", "uset"], ["ByteArray", "uget"], ["ByteArray", "uset"]].any
+        fun k => (live k).isSome
+      -- The checked masks require Fin.mk for each live Fin-indexed worker.
+      let needsFin := (pick ["Fin", "mk"]).isSome &&
+        (["get", "set", "swap"].any fun name => (live ["Array", name]).isSome)
+      let liveRows := sourceScalarRows.filter (fun row => words.any (fun (_, key) => key == row.key))
+      let kinds := liveRows.flatMap (fun row => row.result :: row.args)
+      -- Under the word layout every fixed-width family the environment has is a carrier, used by a native or not:
+      -- a constructor of one that stayed a tower would meet the natives' words.
+      let carried := if wordLayout then wordTypes.filter (fun (t, _) => (pick (wordCtorName pick t)).isSome) else []
+      let charCarried := wordLayout && (pick ["Char", "mk"]).isSome
+      let kinds := kinds ++ (if needsByteWords then [.u8] else []) ++
+        (if needsUSize || needsSize then [.usize] else []) ++ carried.map (·.2)
+      let wordCtors :=
+        (if kinds.isEmpty then (if needsFin then [["Fin", "mk"]] else [])
+          else [["BitVec", "ofFin"], ["Fin", "mk"]]) ++ kinds.filterMap (wordCtor pick)
+      let usedWords ← wordCtors.eraseDups.mapM fun key => do pure (key, ← required key)
+      -- The UTF-8 worker's Bool result uses tags 0 and 1. Reserve them
+      -- before scanning the constructor occurrences in the erased arena.
+      let ptrEqRefs := if wordLayout then ptrEqKeys.filterMap live else []
+      let ptrAddrRefs := if wordLayout then ptrAddrKeys.filterMap live else []
+      let boolCtors ← requiredNativePair ((live utf8Key).isSome || (live ["ByteArray", "validateUTF8"]).isSome ||
+          !ptrEqRefs.isEmpty || [["String", "atEnd"], ["String", "Pos", "isValid"]].any fun k => (textLive k).isSome)
+        required ["Bool", "false"] ["Bool", "true"]
+      let needsDec := intCompareKeys.any (fun key => (live key).isSome) ||
+        liveRows.any (fun row => row.result == .dec) || (live ["String", "decEq"]).isSome ||
+        (textLive ["String", "decLt"]).isSome
+      -- The environment says which form a Decidable has: `intro b h` where it has that constructor (Lean 4.36),
+      -- the two nullary constructors where it does not (Lean 4.14). The selection takes the one it finds.
+      let decByIntro := needsDec && (pick ["Decidable", "intro"]).isSome
+      -- Under the immediate layout the two constructors of Int are natives wherever the environment has them.
+      let intPair := if ints then
+          (pick ["Int", "ofNat"]).bind fun p => (pick ["Int", "negSucc"]).map fun n => (p, n)
+        else none
+      let extraKeys := (if intPair.isSome || intKeys.any (fun key => (live key).isSome)
+          then [["Int", "ofNat"], ["Int", "negSucc"]] else []) ++
+        (if decByIntro then [["Decidable", "intro"], ["Bool", "false"], ["Bool", "true"]]
+          else if needsDec then [["Decidable", "isFalse"], ["Decidable", "isTrue"]] else []) ++
+        (if (live ["Array", "get!"]).isSome || (live ["Array", "get!Internal"]).isSome
+          then [["Inhabited", "mk"]] else []) ++
+        (if charCarried then [["Char", "mk"]] else []) ++
+        (if textString.isSome then [["String", "mk"]] else []) ++
+        (if (textLive ["String", "get?"]).isSome then [["Option", "none"], ["Option", "some"]] else [])
+      let extraCtors ← extraKeys.mapM fun key => do pure (key, ← required key)
+      let ctors := usedWords ++ extraCtors
+      let ref := fun key => ((ctors.find? fun (k, _) => k == key).map Prod.snd).getD 0
+      let scalarCtors : ScalarRefs := {
+        u8Mk := ref (wordCtorName pick "UInt8"), u32Mk := ref (wordCtorName pick "UInt32"),
+        u64Mk := ref (wordCtorName pick "UInt64"), usizeMk := ref (wordCtorName pick "USize"),
+        bv := ref ["BitVec", "ofFin"], fin := ref ["Fin", "mk"],
+        boolFalse := if decByIntro then ref ["Bool", "false"] else boolCtors.headD 0,
+        boolTrue := if decByIntro then ref ["Bool", "true"] else boolCtors.getD 1 0,
+        intOfNat := ref ["Int", "ofNat"], intNegSucc := ref ["Int", "negSucc"],
+        u16Mk := ref (wordCtorName pick "UInt16"), charMk := ref ["Char", "mk"],
+        decFalse := ref ["Decidable", "isFalse"], decTrue := ref ["Decidable", "isTrue"],
+        decIntro := if decByIntro then ref ["Decidable", "intro"] else 0 }
+      let introRef := ref ["Decidable", "intro"]
+      let falseRef := ref ["Bool", "false"]
+      let trueRef := ref ["Bool", "true"]
+      let lib := if decByIntro then
+          { lib with decidableIntro := introRef, decidableFalse := falseRef, decidableTrue := trueRef }
+        else lib
+      let nil := listCtors.headD 0
+      let cons := listCtors.getD 1 0
+      -- W11 lowers generic Array values to object cells at every
+      -- constructor and call. Only ByteArray introduces flat cells.
+      -- The checked Nat references override the base Fin ABI below.
+      let boxedArrays : BoxedArraySelection := {
+          abi := .lean414
+          ctors := ⟨nil, cons, ref ["Inhabited", "mk"]⟩
+          objectRef := fun name => live ["Array", name] }
+      let build : NativeBuilder := fun first layout => do
+        -- `Decidable.intro b h` has one kept field: where the layout represents a Decidable by it, a comparison
+        -- answers with the two constructors of Bool, as it answers with Decidable's own two on Lean 4.14.
+        let (scalarCtors, lib) := if decByIntro && layout.oneField.any (·.ctor == introRef) then
+            ({ scalarCtors with decFalse := falseRef, decTrue := trueRef, decIntro := 0 },
+              { lib with decidableIntro := 0 })
+          else (scalarCtors, lib)
+        let masks := w11BoundArrayMasks masks layout.natArrayMasks
+        let boxedArrays := bareIndexArrays layout (pick ["Fin", "mk"]) boxedArrays
+        let selection := w11BuiltinSelection live wordKeys scalarCtors boxedArrays
+          (arrayCase.toList.map (fun r => ⟨r, nil, cons, true⟩)) (layout.natArrayMasks.map Prod.fst)
+        let (ds, links) ← builtinBundle lib selection first layout
+        -- A `String.Internal` name exists only where String is the structure over ByteArray (Lean 4.25 and
+        -- later), and there this selection carries no String as the UTF-8 cell that the string natives read. So
+        -- no `Internal` leaf is resolved here: such a member stays rigid, and the root lowering refuses it by
+        -- name (`rsx_lrc:missing_native`) unless an execution row binds it to the function that has the Lean
+        -- body. Linked, the native answered for a cell it was not given: 0 for every `String.Internal.length`
+        -- (2026-12-16, rows of a Lean 4.36 wire).
+        let appendLeaf := fun leaf =>
+          if textString.isSome || leaf.startsWith "Internal." then none else live (stringLeafKey leaf)
+        let stringCtors : StringLinkCtors := {
+          pos := 0, char := scalarCtors.charMk, uint32 := scalarCtors.u32Mk,
+          bits := scalarCtors.bv, fin := scalarCtors.fin, isFalse := scalarCtors.decFalse,
+          isTrue := scalarCtors.decTrue, intro := scalarCtors.decIntro,
+          boolFalse := scalarCtors.boolFalse, boolTrue := scalarCtors.boolTrue, nil := nil, cons := cons }
+        let (stringDs, stringLinks) ← match textString with
+          | none => stringNativeLinks appendLeaf stringCtors (first + ds.length) layout
+          | some (family, mk) =>
+            textNativeLinks lib
+              { stringMk := mk, nil, cons, boolFalse := scalarCtors.boolFalse, boolTrue := scalarCtors.boolTrue,
+                isFalse := scalarCtors.decFalse, isTrue := scalarCtors.decTrue,
+                noneRef := ref ["Option", "none"], someRef := ref ["Option", "some"] }
+              (("mk", mk) :: ("data", family) ::
+                textKeys.filterMap fun key => (live key).map fun ref => (String.intercalate "." (key.drop 1), ref))
+              (first + ds.length) layout
+        let byteStart := first + ds.length + stringDs.length
+        let (byteMk, mkLinks) ← byteArrayCrossing (live ["ByteArray", "mk"]).toList
+          nil cons scalarCtors false byteStart layout
+        let byteFields := [live ["ByteArray", "data"], byteCase].filterMap id
+        let (byteData, dataLinks) ← byteArrayCrossing byteFields nil cons scalarCtors
+          true (byteStart + byteMk.length) layout
+        let ioBinds := ioHostKeys.filterMap fun (key, slot, arity) =>
+          (live key).map fun ref => (ref, slot, arity)
+        let ioStart := byteStart + byteMk.length + byteData.length
+        let (ioDecls, ioLinks) := ioHostLinks ioStart ioBinds
+        let (ptrDecls, ptrBound) ← ptrLinks ptrEqRefs ptrAddrRefs (boolCtors.getD 1 0) (ioStart + ioDecls.length) layout
+        let (ds, links) ← withArrayMasks first (ds ++ stringDs ++ byteMk ++ byteData ++ ioDecls ++ ptrDecls)
+          (links ++ stringLinks ++ mkLinks ++ dataLinks ++ ioLinks ++ ptrBound) masks
+        let (oneDecls, oneLinks) := oneFieldLinks (first + ds.length) layout
+        return (ds ++ oneDecls, links ++ oneLinks)
+      return {
+        firstCtors := listCtors ++ boolCtors
+        ctors := ctors.map Prod.snd
+        carrierCases := arrayCase.toList ++ byteCase.toList ++
+          (carried.map (·.1) ++ (if charCarried then ["Char"] else []) ++
+            (if textString.isSome then ["String"] else [])).filterMap caseFor
+        words := wordLayout
+        ints := intPair
+        -- the natives read and build the cells of the constructors they ask for, but a Decidable's (`build`)
+        cells := if wordLayout then
+            let bare := if bareNumbers then numberKeys.filterMap pick else []
+            some ((cellKeys.filterMap pick ++ (ctors.map Prod.snd).filter fun ref => !(decByIntro && ref == introRef)).filter
+              fun ref => !bare.contains ref)
+          else none
+        oneField := (textString.bind fun _ => (pick ["String", "Pos"]).bind fun family =>
+          (pick ["String", "Pos", "mk"]).map fun ctor =>
+            { family, ctor, params := 0, arity := 1, field := 0 : OneField }).toList
+        textLiterals := textString.bind fun (_, mk) => (pick ["Char", "ofNat"]).map fun char =>
+          { stringMk := mk, nil, cons, char, body := textLiteral { stringMk := mk, nil, cons } }
+        build := build } : Except String NativeLayout)
+  { refs := (natKeys ++ wordKeys ++ intKeys ++ arrayKeys ++ ioKeys ++ [utf8Key] ++ ptrKeys).filterMap pick
+    masks := masks
+    natArrayMask := w11NatArrayMask pick
+    prepare := prepare none
+    text := textString.map fun string =>
+      { string, refs := textKeys.filterMap pick, prepare := prepare textString } }
+
+def w11NativeSelection (lib : NatLibrary) (resolve : RsxName → Option Nat) : NativeSelection :=
+  w11NativeSelectionWith true lib resolve (bareNumbers := true) (text := true)
+
+end Rsx.LowerCode

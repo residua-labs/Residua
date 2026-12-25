@@ -1,0 +1,1826 @@
+-- provenance: ours (searched: lib/FnNF.rsd, rsc/RscNF.rsd, lib/lrc/Emit.rsd, rsc/LrcAssembly.rsd)
+import Lean.Data.HashMap
+import Lib.Incr.LrcGroups
+import LrcAssembly
+
+namespace Lib.Incr.LrcEmit
+
+open Rsc Rsc.Lrc
+open Lib.Rsd.Store
+
+private def bit (b : Bool) : Int := if b then 1 else 0
+
+-- Public drops distinguish scalar values from objects. Both object forms
+-- use the same drop sequence, and the wire signature carries the ABI.
+private def emissionParamType (ty : Int) : Int :=
+  if ty == tyTObj then tyObj else ty
+
+private def paramRows (xs : List Param) : List (List Int) :=
+  xs.map (fun x => [Int.ofNat x.x, bit x.borrow, emissionParamType x.ty])
+
+private def placedDecl (d : Decl) (body : List Int) : List Int :=
+  Lib.FnNF.encLL
+    ([Int.ofNat d.f, bit d.ext, bit d.fuelFree] ::
+      d.rets :: body :: paramRows d.xs)
+
+private def sigBytes (sig : EmitSig) : List Int :=
+  Lib.FnNF.encLL
+    ([Int.ofNat sig.parameterWords, bit sig.refuse, bit sig.passUnit] :: sig.result :: sig.params)
+
+private def optOf (plan : LrcModulePlan) (f : Nat) : List Int :=
+  [bit (imContains plan.inl.reg f), imFind plan.inl.extra f]
+
+structure Observation where
+  query : List Int
+  answer : List Int
+
+-- Query identities carry the operands of negative as well as positive reads.
+-- Addresses are read as presence here and resolved to bytes during placement.
+private def answer (plan : LrcModulePlan) : List Int → List Int
+  | [0, f, cold] =>
+    let target := f.toNat
+    [bit (imFind plan.addrs target >= 0), bit (cold == 0 && imContains plan.inl.reg target),
+      imFind plan.inl.reg target, bit (isOwnFn plan.n target), bit (imContains plan.inl.freeFns target)]
+  | [1, f] =>
+    match dtFind plan.inl.tab f.toNat with
+    | none => [0]
+    | some callee => 1 :: placedDecl callee (LrcGroups.emissionBody callee)
+  | 2 :: key => [bit (lpFind key plan.lits != 0)]
+  | [3, p] => [bit (emLinkedTarget plan.stringEntries p.toNat >= 0)]
+  | [4, arity] => [bit (emIndTyGo plan.indTys plan.indBase arity.toNat >= 0)]
+  | _ => []
+
+private def observe (plan : LrcModulePlan) (query : List Int) : Observation :=
+  { query := query, answer := answer plan query }
+
+-- Presence determines instruction selection. Concrete addresses belong to
+-- the placement of the fragment and are read when the cached code is linked.
+-- Recursion into the bodies offered to the inliner is finite by declaration number.
+private partial def bodyReads (plan : LrcModulePlan) (pending : List (List N))
+    (seen : VSet) (rows : List Observation) : List Observation :=
+  match pending with
+  | [] => rows.reverse
+  | [] :: rest => bodyReads plan rest seen rows
+  | (e :: es) :: rest =>
+    let work := e.kids :: es :: rest
+    if e.op == opFap then
+      let f := fapFn e
+      let here := Int.ofNat f
+      let isInline := !fapCold e && imContains plan.inl.reg f
+      let row := observe plan [0, here, bit (fapCold e)]
+      if !isInline || vsContainsI seen here then bodyReads plan work seen (row :: rows)
+      else
+        let seen' := vsInsertI seen here
+        let calleeRead := observe plan [1, here]
+        match dtFind plan.inl.tab f with
+        | none => bodyReads plan work seen' (calleeRead :: row :: rows)
+        | some callee =>
+          bodyReads plan ([callee.body] :: work) seen' (calleeRead :: row :: rows)
+    else if e.op == opLitStr then
+      bodyReads plan work seen (observe plan (2 :: litKey e) :: rows)
+    else if e.op == opPrim && primOp e == primNatLit then
+      bodyReads plan work seen
+        (observe plan [3, Int.ofNat primNatLit] :: observe plan (2 :: numLitKey e) :: rows)
+    else if e.op == opPrim && (isNumberPrim (primOp e) || primOp e >= primStrPush && primOp e <= primStrSet) then
+      bodyReads plan work seen (observe plan [3, Int.ofNat (primOp e)] :: rows)
+    else if e.op == opPrim && primOp e == primIOHost then
+      bodyReads plan work seen (observe plan [4, Int.ofNat e.ys.length] :: rows)
+    else if e.op == opCInd then
+      bodyReads plan work seen (observe plan [4, Int.ofNat (cindArity e)] :: rows)
+    else bodyReads plan work seen rows
+
+structure Member where
+  decl : Decl
+  sig : EmitSig
+  facts : LrcGroups.MemberFacts
+  header : List (List Int)
+  headerMeta : List (List Int)
+  emission : List Int
+  observed : List Observation
+  reads : List Int
+  stub : Option (List Int)
+  reused : Bool := false
+
+-- These branches in emitFnsGoWithMode bypass the body and its observations.
+private def stubOf (plan : LrcModulePlan) (d : Decl) (sig : EmitSig) : Option (List Int) :=
+  if d.ext then
+    some [0, bit plan.lay.addr64, Int.ofNat sig.parameterWords]
+  else if d.f >= plan.n && (imContains plan.addrs d.f || inlDead plan.inl plan.n d) then
+    let resultCount := if plan.conv == 0 then 1 else liveCount d.rets
+    some [1, Int.ofNat d.xs.length, Int.ofNat resultCount]
+  else none
+
+private def member (plan : LrcModulePlan) (sigs : Array EmitSig) (empty : EmitSig)
+    (old : Option Member) (affected : VSet) (d : Decl) (body : List Int) : Member × Bool := Id.run do
+  let sig := sigs[d.f]?.getD empty
+  let stub := stubOf plan d sig
+  let hasEntry := d.f < plan.n || d.ext
+  let iface := if hasEntry then some (sigBytes sig) else none
+  -- Closure-slot presence affects inlDead and once planning. The action
+  -- records those branch decisions from the plan.
+  let keyDecl := { d with xs := d.xs.map (fun p => { p with ty := emissionParamType p.ty }) }
+  let facts := LrcGroups.memberFacts keyDecl iface (optOf plan d.f)
+  let twin := itFind plan.pubMap (Int.ofNat d.f)
+  let twinRows :=
+    if !hasEntry || twin < 0 || twin.toNat == d.f then []
+    else match dtFind plan.tab twin.toNat with
+      | none => [[0]]
+      | some target => [1] :: paramRows target.xs
+  let onceReads :=
+    if d.ext || d.f >= plan.n && (imContains plan.addrs d.f || inlDead plan.inl plan.n d) then []
+    else
+      (if plan.conv != 0 && imFind plan.inl.once d.f >= 0 then [0] else []) ++
+      (if d.f < plan.n && !sig.refuse && plan.inl.onceRel != 0 then [1] else []) ++
+      (if plan.conv != 0 && imFind plan.inl.qbe d.f >= 0 then [2, imFind plan.inl.qbeExact d.f, bit (plan.inl.qbeIntern != 0)] else []) ++
+      (if d.f < plan.n && !sig.refuse && plan.inl.qbeRel != 0 then [3] else [])
+  let headerMeta :=
+    [facts.iface, facts.abi, facts.optimization,
+     [bit (imContains plan.addrs d.f), bit (isOwnFn plan.n d.f),
+      bit (inlDead plan.inl plan.n d), imFind plan.inl.reg d.f, if hasEntry then twin else -1],
+     Lib.FnNF.encLL twinRows] ++ (if onceReads.isEmpty then [] else [onceReads])
+  if let some prior := old then
+    if !vsContains affected d.f && LrcGroups.declExactEq prior.decl d && prior.headerMeta == headerMeta then
+      return ({ prior with decl := d, sig := sig, stub := stub, reused := true }, true)
+  let header := placedDecl d body :: headerMeta
+  if let some prior := old then
+    if prior.header == header && !vsContains affected d.f then
+      return ({ prior with decl := d, sig := sig, stub := stub, reused := true }, true)
+  let observed := if d.ext then [] else bodyReads plan [[d.body]] vsEmpty []
+  let reads := Lib.FnNF.encLL
+    (header ++ observed.map (fun row => Lib.FnNF.encLL [row.query, row.answer]))
+  return ({
+    decl := d
+    sig := sig
+    facts := facts
+    header := header
+    headerMeta := headerMeta
+    emission := body
+    observed := observed
+    reads := reads
+    stub := stub
+    reused := false }, false)
+
+structure Readers where
+  answer : List Int
+  members : VSet
+
+structure TraceBank where
+  layoutId : Nat
+  discovery : LrcGroups.Discovery
+  members : Array Member
+  reverse : QMap Readers
+
+structure TraceState where
+  layoutId : Nat := 0
+  discovery : LrcGroups.Discovery := {}
+  members : Array Member := #[]
+  reverse : QMap Readers := .leaf
+  banks : List TraceBank := []
+
+private def reverseTraces (members : Array Member) : QMap Readers :=
+  members.foldl (fun index m =>
+    m.observed.foldl (fun index row =>
+      let readers := (index.find row.query).getD { answer := row.answer, members := vsEmpty }
+      index.insert row.query { readers with members := vsInsert readers.members m.decl.f }) index) .leaf
+
+private def updateReverse (rev0 : QMap Readers) (prevMembers members : Array Member)
+    (changedIdxs : Array Nat) : QMap Readers := Id.run do
+  let mut idx := rev0
+  for i in changedIdxs do
+    if let some oldM := prevMembers[i]? then
+      for row in oldM.observed do
+        if let some readers := idx.find row.query then
+          idx := idx.insert row.query { readers with members := vsErase readers.members oldM.decl.f }
+  for i in changedIdxs do
+    if let some newM := members[i]? then
+      for row in newM.observed do
+        let readers := (idx.find row.query).getD { answer := row.answer, members := vsEmpty }
+        idx := idx.insert row.query { answer := row.answer, members := vsInsert readers.members newM.decl.f }
+  return idx
+
+private def answerMatches (plan : LrcModulePlan) (prevMembers : Array Member)
+    (query stored : List Int) : Bool :=
+  match query with
+  | [1, f] =>
+    if f >= 0 then
+      match prevMembers[f.toNat]?, dtFind plan.inl.tab f.toNat with
+      | some pm, some callee =>
+        if stored.headD 0 == 1 && LrcGroups.declExactEq pm.decl callee then true
+        else stored == answer plan query
+      | _, _ => stored == answer plan query
+    else stored == answer plan query
+  | _ => stored == answer plan query
+
+private def affectedBy (plan : LrcModulePlan) (prevMembers : Array Member)
+    (affected : VSet) (anyChg : Bool) : QMap Readers → VSet × Bool
+  | .leaf => (affected, anyChg)
+  | .node _ left query readers right =>
+    let (fromLeft, chgLeft) := affectedBy plan prevMembers affected anyChg left
+    let (fromHere, chgHere) :=
+      if answerMatches plan prevMembers query readers.answer then (fromLeft, chgLeft)
+      else (vsUnion fromLeft readers.members, true)
+    affectedBy plan prevMembers fromHere chgHere right
+
+structure EmitGroup where
+  shape : List Int
+  semantic : LrcGroups.Group
+  members : List Member
+
+private def unit (shape : List Int) (members : Array Member) (g : LrcGroups.Group) : Option EmitGroup :=
+  let ds := g.members.filterMap (fun f => members[f.toNat]?)
+  if ds.length != g.members.length then none
+  else some { shape := shape, semantic := g, members := ds }
+
+def planUnitsFrom (plan : LrcModulePlan) (sigs : List EmitSig) (empty : EmitSig)
+    (modern : Bool) (previous : TraceState) : Option (List EmitGroup × TraceState × Nat) := do
+  let lid : Nat := plan.n * 1048576 + plan.emitDecls.length
+  let (baseDisc, baseMembers, baseRev) :=
+    if previous.layoutId == lid && !previous.members.isEmpty then
+      (previous.discovery, previous.members, previous.reverse)
+    else match previous.banks.find? (fun b => b.layoutId == lid) with
+      | some b => (b.discovery, b.members, b.reverse)
+      | none => ({}, #[], .leaf)
+  let found ← LrcGroups.extractFrom plan.emitDecls plan.addrs baseDisc
+  let signatures := sigs.toArray
+  let (changed, anyAnsChanged) := affectedBy plan baseMembers vsEmpty false baseRev
+  let mut membersArr : Array Member := Array.mkEmpty plan.emitDecls.length
+  let mut changedObs : Array Nat := #[]
+  let mut idx : Nat := 0
+  for (d, input) in plan.emitDecls.zip found.state.decls.toList do
+    let (m, reused) := member plan signatures empty (baseMembers[d.f]?) changed d input.emission
+    membersArr := membersArr.push m
+    if !reused then
+      changedObs := changedObs.push idx
+    idx := idx + 1
+  let nextReverse :=
+    if baseMembers.size == membersArr.size && !anyAnsChanged then
+      if changedObs.isEmpty then baseRev
+      else if changedObs.size <= 32 then updateReverse baseRev baseMembers membersArr changedObs
+      else reverseTraces membersArr
+    else reverseTraces membersArr
+  let shape := [bit (plan.heap != 0), Int.ofNat plan.conv, bit (plan.staticEnd > profile.heapAt),
+    Int.ofNat plan.fw, bit plan.lay.addr64, bit modern, bit (plan.inl.regionFns != 0)]
+  let units ← found.groups.mapM (unit shape membersArr)
+  let curBank : TraceBank := { layoutId := lid, discovery := found.state, members := membersArr, reverse := nextReverse }
+  let nextBanks := (curBank :: previous.banks.filter (fun b => b.layoutId != lid)).take 4
+  some (units, { layoutId := lid, discovery := found.state, members := membersArr, reverse := nextReverse, banks := nextBanks }, (vsToList changed).length)
+
+def planUnits (plan : LrcModulePlan) (sigs : List EmitSig) (empty : EmitSig)
+    (modern : Bool) : Option (List EmitGroup) :=
+  (planUnitsFrom plan sigs empty modern {}).map Prod.fst
+
+structure KeyEntry where
+  shape : List Int
+  action : Lib.FnNF.Job × List Int × List Int
+
+structure PostedBank where
+  envFp : UInt64
+  envKey : List Int
+  pairs : List (Option WFn × WFn)
+
+structure VerifiedUnit where
+  kb : List Int
+  oq : List Int
+  rawOuts : List (List Int)
+  decoded : List (List (List Int))
+  posted : List PostedBank := []
+
+structure KeyState where
+  cfg : Option Lib.FnNF.Cfg := none
+  layoutId : Nat := 0
+  entries : QMap KeyEntry := .leaf
+  banks : List (Nat × QMap KeyEntry) := []
+  verified : QMap VerifiedUnit := .leaf
+
+/-- The action keys a resident compile has already prepared.  This is the
+    baseline for reporting a later change's rebuild cone; lookup remains by
+    the SCC's structural entry, never by this list. -/
+def keyList : QMap KeyEntry → List (List Int)
+  | .leaf => []
+  | .node _ left _ entry right => keyList left ++ (entry.action.2.1 :: keyList right)
+
+private def keySetGo (acc : QMap Unit) : QMap KeyEntry → QMap Unit
+  | .leaf => acc
+  | .node _ left _ entry right =>
+    let acc1 := keySetGo acc left
+    let acc2 := acc1.insert entry.action.2.1 ()
+    keySetGo acc2 right
+
+def keySet (m : QMap KeyEntry) : QMap Unit :=
+  keySetGo .leaf m
+
+private def sameConfig (a b : Lib.FnNF.Cfg) : Bool :=
+  a.compilerQ == b.compilerQ && a.profileQ == b.profileQ && a.dropSigs == b.dropSigs
+
+private def makeKey (cfg : Lib.FnNF.Cfg) (u : EmitGroup) (reads : List (List Int)) : KeyEntry :=
+  let body := Lib.FnNF.qOf "blob" (Lib.FnNF.encLL (u.members.map Member.emission))
+  let facets := LrcGroups.facetsWithBody body (u.members.map Member.facts)
+  let job : Lib.FnNF.Job := {
+    name := toString (u.semantic.members.headD 0),
+    node := Lib.FnNF.encLL [facets.ifaceQ, facets.abiQ, facets.bodyQ, facets.optimizationQ],
+    sigs := reads,
+    ctx := Lib.FnNF.qOf "blob" (Lib.FnNF.encList u.shape) }
+  let (key, bytes) := Lib.FnNF.keyAndBytes cfg 19 job
+  { shape := u.shape, action := (job, key, bytes) }
+
+private def stubNode (u : EmitGroup) : Option (List Int) := do
+  let rows ← u.members.mapM Member.stub
+  return Lib.FnNF.encLL ([[-1], u.semantic.members] ++ rows)
+
+private def stubKey (cfg : Lib.FnNF.Cfg) (u : EmitGroup) (node : List Int) : KeyEntry :=
+  let job : Lib.FnNF.Job := { name := toString (u.semantic.members.headD 0), node := node, sigs := [], ctx := [] }
+  let (key, bytes) := Lib.FnNF.keyAndBytes cfg 19 job
+  { shape := [], action := (job, key, bytes) }
+
+-- Compare the complete structural inputs before reusing the prepared key.
+-- Stage 19 still uses incrNF to validate the stored fragment on every hit.
+def prepareFrom (cfg : Lib.FnNF.Cfg) (units : List EmitGroup) (prior : KeyState) :
+    List ((Lib.FnNF.Job × List Int × List Int) × EmitGroup) × KeyState × Nat := Id.run do
+  let sameCfg := (prior.cfg.map (sameConfig cfg)).getD false
+  let lid := units.length
+  let previous :=
+    if !sameCfg then .leaf
+    else if prior.layoutId == lid then prior.entries
+    else match prior.banks.find? (fun b => b.1 == lid) with
+      | some (_, m) => m
+      | none => .leaf
+  let keptBanks := if sameCfg then prior.banks else []
+  let keptVerified := if sameCfg then prior.verified else .leaf
+  let mut entries : QMap KeyEntry := .leaf
+  let mut prepared := []
+  let mut reused := 0
+  for u in units do
+    let ids := u.semantic.members
+    let (entry, saved) := match stubNode u with
+      | some node =>
+        let priorE := (previous.find ids).filter (fun (entry : KeyEntry) => entry.action.1.node == node)
+        match priorE with
+        | some cached => (cached, true)
+        | none => (stubKey cfg u node, false)
+      | none =>
+        let fastHit :=
+          if u.members.all Member.reused then
+            (previous.find ids).filter (fun (entry : KeyEntry) => entry.shape == u.shape)
+          else none
+        match fastHit with
+        | some cached => (cached, true)
+        | none =>
+          let reads := u.members.map Member.reads
+          let priorE := (previous.find ids).filter (fun (entry : KeyEntry) =>
+            entry.shape == u.shape && entry.action.1.sigs == reads)
+          match priorE with
+          | some cached => (cached, true)
+          | none => (makeKey cfg u reads, false)
+    if saved then reused := reused + 1
+    entries := entries.insert ids entry
+    prepared := (entry.action, u) :: prepared
+  let nextBanks := ((lid, entries) :: keptBanks.filter (fun b => b.1 != lid)).take 4
+  return (prepared.reverse, { cfg := some cfg, layoutId := lid, entries := entries, banks := nextBanks, verified := keptVerified }, reused)
+
+def prepare (cfg : Lib.FnNF.Cfg) (units : List EmitGroup) :
+    List ((Lib.FnNF.Job × List Int × List Int) × EmitGroup) :=
+  (prepareFrom cfg units {}).1
+
+private def fnRows (f : WFn) : List (List Int) :=
+  [f.params, f.results, f.locals, f.code]
+
+private def emitMember (plan : LrcModulePlan) (modern : Bool) (m : Member) : List (List Int) :=
+  let out := emitFnsGoWithMode true plan.inl plan.tab {} [] m.decl.f [m.sig]
+    plan.rtBase plan.n plan.heap plan.conv plan.lits plan.addrs plan.staticEnd [] plan.pubMap true
+    plan.fw plan.lay.addr64 modern plan.stringEntries plan.indBase plan.indTys [m.decl] [] []
+  if !out.ok then [[0]]
+  else [1, Int.ofNat out.publics.length] :: out.publics.flatMap fnRows ++ out.internals.flatMap fnRows
+
+private def emitUnit (plan : LrcModulePlan) (modern : Bool) (u : EmitGroup) : List (List Int) :=
+  u.members.map fun m => Lib.FnNF.encLL (emitMember plan modern m)
+
+def run (plan : LrcModulePlan) (modern : Bool) (store : Lib.Rsd.Store.Store)
+    (prepared : List ((Lib.FnNF.Job × List Int × List Int) × EmitGroup)) : Lib.FnNF.Res :=
+  Lib.FnNF.foldPrepared (emitUnit plan modern) store prepared
+
+structure Replay where
+  fragments : QMap (List (List Int)) := .leaf
+  under : Nat := 0
+  over : Nat := 0
+  divergent : Nat := 0
+  sampled : Nat := 0
+
+-- Replay independently emits every SCC without reading the action store.
+-- Within the same physical SCC, a repeated action with an unchanged fragment
+-- is excess work. A cache hit with changed bytes is a skipped required action.
+def replay (plan : LrcModulePlan) (modern : Bool) (prior : Replay)
+    (units : List EmitGroup) (res : Lib.FnNF.Res) : Option Replay := do
+  if units.length != res.outs.length then none else do
+    let mut remaining := res.ran
+    let mut next : Replay := {}
+    for (u, actual) in units.zip res.outs do
+      let ids := u.semantic.members
+      let ran := remaining.head? == some (toString (ids.headD 0))
+      if ran then remaining := remaining.drop 1
+      let clean := emitUnit plan modern u
+      let same := actual == clean
+      let unchanged := prior.fragments.find ids == some clean
+      next := {
+        fragments := next.fragments.insert ids clean
+        under := next.under + (if !ran && !same then 1 else 0)
+        over := next.over + (if ran && unchanged then 1 else 0)
+        divergent := next.divergent + (if same then 0 else 1)
+        sampled := next.sampled + (if ran then 0 else 1)
+      }
+    if remaining.isEmpty then some next else none
+
+private def placeHole (plan : LrcModulePlan) (kind : Int) (operand : List Int) : Option (List Int) :=
+  if kind == 3 then
+    let addr := lpFind operand plan.lits
+    if addr == 0 then none else some (i64Const addr)
+  else if kind == 7 then
+    if !operand.isEmpty || plan.staticEnd <= profile.heapAt then none else some (i64Const plan.staticEnd)
+  else if kind == 10 then
+    if !operand.isEmpty then none else some (i64Const (plan.inl.onceHead : Int))
+  else if kind == 11 then
+    if !operand.isEmpty || plan.inl.onceRel == 0 then none else some (callFn plan.inl.onceRel)
+  else if kind == 13 then
+    if !operand.isEmpty || plan.inl.qbeCtrl == 0 then none else some (i64Const (plan.inl.qbeCtrl : Int))
+  else if kind == 14 then
+    if !operand.isEmpty || plan.inl.qbeIntern == 0 then none else some (callFn plan.inl.qbeIntern)
+  else if kind == 15 then
+    if !operand.isEmpty || plan.inl.qbeRel == 0 then none else some (callFn plan.inl.qbeRel)
+  else match operand with
+  | [x] =>
+    if x < 0 then none
+    else if kind == 0 then some (callFn (plan.rtBase + plan.n + x.toNat))
+    else if kind == 1 then
+      if plan.heap == 0 || x > 16 then none else some (callFn (plan.heap + x.toNat))
+    else if kind == 2 then
+      if plan.inl.regionFns == 0 || x > 2 then none else some (callFn (plan.inl.regionFns + x.toNat))
+    else if kind == 4 then
+      let addr := imFind plan.addrs x.toNat
+      if addr < 0 then none else some (i64Const addr)
+    else if kind == 5 || kind == 8 then
+      let ty := emIndTyGo plan.indTys plan.indBase x.toNat
+      if ty < 0 then none else some (wCallIndT ty.toNat (if kind == 8 then 2 else 0))
+    else if kind == 9 then
+      let slot := imFind plan.inl.once x.toNat
+      if plan.conv == 0 || slot < 0 then none else some (i64Const slot)
+    else if kind == 12 then
+      let desc := imFind plan.inl.qbe x.toNat
+      if plan.conv == 0 || desc < 0 then none else some (i64Const desc)
+    else if kind == 6 then
+      let target := emLinkedTarget plan.stringEntries x.toNat
+      if target < 0 then none else some (callFn target.toNat)
+    else none
+  | _ => none
+
+private def readOperand : Nat → List Int → List Int → Option (List Int × List Int)
+  | 0, acc, tail => some (acc.reverse, tail)
+  | _ + 1, _, [] => none
+  | n + 1, acc, x :: tail => readOperand n (x :: acc) tail
+
+private partial def placeCode (plan : LrcModulePlan) : List Int → List Int → Option (List Int)
+  | [], acc => some acc.reverse
+  | (-1) :: kind :: count :: rest, acc =>
+    if count < 0 then none
+    else do
+      let (operand, tail) ← readOperand count.toNat [] rest
+      let bytes ← placeHole plan kind operand
+      placeCode plan tail (bytes.foldl (fun out b => b :: out) acc)
+  | b :: rest, acc =>
+    if b < 0 || b > 255 then none else placeCode plan rest (b :: acc)
+
+private def readFn (plan : LrcModulePlan) : List (List Int) → Option (WFn × List (List Int))
+  | params :: results :: locals :: code :: rest => do
+    let placed ← placeCode plan code []
+    some ({ params := params, results := results, locals := locals, code := placed }, rest)
+  | _ => none
+
+private def functionsDecoded (plan : LrcModulePlan) : List (List Int) → Option (Option WFn × WFn)
+  | [1, count] :: rest =>
+    if count == 0 then do
+      let (internal, tail) ← readFn plan rest
+      if tail.isEmpty then some (none, internal) else none
+    else if count == 1 then do
+      let (pub, rest) ← readFn plan rest
+      let (internal, tail) ← readFn plan rest
+      if tail.isEmpty then some (some pub, internal) else none
+    else none
+  | _ => none
+
+private def functions (plan : LrcModulePlan) (payload : List Int) : Option (Option WFn × WFn) :=
+  Lib.FnNF.decLL payload >>= functionsDecoded plan
+
+-- Canonical assembly consumes the declared physical order, independently of
+-- the Tarjan traversal and of which SCC outcomes came from Rsd.
+def assemble (plan : LrcModulePlan) (units : List EmitGroup) (res : Lib.FnNF.Res) : EmitR := Id.run do
+  if units.length != res.outs.length then return { ok := false, fn := 0, publics := [], internals := [] }
+  let mut slots := Array.mkArray plan.emitDecls.length (none : Option (Option WFn × WFn))
+  let mut failed := none
+  for (u, rows) in units.zip res.outs do
+    if u.members.length != rows.length then
+      return { ok := false, fn := 0, publics := [], internals := [] }
+    for (m, row) in u.members.zip rows do
+      match functions plan row with
+      | none => failed := some (min m.decl.f (failed.getD m.decl.f))
+      | some pair => slots := slots.set! m.decl.f (some pair)
+  if let some f := failed then return { ok := false, fn := f, publics := [], internals := [] }
+  let mut pubs := []
+  let mut ints := []
+  for slot in slots do
+    match slot with
+    | none => return { ok := false, fn := 0, publics := [], internals := [] }
+    | some (pub, intr) =>
+      ints := intr :: ints
+      if let some fn := pub then pubs := fn :: pubs
+  return { ok := true, fn := 0, publics := pubs.reverse, internals := ints.reverse }
+
+private def actionSigmaQ (s : Lib.Rsd.Store.Store) (key : List Int) : Option (List Int) :=
+  match Lib.Rsd.Store.lookupAction s key with
+  | some act =>
+    match act.outputs with
+    | [("sigma", oq)] => some oq
+    | _ => none
+  | none => none
+
+-- Resident fused `run` + `assemble`:
+--   * On disk-loaded / first-seen entries, validates via `Lib.FnNF.recall`
+--     (preserving full `[emit_cache_tampered]` verification & quarantine eviction),
+--     decodes once, and caches the verified `(kb, oq, rawOuts, decoded)` record.
+--   * On subsequent resident hits whose action `(key, keyBytes, sigma oq)` in `store`
+--     still matches the verified record, skips redundant pure-Lean SHA-256 re-hashing
+--     and `decLL`, while still running `placeCode` freshly against `plan`.
+--   * When `auditMode == true`, runs the original uncached `run` + `assemble`.
+def runAndAssemble (plan : LrcModulePlan) (modern : Bool) (store : Lib.Rsd.Store.Store)
+    (units : List EmitGroup)
+    (prepared : List ((Lib.FnNF.Job × List Int × List Int) × EmitGroup))
+    (verified0 : QMap VerifiedUnit) (auditMode : Bool := false)
+    : Lib.FnNF.Res × EmitR × QMap VerifiedUnit := Id.run do
+  if auditMode || units.length != prepared.length then
+    let res := run plan modern store prepared
+    return (res, assemble plan units res, verified0)
+  let mut curStore := store
+  let mut verified := verified0
+  let mut outsRev : List (List (List Int)) := []
+  let mut ranRev : List String := []
+  let mut keysRev : List (String × List Int) := []
+  let mut refusedRev : List String := []
+  let mut slots := Array.mkArray plan.emitDecls.length (none : Option (Option WFn × WFn))
+  let mut failed : Option Nat := none
+  let mut shapeBad := false
+  for ((uJob, key, kb), u) in prepared do
+    keysRev := (uJob.name, key) :: keysRev
+    let residentHit := match verified.find key, Lib.Rsd.Store.lookupAction curStore key with
+      | some v, some act =>
+        if v.kb == kb && act.keyBytes == kb && act.outputs == [("sigma", v.oq)] &&
+           v.decoded.length == u.members.length then
+          some v
+        else none
+      | _, _ => none
+    match residentHit with
+    | some v =>
+      outsRev := v.rawOuts :: outsRev
+      for (m, dec) in u.members.zip v.decoded do
+        match functionsDecoded plan dec with
+        | none => failed := some (min m.decl.f (failed.getD m.decl.f))
+        | some pair => slots := slots.set! m.decl.f (some pair)
+    | none =>
+      match Lib.FnNF.recall curStore key kb with
+      | .hit rawRows =>
+        outsRev := rawRows :: outsRev
+        if u.members.length != rawRows.length then
+          shapeBad := true
+        else
+          match rawRows.mapM Lib.FnNF.decLL with
+          | some decRows =>
+            if let some oq := actionSigmaQ curStore key then
+              verified := verified.insert key { kb := kb, oq := oq, rawOuts := rawRows, decoded := decRows }
+            for (m, dec) in u.members.zip decRows do
+              match functionsDecoded plan dec with
+              | none => failed := some (min m.decl.f (failed.getD m.decl.f))
+              | some pair => slots := slots.set! m.decl.f (some pair)
+          | none =>
+            for (m, row) in u.members.zip rawRows do
+              match functions plan row with
+              | none => failed := some (min m.decl.f (failed.getD m.decl.f))
+              | some pair => slots := slots.set! m.decl.f (some pair)
+      | .miss =>
+        let decRows := u.members.map (emitMember plan modern)
+        let rawRows := decRows.map Lib.FnNF.encLL
+        curStore := Lib.FnNF.record curStore key kb rawRows
+        outsRev := rawRows :: outsRev
+        ranRev := uJob.name :: ranRev
+        if let some oq := actionSigmaQ curStore key then
+          verified := verified.insert key { kb := kb, oq := oq, rawOuts := rawRows, decoded := decRows }
+        for (m, dec) in u.members.zip decRows do
+          match functionsDecoded plan dec with
+          | none => failed := some (min m.decl.f (failed.getD m.decl.f))
+          | some pair => slots := slots.set! m.decl.f (some pair)
+      | .refused r oqBad =>
+        let decRows := u.members.map (emitMember plan modern)
+        let rawRows := decRows.map Lib.FnNF.encLL
+        curStore := Lib.FnNF.record (Lib.FnNF.evict curStore key oqBad) key kb rawRows
+        outsRev := rawRows :: outsRev
+        ranRev := uJob.name :: ranRev
+        refusedRev := (uJob.name ++ " [" ++ r ++ "]") :: refusedRev
+        if let some oq := actionSigmaQ curStore key then
+          verified := verified.insert key { kb := kb, oq := oq, rawOuts := rawRows, decoded := decRows }
+        for (m, dec) in u.members.zip decRows do
+          match functionsDecoded plan dec with
+          | none => failed := some (min m.decl.f (failed.getD m.decl.f))
+          | some pair => slots := slots.set! m.decl.f (some pair)
+  let res : Lib.FnNF.Res := {
+    store := curStore
+    outs := outsRev.reverse
+    ran := ranRev.reverse
+    keys := keysRev.reverse
+    refused := refusedRev.reverse
+  }
+  if shapeBad then
+    return (res, { ok := false, fn := 0, publics := [], internals := [] }, verified)
+  if let some f := failed then
+    return (res, { ok := false, fn := f, publics := [], internals := [] }, verified)
+  let mut pubs := []
+  let mut ints := []
+  for slot in slots do
+    match slot with
+    | none => return (res, { ok := false, fn := 0, publics := [], internals := [] }, verified)
+    | some (pub, intr) =>
+      ints := intr :: ints
+      if let some fn := pub then pubs := fn :: pubs
+  return (res, { ok := true, fn := 0, publics := pubs.reverse, internals := ints.reverse }, verified)
+
+private def itToPairsGo : ITree → List Int → List Int
+  | .leaf, acc => acc
+  | .node _ k v l r, acc => itToPairsGo l (k :: v :: itToPairsGo r acc)
+
+private def imToPairs (m : IMap) : List Int :=
+  itToPairsGo m.m []
+
+private def postOneWFn (doRi doReg : Bool) (dup drop : WFn) (f : WFn) : WFn :=
+  let f1 := if doRi then riFunction dup drop f else f
+  if doReg then rgFn f1 else f1
+
+private def postPair (doRi doReg : Bool) (dup drop : WFn)
+    (p : Option WFn × WFn) : Option WFn × WFn :=
+  (p.1.map (postOneWFn doRi doReg dup drop), postOneWFn doRi doReg dup drop p.2)
+
+private def placePostEnvOf (plan : LrcModulePlan) : List Int :=
+  let emptyFn : WFn := { params := [], results := [], locals := [], code := [] }
+  let dup := if plan.lay.rc then plan.preFns0.getD 6 emptyFn else emptyFn
+  let drop := if plan.lay.rc then plan.preFns0.getD 7 emptyFn else emptyFn
+  Lib.FnNF.encLL ([
+    [Int.ofNat (plan.rtBase + plan.n), Int.ofNat plan.heap, Int.ofNat plan.inl.regionFns,
+     plan.staticEnd, Int.ofNat plan.indBase, bit (plan.conv == 0),
+     Int.ofNat plan.inl.onceHead, Int.ofNat plan.inl.onceRel,
+     Int.ofNat plan.inl.qbeCtrl, Int.ofNat plan.inl.qbeIntern, Int.ofNat plan.inl.qbeRel,
+     bit plan.lay.rc, bit plan.lay.reg],
+    plan.indTys.map Int.ofNat,
+    plan.stringEntries,
+    plan.lits,
+    imToPairs plan.addrs,
+    imToPairs plan.inl.once,
+    imToPairs plan.inl.qbe
+  ] ++ (if plan.lay.rc then fnRows dup ++ fnRows drop else []))
+
+-- Resident fused `run` + `assemble` + per-function `lrcPostFns` (`riFunction` + `rgFn`) +
+-- `lrcModuleFinishPosted`.
+--   * Preserves full `[emit_cache_tampered]` verification & quarantine eviction via `Lib.FnNF.recall`
+--     on every disk-loaded / first-seen entry.
+--   * Caches up to 4 `(placePostEnv, postedPairs)` banks per resident `VerifiedUnit`; when the
+--     complete placement + post-pass environment matches, skips `placeCode`, `riFunction`, and `rgFn`.
+--   * When `auditMode == true`, runs the original uncached `run` + `assemble` + `lrcModuleFinish`.
+def runAssembleAndFinish (plan : LrcModulePlan) (modern : Bool)
+    (store : Lib.Rsd.Store.Store) (units : List EmitGroup)
+    (prepared : List ((Lib.FnNF.Job × List Int × List Int) × EmitGroup))
+    (verified0 : QMap VerifiedUnit) (auditMode : Bool := false)
+    : Lib.FnNF.Res × EmitR × Option Out × QMap VerifiedUnit := Id.run do
+  if auditMode || units.length != prepared.length then
+    let res := run plan modern store prepared
+    let em := assemble plan units res
+    let outOpt := if em.ok && plan.nativeOk then some (Rsc.lrcModuleFinish plan em) else none
+    return (res, em, outOpt, verified0)
+  let emptyFn : WFn := { params := [], results := [], locals := [], code := [] }
+  let doRi := plan.lay.rc
+  let doReg := plan.lay.reg
+  let dup := if doRi then plan.preFns0.getD 6 emptyFn else emptyFn
+  let drop := if doRi then plan.preFns0.getD 7 emptyFn else emptyFn
+  let envKey := placePostEnvOf plan
+  let envFp := LrcGroups.fingerprintIntList envKey
+  let placeAndPost (decs : List (List (List Int))) : Option (List (Option WFn × WFn)) :=
+    decs.mapM (fun dec => (functionsDecoded plan dec).map (postPair doRi doReg dup drop))
+  let mut curStore := store
+  let mut verified := verified0
+  let mut outsRev : List (List (List Int)) := []
+  let mut ranRev : List String := []
+  let mut keysRev : List (String × List Int) := []
+  let mut refusedRev : List String := []
+  let mut slots := Array.mkArray plan.emitDecls.length (none : Option (Option WFn × WFn))
+  let mut failed : Option Nat := none
+  let mut shapeBad := false
+  for ((uJob, key, kb), u) in prepared do
+    keysRev := (uJob.name, key) :: keysRev
+    let residentHit := match verified.find key, Lib.Rsd.Store.lookupAction curStore key with
+      | some v, some act =>
+        if v.kb == kb && act.keyBytes == kb && act.outputs == [("sigma", v.oq)] &&
+           v.decoded.length == u.members.length then
+          some v
+        else none
+      | _, _ => none
+    match residentHit with
+    | some v =>
+      outsRev := v.rawOuts :: outsRev
+      match v.posted.find? (fun b => b.envFp == envFp && b.envKey == envKey && b.pairs.length == u.members.length) with
+      | some b =>
+        for (m, pair) in u.members.zip b.pairs do
+          slots := slots.set! m.decl.f (some pair)
+      | none =>
+        match placeAndPost v.decoded with
+        | some pairs =>
+          let bank : PostedBank := { envFp := envFp, envKey := envKey, pairs := pairs }
+          let nextPosted := (bank :: v.posted.filter (fun b => !(b.envFp == envFp && b.envKey == envKey))).take 4
+          verified := verified.insert key { v with posted := nextPosted }
+          for (m, pair) in u.members.zip pairs do
+            slots := slots.set! m.decl.f (some pair)
+        | none =>
+          for (m, dec) in u.members.zip v.decoded do
+            match functionsDecoded plan dec with
+            | none => failed := some (min m.decl.f (failed.getD m.decl.f))
+            | some pair => slots := slots.set! m.decl.f (some (postPair doRi doReg dup drop pair))
+    | none =>
+      match Lib.FnNF.recall curStore key kb with
+      | .hit rawRows =>
+        outsRev := rawRows :: outsRev
+        if u.members.length != rawRows.length then
+          shapeBad := true
+        else
+          match rawRows.mapM Lib.FnNF.decLL with
+          | some decRows =>
+            match placeAndPost decRows with
+            | some pairs =>
+              if let some oq := actionSigmaQ curStore key then
+                let bank : PostedBank := { envFp := envFp, envKey := envKey, pairs := pairs }
+                verified := verified.insert key { kb := kb, oq := oq, rawOuts := rawRows, decoded := decRows, posted := [bank] }
+              for (m, pair) in u.members.zip pairs do
+                slots := slots.set! m.decl.f (some pair)
+            | none =>
+              if let some oq := actionSigmaQ curStore key then
+                verified := verified.insert key { kb := kb, oq := oq, rawOuts := rawRows, decoded := decRows, posted := [] }
+              for (m, dec) in u.members.zip decRows do
+                match functionsDecoded plan dec with
+                | none => failed := some (min m.decl.f (failed.getD m.decl.f))
+                | some pair => slots := slots.set! m.decl.f (some (postPair doRi doReg dup drop pair))
+          | none =>
+            for (m, row) in u.members.zip rawRows do
+              match functions plan row with
+              | none => failed := some (min m.decl.f (failed.getD m.decl.f))
+              | some pair => slots := slots.set! m.decl.f (some (postPair doRi doReg dup drop pair))
+      | .miss =>
+        let decRows := u.members.map (emitMember plan modern)
+        let rawRows := decRows.map Lib.FnNF.encLL
+        curStore := Lib.FnNF.record curStore key kb rawRows
+        outsRev := rawRows :: outsRev
+        ranRev := uJob.name :: ranRev
+        match placeAndPost decRows with
+        | some pairs =>
+          if let some oq := actionSigmaQ curStore key then
+            let bank : PostedBank := { envFp := envFp, envKey := envKey, pairs := pairs }
+            verified := verified.insert key { kb := kb, oq := oq, rawOuts := rawRows, decoded := decRows, posted := [bank] }
+          for (m, pair) in u.members.zip pairs do
+            slots := slots.set! m.decl.f (some pair)
+        | none =>
+          if let some oq := actionSigmaQ curStore key then
+            verified := verified.insert key { kb := kb, oq := oq, rawOuts := rawRows, decoded := decRows, posted := [] }
+          for (m, dec) in u.members.zip decRows do
+            match functionsDecoded plan dec with
+            | none => failed := some (min m.decl.f (failed.getD m.decl.f))
+            | some pair => slots := slots.set! m.decl.f (some (postPair doRi doReg dup drop pair))
+      | .refused r oqBad =>
+        let decRows := u.members.map (emitMember plan modern)
+        let rawRows := decRows.map Lib.FnNF.encLL
+        curStore := Lib.FnNF.record (Lib.FnNF.evict curStore key oqBad) key kb rawRows
+        outsRev := rawRows :: outsRev
+        ranRev := uJob.name :: ranRev
+        refusedRev := (uJob.name ++ " [" ++ r ++ "]") :: refusedRev
+        match placeAndPost decRows with
+        | some pairs =>
+          if let some oq := actionSigmaQ curStore key then
+            let bank : PostedBank := { envFp := envFp, envKey := envKey, pairs := pairs }
+            verified := verified.insert key { kb := kb, oq := oq, rawOuts := rawRows, decoded := decRows, posted := [bank] }
+          for (m, pair) in u.members.zip pairs do
+            slots := slots.set! m.decl.f (some pair)
+        | none =>
+          if let some oq := actionSigmaQ curStore key then
+            verified := verified.insert key { kb := kb, oq := oq, rawOuts := rawRows, decoded := decRows, posted := [] }
+          for (m, dec) in u.members.zip decRows do
+            match functionsDecoded plan dec with
+            | none => failed := some (min m.decl.f (failed.getD m.decl.f))
+            | some pair => slots := slots.set! m.decl.f (some (postPair doRi doReg dup drop pair))
+  let res : Lib.FnNF.Res := {
+    store := curStore
+    outs := outsRev.reverse
+    ran := ranRev.reverse
+    keys := keysRev.reverse
+    refused := refusedRev.reverse
+  }
+  if shapeBad then
+    return (res, { ok := false, fn := 0, publics := [], internals := [] }, none, verified)
+  if let some f := failed then
+    return (res, { ok := false, fn := f, publics := [], internals := [] }, none, verified)
+  let mut pubs := []
+  let mut ints := []
+  for slot in slots do
+    match slot with
+    | none => return (res, { ok := false, fn := 0, publics := [], internals := [] }, none, verified)
+    | some (pub, intr) =>
+      ints := intr :: ints
+      if let some fn := pub then pubs := fn :: pubs
+  let pubsPosted := pubs.reverse
+  let intsPosted := ints.reverse
+  let em : EmitR := { ok := true, fn := 0, publics := pubsPosted, internals := intsPosted }
+  let outOpt := if plan.nativeOk then some (Rsc.lrcModuleFinishPosted plan pubsPosted intsPosted) else none
+  return (res, em, outOpt, verified)
+
+end Lib.Incr.LrcEmit
+
+-- ============================================================================
+-- MST-NF Layer-3 Incremental Compiler Graph & Mokhov §5.3 Facet Early Cutoffs
+-- for compiles below one second.
+--
+-- Every cached stage is a pure mathematical function of its exact preimage:
+--   * Level-0 slot reuse checks exact structural equality (`declExactEq` /
+--     exact preimage equality) against the immediately preceding compile with
+--     zero serialization or hashing on unchanged declarations.
+--   * Level-1 content-addressed reuse indexes a Layer-1 `QMap` keyed by
+--     `Lib.FnNF.qOf` (Q-FORMAT 1, zero raw SHA-256) and verifies full preimage
+--     byte equality on every hit (surviving A->B->A reverts and reorders).
+--   * Mokhov §5.3 early cutoffs stop downstream stages whenever a facet or
+--     intermediate IR (`DirectOut`, post-`PreRcMain`, `plRcCalleeBorrows`,
+--     post-inline `Decl`, or final `piped`) matches the prior build.
+-- ============================================================================
+namespace Lib.Incr.LrcPipeline
+
+open Rsc Rsc.Lrc
+open Lib.Rsd.Store
+
+private def boolBit (b : Bool) : Int := if b then 1 else 0
+
+-- ----------------------------------------------------------------------------
+-- Stage 2: Per-function DirectLrc lowering read-set memo (`LowerMemoState`)
+-- ----------------------------------------------------------------------------
+
+structure LowerMemoEntry where
+  preimage : List Int
+  item : Rsdc.DirectLrc.LoweredFnItem
+
+structure LowerSlot where
+  cfgKey : List Int
+  preimage : List Int
+  item : Rsdc.DirectLrc.LoweredFnItem
+
+structure LowerMemoState where
+  banks : List (List Int × Array (Option LowerSlot)) := []
+  buckets : Lean.HashMap UInt64 (List LowerMemoEntry) := Lean.HashMap.empty
+  lastHits : Nat := 0
+  lastMisses : Nat := 0
+
+-- Build exact per-placed-function read-set jobs for `DirectLrc.lowerFn`.
+-- Unlike legacy `lowDef`, `DirectLrc.lowerFn` inspects a callee's body ONLY
+-- for 0-arg defs (`defConstInt` / `defLitFld` when `f.ps.isEmpty`).
+-- For parameterized callees (`!f.ps.isEmpty`), only the callee signature and
+-- placement index enter the key (Mokhov §5.3 signature-facet cutoff).
+def buildDirectJobs (cp : CheckedProgram) (placedChunksOpt : Option (Array (List Int)) := none)
+    : Array Lib.FnNF.Job := Id.run do
+  let fsArr := cp.placed.toArray
+  let n := fsArr.size
+  if n == 0 then return #[]
+  let chunks : Array (List Int) :=
+    match placedChunksOpt with
+    | some cs => if cs.size == n then cs else #[]
+    | none => #[]
+  let chunks : Array (List Int) :=
+    if chunks.size == n then chunks
+    else
+      let sortedStarts := RsdcNF.sortStarts
+        (cp.placed.map (fun f => RsdcNF.fnSrcStart cp.st cp.st.input.size f) ++ RsdcNF.headStarts cp.env.heads)
+      fsArr.map (fun f => RsdcNF.chunkArr cp.st.input sortedStarts (RsdcNF.fnSrcStart cp.st cp.st.input.size f))
+  let fnMap := RsdcNF.fnMapOf cp.st fsArr
+  let procSeeds := fsArr.map (fun f => procContSeed cp.st f.node)
+  let bodyQs := chunks.mapIdx (fun i ch =>
+    if (fsArr.get! i).ps.isEmpty then
+      let seed := procSeeds.get! i
+      Lib.FnNF.qOf "nf-dl-read-def" (Lib.FnNF.encList ch ++ (if seed == 0 then [] else Lib.FnNF.encList [seed]))
+    else [])
+  let sigInputs := fsArr.map (fun f =>
+    [f.part, f.bud, f.usesA, f.resA, f.ret] ++ Lib.FnNF.encList f.ps ++ sigOf cp.pk f)
+  let baseCtxQ := RsdcNF.contextQ cp.st cp.env 0 cp.recs
+  let placedNamesQ := Lib.FnNF.qOf "nf-dl-names"
+    (Lib.FnNF.encLL (cp.placed.map (fun f => spanBytes 0 cp.st f.na f.nb)))
+  let ctxQ := Lib.FnNF.qOf "nf-dl-ctx" (Lib.FnNF.encLL [baseCtxQ, placedNamesQ])
+  let mut out : Array Lib.FnNF.Job := Array.mkEmpty n
+  for i in [0:n] do
+    let f := fsArr.get! i
+    let seed := procSeeds.get! i
+    let reads := RsdcNF.fnReadsGo cp.st fsArr fnMap f.node ⟨#[], #[]⟩
+    let refs := RsdcNF.dedup reads.bodies.toList []
+    let deps := refs.map (fun c =>
+      let ci := c.toNat
+      let cf := fsArr.getD ci default
+      if cf.ps.isEmpty then
+        1 :: c :: Lib.FnNF.encList (sigInputs.getD ci []) ++ bodyQs.getD ci []
+      else
+        0 :: c :: sigInputs.getD ci [])
+    let job : Lib.FnNF.Job := {
+      name := RsdcNF.nameOf cp.st f
+      node := chunks.get! i
+      sigs := sigInputs.get! i :: deps
+      ctx := if seed == 0 then ctxQ else ctxQ ++ [seed]
+    }
+    out := out.push job
+  return out
+
+private def lowerWithMemo (lay : Rsc.Layers) (cp : CheckedProgram) (pk : WireTables)
+    (nativeNumbers : Bool) (onlys : List Int) (jobs : Array Lib.FnNF.Job)
+    (st0 : LowerMemoState) : Except Rsdc.DirectLrc.DirectFail (Rsdc.DirectLrc.DirectOut × LowerMemoState) := Id.run do
+  match Rsdc.DirectLrc.preCheckDirect cp pk onlys with
+  | Except.error e => return Except.error e
+  | Except.ok () =>
+    let nImg := cp.placed.length
+    let libBase := Rsdc.DirectLrc.directLibBase nImg nativeNumbers
+    let narrow := lay.narrow && lay.alloc
+    let cfgKey : List Int := [Int.ofNat nImg, Int.ofNat libBase, boolBit narrow,
+      boolBit nativeNumbers, boolBit pk.wireNativeString]
+    let mut cxOpt : Option Rsdc.DirectLrc.DCx := none
+    let mut slots := match st0.banks.find? (fun b => b.1 == cfgKey) with
+      | some (_, arr) => if arr.size == nImg then arr else Array.mkArray nImg none
+      | none => Array.mkArray nImg none
+    let mut buckets := st0.buckets
+    let mut itemsRev : List Rsdc.DirectLrc.LoweredFnItem := []
+    let mut hits : Nat := 0
+    let mut misses : Nat := 0
+    let mut idx : Nat := 0
+    for f in cp.placed do
+      let job := jobs.getD idx { name := "", node := [], sigs := [], ctx := [] }
+      let preimage := Lib.FnNF.encLL [
+        Int.ofNat idx :: cfgKey,
+        job.node,
+        job.ctx,
+        Lib.FnNF.encLL job.sigs
+      ]
+      let slotHit := match slots[idx]? with
+        | some (some sl) => if sl.cfgKey == cfgKey && sl.preimage == preimage then some sl.item else none
+        | _ => none
+      let item ← match slotHit with
+        | some it =>
+          hits := hits + 1
+          pure (Except.ok it)
+        | none =>
+          let fp := LrcGroups.fingerprintIntList preimage
+          let bucket := (buckets.find? fp).getD []
+          match bucket.find? (fun e => e.preimage == preimage) with
+          | some entry =>
+            hits := hits + 1
+            slots := slots.set! idx (some { cfgKey := cfgKey, preimage := preimage, item := entry.item })
+            pure (Except.ok entry.item)
+          | none =>
+            misses := misses + 1
+            let cx := match cxOpt with
+              | some c => c
+              | none => Rsdc.DirectLrc.mkDirectCx lay cp pk nativeNumbers
+            cxOpt := some cx
+            match Rsdc.DirectLrc.lowerOneDirect cx cp idx f with
+            | Except.error e => pure (Except.error e)
+            | Except.ok it =>
+              slots := slots.set! idx (some { cfgKey := cfgKey, preimage := preimage, item := it })
+              buckets := buckets.insert fp ({ preimage := preimage, item := it } :: bucket)
+              pure (Except.ok it)
+      match item with
+      | Except.error e => return Except.error e
+      | Except.ok it => itemsRev := it :: itemsRev
+      idx := idx + 1
+    let out := Rsdc.DirectLrc.finishDirectFromItems lay cp pk nativeNumbers onlys itemsRev.reverse
+    let nextBanks := ((cfgKey, slots) :: st0.banks.filter (fun b => b.1 != cfgKey)).take 6
+    return Except.ok (out, { banks := nextBanks, buckets := buckets, lastHits := hits, lastMisses := misses })
+
+private def lowerForRootsMemo (lay : Rsc.Layers) (cp : CheckedProgram) (nativeNumbers : Bool)
+    (onlys : List Int) (jobs : Array Lib.FnNF.Job) (st0 : LowerMemoState)
+    : Except Rsdc.DirectLrc.DirectFail (Rsdc.DirectLrc.DirectOut × LowerMemoState) :=
+  match lowerWithMemo lay cp cp.pk nativeNumbers onlys jobs st0 with
+  | Except.ok r => Except.ok r
+  | Except.error (Rsdc.DirectLrc.DirectFail.frontEnd err stage pos) =>
+    Except.error (Rsdc.DirectLrc.DirectFail.frontEnd err stage pos)
+  | Except.error Rsdc.DirectLrc.DirectFail.notTranslated =>
+    if cp.pk.wireNativeString then Except.error Rsdc.DirectLrc.DirectFail.notTranslated
+    else lowerWithMemo lay cp { cp.pk with wireNativeString := true } nativeNumbers onlys jobs st0
+
+def admitCheckedDirectAutoMemo (lay : Rsc.Layers) (cp : CheckedProgram) (workers : Bool)
+    (onlys : List Int) (jobsOpt : Option (Array Lib.FnNF.Job)) (st0 : LowerMemoState)
+    : Except Rsdc.DirectLrc.DirectFail (Rsdc.DirectLrc.DirectOut × LowerMemoState) :=
+  let jobs := match jobsOpt with
+    | some js => if js.size == cp.placed.length then js else buildDirectJobs cp none
+    | none => buildDirectJobs cp none
+  if workers || !lay.alloc || lay.narrow then
+    lowerForRootsMemo lay cp false onlys jobs st0
+  else
+    match lowerForRootsMemo lay cp true onlys jobs st0 with
+    | Except.ok (out, st1) =>
+      if Rsc.Lrc.vsIsEmpty (Rsc.Lrc.numberPrimsUsed out.decls) then
+        lowerForRootsMemo lay cp false onlys jobs st1
+      else Except.ok (out, st1)
+    | Except.error _ => lowerForRootsMemo lay cp false onlys jobs st0
+
+def admitCheckedMemo (lay : Rsc.Layers) (cp : CheckedProgram) (onlys : List Int := [])
+    (jobsOpt : Option (Array Lib.FnNF.Job) := none) (st0 : LowerMemoState := {})
+    : Except Rsdc.LrcEmit.Refusal (Rsdc.LrcEmit.Admitted × LowerMemoState) :=
+  if cp.err != 0 then
+    Except.error (Rsdc.LrcEmit.Refusal.frontEnd cp.err cp.stage cp.pos)
+  else
+    match admitCheckedDirectAutoMemo lay cp false onlys jobsOpt st0 with
+    | Except.ok (d, st1) =>
+      Except.ok ({
+        n := d.n, sigs := d.sigs,
+        translated := { decls := d.decls, tab := { ok := true, err := none, tags := [] }, n := d.n, pubs := d.pubs },
+        types := Rsc.dgNone, direct := true,
+        checked := some cp,
+        admittedEntry := (match onlys with | [i] => i | _ => -1),
+        admittedNarrow := lay.narrow && lay.alloc }, st1)
+    | Except.error (Rsdc.DirectLrc.DirectFail.frontEnd err stage pos) =>
+      Except.error (Rsdc.LrcEmit.Refusal.frontEnd err stage pos)
+    | Except.error Rsdc.DirectLrc.DirectFail.notTranslated =>
+      Except.error (Rsdc.LrcEmit.Refusal.lrcGate (Rsc.Lrc.Residue.formNotTranslated 0 0))
+
+-- ----------------------------------------------------------------------------
+-- Stage 3: Per-declaration LRC pipeline super-block memos & §5.3 early cutoffs
+-- ----------------------------------------------------------------------------
+
+structure StageMemo where
+  banks : List (List Int × Nat × Array (Option (Decl × Decl))) := []
+  buckets : Lean.HashMap UInt64 (List (List Int × Decl × Decl)) := Lean.HashMap.empty
+  lastHits : Nat := 0
+  lastMisses : Nat := 0
+
+structure RcSlot where
+  inD : Decl
+  fapIds : Option (List Nat)
+  inBorrows : List Int
+  outD : Decl
+
+structure RcStageMemo where
+  banks : List (List Int × Nat × Array (Option RcSlot)) := []
+  buckets : Lean.HashMap UInt64 (List (List Int × List Int × Decl × Decl)) := Lean.HashMap.empty
+  lastHits : Nat := 0
+  lastMisses : Nat := 0
+
+private def ensureSlots {α : Type} (arr : Array (Option α)) (minSize : Nat) : Array (Option α) :=
+  if arr.size >= minSize then arr
+  else arr ++ Array.mkArray (minSize - arr.size) none
+
+def memoMapDecl (_tag : String) (cfg : List Int) (step : Decl → Decl)
+    (ds : List Decl) (st0 : StageMemo) : List Decl × StageMemo := Id.run do
+  let maxId := ds.foldl (fun m d => if d.f + 1 > m then d.f + 1 else m) 0
+  let mut slots := match st0.banks.find? (fun b => b.1 == cfg && b.2.1 == maxId) with
+    | some (_, _, arr) => ensureSlots arr maxId
+    | none => Array.mkArray maxId none
+  let mut buckets := st0.buckets
+  let cfgFp := LrcGroups.fingerprintIntList cfg
+  let mut outRev : List Decl := []
+  let mut hits : Nat := 0
+  let mut misses : Nat := 0
+  for d in ds do
+    let l0 := match slots[d.f]? with
+      | some (some (inD, outD)) => if LrcGroups.declExactEq inD d then some outD else none
+      | _ => none
+    match l0 with
+    | some outD =>
+      hits := hits + 1
+      outRev := outD :: outRev
+    | none =>
+      let fp := LrcGroups.fpMix cfgFp (LrcGroups.fingerprintDecl d)
+      let bucket := (buckets.find? fp).getD []
+      let mut outD := d
+      match bucket.find? (fun (sCfg, sIn, _) => sCfg == cfg && LrcGroups.declExactEq sIn d) with
+      | some (_, _, cached) =>
+        hits := hits + 1
+        outD := cached
+      | none =>
+        misses := misses + 1
+        let res := step d
+        buckets := buckets.insert fp ((cfg, d, res) :: bucket)
+        outD := res
+      slots := slots.set! d.f (some (d, outD))
+      outRev := outD :: outRev
+  let nextBanks := ((cfg, maxId, slots) :: st0.banks.filter (fun b => !(b.1 == cfg && b.2.1 == maxId))).take 4
+  return (outRev.reverse, { banks := nextBanks, buckets := buckets, lastHits := hits, lastMisses := misses })
+
+-- Explicit-RC + dead-results per-decl memo keyed on `(d, calleeBorrowFacet)`.
+-- `borrowFn` defaults to `Rsc.Lrc.plRcCalleeBorrows` (exact read-set of `xrVisitDecl`).
+def memoMapExplicitRcWith (borrowFn : DeclTab → Decl → List Int) (cfg : List Int)
+    (tab : DeclTab) (ds : List Decl) (st0 : RcStageMemo) (useFastFapIds : Bool := false)
+    (lent : Bool := false) (waits : Nat := 0)
+    : List Decl × RcStageMemo := Id.run do
+  let maxId := ds.foldl (fun m d => if d.f + 1 > m then d.f + 1 else m) 0
+  let mut slots := match st0.banks.find? (fun b => b.1 == cfg && b.2.1 == maxId) with
+    | some (_, _, arr) => ensureSlots arr maxId
+    | none => Array.mkArray maxId none
+  let mut buckets := st0.buckets
+  let cfgFp := LrcGroups.fingerprintIntList cfg
+  let mut outRev : List Decl := []
+  let mut hits : Nat := 0
+  let mut misses : Nat := 0
+  for d in ds do
+    let slotOpt := match slots[d.f]? with
+      | some (some sl) => if LrcGroups.declExactEq sl.inD d then some sl else none
+      | _ => none
+    let (borrows, fapIdsOpt) :=
+      if useFastFapIds then
+        match slotOpt with
+        | some sl =>
+          match sl.fapIds with
+          | some fids => (if d.ext then [] else plRcBorrowsGo tab fids [], some fids)
+          | none =>
+            let fids := if d.ext then [] else vsToList (plCollectFapIds [[d.body]] vsEmpty)
+            (if d.ext then [] else plRcBorrowsGo tab fids [], some fids)
+        | none =>
+          let fids := if d.ext then [] else vsToList (plCollectFapIds [[d.body]] vsEmpty)
+          (if d.ext then [] else plRcBorrowsGo tab fids [], some fids)
+      else
+        (borrowFn tab d, none)
+    let l0 := match slotOpt with
+      | some sl => if sl.inBorrows == borrows then some sl.outD else none
+      | none => none
+    match l0 with
+    | some outD =>
+      hits := hits + 1
+      outRev := outD :: outRev
+    | none =>
+      let fp := LrcGroups.fpMix cfgFp (LrcGroups.fpMix (LrcGroups.fingerprintIntList borrows) (LrcGroups.fingerprintDecl d))
+      let bucket := (buckets.find? fp).getD []
+      let mut outD := d
+      match bucket.find? (fun (sCfg, sB, sIn, _) => sCfg == cfg && sB == borrows && LrcGroups.declExactEq sIn d) with
+      | some (_, _, _, cached) =>
+        hits := hits + 1
+        outD := cached
+      | none =>
+        misses := misses + 1
+        -- `lent`: with the rule for an element read from an array that is not owned (lib/lrc/Pipeline.rsd
+        -- `plStepExplicitRcDeadWith`); `waits`: the options under which the counts wait there, 0 for none. The
+        -- caller's `cfg` tells them apart
+        let res := if lent || waits != 0 then
+            plStepExplicitRcDeadWith (waits + (if lent then 0 else 2305843009213693952)) tab d
+          else plStepExplicitRcDead tab d
+        buckets := buckets.insert fp ((cfg, borrows, d, res) :: bucket)
+        outD := res
+      slots := slots.set! d.f (some { inD := d, fapIds := fapIdsOpt, inBorrows := borrows, outD := outD })
+      outRev := outD :: outRev
+  let nextBanks := ((cfg, maxId, slots) :: st0.banks.filter (fun b => !(b.1 == cfg && b.2.1 == maxId))).take 4
+  return (outRev.reverse, { banks := nextBanks, buckets := buckets, lastHits := hits, lastMisses := misses })
+
+def memoMapExplicitRc (cfg : List Int) (tab : DeclTab) (ds : List Decl) (st0 : RcStageMemo)
+    (lent : Bool := false) (waits : Nat := 0) : List Decl × RcStageMemo :=
+  memoMapExplicitRcWith plRcCalleeBorrows cfg tab ds st0 true lent waits
+
+structure InlineSlot where
+  inD : Decl
+  cgRefs : List Int
+  expCallees : List Nat
+  candsEmpty : Bool
+  wasRec : Bool
+  calleeSnap : List (Nat × Option Decl)
+  outD : Decl
+  isCand : Bool
+
+structure InlineMemo where
+  banks : List (Nat × Nat × Array (Option InlineSlot)) := []
+
+-- Exact topological post-RC inliner memo (`inlineDeclsWith nImg decls none`).
+-- Caches per-decl `cgCallees`, expandable `opFap` callee set, and `(outD, isCand)`
+-- keyed on exact `(d, wasRec, candsEmpty, calleeSnap)` in bottom-up SCC order.
+-- `leafMax`: the bound of a short form (lib/lrc/Inline.rsd `ilRun`); it changes a result only under a bound on the
+-- caller, where this function hands the work to the inliner itself.
+def inlineDeclsWithMemo (nImg : Nat) (decls : List Decl) (callerLimit : Option Nat) (leafMax : Nat)
+    (st0 : InlineMemo) : List Decl × InlineMemo := Id.run do
+  if callerLimit.isSome || !declsDense 0 decls then
+    return (inlineDeclsLeaf nImg decls callerLimit leafMax, st0)
+  let size := decls.length
+  let mut slots := match st0.banks.find? (fun b => b.1 == nImg && b.2.1 == size) with
+    | some (_, _, arr) => ensureSlots arr size
+    | none => Array.mkArray size none
+  let mut adj : Map := map0 0
+  let mut cgArr : Array (List Int × List Nat) := Array.mkEmpty size
+  for d in decls do
+    if d.ext || declIsClosed d then
+      cgArr := cgArr.push ([], [])
+    else
+      let (cgRefs, expCallees) := match slots[d.f]? with
+        | some (some sl) =>
+          if LrcGroups.declExactEq sl.inD d then (sl.cgRefs, sl.expCallees)
+          else (cgCallees d.body [], vsToList (vsInsertArgs vsEmpty (ilCallList d.body [] true)))
+        | _ => (cgCallees d.body [], vsToList (vsInsertArgs vsEmpty (ilCallList d.body [] true)))
+      adj := mapPut adj (d.f : Int) 1 0 0 (cgRefs.filter (fun c => c < (size : Int)))
+      cgArr := cgArr.push (cgRefs, expCallees)
+  let groups :=
+    if size < 4294967294 then (tjfFrom adj 0 size tjfInit).groups
+    else (tjFrom adj 0 size { disc := imEmpty, low := imEmpty, on := imEmpty, stk := [], clk := 0, groups := [] }).groups
+  let scc0 : CallScc := sccMark adj groups
+    { adj := adj, groups := groups.reverse, recs := vsEmpty, comps := map0 0, compOf := it0, nextComp := 0 }
+  let trampRan := scc0.nextComp != 0
+  let br : IlBroken := if !trampRan then { scc := scc0, decls := decls } else ilBreakTrampolines 4 nImg scc0 decls
+  let order := cgOrder br.scc.groups
+  let mut tab := dtOfList br.decls
+  let mut cands := vsEmpty
+  for f in order do
+    let fn := f.toNat
+    match dtFind tab fn with
+    | none => pure ()
+    | some d =>
+      if !d.ext && !declIsClosed d then
+        let wasRec := vsContains br.scc.recs fn
+        let cEmpty := vsIsEmpty cands
+        let hitOpt : Option InlineSlot := match slots[fn]? with
+          | some (some sl) =>
+            if LrcGroups.declExactEq sl.inD d && sl.wasRec == wasRec && sl.candsEmpty == cEmpty &&
+               sl.calleeSnap.all (fun (calleeId, optG) =>
+                 match optG with
+                 | none => !vsContains cands calleeId
+                 | some gOld =>
+                   vsContains cands calleeId &&
+                   match dtFind tab calleeId with
+                   | some gCur => LrcGroups.declExactEq gOld gCur
+                   | none => false) then
+              some sl
+            else none
+          | _ => none
+        match hitOpt with
+        | some sl =>
+          tab := dtSet tab sl.outD
+          if sl.isCand then cands := vsInsert cands fn
+        | none =>
+          let (cgRefs, expCallees) :=
+            if !trampRan && fn < cgArr.size then cgArr.get! fn
+            else (cgCallees d.body [], vsToList (vsInsertArgs vsEmpty (ilCallList d.body [] true)))
+          let body := if cEmpty then d.body else (ilGo cands tab nImg d.body (declMaxIndex d + 1)).node
+          let d2 := { d with body := body }
+          let cand := !wasRec && ilSizeUpTo ilLimit 0 [body] <= ilLimit
+          let snap := expCallees.map (fun calleeId => (calleeId, if vsContains cands calleeId then dtFind tab calleeId else none))
+          if fn < slots.size then
+            slots := slots.set! fn (some {
+              inD := d, cgRefs := cgRefs, expCallees := expCallees,
+              candsEmpty := cEmpty, wasRec := wasRec, calleeSnap := snap,
+              outD := d2, isCand := cand })
+          tab := dtSet tab d2
+          if cand then cands := vsInsert cands fn
+  let nextBanks := ((nImg, size, slots) :: st0.banks.filter (fun b => !(b.1 == nImg && b.2.1 == size))).take 4
+  return (dtToList tab, { banks := nextBanks })
+
+structure SecondFormSlot where
+  inD : Decl
+  inNext : Nat
+  -- what the step read of other declarations (`factsOf` of `memoSecondForms`)
+  inFacts : List Int
+  outD : Decl
+  added : List Decl
+
+structure SecondFormMemo where
+  banks : List (List Int × Nat × Array (Option SecondFormSlot)) := []
+
+-- What `luDeclsWithTab` (lib/lrc/Loops.rsd) reads of other declarations for d: each function that d calls and that is a
+-- borrowed scalar observer, with the borrow marks of its parameters (`luCallIsBorrowedObserver`). A function that the
+-- step passes over reads nothing.
+def uniqFacts (tab : DeclTab) (nImg : Nat) (d : Decl) : List Int :=
+  if d.ext || declIsClosed d || isOwnFn nImg d.f || !loopRetsOk d.rets || !luHasSetW d.body then []
+  else (cgCallees d.body []).foldl (fun acc g =>
+    match if g == Int.ofNat d.f then none else dtFind tab g.toNat with
+    | some c =>
+      if luIsPureBorrowedObserver tab 3 c then
+        g :: Int.ofNat c.xs.length :: c.xs.foldr (fun p ps => (if p.borrow then 1 else 0) :: ps) acc
+      else acc
+    | none => acc) []
+
+-- Exact per-declaration memo for pure second-form generator passes
+-- (`loopBounds`, `loopUniq`, `unboxSelectiveNat`, `unboxCounters`). `factsOf d` is what the step reads of other
+-- declarations for d: a kept result holds only while it is the same.
+def memoSecondForms (cfg : List Int) (stepOne : Nat → Decl → Decl × List Decl)
+    (ds : List Decl) (st0 : SecondFormMemo) (factsOf : Decl → List Int := fun _ => []) :
+    List Decl × SecondFormMemo := Id.run do
+  let maxId := ds.foldl (fun m d => if d.f + 1 > m then d.f + 1 else m) 0
+  let mut slots := match st0.banks.find? (fun b => b.1 == cfg && b.2.1 == maxId) with
+    | some (_, _, arr) => ensureSlots arr maxId
+    | none => Array.mkArray maxId none
+  let mut curNext := ds.length
+  let mut outRev : List Decl := []
+  let mut addedChunksRev : List (List Decl) := []
+  for d in ds do
+    let facts := factsOf d
+    let hitOpt : Option SecondFormSlot := match slots[d.f]? with
+      | some (some sl) =>
+        if LrcGroups.declExactEq sl.inD d && sl.inFacts == facts && (sl.added.isEmpty || sl.inNext == curNext) then some sl
+        else none
+      | _ => none
+    match hitOpt with
+    | some sl =>
+      outRev := sl.outD :: outRev
+      if !sl.added.isEmpty then
+        addedChunksRev := sl.added :: addedChunksRev
+        curNext := curNext + sl.added.length
+    | none =>
+      let (outD, added) := stepOne curNext d
+      slots := slots.set! d.f (some { inD := d, inNext := curNext, inFacts := facts, outD := outD, added := added })
+      outRev := outD :: outRev
+      if !added.isEmpty then
+        addedChunksRev := added :: addedChunksRev
+        curNext := curNext + added.length
+  let nextBanks := ((cfg, maxId, slots) :: st0.banks.filter (fun b => !(b.1 == cfg && b.2.1 == maxId))).take 4
+  let addedAll := addedChunksRev.foldl (fun acc chunk => chunk ++ acc) []
+  let outDecls := if addedAll.isEmpty then outRev.reverse else outRev.reverse ++ addedAll
+  return (outDecls, { banks := nextBanks })
+
+structure PlanDeclFacts where
+  bIo : Bool
+  bArr : Bool
+  bA : Bool
+  bStr : Bool
+  bSink : Bool
+  numPrims : List Nat
+
+structure PlanMemoState where
+  banks : List (Nat × Nat × Array (Option (Decl × PlanDeclFacts))) := []
+
+structure PipelineStats where
+  cutoffPreBorrow : Bool := false
+  b1GuardHits : Nat := 0
+  b1GuardMisses : Nat := 0
+  b1MainHits : Nat := 0
+  b1MainMisses : Nat := 0
+  b2RcHits : Nat := 0
+  b2RcMisses : Nat := 0
+  b2PerceusHits : Nat := 0
+  b2PerceusMisses : Nat := 0
+  b3FoldHits : Nat := 0
+  b3FoldMisses : Nat := 0
+  b3MemHits : Nat := 0
+  b3MemMisses : Nat := 0
+  b3FuelHits : Nat := 0
+  b3FuelMisses : Nat := 0
+  deriving Inhabited
+
+structure CutoffSnapshot where
+  cfg : List Int
+  n : Nat
+  sigs : List (List Int)
+  pubs : List Int
+  decls : List Decl
+  out : Rsc.Out
+  totalGroups : Nat
+
+structure PipelineState where
+  lowerMemo : LowerMemoState := {}
+  b0Merge : StageMemo := {}
+  b0Proved : StageMemo := {}
+  b1Guard : StageMemo := {}
+  b1Main : StageMemo := {}
+  b2Rc : RcStageMemo := {}
+  b2Perceus : StageMemo := {}
+  inlPostRc : InlineMemo := {}
+  sfBounds : SecondFormMemo := {}
+  sfUniq : SecondFormMemo := {}
+  sfSelNat : SecondFormMemo := {}
+  sfCounters : SecondFormMemo := {}
+  b3Fold : StageMemo := {}
+  b3Sink : StageMemo := {}
+  b3Mem : StageMemo := {}
+  b3Fuel : StageMemo := {}
+  planMemo : PlanMemoState := {}
+  -- Cached portable Wasm runtime per layer configuration
+  lastRt : Option (List Int × Rsc.RtCompiled) := none
+  -- Mokhov §5.3 early-cutoff snapshots across compiles
+  lastPipeCfg : List Int := []
+  lastPostPreRcMain : Option (List Decl) := none
+  lastPiped : Option (List Decl) := none
+  lastLoweredSnap : Option CutoffSnapshot := none
+  lastPipedSnap : Option CutoffSnapshot := none
+
+def getRtCompiled (lay : Rsc.Layers) (layKey : List Int) (st : PipelineState)
+    : Rsc.RtCompiled × PipelineState :=
+  match st.lastRt with
+  | some (k, rt) =>
+    if k == layKey then (rt, st)
+    else
+      let rt' := Rsc.rtCompileForLayers lay
+      (rt', { st with lastRt := some (layKey, rt') })
+  | none =>
+    let rt' := Rsc.rtCompileForLayers lay
+    (rt', { st with lastRt := some (layKey, rt') })
+
+-- Deduplicated + per-declaration memoized equivalent of `Rsc.lrcModulePlanByMode`.
+-- Computes `clRefs`, `emitDecls`, `litPool`, `clGroundRefs`, and per-decl primitive usage
+-- once instead of twice while keeping bit-for-bit identical `LrcModulePlan` and refusals.
+def lrcModulePlanMemo (rtFns : List WFn) (lay : Rsc.Layers) (n : Nat)
+    (pubs : List Int) (decls : List Decl) (withStringRuntime : Bool)
+    (callerLimit : Option Nat) (pSt : PipelineState)
+    : Rsc.LrcNumberPlanResult × PipelineState := Id.run do
+  if lay.scopedAlloc then
+    return (Rsc.lrcModulePlanByMode rtFns lay n pubs decls withStringRuntime callerLimit, pSt)
+  let placed := decls
+  let rts := List.range (Rsc.runtimeCountWithLayers lay)
+  let rtBase := rts.length
+  let clRefs := clRefsDecls placed vsEmpty
+  let emitDecls := clTrimTailV (n + nHelpers) clRefs placed
+  let maxId := emitDecls.foldl (fun m d => if d.f + 1 > m then d.f + 1 else m) 0
+  let mut slots := match pSt.planMemo.banks.find? (fun b => b.1 == n && b.2.1 == emitDecls.length) with
+    | some (_, _, arr) => ensureSlots arr maxId
+    | none => Array.mkArray maxId none
+  let mut anyIo := false
+  let mut anyArr := false
+  let mut anyA := false
+  let mut anyStr := false
+  let mut anySink := false
+  let mut seen := vsEmpty
+  for d in emitDecls do
+    let facts ← match slots[d.f]? with
+      | some (some (inD, f)) =>
+        if LrcGroups.declExactEq inD d then pure f
+        else
+          let isImg := !d.ext && !isOwnFn n d.f
+          let bIo := isImg && usesPrimRange primIOHost primIOHost d.body
+          let bSink := isImg && usesPrimRange primArrSink primArrSink d.body
+          let bA := bSink || (isImg && usesPrimRange primArrUSize primArrToListW d.body)
+          let bArr := bA || (isImg && usesPrimRange primIsArr primArrSlice d.body)
+          let bStr := isImg && usesPrimRange primStrPush primStrSet d.body
+          let numPrims := if d.ext then [] else vsToList (numberPrimsGo vsEmpty d.body)
+          let fNew : PlanDeclFacts := { bIo := bIo, bArr := bArr, bA := bA, bStr := bStr, bSink := bSink, numPrims := numPrims }
+          slots := slots.set! d.f (some (d, fNew))
+          pure fNew
+      | _ =>
+        let isImg := !d.ext && !isOwnFn n d.f
+        let bIo := isImg && usesPrimRange primIOHost primIOHost d.body
+        let bSink := isImg && usesPrimRange primArrSink primArrSink d.body
+        let bA := bSink || (isImg && usesPrimRange primArrUSize primArrToListW d.body)
+        let bArr := bA || (isImg && usesPrimRange primIsArr primArrSlice d.body)
+        let bStr := isImg && usesPrimRange primStrPush primStrSet d.body
+        let numPrims := if d.ext then [] else vsToList (numberPrimsGo vsEmpty d.body)
+        let fNew : PlanDeclFacts := { bIo := bIo, bArr := bArr, bA := bA, bStr := bStr, bSink := bSink, numPrims := numPrims }
+        slots := slots.set! d.f (some (d, fNew))
+        pure fNew
+    if facts.bIo then anyIo := true
+    if facts.bArr then anyArr := true
+    if facts.bA then anyA := true
+    if facts.bStr then anyStr := true
+    if facts.bSink then anySink := true
+    for p in facts.numPrims do
+      seen := vsInsert seen p
+  let nextPlanBanks := ((n, emitDecls.length, slots) ::
+    pSt.planMemo.banks.filter (fun b => !(b.1 == n && b.2.1 == emitDecls.length))).take 4
+  let pSt1 : PipelineState := { pSt with planMemo := { banks := nextPlanBanks } }
+  let numbers := !vsIsEmpty seen
+  let heap := if lay.alloc then rtBase + n + emitDecls.length else 0
+  let fw := if lay.narrow && lay.alloc then 4 else 8
+  let conv := if lay.facts then 1 else 0
+  let io := anyIo
+  let useArr := heap != 0 && (io || anyArr)
+  let hasA := heap != 0 && (io || anyA)
+  let strings := heap != 0 && anyStr
+  let sink := hasA && anySink
+  let baseHeap := if heap == 0 then [] else heapFnsFor useArr heap fw lay.addr64 hasA strings sink
+  let stringNew := heap + baseHeap.length
+  let lits0 := litPool emitDecls
+  let cg := clGroundRefs n fw lits0 clRefs placed
+  let native := if !cg.ok then some ([], [])
+    else Rsc.lrcStringNative lay rtBase heap stringNew strings withStringRuntime
+  let (stringEntries, stringFns) := native.getD ([], [])
+  let numberStart := stringNew + stringFns.length
+  let numeric : Option (List Int × List WFn) :=
+    if !numbers || !cg.ok || lay.narrow || heap == 0 then none
+    else
+      match Rsc.lrcNumberStage lay.addr64 rtBase heap numberStart (Rsc.lrcNumberOpsUsed seen) with
+      | Except.ok result => some result
+      | Except.error _ => none
+  if numbers && (lay.narrow || !lay.alloc) then
+    return ({ fn := 0, plan := none, layerBad := true }, pSt1)
+  if numbers && numeric.isNone then
+    return ({ fn := 0, plan := none }, pSt1)
+  if !cg.ok then
+    return ({ fn := cg.fn, plan := none }, pSt1)
+  let lowData := litData lits0
+  let np : NumPool := if numbers then numPoolOf cg.pool emitDecls else { ground := cg.pool }
+  if !np.ok then
+    return ({ fn := 0, plan := none }, pSt1)
+  let lits := lits0 ++ lpCatRev np.keys []
+  let inl0 := inlOf conv n emitDecls callerLimit
+  let qp : QbePlan := qbePlanOf n conv heap fw inl0 cg.addrs np.ground.next.toNat emitDecls
+  let groundPool : GroundPool := if qp.count == 0 then np.ground
+    else { np.ground with next := (qp.next : Int), chunks := [] :: np.ground.chunks }
+  let ground := if groundPool.chunks.isEmpty then [] else [groundPool]
+  let staticEnd := groundPool.next
+  if io && (heap == 0 || fw != 8) then
+    return ({ fn := 0, plan := none, layerBad := true }, pSt1)
+  let (numberEntries, numberFns) := numeric.getD ([], [])
+  let heapFns := if numberFns.isEmpty then baseHeap
+    else heapFnsFor useArr heap fw lay.addr64 hasA strings sink (numberStart + 1)
+  let runtimeEntries := Rsc.lrcRuntimeEntries stringEntries numberEntries
+  let qbeBaseIdx := rtBase + n + emitDecls.length + heapFns.length + stringFns.length + numberFns.length
+  let qbeInternIdx := if qp.count == 0 || !qp.hasObj then 0 else qbeBaseIdx
+  let qbeRelIdx := if qp.count == 0 then 0 else qbeBaseIdx + (if qp.hasObj then 1 else 0)
+  let qbeFnsRaw := if qp.count == 0 then []
+    else (if qp.hasObj then [qbeInternFn lay.addr64 qbeInternIdx (qp.ctrl : Int) (qp.ptrTab : Int) (qp.contentTab : Int) (qp.pool : Int)] else [])
+      ++ [qbeRelFn lay.addr64 heap (qp.ctrl : Int) qp.hasObj]
+  let tailStrNumFns := stringFns ++ numberFns ++ qbeFnsRaw
+  let convEm := if conv == 0 then 0
+    else convOf (rtBase + n + emitDecls.length + heapFns.length + tailStrNumFns.length)
+  let inl := { inl0 with regionFns := 0,
+                         qbe := qp.slots, qbeExact := qp.exact, qbeCtrl := qp.ctrl,
+                         qbeIntern := qbeInternIdx, qbeRel := qbeRelIdx }
+  let tab := if conv == 0 then dtOfList (inlKeepBodies imEmpty emitDecls) else inl.tab
+  let pubMap := pubMapOf pubs it0
+  let dispatchBase := rtBase + n + emitDecls.length + heapFns.length + tailStrNumFns.length
+    + (refuseFns lay.addr64 convEm).length + (if io then 1 else 0)
+    + (if fw == 4 then 1 else 0) + (if lay.addr64 then 1 else 0)
+  let dispatch := planClosureDispatch emitDecls (rtBase + n) dispatchBase
+  let indTys := if io then cindIns 2 (cindIns 3 dispatch.indirect) else dispatch.indirect
+  let parts := Rsc.shiftFns (rtBase + n) (keptFns emitDecls)
+  let kept := if dispatch.indirect.isEmpty then parts else Rsc.cloTable emitDecls (rtBase + n) [] ++ parts
+  let plan : LrcModulePlan :=
+    { lay := lay, n := n, rtBase := rtBase, heap := heap, fw := fw,
+      conv := convEm, lits := lits, addrs := cg.addrs, staticEnd := staticEnd,
+      pubMap := pubMap, emitDecls := emitDecls, stringEntries := runtimeEntries,
+      indBase := dispatchBase + dispatch.fns.length, indTys := indTys,
+      inl := { inl with closureDispatch := dispatch.direct }, tab := tab,
+      preFns0 := Rsc.rtFnsFrom rtFns rts, heapFns := heapFns, stringFns := tailStrNumFns,
+      dispatchFns := dispatch.fns,
+      nativeOk := native.isSome, lowData := lowData, ground := ground, kept := kept, sinkTable := sink, ioTable := io }
+  return ({ fn := 0, plan := some plan }, pSt1)
+
+private def pipelinePostBorrowMemo (opts nImg inl : Nat) (callerLimit : Option Nat)
+    (roots : List Int) (pipeCfg : List Int) (workers : List Decl) (workersEmpty : Bool)
+    (postPreRcMain : List Decl) (stPre : PipelineState)
+    (b1GuardHits b1GuardMisses b1MainHits b1MainMisses : Nat)
+    : List Decl × PipelineState × PipelineStats := Id.run do
+  let mut ds := postPreRcMain
+  if opts / 562949953421312 % 2 == 0 then
+    ds := qbeQuotientPre nImg ds
+  ds := inferBorrowBy (opts / 137438953472 % 2 == 1) ds (reads := opts / 2305843009213693952 % 2 == 0)
+  -- Super-Block B2a: per-decl `explicitRC` + `plDeadResults` with Mokhov §5.3 borrow-facet key
+  let tabRc := dtOfList ds
+  let lent := opts / 2305843009213693952 % 2 == 0
+  -- the counts wait under these options; they change a result only where the mode is on and 128 is not
+  let waits := if opts / 18014398509481984 % 2 == 1 && opts / 128 % 2 == 0 then
+      18014398509481984 + (if opts / 8796093022208 % 2 == 0 then 0 else 8796093022208)
+    else 0
+  let cfgRc := (if lent then [1, 1] else [1]) ++ (if waits == 0 then [] else [2, Int.ofNat waits])
+  let rB2Rc := memoMapExplicitRc cfgRc tabRc ds stPre.b2Rc lent waits
+  ds := rB2Rc.1
+  let b2Rc1 := rB2Rc.2
+  ds := lwRestoreWorkers workers ds
+  if opts / 17592186044416 % 2 == 0 then
+    ds := applyEntriesChecked workers ds
+  -- Super-Block B2b: 5 per-decl Perceus/RC passes (`plRefusalNoCounts` .. `sinkProj`)
+  let cfgB2b : List Int := [
+    boolBit (opts / 8796093022208 % 2 == 0),
+    boolBit (opts / 128 % 2 == 0),
+    boolBit (opts / 4194304 % 2 == 0),
+    Int.ofNat (if opts / 16384 % 2 == 1 then 0 else if opts / 32768 % 2 == 1 then 1 else erShareLimit),
+    boolBit (opts / 16777216 % 2 == 0),
+    boolBit (pipelineSinkProjEnabled opts),
+    boolBit (opts / 18014398509481984 % 2 == 0)]
+  let rB2p := memoMapDecl "nf-lrc-b2p" cfgB2b (plStepPostRc opts []) ds stPre.b2Perceus
+  ds := rB2p.1
+  let b2Perceus1 := rB2p.2
+  if inl == 2 && opts / 1099511627776 % 2 == 0 then
+    ds := splitColdJoins nImg ds
+  let mut inlPostRc1 := stPre.inlPostRc
+  if inl == 2 then
+    let rInl := inlineDeclsWithMemo nImg ds callerLimit (plLeafMax opts) stPre.inlPostRc
+    ds := rInl.1
+    inlPostRc1 := rInl.2
+  if inl == 2 && opts / 1073741824 % 2 == 0 && !roots.isEmpty then
+    ds := sizesKnown roots (guardElim nImg (joinOnce (foldKnown (joinSmall ds))))
+  let escTargets :=
+    if inl == 2 && opts / 524288 % 2 == 0 && opts / 67108864 % 2 == 0 && opts / 134217728 % 2 == 0 && opts / 68719476736 % 2 == 0 && ds.length >= nImg + nHelpers then
+      escapeAnalyze nImg ds
+    else []
+  let lit := if inl == 2 && opts / 262144 % 2 == 0 then literalCalls nImg ilLimit ds else ds
+  if lit.length != ds.length then
+    ds := inlineDeclsLeaf nImg lit callerLimit (plLeafMax opts)
+  let unr :=
+    if inl == 2 && opts / 536870912 % 2 == 0 then
+      if escTargets.isEmpty then unrollLits nImg ilLimit ds
+      else unrollLitsWith nImg ilLimit (escapeKeepSet escTargets vsEmpty) ds
+    else ds
+  let lo := ds.length
+  if unr.length != ds.length then
+    ds := inlineDeclsLeaf nImg (inlineOnceFromWith nImg ds.length unr callerLimit) callerLimit (plLeafMax opts)
+  if unr.length != lo then
+    ds := inlineFormsWith nImg lo ulBodyMax ds callerLimit
+  let affBounds := opts / 268435456 % 2 == 0
+  let mut sfBounds1 := stPre.sfBounds
+  if inl == 2 && opts / 524288 % 2 == 0 then
+    let r := memoSecondForms [Int.ofNat nImg, boolBit affBounds]
+      (fun nx d => let r0 := lbDecls nImg affBounds nx [d]; (r0.decls.headD d, r0.added))
+      ds stPre.sfBounds
+    ds := r.1
+    sfBounds1 := r.2
+  if inl == 2 && opts / 1048576 % 2 == 0 then
+    ds := loopNat nImg ds
+  let mut sfUniq1 := stPre.sfUniq
+  if inl == 2 && opts / 67108864 % 2 == 0 then
+    let tab := dtOfList ds
+    let r := memoSecondForms [Int.ofNat nImg]
+      (fun nx d => let r0 := luDeclsWithTab tab nImg nx [d]; (r0.decls.headD d, r0.added))
+      ds stPre.sfUniq (uniqFacts tab nImg)
+    ds := r.1
+    sfUniq1 := r.2
+  let mut sfSelNat1 := stPre.sfSelNat
+  if inl == 2 && opts / 140737488355328 % 2 == 0 then
+    let r := memoSecondForms [Int.ofNat nImg]
+      (fun nx d => let r0 := usDecls nImg nx [d]; (r0.decls.headD d, r0.added))
+      ds stPre.sfSelNat
+    ds := r.1
+    sfSelNat1 := r.2
+  let firstFuelForm := ds.length
+  if inl == 2 && opts / 134217728 % 2 == 0 then
+    ds := loopFuel nImg ds
+  if inl == 2 && opts / 1073741824 % 2 == 0 && !roots.isEmpty then
+    ds := sizesKnown roots ds
+  -- Super-Block B3a: post-inline 3x (joinSmall/foldKnown/joinOnce) + guardElim + P10 provedRewritesChecked
+  let cfgB3a : List Int := [Int.ofNat nImg, boolBit (opts / 281474976710656 % 2 == 0),
+    boolBit (opts / 36028797018963968 % 2 == 0)]
+  let mut b3Fold1 := stPre.b3Fold
+  if inl == 2 then
+    let r := memoMapDecl "nf-lrc-b3f" cfgB3a (plStepPostInlineFold opts nImg) ds stPre.b3Fold
+    ds := r.1
+    b3Fold1 := r.2
+  let mut sfCounters1 := stPre.sfCounters
+  if inl == 2 && opts / 4096 % 2 == 0 then
+    let r := memoSecondForms [Int.ofNat nImg]
+      (fun nx d => let r0 := ubDecls nImg nx [d]; (r0.decls.headD d, r0.added))
+      ds stPre.sfCounters
+    ds := r.1
+    sfCounters1 := r.2
+  let mut b3Sink1 := stPre.b3Sink
+  if inl == 2 && pipelineSinkProjEnabled opts then
+    let r := memoMapDecl "nf-lrc-b3s" [1]
+      (fun d => if d.ext || declIsClosed d then d else declNormalizeIds { d with body := sinkProjBody (sjGo d.body) })
+      ds stPre.b3Sink
+    ds := r.1
+    b3Sink1 := r.2
+  if inl == 2 && opts / 8388608 % 2 == 0 then
+    ds := sinkArrays nImg ds
+  if inl == 2 && opts / 67108864 % 2 == 0 && ds.length > firstFuelForm then
+    let r := luDecls nImg ds.length (ds.drop firstFuelForm)
+    if !r.added.isEmpty then ds := ds.take firstFuelForm ++ r.decls ++ r.added
+  if inl == 2 && opts / 8388608 % 2 == 0 && opts / 134217728 % 2 == 0 then
+    ds := streamArrays nImg ds
+  if opts / 8 % 2 == 0 then
+    ds := trmcWith nImg (opts / 256 % 4) ds callerLimit (pipelineTrmcWords opts)
+  -- Super-Block B3bc: fused post-inline memory/array passes (`hoistBorrowedReads`, `storesAfter`,
+  -- `arrayElems`) + `fuelKnown` + `coalesceFuelGuards` + `plStepLastFold` + `condDown` + `plStructuralFuel`.
+  let coalOn := opts / 549755813888 % 2 == 0
+  let cfgB3bc : List Int := [
+    boolBit (inl == 2),
+    boolBit (opts / 274877906944 % 2 == 0),
+    boolBit (opts / 2147483648 % 2 == 0),
+    boolBit (opts / 8589934592 % 2 == 0),
+    Int.ofNat nImg,
+    boolBit coalOn,
+    boolBit (opts / 36028797018963968 % 2 == 0),
+    boolBit (opts / 72057594037927936 % 2 == 0)]
+  let rB3Fuel := memoMapDecl "nf-lrc-b3c" cfgB3bc
+    (fun d =>
+      let d0 := if inl == 2 then plStepPostInlineMem opts d else d
+      let d1 := if d0.ext || declIsClosed d0 then d0 else { d0 with body := fkGo nImg d0.f 0 d0.body }
+      let d2 := if coalOn then declCoalesceFuelGuards nImg d1 else d1
+      let d3 := if inl == 2 then plStepLastFold opts d2 else d2
+      plStepCondStructuralFuel d3)
+    ds stPre.b3Fuel
+  ds := rB3Fuel.1
+  let b3Fuel1 := rB3Fuel.2
+  if inl == 2 && opts / 131072 % 2 == 0 then
+    ds := split ds
+  if !escTargets.isEmpty then
+    ds := escapeRewrite nImg escTargets ds
+  let piped := if opts / 70368744177664 % 2 == 0 then fuelKnownChecked nImg ds else ds
+  let st1 : PipelineState := {
+    stPre with
+    b2Rc := b2Rc1
+    b2Perceus := b2Perceus1
+    inlPostRc := inlPostRc1
+    sfBounds := sfBounds1
+    sfUniq := sfUniq1
+    sfSelNat := sfSelNat1
+    sfCounters := sfCounters1
+    b3Fold := b3Fold1
+    b3Sink := b3Sink1
+    b3Fuel := b3Fuel1
+    lastPipeCfg := pipeCfg
+    lastPostPreRcMain := if workersEmpty then some postPreRcMain else none
+    lastPiped := if workersEmpty then some piped else none
+  }
+  let stats : PipelineStats := {
+    cutoffPreBorrow := false
+    b1GuardHits := b1GuardHits, b1GuardMisses := b1GuardMisses
+    b1MainHits := b1MainHits, b1MainMisses := b1MainMisses
+    b2RcHits := b2Rc1.lastHits, b2RcMisses := b2Rc1.lastMisses
+    b2PerceusHits := b2Perceus1.lastHits, b2PerceusMisses := b2Perceus1.lastMisses
+    b3FoldHits := b3Fold1.lastHits, b3FoldMisses := b3Fold1.lastMisses
+    b3MemHits := b3Fuel1.lastHits, b3MemMisses := b3Fuel1.lastMisses
+    b3FuelHits := b3Fuel1.lastHits, b3FuelMisses := b3Fuel1.lastMisses
+  }
+  return (piped, st1, stats)
+
+def pipelineWithRootsMemo (opts : Nat) (nImg : Nat) (decls : List Decl)
+    (callerLimit : Option Nat) (roots : List Int) (erasedTag : Option Nat := none)
+    (st0 : PipelineState := {}) : List Decl × PipelineState × PipelineStats := Id.run do
+  let inl := opts % 4
+  let pipeCfg : List Int :=
+    [Int.ofNat opts, Int.ofNat nImg,
+     match callerLimit with | none => -1 | some k => Int.ofNat k,
+     match erasedTag with | none => -1 | some t => Int.ofNat t] ++ roots
+  let mut lowered := lwLowerPartsN (opts / 2048 % 2 == 1) decls erasedTag
+  if opts / 35184372088832 % 2 == 0 then
+    lowered := applyChainsChecked erasedTag lowered
+  let mut ds := lwWorkerSignatures lowered.2 (lwLinkWorkers lowered)
+  if opts / 8 % 2 == 0 && inl == 2 then
+    ds := appendsRec nImg ds
+  let mut b0Merge1 := st0.b0Merge
+  if opts / 8192 % 2 == 0 then
+    let r := memoMapDecl "nf-lrc-b0m" [1] (fun d => if d.ext then d else { d with body := mcGo d.body }) ds st0.b0Merge
+    ds := r.1
+    b0Merge1 := r.2
+  if opts / 16 % 2 == 0 then
+    ds := packScalars ds
+  if inl == 2 && opts / 576460752303423488 % 2 == 0 then
+    ds := contifyWith nImg ds callerLimit
+  if inl != 0 && opts / 64 % 2 == 0 then
+    ds := inlineOnceWith nImg ds callerLimit
+  if opts / 1024 % 2 == 0 && inl != 0 then
+    ds := joinOnce (rangeFacts nImg (inlineScalarWith nImg ds callerLimit))
+  else if opts / 1024 % 2 == 0 then
+    ds := rangeFacts nImg ds
+  let mut b0Proved1 := st0.b0Proved
+  if opts / 281474976710656 % 2 == 0 then
+    let r := memoMapDecl "nf-lrc-b0p" [1] (fun d => let d1 := declProvedRewrites d; if prAcceptsDecl d d1 then d1 else d) ds st0.b0Proved
+    ds := r.1
+    b0Proved1 := r.2
+  ds := (applyImportedCsimp [] ds).1
+  if inl == 2 && opts / 1152921504606846976 % 2 == 0 then
+    ds := cellCalls nImg ds
+  if opts / 32 % 2 == 0 then
+    ds := closedCellsWith (opts / 2048 % 2 == 1) nImg ds (opts / 288230376151711744 % 2 == 0)
+  if inl == 1 then
+    ds := inlineDeclsWith nImg ds callerLimit
+  if inl != 0 && opts / 4503599627370496 % 2 == 0 then
+    ds := tvUntrustedSimpPass nImg ds
+  ds := cseBeforeRC (opts / 4 % 2 == 0) ds
+  -- Super-Block B1a: per-decl `guardElim` + `guardProof`
+  let cfgB1a : List Int := [Int.ofNat nImg, boolBit (opts / 2251799813685248 % 2 == 0)]
+  let rB1g := memoMapDecl "nf-lrc-b1g" cfgB1a (plStepPreRcGuard opts nImg) ds st0.b1Guard
+  ds := elimDeadBranchesChecked rB1g.1
+  let b1Guard1 := rB1g.2
+  -- Super-Block B1b: 10 per-decl pre-RC passes (`pushProj` .. `normalizeIds`)
+  let cfgB1b : List Int := [
+    boolBit (pipelineSinkProjEnabled opts),
+    boolBit (opts / 4398046511104 % 2 == 0),
+    boolBit (opts / 1125899906842624 % 2 == 0),
+    boolBit (opts / 2097152 % 2 == 0),
+    boolBit (opts / 65536 % 2 == 0),
+    boolBit (opts / 2199023255552 % 2 == 0),
+    boolBit (opts / 33554432 % 2 == 0),
+    boolBit (opts / 18014398509481984 % 2 == 0)]
+  let rB1m := memoMapDecl "nf-lrc-b1m" cfgB1b (plStepPreRcMain opts) ds st0.b1Main
+  let postPreRcMain := rB1m.1
+  let b1Main1 := rB1m.2
+  let workersEmpty := lowered.2.isEmpty
+  let stPre : PipelineState := {
+    st0 with
+    b0Merge := b0Merge1
+    b0Proved := b0Proved1
+    b1Guard := b1Guard1
+    b1Main := b1Main1
+  }
+  -- Mokhov §5.3 Early Cutoff #2a (Pre-Borrow Cutoff):
+  if workersEmpty && st0.lastPipeCfg == pipeCfg then
+    match st0.lastPostPreRcMain, st0.lastPiped with
+    | some prevPre, some prevPiped =>
+      if LrcGroups.declsExactEq postPreRcMain prevPre then
+        let st1 : PipelineState := {
+          stPre with
+          lastPipeCfg := pipeCfg
+          lastPostPreRcMain := some postPreRcMain
+          lastPiped := some prevPiped
+        }
+        let stats : PipelineStats := {
+          cutoffPreBorrow := true
+          b1GuardHits := b1Guard1.lastHits, b1GuardMisses := b1Guard1.lastMisses
+          b1MainHits := b1Main1.lastHits, b1MainMisses := b1Main1.lastMisses
+        }
+        return (prevPiped, st1, stats)
+    | _, _ => pure ()
+  return pipelinePostBorrowMemo opts nImg inl callerLimit roots pipeCfg lowered.2 workersEmpty
+    postPreRcMain stPre b1Guard1.lastHits b1Guard1.lastMisses b1Main1.lastHits b1Main1.lastMisses
+
+def pipelineWithMemo (opts : Nat) (nImg : Nat) (decls : List Decl) (st0 : PipelineState := {})
+    : List Decl × PipelineState × PipelineStats :=
+  pipelineWithRootsMemo opts nImg decls none [] none st0
+
+def snapshotMatches (snap : CutoffSnapshot) (cfg : List Int) (n : Nat)
+    (sigs : List (List Int)) (pubs : List Int) (decls : List Decl) : Bool :=
+  snap.cfg == cfg && snap.n == n && snap.pubs == pubs && snap.sigs == sigs &&
+    LrcGroups.declsExactEq snap.decls decls
+
+end Lib.Incr.LrcPipeline

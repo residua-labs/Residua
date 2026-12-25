@@ -1,0 +1,635 @@
+-- Boxed W1 source edges for the native UTF-8 String carrier at the W7 pin.
+import Semantics.Rsx.LowerLrc
+import Rsx.LowerLrcBuiltinBoxes
+
+namespace Rsx.LowerLrc
+
+structure StringLinkCtors where
+  pos : Nat
+  char : Nat
+  uint32 : Nat
+  bits : Nat
+  fin : Nat
+  isFalse : Nat
+  isTrue : Nat
+  intro : Nat := 0
+  boolFalse : Nat := 0
+  boolTrue : Nat := 0
+  nil : Nat := 0
+  cons : Nat := 0
+
+private def stringDecl (f : Nat) (borrows : List Bool) (body : Lrc.N) : Lrc.Decl :=
+  { f, xs := borrows.enum.map fun (i, borrow) => { x := i + 1, ty := Lrc.tyTObj, borrow }
+    rets := [Lrc.tyTObj], body, ext := false }
+
+private def stringResult (p : Nat) (raw : Nat) (args : List Int) : Lrc.N :=
+  Lrc.mkVDecl raw Lrc.tyTObj (Lrc.mkPrim p 0 0 args) (Lrc.mkRet [Int.ofNat raw])
+
+private def stringSizeBody (p : Nat) : Lrc.N :=
+  -- String lengths and byte counts fit a narrow immediate in the stage memory.
+  Lrc.mkVDecl 2 Lrc.tyI64 (Lrc.mkPrim p 0 0 [1]) (stringResult Lrc.primBox 3 [2])
+
+private def stringPushBody (words : Bool) : Lrc.N :=
+  if words then
+    -- Under `Layout.words` a Char is the box of its code point.
+    Lrc.mkVDecl 3 Lrc.tyI64 (Lrc.mkPrim Lrc.primUnbox 0 0 [2])
+      (stringResult Lrc.primStrPush 4 [1, 3])
+  else
+    -- Char.mk -> UInt32.mk -> BitVec.ofFin -> Fin.mk -> the scalar Nat.
+    Lrc.mkVDecl 3 Lrc.tyTObj (Lrc.mkProj 0 2)
+      (Lrc.mkVDecl 4 Lrc.tyTObj (Lrc.mkProj 0 3)
+        (Lrc.mkVDecl 5 Lrc.tyTObj (Lrc.mkProj 1 4)
+          (Lrc.mkVDecl 6 Lrc.tyTObj (Lrc.mkProj 1 5)
+            (Lrc.mkVDecl 7 Lrc.tyI64 (Lrc.mkPrim Lrc.primUnbox 0 0 [6])
+              (stringResult Lrc.primStrPush 8 [1, 7])))))
+
+private def stringGetBody (indexFn : Nat) (hasPos : Bool) (char : Lrc.CtorInfo) (cs : BuiltinWordCtors) : Lrc.N :=
+  let index := if hasPos then 3 else 2
+  let slot := index + 1
+  let raw := slot + 1
+  let result := builtinBoxWord cs 32 raw (raw + 1) fun boxed next =>
+    Lrc.mkVDecl next Lrc.tyTObj (Lrc.mkCtor char [Int.ofNat boxed]) (Lrc.mkRet [Int.ofNat next])
+  let read := Lrc.mkVDecl slot Lrc.tyI64 (Lrc.mkFap indexFn [Int.ofNat index])
+    (Lrc.mkVDecl raw Lrc.tyI64 (Lrc.mkPrim Lrc.primStrGet 0 0 [1, Int.ofNat slot]) result)
+  if hasPos then Lrc.mkVDecl 3 Lrc.tyTObj (Lrc.mkProj 0 2) read else read
+
+-- UTF-8 scalar widths use the same three thresholds as lib/rt/String.rsd.
+-- Use the original Nat for the addition, even when the read index saturated.
+private def stringNextBody (indexFn add : Nat) (pos : Lrc.CtorInfo) : Lrc.N :=
+  let word := fun x e => Lrc.mkVDecl x Lrc.tyI64 e Lrc.mkUnreachable
+  let obj := fun x e => Lrc.mkVDecl x Lrc.tyTObj e Lrc.mkUnreachable
+  let (items, width, next) := ([128, 2048, 65536] : List Nat).foldl
+    (fun (items, width, next) lower =>
+      let lo := Int.ofNat next
+      let test := Int.ofNat (next + 1)
+      (items ++ [word next (Lrc.mkLit (Int.ofNat lower)),
+        word (next + 1) (Lrc.mkPrim Lrc.primWLe 0 0 [lo, 5]),
+        word (next + 2) (Lrc.mkPrim Lrc.primWAdd 0 0 [Int.ofNat width, test])],
+        next + 2, next + 3)) ([], 6, 7)
+  let code := [
+    obj 3 (Lrc.mkProj 0 2),
+    word 4 (Lrc.mkFap indexFn [3]),
+    word 5 (Lrc.mkPrim Lrc.primStrGet 0 0 [1, 4]),
+    word 6 (Lrc.mkLit 1)] ++ items ++ [
+    obj next (Lrc.mkPrim Lrc.primBox 0 0 [Int.ofNat width]),
+    obj (next + 1) (Lrc.mkFap add [3, Int.ofNat next]),
+    obj (next + 2) (Lrc.mkCtor pos [Int.ofNat (next + 1)])]
+  Lrc.reshape code (Lrc.mkRet [Int.ofNat (next + 2)])
+
+def stringNextLinks (lib : NatLibrary) (ref pos first : Nat) (layout : Layout) :
+    Except String (List Lrc.Decl × List (Nat × Nat)) := do
+  let ctor ← builtinCtor layout pos [true]
+  let some (_, add) := lib.ops.find? (fun (op, _) => op == .add)
+    | throw "rsx_lrc:string_next_library:add"
+  let worker := stringDecl (first + 1) [true, true] (stringNextBody first add ctor)
+  return ([builtinIndexDecl first, worker], [(ref, worker.f)])
+
+private def stringDecEqBody (no yes : Lrc.CtorInfo) : Lrc.N :=
+  let ctor := fun info => Lrc.mkVDecl 4 Lrc.tyTObj (Lrc.mkCtor info []) (Lrc.mkRet [4])
+  Lrc.mkVDecl 3 Lrc.tyI64 (Lrc.mkPrim Lrc.primStrEq 0 0 [1, 2]) (Lrc.mkIfW 3 (ctor yes) (ctor no))
+
+private def stringDecEqIntroBody (intro no yes : Lrc.CtorInfo) : Lrc.N :=
+  let arm := fun info =>
+    Lrc.mkVDecl 4 Lrc.tyTObj (Lrc.mkCtor info [])
+      (Lrc.mkVDecl 5 Lrc.tyTObj (Lrc.mkCtor intro [4]) (Lrc.mkRet [5]))
+  Lrc.mkVDecl 3 Lrc.tyI64 (Lrc.mkPrim Lrc.primStrEq 0 0 [1, 2]) (Lrc.mkIfW 3 (arm yes) (arm no))
+
+private def stringListCtors (layout : Layout) (nilRef consRef : Nat) :
+    Except String (Lrc.CtorInfo × Lrc.CtorInfo) := do
+  let some nil := layout.ctors.find? (·.ref == nilRef) | throw "rsx_lrc:string_list_nil"
+  let some cons := layout.ctors.find? (·.ref == consRef) | throw "rsx_lrc:string_list_cons"
+  unless nil.family == cons.family && nil.tag == 0 && cons.tag == 1 &&
+      nil.keep == [false] && cons.keep == [false, true, true] do
+    throw "rsx_lrc:string_list_layout"
+  let tid := nil.family + 16
+  return (⟨0, 0, 0, tid⟩, ⟨1, 2, 0, tid⟩)
+
+/-- Consume a `List Char` spine and build the native UTF-8 string by repeated pushes. -/
+private def stringOfListLinks (refs : List Nat) (nilRef consRef first : Nat) (layout : Layout) :
+    Except String (List Lrc.Decl × List (Nat × Nat)) := do
+  if refs.isEmpty then return ([], [])
+  let (nil, cons) ← stringListCtors layout nilRef consRef
+  let loop := first + 1
+  let pushContinue raw next :=
+    Lrc.mkVDecl next Lrc.tyTObj (Lrc.mkPrim Lrc.primStrPush 0 0 [2, Int.ofNat raw])
+      (Lrc.mkVDecl (next + 1) Lrc.tyTObj (Lrc.mkFap loop [4, Int.ofNat next])
+        (Lrc.mkRet [Int.ofNat (next + 1)]))
+  let more :=
+    Lrc.mkVDecl 3 Lrc.tyTObj (Lrc.mkProj 0 1)
+      (Lrc.mkVDecl 4 Lrc.tyTObj (Lrc.mkProj 1 1)
+        (if layout.wordFns.isSome then
+          Lrc.mkVDecl 5 Lrc.tyI64 (Lrc.mkPrim Lrc.primUnbox 0 0 [3]) (pushContinue 5 6)
+        else
+          Lrc.mkVDecl 5 Lrc.tyTObj (Lrc.mkProj 0 3)
+            (Lrc.mkVDecl 6 Lrc.tyTObj (Lrc.mkProj 0 5)
+              (Lrc.mkVDecl 7 Lrc.tyTObj (Lrc.mkProj 1 6)
+                (Lrc.mkVDecl 8 Lrc.tyTObj (Lrc.mkProj 1 7)
+                  (Lrc.mkVDecl 9 Lrc.tyI64 (Lrc.mkPrim Lrc.primUnbox 0 0 [8])
+                    (pushContinue 9 10)))))))
+  let go : Lrc.Decl := {
+    f := loop
+    xs := [{ x := 1, ty := Lrc.tyTObj, borrow := false },
+      { x := 2, ty := Lrc.tyTObj, borrow := false }]
+    rets := [Lrc.tyTObj]
+    ext := false
+    body := Lrc.mkCase 1 Lrc.tyTObj [Lrc.mkAltCtor nil (Lrc.mkRet [2]), Lrc.mkAltCtor cons more] }
+  let entry := stringDecl first [false]
+    (Lrc.mkVDecl 2 Lrc.tyTObj (Lrc.mkLitStr "")
+      (Lrc.mkVDecl 3 Lrc.tyTObj (Lrc.mkFap loop [1, 2]) (Lrc.mkRet [3])))
+  return ([entry, go], refs.map fun ref => (ref, first))
+
+/-- Only resolve roots whose calls and literals already use the UTF-8 carrier. -/
+def stringNativeLinks (resolve : String → Option Nat) (cs : StringLinkCtors)
+    (first : Nat) (layout : Layout) : Except String (List Lrc.Decl × List (Nat × Nat)) := do
+  let listRefs := ["ofList", "mk"].filterMap resolve
+  let selected := ["utf8ByteSize", "length", "append", "Internal.append", "push", "get", "decodeChar", "decEq"].filterMap fun name =>
+    (resolve name).map fun ref => (name, ref)
+  let hasIndex := selected.any fun (name, _) => name == "get" || name == "decodeChar"
+  let helpers := if hasIndex then [builtinIndexDecl first] else []
+  let numbered ← selected.enum.mapM fun (i, (name, ref)) => do
+    let (borrows, body) ← match name with
+      | "utf8ByteSize" => pure ([true], stringSizeBody Lrc.primStrByteSize)
+      | "length" => pure ([true], stringSizeBody Lrc.primStrLength)
+      | "append" | "Internal.append" => pure ([false, true], stringResult Lrc.primStrAppend 3 [1, 2])
+      | "push" => do
+        let _ ← builtinCtor layout cs.char [true, false]
+        let _ ← builtinWordCtors layout cs.uint32 cs.bits cs.fin
+        pure ([false, true], stringPushBody layout.wordFns.isSome)
+      | "get" | "decodeChar" => do
+        -- Lean 4.14 get retains a String.Pos, while decodeChar takes a Nat.
+        let hasPos := name == "get"
+        let _ ← if hasPos then builtinCtor layout cs.pos [true] else pure default
+        let k ← builtinCtor layout cs.char [true, false]
+        let word ← builtinWordCtors layout cs.uint32 cs.bits cs.fin
+        pure ([true, true], stringGetBody first hasPos k word)
+      | "decEq" => do
+        if cs.intro == 0 then
+          let no ← builtinCtor layout cs.isFalse []
+          let yes ← builtinCtor layout cs.isTrue []
+          unless no.tid == yes.tid && no.cidx != yes.cidx do throw "rsx_lrc:builtin_string_decidable"
+          pure ([true, true], stringDecEqBody no yes)
+        else
+          let intro ← builtinCtor layout cs.intro [false, true, false]
+          let no ← builtinCtor layout cs.boolFalse []
+          let yes ← builtinCtor layout cs.boolTrue []
+          pure ([true, true], stringDecEqIntroBody intro no yes)
+      | _ => throw "rsx_lrc:unknown_string_native"
+    return (ref, stringDecl (first + helpers.length + i) borrows body)
+  let listFirst := first + helpers.length + numbered.length
+  let (listDs, listLinks) ← stringOfListLinks listRefs cs.nil cs.cons listFirst layout
+  return (helpers ++ numbered.map Prod.snd ++ listDs,
+    (numbered.map fun (ref, d) => (ref, d.f)) ++ listLinks)
+
+/-! ## A String as its UTF-8 bytes
+
+Lean's definition of a String is a structure over the list of its characters. Its runtime holds the UTF-8 bytes and the
+number of characters (lean.h `lean_string_object`), and implements some twenty functions of `Init.Data.String` on them.
+Here a String is one cell with two object fields: the flat array of its bytes, which is the carrier of a ByteArray, and
+the box of the number of its characters. Every native below keeps two facts of such a cell: the bytes are the UTF-8 form
+of the characters in their order, and the number is theirs.
+
+`String.mk` and the family's crossing (`Layout.carrierCases`) go from one form to the other, so a program that takes a
+String apart, or builds one from a list, runs as its definition says. The other natives are the functions that Lean's
+runtime implements. Each has the value of its definition at every argument, a position that is none of the string's
+included: `get` gives 'A' there, `next` the position behind it, `prev` zero, `extract` and `set` what the walk over the
+list of characters gives. A `String.Pos` is its number: the selection names that structure among those that are their one
+field (reports/frontend-boot/LowerLrcNative.lean `NativeLayout.oneField`).
+
+A read of eight bytes at once (`word8`) is the header-relative load of lib/lrc/Prim.rsd `primLd8At`: the bytes of a flat
+array begin sixteen bytes behind the place that load counts from. The last word of an array holds bytes behind its end
+where the length is no multiple of eight; `rest8` clears them. -/
+
+-- the instructions of one body so far, the last first, and its next free variable
+private structure TextCode where
+  next : Nat
+  rev : List Lrc.N := []
+
+private abbrev TextM := StateM TextCode
+
+private def tBind (ty : Int) (e : Lrc.N) : TextM Int := fun s =>
+  (Int.ofNat s.next, { next := s.next + 1, rev := Lrc.mkVDecl s.next ty e Lrc.mkUnreachable :: s.rev })
+private def tWord (p : Nat) (args : List Int) (imm : Int := 0) : TextM Int :=
+  tBind Lrc.tyI64 (Lrc.mkPrim p imm 0 args)
+private def tObj (p : Nat) (args : List Int) (imm : Int := 0) : TextM Int :=
+  tBind Lrc.tyTObj (Lrc.mkPrim p imm 0 args)
+private def tLit (n : Int) : TextM Int := tBind Lrc.tyI64 (Lrc.mkLit n)
+private def tCall (f : Nat) (args : List Int) : TextM Int := tBind Lrc.tyTObj (Lrc.mkFap f args)
+private def tCallW (f : Nat) (args : List Int) : TextM Int := tBind Lrc.tyI64 (Lrc.mkFap f args)
+private def tCell (c : Lrc.CtorInfo) (args : List Int) : TextM Int := tBind Lrc.tyTObj (Lrc.mkCtor c args)
+private def tField (i : Nat) (x : Int) : TextM Int := tBind Lrc.tyTObj (Lrc.mkProj i x.toNat)
+private def tRet (x : Int) : TextM Lrc.N := pure (Lrc.mkRet [x])
+
+-- a branch: its instructions are its own, its variables follow those before it
+private def tArm (body : TextM Lrc.N) : TextM Lrc.N := fun s =>
+  let (n, t) := body { next := s.next }
+  (Lrc.reshapeRev t.rev n, { s with next := t.next })
+private def tIf (c : Int) (yes no : TextM Lrc.N) : TextM Lrc.N := do
+  let y ← tArm yes
+  let n ← tArm no
+  return Lrc.mkIfW c.toNat y n
+-- the one alternative of a cell that this body owns
+private def tOpen (c : Lrc.CtorInfo) (x : Int) (body : TextM Lrc.N) : TextM Lrc.N := do
+  let k ← tArm body
+  return Lrc.mkCase x.toNat Lrc.tyTObj [Lrc.mkAltCtor c k]
+
+-- a function over (type, borrowed) parameters, which are its variables 1, 2, ..
+private def tDecl (f : Nat) (xs : List (Int × Bool)) (ret : Int) (body : TextM Lrc.N) : Lrc.Decl :=
+  let (n, s) := body { next := xs.length + 1 }
+  { f, xs := xs.enum.map fun (i, (ty, borrow)) => { x := i + 1, ty, borrow }
+    rets := [ret], ext := false, body := Lrc.reshapeRev s.rev n }
+
+private def tLent : Int × Bool := (Lrc.tyTObj, true)
+private def tOwn : Int × Bool := (Lrc.tyTObj, false)
+private def tNum : Int × Bool := (Lrc.tyI64, false)
+
+private def tLt (a b : Int) : TextM Int := tWord Lrc.primWLt [a, b]
+private def tEq (a b : Int) : TextM Int := tWord Lrc.primEq [a, b]
+private def tAdd (a b : Int) : TextM Int := tWord Lrc.primWAdd [a, b]
+private def tSub (a b : Int) : TextM Int := tWord Lrc.primWSub [a, b]
+private def tBox (a : Int) : TextM Int := tObj Lrc.primBox [a]
+private def tUnbox (x : Int) : TextM Int := tWord Lrc.primUnbox [x]
+private def tSize (bytes : Int) : TextM Int := tWord Lrc.primArrUSize [bytes]
+private def tByte (bytes i : Int) : TextM Int := tWord Lrc.primArrGetW [bytes, i] 1
+private def tBelow (a : Int) (k : Nat) : TextM Int := do tLt a (← tLit (Int.ofNat k))
+private def tAnd (a : Int) (k : Nat) : TextM Int := do tWord Lrc.primWAnd [a, ← tLit (Int.ofNat k)]
+private def tShl (a : Int) (k : Nat) : TextM Int := do tWord Lrc.primWShl [a, ← tLit (Int.ofNat k)]
+private def tShr (a : Int) (k : Nat) : TextM Int := do tWord Lrc.primWShr [a, ← tLit (Int.ofNat k)]
+private def tOr (a b : Int) : TextM Int := tWord Lrc.primWOr [a, b]
+-- is the byte one inside a character: 10xxxxxx
+private def tInside (x : Int) : TextM Int := do tEq (← tAnd x 192) (← tLit 128)
+
+/-- The constructors that the text natives read and build, by member; zero where no live native asks for one. -/
+structure TextRefs where
+  stringMk : Nat
+  nil : Nat
+  cons : Nat
+  boolFalse : Nat := 0
+  boolTrue : Nat := 0
+  isFalse : Nat := 0
+  isTrue : Nat := 0
+  noneRef : Nat := 0
+  someRef : Nat := 0
+
+/-- The cell of a String. Its type id is the constructor's own number, which is no family's: a cell of the family itself
+is the one that a host reads and writes (semantics/Rsx/LowerLrc.rsd `rootTextBody`). -/
+def textCell (refs : TextRefs) : Lrc.CtorInfo := { cidx := 0, size := 2, ssize := 0, tid := refs.stringMk + 16 }
+
+/-- A literal: the String of the characters with these numbers, as the body of a declaration without parameters
+(semantics/Rsx/LowerLrc.rsd `TextLiterals`). -/
+def textLiteral (refs : TextRefs) (chars : List Nat) : Lrc.N :=
+  let bytes := (chars.foldl (fun (s : String) c => s.push (Char.ofNat c)) "").toUTF8.data.toList
+  let code : TextM Lrc.N := do
+    let none' ← tObj Lrc.primArrEmpty [← tLit (Int.ofNat bytes.length)] 1
+    let all ← bytes.foldlM (fun b x => do tObj Lrc.primArrPushW [b, ← tLit (Int.ofNat x.toNat)] 1) none'
+    tRet (← tCell (textCell refs) [all, ← tBox (← tLit (Int.ofNat chars.length))])
+  let (n, s) := code { next := 1 }
+  Lrc.reshapeRev s.rev n
+
+-- The functions behind the natives, by their places from the first.
+private inductive TextFn where
+  | join | word8 | rest8 | inside8 | wide | back | insides | pushChar | cut | cutTo | same | less | differ
+  | hash | encode | decode | empty
+  deriving BEq
+
+private def textFns : List TextFn :=
+  [.join, .word8, .rest8, .inside8, .wide, .back, .insides, .pushChar, .cut, .cutTo, .same, .less, .differ,
+   .hash, .encode, .decode, .empty]
+
+private def murmurMul : Int := -4132994306676758123
+private def byteOnes : Int := 72340172838076673 -- 0x0101010101010101
+
+private def textFnDecl (at_ : TextFn → Nat) (cell nil cons : Lrc.CtorInfo) (fn : TextFn) : Lrc.Decl :=
+  let f := at_ fn
+  match fn with
+  -- the bytes of the first behind those of the second
+  | .join => tDecl f [tOwn, tLent] Lrc.tyTObj do tRet (← tObj Lrc.primArrAppend [1, 2] 1)
+  -- the bytes 8 k .. 8 k + 7, the first the lowest
+  | .word8 => tDecl f [tLent, tNum] Lrc.tyI64 do tRet (← tWord Lrc.primLd8At [1, ← tAdd 2 (← tLit 2)])
+  -- the first r bytes of word k, 0 < r < 8, the others zero
+  | .rest8 => tDecl f [tLent, tNum, tNum] Lrc.tyI64 do
+      let w ← tCallW (at_ .word8) [1, 2]
+      let s ← tSub (← tLit 64) (← tShl 3 3)
+      tRet (← tWord Lrc.primWShr [← tWord Lrc.primWShl [w, s], s])
+  -- how many of a word's bytes are inside a character
+  | .inside8 => tDecl f [tNum] Lrc.tyI64 do
+      let ones ← tLit byteOnes
+      let top ← tShr 1 7
+      let next ← tWord Lrc.primWNot [← tShr 1 6]
+      let marks ← tWord Lrc.primWAnd [← tWord Lrc.primWAnd [top, next], ones]
+      tRet (← tShr (← tWord Lrc.primWMul [marks, ones]) 56)
+  -- the character that begins at byte i with x, 128 <= x; 'A' where x is inside one
+  | .wide => tDecl f [tLent, tNum, tNum] Lrc.tyI64 do
+      let more (k : Nat) : TextM Int := do tAnd (← tByte 1 (← tAdd 2 (← tLit (Int.ofNat k)))) 63
+      tIf (← tBelow 3 192) (do tRet (← tLit 65)) do
+        let a ← more 1
+        tIf (← tBelow 3 224) (do tRet (← tOr (← tShl (← tAnd 3 31) 6) a)) do
+          let b ← more 2
+          tIf (← tBelow 3 240) (do tRet (← tOr (← tOr (← tShl (← tAnd 3 15) 12) (← tShl a 6)) b)) do
+            let c ← more 3
+            tRet (← tOr (← tOr (← tOr (← tShl (← tAnd 3 7) 18) (← tShl a 12)) (← tShl b 6)) c)
+  -- the first byte of the character that byte j belongs to
+  | .back => tDecl f [tLent, tNum] Lrc.tyI64 do
+      tIf (← tInside (← tByte 1 2)) (do tRet (← tCallW f [1, ← tSub 2 (← tLit 1)])) (tRet 2)
+  -- acc and how many of the `left` bytes from word k on are inside a character
+  | .insides => tDecl f [tLent, tNum, tNum, tNum] Lrc.tyI64 do
+      tIf (← tBelow 3 8)
+        (do tIf (← tEq 3 (← tLit 0)) (tRet 4) do
+              tRet (← tAdd 4 (← tCallW (at_ .inside8) [← tCallW (at_ .rest8) [1, 2, 3]])))
+        (do let n ← tAdd 4 (← tCallW (at_ .inside8) [← tCallW (at_ .word8) [1, 2]])
+            tRet (← tCallW f [1, ← tAdd 2 (← tLit 1), ← tSub 3 (← tLit 8), n]))
+  -- the bytes with the character c behind them
+  | .pushChar => tDecl f [tOwn, tNum] Lrc.tyTObj do
+      let push (b x : Int) : TextM Int := tObj Lrc.primArrPushW [b, x] 1
+      let lead (s mark : Nat) : TextM Int := do tOr (← tShr 2 s) (← tLit (Int.ofNat mark))
+      let tail (s : Nat) : TextM Int := do tOr (← tAnd (← if s == 0 then pure 2 else tShr 2 s) 63) (← tLit 128)
+      tIf (← tBelow 2 128) (do tRet (← push 1 2)) do
+        tIf (← tBelow 2 2048) (do tRet (← push (← push 1 (← lead 6 192)) (← tail 0))) do
+          tIf (← tBelow 2 65536) (do tRet (← push (← push (← push 1 (← lead 12 224)) (← tail 6)) (← tail 0))) do
+            tRet (← push (← push (← push (← push 1 (← lead 18 240)) (← tail 12)) (← tail 6)) (← tail 0))
+  -- the characters of the string from byte i to byte j, i < j <= the size, both the edge of a character
+  | .cut => tDecl f [tLent, tNum, tNum] Lrc.tyTObj do
+      let bytes ← tField 0 1
+      let size ← tSize bytes
+      tIf (← tWord Lrc.primWAnd [← tEq 2 (← tLit 0), ← tEq 3 size]) (tRet 1) do
+        let part ← tObj Lrc.primArrSliceW [bytes, 2, 3] 1
+        let n ← tSub 3 2
+        -- a string with as many characters as bytes has no byte inside one
+        tIf (← tEq (← tUnbox (← tField 1 1)) size) (do tRet (← tCell cell [part, ← tBox n])) do
+          let inside ← tCallW (at_ .insides) [part, ← tLit 0, n, ← tLit 0]
+          tRet (← tCell cell [part, ← tBox (← tSub n inside)])
+  -- the same from i, below the size and the edge of a character, to any j: to the end where j is no edge
+  | .cutTo => tDecl f [tLent, tNum, tNum] Lrc.tyTObj do
+      tIf (← tWord Lrc.primWLe [3, 2]) (do tRet (← tCall (at_ .empty) [])) do
+        let bytes ← tField 0 1
+        let size ← tSize bytes
+        tIf (← tLt 3 size)
+          (do tIf (← tInside (← tByte bytes 3)) (do tRet (← tCall (at_ .cut) [1, 2, size]))
+                (do tRet (← tCall (at_ .cut) [1, 2, 3])))
+          (do tRet (← tCall (at_ .cut) [1, 2, size]))
+  -- are the `left` bytes from word k on the same in both
+  | .same => tDecl f [tLent, tLent, tNum, tNum] Lrc.tyI64 do
+      tIf (← tBelow 4 8)
+        (do tIf (← tEq 4 (← tLit 0)) (do tRet (← tLit 1)) do
+              tRet (← tEq (← tCallW (at_ .rest8) [1, 3, 4]) (← tCallW (at_ .rest8) [2, 3, 4])))
+        (do tIf (← tEq (← tCallW (at_ .word8) [1, 3]) (← tCallW (at_ .word8) [2, 3]))
+              (do tRet (← tCallW f [1, 2, ← tAdd 3 (← tLit 1), ← tSub 4 (← tLit 8)]))
+              (do tRet (← tLit 0)))
+  -- is the first below the second: `left` bytes from word k on are in both, the sizes stand behind
+  | .less => tDecl f [tLent, tLent, tNum, tNum, tNum, tNum] Lrc.tyI64 do
+      tIf (← tBelow 4 8)
+        (do tIf (← tEq 4 (← tLit 0)) (do tRet (← tLt 5 6)) do
+              let x ← tCallW (at_ .rest8) [1, 3, 4]
+              let y ← tCallW (at_ .rest8) [2, 3, 4]
+              tIf (← tEq x y) (do tRet (← tLt 5 6)) (do tRet (← tCallW (at_ .differ) [x, y])))
+        (do let x ← tCallW (at_ .word8) [1, 3]
+            let y ← tCallW (at_ .word8) [2, 3]
+            tIf (← tEq x y)
+              (do tRet (← tCallW f [1, 2, ← tAdd 3 (← tLit 1), ← tSub 4 (← tLit 8), 5, 6]))
+              (do tRet (← tCallW (at_ .differ) [x, y])))
+  -- of two different words: is the first byte in which they differ smaller in the first
+  | .differ => tDecl f [tNum, tNum] Lrc.tyI64 do
+      let x ← tAnd 1 255
+      let y ← tAnd 2 255
+      tIf (← tEq x y) (do tRet (← tCallW f [← tShr 1 8, ← tShr 2 8])) (do tRet (← tLt x y))
+  -- Lean's hash of the `left` bytes from word k on, from the state h (Lean 4.14 runtime/hash.cpp `hash_str`)
+  | .hash => tDecl f [tLent, tNum, tNum, tNum] Lrc.tyI64 do
+      let mul (x : Int) : TextM Int := do tWord Lrc.primWMul [x, ← tLit murmurMul]
+      let fold (x : Int) : TextM Int := do tWord Lrc.primWXor [x, ← tShr x 47]
+      let last (h : Int) : TextM Lrc.N := do tRet (← fold (← mul (← fold h)))
+      tIf (← tBelow 3 8)
+        (do tIf (← tEq 3 (← tLit 0)) (last 4) do
+              last (← mul (← tWord Lrc.primWXor [4, ← tCallW (at_ .rest8) [1, 2, 3]])))
+        (do let k ← mul (← fold (← mul (← tCallW (at_ .word8) [1, 2])))
+            let h ← mul (← tWord Lrc.primWXor [4, k])
+            tRet (← tCallW f [1, ← tAdd 2 (← tLit 1), ← tSub 3 (← tLit 8), h]))
+  -- the string of the characters of a list behind those of `bytes`, which are n
+  | .encode => tDecl f [tLent, tOwn, tNum] Lrc.tyTObj do
+      let done ← tArm do tRet (← tCell cell [2, ← tBox 3])
+      let more ← tArm do
+        let c ← tUnbox (← tField 0 1)
+        let rest ← tField 1 1
+        let n ← tAdd 3 (← tLit 1)
+        tIf (← tBelow c 128) (do tRet (← tCall f [rest, ← tObj Lrc.primArrPushW [2, c] 1, n]))
+          (do tRet (← tCall f [rest, ← tCall (at_ .pushChar) [2, c], n]))
+      return Lrc.mkCase 1 Lrc.tyTObj [Lrc.mkAltCtor nil done, Lrc.mkAltCtor cons more]
+  -- the characters in front of byte i, an edge, in front of a list
+  | .decode => tDecl f [tLent, tNum, tOwn] Lrc.tyTObj do
+      tIf (← tEq 2 (← tLit 0)) (tRet 3) do
+        let j ← tSub 2 (← tLit 1)
+        let x ← tByte 1 j
+        tIf (← tBelow x 128) (do tRet (← tCall f [1, j, ← tCell cons [← tBox x, 3]])) do
+          let k ← tCallW (at_ .back) [1, j]
+          let c ← tCallW (at_ .wide) [1, k, ← tByte 1 k]
+          tRet (← tCall f [1, k, ← tCell cons [← tBox c, 3]])
+  | .empty => tDecl f [] Lrc.tyTObj do
+      let zero ← tLit 0
+      tRet (← tCell cell [← tObj Lrc.primArrEmpty [zero] 1, ← tBox zero])
+
+/-- What a text native needs beside the functions above: the constructors of its result, the sum of two Nats and the
+box of a word of 64 bits. -/
+private structure TextOut where
+  bool : Option (Lrc.CtorInfo × Lrc.CtorInfo) := none -- false, true
+  dec : Option (Lrc.CtorInfo × Lrc.CtorInfo) := none -- isFalse, isTrue
+  option : Option (Lrc.CtorInfo × Lrc.CtorInfo) := none -- none, some
+  add : Option Nat := none
+  wordBox : Option Nat := none
+
+private def textNeed (what : String) (x : Option α) : Except String α :=
+  match x with
+  | some x => pure x
+  | none => throw s!"rsx_lrc:text:{what}"
+
+-- `yes` where the word c is not zero
+private def tPick (pair : Lrc.CtorInfo × Lrc.CtorInfo) (c : Int) : TextM Lrc.N :=
+  tIf c (do tRet (← tCell pair.2 [])) (do tRet (← tCell pair.1 []))
+
+-- `small` with the position p as a word, `large` where p is no immediate: then it is behind every string
+private def tPlace (p : Int) (large : TextM Lrc.N) (small : Int → TextM Lrc.N) : TextM Lrc.N := do
+  tIf (← tWord Lrc.primIsScalar [p]) (do small (← tUnbox p)) large
+
+/-- The natives of Lean's string functions on the cell `textCell`: the last part of the name behind `String`, the
+parameters (an erased proof is one, read by nobody) and the body. `ofNat` is the character with a number, `Char.ofNat`. -/
+private def textNative (at_ : TextFn → Nat) (cell nil : Lrc.CtorInfo) (out : TextOut) (f : Nat) (name : String) :
+    Except String Lrc.Decl := do
+  let decl := fun (xs : List (Int × Bool)) (body : TextM Lrc.N) => tDecl f xs Lrc.tyTObj body
+  let charOf := fun (c : Int) => (do tRet (← tBox c) : TextM Lrc.N)
+  let get : TextM Lrc.N := do
+    let bytes ← tField 0 1
+    let other := (do charOf (← tLit 65) : TextM Lrc.N)
+    tPlace 2 other fun i => do
+      tIf (← tLt i (← tSize bytes)) (do
+        let x ← tByte bytes i
+        tIf (← tBelow x 128) (charOf x) (do charOf (← tCallW (at_ .wide) [bytes, i, x]))) other
+  let next (add : Nat) : TextM Lrc.N := do
+    let bytes ← tField 0 1
+    let behind := (do tRet (← tCall add [2, ← tBox (← tLit 1)]) : TextM Lrc.N)
+    tPlace 2 behind fun i => do
+      tIf (← tLt i (← tSize bytes)) (do
+        let x ← tByte bytes i
+        let j ← tAdd i (← tLit 1)
+        tIf (← tBelow x 192) (charOf j) do
+          let two ← tAdd j (← tLit 1)
+          let three ← tAdd two (← tWord Lrc.primWLe [← tLit 224, x])
+          charOf (← tAdd three (← tWord Lrc.primWLe [← tLit 240, x]))) behind
+  match name with
+  | "mk" => return decl [tLent] do
+      let zero ← tLit 0
+      tRet (← tCall (at_ .encode) [1, ← tObj Lrc.primArrEmpty [zero] 1, zero])
+  | "data" => return decl [tLent] do
+      let bytes ← tField 0 1
+      tRet (← tCall (at_ .decode) [bytes, ← tSize bytes, ← tCell nil []])
+  | "length" => return decl [tLent] do tRet (← tField 1 1)
+  | "utf8ByteSize" => return decl [tLent] do charOf (← tSize (← tField 0 1))
+  | "toUTF8" => return decl [tLent] do tRet (← tField 0 1)
+  | "fromUTF8" => return decl [tOwn, tLent] do
+      let n ← tSize 1
+      let zero ← tLit 0
+      tRet (← tCell cell [1, ← tBox (← tSub n (← tCallW (at_ .insides) [1, zero, n, zero]))])
+  | "push" => return decl [tOwn, tLent] do
+      let c ← tUnbox 2
+      tOpen cell 1 do
+        let bytes ← tField 0 1
+        let n ← tBox (← tAdd (← tUnbox (← tField 1 1)) (← tLit 1))
+        tIf (← tBelow c 128) (do tRet (← tCell cell [← tObj Lrc.primArrPushW [bytes, c] 1, n]))
+          (do tRet (← tCell cell [← tCall (at_ .pushChar) [bytes, c], n]))
+  | "append" => return decl [tOwn, tLent] do
+      tOpen cell 1 do
+        let bytes ← tField 0 1
+        let n ← tAdd (← tUnbox (← tField 1 1)) (← tUnbox (← tField 1 2))
+        tRet (← tCell cell [← tCall (at_ .join) [bytes, ← tField 0 2], ← tBox n])
+  | "get" | "get!" => return decl [tLent, tLent] get
+  | "get'" => return decl [tLent, tLent, tLent] get
+  | "get?" => do
+      let (noneC, someC) ← textNeed "option" out.option
+      return decl [tLent, tLent] do
+        let bytes ← tField 0 1
+        let other := (do tRet (← tCell noneC []) : TextM Lrc.N)
+        let some' := fun (c : Int) => (do tRet (← tCell someC [← tBox c]) : TextM Lrc.N)
+        tPlace 2 other fun i => do
+          tIf (← tLt i (← tSize bytes)) (do
+            let x ← tByte bytes i
+            tIf (← tBelow x 128) (some' x) do
+              tIf (← tInside x) other (do some' (← tCallW (at_ .wide) [bytes, i, x]))) other
+  | "next" => do let add ← textNeed "add" out.add; return decl [tLent, tLent] (next add)
+  | "next'" => do let add ← textNeed "add" out.add; return decl [tLent, tLent, tLent] (next add)
+  | "prev" => return decl [tLent, tLent] do
+      let bytes ← tField 0 1
+      let zero := (do charOf (← tLit 0) : TextM Lrc.N)
+      let step := fun (i : Int) => (do charOf (← tCallW (at_ .back) [bytes, ← tSub i (← tLit 1)]) : TextM Lrc.N)
+      tPlace 2 zero fun i => do
+        tIf (← tEq i (← tLit 0)) zero do
+          let size ← tSize bytes
+          tIf (← tLt i size) (do tIf (← tInside (← tByte bytes i)) zero (step i)) do
+            tIf (← tEq i size) (step i) zero
+  | "atEnd" => do
+      let bool ← textNeed "bool" out.bool
+      return decl [tLent, tLent] do
+        let bytes ← tField 0 1
+        tPlace 2 (do tRet (← tCell bool.2 [])) fun i => do tPick bool (← tWord Lrc.primWLe [← tSize bytes, i])
+  | "Pos.isValid" => do
+      let bool ← textNeed "bool" out.bool
+      return decl [tLent, tLent] do
+        let bytes ← tField 0 1
+        tPlace 2 (do tRet (← tCell bool.1 [])) fun i => do
+          let size ← tSize bytes
+          tIf (← tLt i size) (do tPick bool (← tEq (← tInside (← tByte bytes i)) (← tLit 0)))
+            (do tPick bool (← tEq i size))
+  | "extract" => return decl [tLent, tLent, tLent] do
+      let bytes ← tField 0 1
+      let none' := (do tRet (← tCall (at_ .empty) []) : TextM Lrc.N)
+      tPlace 2 none' fun i => do
+        let size ← tSize bytes
+        tIf (← tLt i size) (do
+          tIf (← tInside (← tByte bytes i)) none' do
+            tPlace 3 (do tRet (← tCall (at_ .cut) [1, i, size])) fun j => do tRet (← tCall (at_ .cutTo) [1, i, j])) none'
+  | "set" => return decl [tOwn, tLent, tLent] do
+      let bytes ← tField 0 1
+      tPlace 2 (tRet 1) fun i => do
+        let size ← tSize bytes
+        tIf (← tLt i size) (do
+          let x ← tByte bytes i
+          let c ← tUnbox 3
+          tIf (← tBelow (← tOr x c) 128)
+            (tOpen cell 1 do
+              let own ← tField 0 1
+              let n ← tField 1 1
+              tRet (← tCell cell [← tObj Lrc.primArrSetW [own, i, c] 1, n]))
+            (do tIf (← tInside x) (tRet 1) do
+                  let front ← tObj Lrc.primArrSliceW [bytes, ← tLit 0, i] 1
+                  let one ← tAdd i (← tLit 1)
+                  let two ← tAdd one (← tWord Lrc.primWLe [← tLit 192, x])
+                  let three ← tAdd two (← tWord Lrc.primWLe [← tLit 224, x])
+                  let four ← tAdd three (← tWord Lrc.primWLe [← tLit 240, x])
+                  let behind ← tObj Lrc.primArrSliceW [bytes, four, size] 1
+                  let all ← tCall (at_ .join) [← tCall (at_ .pushChar) [front, c], behind]
+                  tRet (← tCell cell [all, ← tField 1 1]))) (tRet 1)
+  | "decEq" => do
+      let dec ← textNeed "decidable" out.dec
+      return decl [tLent, tLent] do
+        tIf (← tWord Lrc.primSameWord [1, 2]) (do tRet (← tCell dec.2 [])) do
+          let a ← tField 0 1
+          let b ← tField 0 2
+          let n ← tSize a
+          tIf (← tEq n (← tSize b)) (do tPick dec (← tCallW (at_ .same) [a, b, ← tLit 0, n]))
+            (do tRet (← tCell dec.1 []))
+  | "decLt" => do
+      let dec ← textNeed "decidable" out.dec
+      return decl [tLent, tLent] do
+        let a ← tField 0 1
+        let b ← tField 0 2
+        let n ← tSize a
+        let m ← tSize b
+        let zero ← tLit 0
+        tIf (← tLt n m) (do tPick dec (← tCallW (at_ .less) [a, b, zero, n, n, m]))
+          (do tPick dec (← tCallW (at_ .less) [a, b, zero, m, n, m]))
+  | "hash" => do
+      let box ← textNeed "word_box" out.wordBox
+      return decl [tLent] do
+        let bytes ← tField 0 1
+        let n ← tSize bytes
+        let start ← tWord Lrc.primWXor [← tLit 11, ← tWord Lrc.primWMul [n, ← tLit murmurMul]]
+        tRet (← tCall box [← tCallW (at_ .hash) [bytes, ← tLit 0, n, start]])
+  | "ofNat" => return decl [tLent] do
+      let zero := (do charOf (← tLit 0) : TextM Lrc.N)
+      tPlace 1 zero fun n => do
+        tIf (← tBelow n 0xd800) (tRet 1) do
+          tIf (← tWord Lrc.primWAnd [← tLt (← tLit 0xdfff) n, ← tBelow n 0x110000]) (tRet 1) zero
+  | "getUtf8Byte" => return decl [tLent, tLent, tLent] do
+      let bytes ← tField 0 1
+      let gone := (do tRet (← tBind Lrc.tyTObj (Lrc.mkPrim Lrc.primFail stChecked 0 [Lrc.argIrr])) : TextM Lrc.N)
+      tPlace 2 gone fun i => do tIf (← tLt i (← tSize bytes)) (do charOf (← tByte bytes i)) gone
+  | _ => throw s!"rsx_lrc:unknown_text_native:{name}"
+
+-- a constructor of which `kept` arguments are fields of its cell; without one its value is its tag
+private def textCtor (layout : Layout) (ref kept : Nat) : Except String Lrc.CtorInfo := do
+  let some c := layout.ctors.find? (·.ref == ref) | throw s!"rsx_lrc:text:constructor:{ref}"
+  unless c.keep.count true == kept && c.cache.isNone do throw s!"rsx_lrc:text:constructor_mask:{ref}"
+  return { cidx := c.tag, size := kept, ssize := 0, tid := c.family + 16 }
+
+private def textPair (layout : Layout) (first second kept : Nat) :
+    Except String (Option (Lrc.CtorInfo × Lrc.CtorInfo)) := do
+  if first == 0 then return none
+  let a ← textCtor layout first 0
+  let b ← textCtor layout second kept
+  unless a.tid == b.tid && a.cidx != b.cidx do throw s!"rsx_lrc:text:constructor_pair:{first}"
+  return some (a, b)
+
+/-- The functions of `textFns`, then one for each of `natives`: the last part of a name behind `String` (`textNative`)
+and the member it is linked as. -/
+def textNativeLinks (lib : NatLibrary) (refs : TextRefs) (natives : List (String × Nat)) (first : Nat)
+    (layout : Layout) : Except String (List Lrc.Decl × List (Nat × Nat)) := do
+  if natives.isEmpty then return ([], [])
+  let (nil, cons) ← stringListCtors layout refs.nil refs.cons
+  let cell := textCell refs
+  let out : TextOut := {
+    bool := ← textPair layout refs.boolFalse refs.boolTrue 0
+    dec := ← textPair layout refs.isFalse refs.isTrue 0
+    option := ← textPair layout refs.noneRef refs.someRef 1
+    add := (lib.ops.find? fun (op, _) => op == .add).map Prod.snd
+    wordBox := layout.wordFns.map Prod.snd }
+  let at_ := fun (fn : TextFn) => first + (textFns.takeWhile (· != fn)).length
+  let start := first + textFns.length
+  let decls ← natives.enum.mapM fun (i, (name, _)) => textNative at_ cell nil out (start + i) name
+  return (textFns.map (textFnDecl at_ cell nil cons) ++ decls, natives.enum.map fun (i, (_, ref)) => (ref, start + i))
+
+end Rsx.LowerLrc
